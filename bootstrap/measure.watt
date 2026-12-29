@@ -574,7 +574,7 @@
 
   ;; Rewrite the body after the unchanged local declarations.
   (func $body (param $function i32) (local $limit i32) (local $mark i32) (local $p i32) (local $n i32)
-    (local $at i32) (local $row i32) (local $left i32) (local $offset i32)
+    (local $at i32) (local $row i32) (local $left i32) (local $offset i32) (local $first i32)
     (local.set $limit (call $leb))
     (local.set $limit (i32.add (local.get $limit) (global.get $cursor)))
     (local.set $mark (call $reserve (i32.const 5)))
@@ -586,6 +586,7 @@
         (drop (call $leb)) (drop (call $octet))
         (local.set $n (i32.sub (local.get $n) (i32.const 1)))
         (br $locals)))
+    (local.set $first (global.get $cursor))
     (call $copy (local.get $p) (i32.sub (global.get $cursor) (local.get $p)))
     ;; Consume each row at most once. Duplicate, reversed or missing targets
     ;; leave sites at body end or rows at module end and fail the rewrite.
@@ -608,6 +609,11 @@
                 (local.set $left (i32.sub (local.get $left) (i32.const 1)))
                 (if (local.get $left) (then (local.set $offset (call $hint-u32))))))))
         (br $more)))
+    ;; With no probes the only valid body after the locals is a single end.
+    (if (i32.eqz (global.get $sites))
+      (then
+        (if (i32.ne (i32.sub (local.get $limit) (local.get $first)) (i32.const 1)) (then unreachable))
+        (if (i32.ne (i32.load8_u (local.get $first)) (i32.const 11)) (then unreachable))))
     (if (local.get $left) (then (call $invalid-branch-hint)))
     (if (local.get $row)
       (then
@@ -904,7 +910,9 @@
 
   ;; First pass counts probes and rewrites code. Second pass splices the
   ;; new vectors before the start, element, data-count or code section.
-  (func $sections (param $emit i32)
+  ;; @param emit Select the second pass when nonzero.
+  ;; @returns {i32} Defined bodies scanned on the first pass, zero on emission.
+  (func $sections (param $emit i32) (result i32)
     (local $id i32) (local $p i32) (local $stop i32) (local $next i32)
     (local $n i32) (local $i i32) (local $length i32) (local $after-code i32)
     (local.set $next (i32.const 6))
@@ -961,7 +969,8 @@
                     (local.set $i (i32.add (local.get $i) (i32.const 1)))
                     (br $bodies)))))))
         (global.set $cursor (local.get $stop))
-        (br $more))))
+        (br $more)))
+    local.get $i)
 
   ;; Build the private counted copy. Metadata at 4001200 contains the
   ;; site count and prefix length, followed by the number of counters.
@@ -979,7 +988,7 @@
     (call $rewrite (local.get $size)))
 
   ;; Reset both passes so switching modes cannot retain previous probes.
-  (func $rewrite (param $size i32) (result i32)
+  (func $rewrite (param $size i32) (result i32) (local $bodies i32)
     (memory.fill (i32.const 4001200) (i32.const 0) (i32.const 16))
     (global.set $hint-at (i32.const 0))
     (global.set $hint-end (i32.const 0))
@@ -992,15 +1001,20 @@
     (memory.fill (i32.const 4002000) (i32.const 0) (i32.const 16385))
     (global.set $prefix (i32.const 6))
     (global.set $out (i32.const 1310720))
-    (call $sections (i32.const 0))
+    (local.set $bodies (call $sections (i32.const 0)))
     (if (i32.or (global.get $hint-rows) (i32.ne (global.get $hint-at) (global.get $hint-end)))
       (then (call $invalid-branch-hint)))
-    (if (i32.eqz (global.get $sites)) (then unreachable))
+    (if (i32.eqz (local.get $bodies)) (then unreachable))
     (global.set $code-end (global.get $out))
     (if (i32.gt_u (global.get $code-end) (i32.const 2097152)) (then unreachable))
     (global.set $out (i32.const 2097152))
-    (call $copy (i32.const 0) (i32.const 8))
-    (call $sections (i32.const 1))
+    ;; With no sites the counted copy needs no globals or exports. The trace
+    ;; copy still imports tick and shifts function indices for its host.
+    (if (i32.or (global.get $sites) (global.get $tracing))
+      (then
+        (call $copy (i32.const 0) (i32.const 8))
+        (drop (call $sections (i32.const 1))))
+      (else (call $copy (i32.const 0) (local.get $size))))
     (i32.store (i32.const 4001200) (global.get $sites))
     (i32.store (i32.const 4001204) (global.get $prefix))
     (i32.store (i32.const 4001208) (global.get $counters))

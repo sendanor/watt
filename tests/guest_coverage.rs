@@ -5289,6 +5289,31 @@ fn measurement_driver_source_lines() -> Result<()> {
         assert_eq!(&arena.data(&store)[..bytes.len()], bytes);
         Validator::new().validate_all(&arena.data(&store)[2097152..2097152 + n])?;
     }
+    // A real, empty body is distinct from an absent code section. Switch
+    // passes on this same driver to expose stale counters after nonempty input.
+    let empty = wat::parse_str(r#"(module (func (export "main") (local i64)))"#)?;
+    for sampling in [false, true, false] {
+        arena.write(&mut store, 0, &empty)?;
+        let rewrite = if sampling { &trace } else { &instrument };
+        let n = rewrite.call(&mut store, empty.len() as u32)? as usize;
+        let data = arena.data(&store);
+        let copy = &data[2097152..2097152 + n];
+        assert_eq!(&data[..empty.len()], empty);
+        assert_eq!(&data[4001200..4001204], &[0; 4]);
+        assert_eq!(&data[4001208..4001212], &[0; 4]);
+        Validator::new().validate_all(copy)?;
+        if sampling {
+            let traced = Module::new(&engine, copy)?;
+            let mut observer = Store::new(&engine, Vec::<i32>::new());
+            let module = linker.instantiate(&mut observer, &traced)?;
+            module
+                .get_typed_func::<(), ()>(&mut observer, "main")?
+                .call(&mut observer, ())?;
+            assert!(observer.data().is_empty());
+        } else {
+            assert_eq!(copy, empty);
+        }
+    }
     let long = wat::parse_str(format!(
         r#"(module (func (export "__watt{}") nop))"#,
         "x".repeat(16384)

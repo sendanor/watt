@@ -7192,6 +7192,76 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
 }
 
 #[test]
+fn profiles_accept_instruction_free_exports() {
+    use serde_json::{json, Value};
+
+    let p = workspace("profile-empty-export", false);
+    let source = r#"(module (func (export "main")))"#;
+    p.put("empty.wat", source);
+    put(&p, "empty.wat", source);
+    std::fs::create_dir(p.0.join("allowed")).unwrap();
+    shell(&p, &["mkdir", "allowed"], 0);
+
+    let args = [
+        "profile",
+        "empty.wat",
+        "--invoke",
+        "main",
+        "--iterations",
+        "2",
+        "--json",
+        "--report",
+        "empty.json",
+        "--pprof",
+        "empty.pb",
+    ];
+    for requested in [false, true] {
+        let mut command = args.to_vec();
+        if !requested {
+            command.push("--no-sampling");
+        }
+        let native = p.cli(&command, 0);
+        let guest = shell(&p, &command, 0);
+        for output in [&native, &guest] {
+            let report: Value = serde_json::from_str(output).unwrap();
+            assert_eq!(report["format"], "watt.profile.v2");
+            assert_eq!(report["signature"], json!({"params": [], "results": []}));
+            assert_eq!(report["results"], json!([[], []]));
+            assert_eq!(report["instructions"], 0);
+            assert_eq!(report["sites"], json!([]));
+            assert_eq!(report["growth_bytes"], 0);
+            assert_eq!(report["cpu"]["requested"], requested);
+            assert_eq!(report["cpu"]["enabled"], requested);
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&p.read("empty.json")).unwrap(),
+            serde_json::from_str::<Value>(&native).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&p.cli(&["disk", "cat", "dev", "empty.json"], 0))
+                .unwrap(),
+            serde_json::from_str::<Value>(&guest).unwrap()
+        );
+    }
+
+    assert!(!p.read("empty.pb").is_empty());
+    assert!(p.cli(&["disk", "list", "dev"], 0).contains("empty.pb"));
+    let native_before = (p.read("empty.json"), p.read("empty.pb"));
+    let disk_before = p.read("dev");
+    let mut invalid = args.to_vec();
+    invalid.extend(["--root", "allowed"]);
+    let native_error = p.cli(&invalid, 2);
+    assert!(native_error.contains("outside workspace"), "{native_error}");
+    let guest_error = shell(&p, &invalid, 2);
+    assert!(
+        guest_error.contains("source outside profile root"),
+        "{guest_error}"
+    );
+    assert_eq!((p.read("empty.json"), p.read("empty.pb")), native_before);
+    assert_eq!(p.read("dev"), disk_before);
+}
+
+#[test]
 fn disk_profiles_keep_ordered_arguments_and_preserve_reports_on_rejection() {
     use serde_json::{json, Value};
 

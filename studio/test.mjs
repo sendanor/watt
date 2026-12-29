@@ -2005,6 +2005,41 @@ test("typed profile passes start fresh and publish counters and stacks together"
   assert.equal((await snapshot(env.DB, owner)).revision, 4);
 });
 
+test("Studio profiles instruction-free exports with and without sampling", async () => {
+  const owner = "profile-empty-export";
+  const source = '(module (func (export "main")))';
+  const installed = await post({
+    action: "install", entries: [["empty.wat", source], ["allowed/entry.wat", source]], revision: 0,
+  }, owner);
+  assert.equal(installed.revision, 1, installed.error);
+  const cmd = (raw, revision) => post({ action: "shell", raw, revision }, owner);
+  const raw = "profile empty.wat --invoke main --iterations 2 --json --report empty.json --pprof empty.pb";
+  for (const [requested, revision] of [[false, 1], [true, 2]]) {
+    const saved = await cmd(raw + (requested ? "" : " --no-sampling"), revision);
+    assert.equal(saved.revision, revision + 1, saved.error);
+    assert.equal(saved.passed, true);
+    const report = JSON.parse(saved.output);
+    assert.equal(report.format, "watt.profile.v2");
+    assert.deepEqual(report.signature, { params: [], results: [] });
+    assert.deepEqual(report.results, [[], []]);
+    assert.deepEqual(report.sites, []);
+    assert.equal(report.instructions, 0);
+    assert.equal(report.growth_bytes, 0);
+    assert.equal(report.cpu.requested, requested);
+    assert.equal(report.cpu.enabled, requested);
+    assert.equal(report.cpu.samples, 0);
+    assert.deepEqual(report.cpu.stacks, []);
+    const { artifacts } = await snapshot(env.DB, owner);
+    assert.deepEqual(JSON.parse(Buffer.from(artifacts["empty.json"], "base64").toString()), report);
+    assert.ok(saved.download.wasm.length);
+    assert.equal(artifacts["empty.pb"], saved.download.wasm);
+  }
+  const before = await snapshot(env.DB, owner);
+  const denied = await cmd(raw + " --root allowed", 3);
+  assert.match(denied.error, /source outside profile root/i);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("a malformed profile sampling override cannot silently disable sampling", async () => {
   const owner = "profile-bad-sampler";
   const entry = '(module (func (export "main") (result i32) i32.const 42))';

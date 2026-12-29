@@ -321,10 +321,17 @@ samplers need not observe identical stacks or elapsed times.
 
 ### Driver ABI
 
-1. Validate the original module in the host using the supported Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, empty code, more than 16,384 sites and exhausted output space.
+1. Validate the original module in the host using the supported Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, modules without defined function bodies, more than 16,384 sites and exhausted output space.
 2. Call `instrument(size)`. Read the returned number of bytes at 2097152. Validate and run this copy with the normal sandbox limits. Keep the original bytes for publication and digests.
 3. Read three little-endian u32 values starting at 4001200 for site count, export prefix length and counter count. Site records start at 1048576. Each contains four little-endian u32 values for function index, original instruction byte offset, absolute hit global index and a memory growth flag.
 4. Start the prefix with `__watt` and append `x` to the reported length to avoid existing exports. Read the exported i64 global `<prefix>_hits_<offset>` for each site. A flagged site also exports `<prefix>_pages_<offset>` at the next global index. It counts pages actually added, including zero on failed growth.
+
+A defined body containing only local declarations and its final `end` has no
+sites. When all bodies are empty, the counted copy is byte-identical to the
+original and has zero sites and counters. The trace copy still imports
+`watt.tick` and shifts function indices, but emits no events. For example,
+profiling `(module (func (export "main")))` twice reports `instructions` of
+zero, `sites` of `[]` and `results` of `[[], []]` with or without sampling.
 
 Before calling the profiled function, check that the counter pass can rewrite any
 `metadata.code.branch_hint` section. If a counter or trace rewrite traps,
