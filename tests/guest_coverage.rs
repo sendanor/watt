@@ -1760,6 +1760,14 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         loads.replace("offset=8", "offset=6"),
         loads.replace("offset=8", "align=1"),
         loads.replace("offset=8", "offset=bad"),
+        // A type use can supply bindings outside the function header.
+        // Keep the four stores unchanged and require a conservative result.
+        stores
+            .replace(
+                "(module",
+                "(module (type $sig (func (param i32 i32 i32 i32)))",
+            )
+            .replace("(param $a i32)", "(type $sig) (param $a i32)"),
         stores.replace("65520", "65521"),
         stores.replace("offset=12", "offset=8"),
         stores.replace("(i32.const 65520)", "(local.get $a)"),
