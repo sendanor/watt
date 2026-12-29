@@ -1394,7 +1394,7 @@ fn memory64_c1_build_preserves_selected_widths_and_unsigned_offsets() {
         ("ceiling", "(module (memory i64 0 281474976710656))", None),
         (
             "simd",
-            "(module (memory 1) (memory $wide i64 1) (func (result v128) v128.load $wide offset=18446744073709551615 (i64.const 0)))",
+            "(module (memory 1) (memory $wide i64 1) (func (result v128) (v128.load $wide offset=18446744073709551615 (i64.const 0))))",
             Some(u64::MAX),
         ),
     ] {
@@ -1447,8 +1447,8 @@ fn memory64_c1_rejects_width_mismatches_limits_and_table64() {
     }
     assert_eq!(count, 13);
     for source in [
-        "(module (memory i64 1) (func (result v128) v128.load (i32.const 0)))",
-        "(module (memory i64 1) (func (result i32) i32.load offset=18446744073709551616 (i64.const 0)))",
+        "(module (memory i64 1) (func (result v128) (v128.load (i32.const 0))))",
+        "(module (memory i64 1) (func (result i32) (i32.load offset=18446744073709551616 (i64.const 0))))",
         "(module (table i64 1 funcref))",
         "(module (import \"env\" \"t\" (table i64 1 funcref)))",
         "(module (memory i64 1) (table i64 1 funcref))",
