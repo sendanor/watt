@@ -223,14 +223,22 @@ The existing local libtest proof is intentionally separate.
 
 `src/build_jobs/admission.rs` provides the native coordinator's host-local
 reservation core, separately from the project/wire broker. The operator must
-configure one canonical, owner-private ledger for **all** cooperating
-worktrees and workers on a physical host. It binds a durable FIFO ticket to
+provision one canonical, owner-private ledger for **all** cooperating
+worktrees and workers on a physical host. Explicit `Pool::initialize_new`
+creates a previously nonexistent directory; reopening never initializes
+missing controls. Tickets bind a kernel-generated persisted epoch and gate
+inode, so a stale ticket cannot address a replacement pool. It binds a durable FIFO ticket to
 explicit CPU IDs, RAM/disk maxima, verified read-only artifact roots with
 manifest digests, declared mutable directories, and independent private
 scratch and raw-profile directories. The aggregate budget and live available
 capacity are host inputs, not public job parameters. Resource overlap includes
 canonical ancestry and inode identity; incompatible seals cannot share a root.
-The short ledger lock serializes only state transactions. A compatible light
+The local primitive requires the same actual kernel mount ID and mount namespace
+for ledger and resource roots, rejects nested mounts and untrusted ancestors,
+and revalidates every active root before further admission. Cross-mount and
+cross-namespace resources require a future physical-host coordinator, not a
+lexical alias exception. The short ledger lock serializes only state transactions;
+contention retries are bounded at 250 ms, then the caller may reschedule. A compatible light
 job may start while an earlier heavy job holds independent resources. A blocked
 older request may be passed only when the newcomer will not consume the older
 request's future capacity or resources; a runnable older request is first.
@@ -256,5 +264,6 @@ compile `src/build_jobs/admission.rs` as a Rust test executable, then run that
 executable. The tests cover admission while an active heavy reservation remains,
 a distinct worker process using the same ledger, same mutable path/CPU denial,
 RAM and disk admission, queue fairness, cancellation/release, private resource
-identity changes and fail-closed orphan/corruption handling. The full native
+identity changes, active-root drift, epoch replacement, bounded contention,
+and fail-closed orphan/corruption handling. The full native
 acceptance and coverage gates still apply when integrated.

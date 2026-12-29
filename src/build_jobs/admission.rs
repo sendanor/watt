@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ use std::path::{Path, PathBuf};
 const MAX_LEDGER: u64 = 4 << 20;
 type Result<T> = io::Result<T>;
 type Identity = (u64, u64);
+type Epoch = [u8; 16];
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -41,6 +44,96 @@ fn physical(path: &Path) -> Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
     check(meta.is_dir() || meta.is_file(), "unsupported resource kind")?;
     Ok(meta)
+}
+// Obtain the kernel mount ID of the actual opened inode, not a lexical or
+// device-number approximation. Different bind mounts have distinct mount IDs.
+fn mount_id(path: &Path) -> Result<u64> {
+    let meta = physical(path)?;
+    let file = File::open(path)?;
+    check(
+        id(&meta) == id(&file.metadata()?),
+        "resource changed opening mount identity",
+    )?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    let mut ids = info
+        .lines()
+        .filter_map(|line| line.strip_prefix("mnt_id:\t"));
+    let value = num(ids
+        .next()
+        .ok_or_else(|| invalid("missing resource mount ID"))?)?;
+    check(ids.next().is_none(), "ambiguous resource mount ID")?;
+    Ok(value)
+}
+fn namespace_id() -> Result<Identity> {
+    Ok(id(&fs::metadata("/proc/self/ns/mnt")?))
+}
+// mountinfo escapes whitespace and backslash using exactly three octal digits.
+fn mount_path(s: &str) -> Result<PathBuf> {
+    let b = s.as_bytes();
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            result.push(b[i]);
+            i += 1;
+            continue;
+        }
+        check(i + 3 < b.len(), "invalid mount escape")?;
+        let digits = &b[i + 1..i + 4];
+        check(
+            digits.iter().all(|x| (b'0'..=b'7').contains(x)),
+            "invalid mount escape",
+        )?;
+        let n = u16::from(digits[0] - b'0') * 64
+            + u16::from(digits[1] - b'0') * 8
+            + u16::from(digits[2] - b'0');
+        check(n <= 255 && n != 0, "invalid mount escape")?;
+        result.push(n as u8);
+        i += 4;
+    }
+    let path = PathBuf::from(OsString::from_vec(result));
+    check(path.is_absolute(), "relative mountpoint")?;
+    Ok(path)
+}
+fn mountpoints() -> Result<Vec<PathBuf>> {
+    fs::read_to_string("/proc/self/mountinfo")?
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            let point = fields.nth(4).ok_or_else(|| invalid("invalid mountinfo"))?;
+            mount_path(point)
+        })
+        .collect()
+}
+fn no_nested_mount(path: &Path, points: &[PathBuf]) -> Result<()> {
+    check(
+        !points
+            .iter()
+            .any(|point| point != path && point.starts_with(path)),
+        "resource contains nested mount alias",
+    )
+}
+fn ancestors_ids(path: &Path) -> Result<Vec<Identity>> {
+    path.ancestors()
+        .skip(1)
+        .map(|p| {
+            let m = fs::symlink_metadata(p)?;
+            check(m.is_dir(), "non-directory resource ancestor")?;
+            Ok(id(&m))
+        })
+        .collect()
+}
+fn new_epoch() -> Result<Epoch> {
+    let raw = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let raw = raw.trim();
+    check(
+        raw.len() == 36 && [8, 13, 18, 23].iter().all(|&i| raw.as_bytes()[i] == b'-'),
+        "invalid kernel epoch",
+    )?;
+    let epoch = unhex(&raw.replace('-', ""))?;
+    epoch
+        .try_into()
+        .map_err(|_| invalid("invalid kernel epoch"))
 }
 fn private_directory(path: &Path) -> Result<Identity> {
     let meta = physical(path)?;
@@ -285,12 +378,27 @@ impl Claim {
                 .iter()
                 .all(|r| other.resources.iter().all(|s| !r.conflicts(s)))
     }
-    fn verify(&self, root: &Path) -> Result<()> {
+    fn verify(&self, pool: &Pool, points: &[PathBuf]) -> Result<()> {
         self.validate()?;
+        let root = &pool.root;
+        let root_ancestors = ancestors_ids(root)?;
         for r in &self.resources {
             r.verify()?;
+            // Deliberately support only a single backing mount and mount
+            // namespace in this local primitive. A bind alias has a different
+            // mount ID, even when device/inode match; submounts are refused.
             check(
-                !root.starts_with(&r.path) && !r.path.starts_with(root),
+                mount_id(&r.path)? == pool.mount,
+                "resource crosses host admission mount",
+            )?;
+            no_nested_mount(&r.path, points)?;
+            trusted_ancestors(&r.path)?;
+            check(
+                !root.starts_with(&r.path)
+                    && !r.path.starts_with(root)
+                    && r.identity != pool.identity
+                    && !root_ancestors.contains(&r.identity)
+                    && !ancestors_ids(&r.path)?.contains(&pool.identity),
                 "job overlaps admission ledger",
             )?;
         }
@@ -301,6 +409,8 @@ impl Claim {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket {
     pool: Identity,
+    gate: Identity,
+    epoch: Epoch,
     number: u64,
 }
 #[derive(Clone, Debug)]
@@ -311,6 +421,9 @@ struct Entry {
 #[derive(Debug)]
 struct Ledger {
     gate: Identity,
+    epoch: Epoch,
+    namespace: Identity,
+    mount: u64,
     budget: Budget,
     next: u64,
     entries: BTreeMap<u64, Entry>,
@@ -413,9 +526,13 @@ impl Ledger {
     fn encode(&self) -> String {
         let b = &self.budget;
         let mut text = format!(
-            "watt-admission-v1\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "watt-admission-v2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             self.gate.0,
             self.gate.1,
+            hex(&self.epoch),
+            self.namespace.0,
+            self.namespace.1,
+            self.mount,
             cpu_text(&b.cpus),
             b.memory,
             b.disk,
@@ -457,11 +574,17 @@ impl Ledger {
             .ok_or_else(|| invalid("missing ledger"))?
             .split('\t')
             .collect();
-        let ["watt-admission-v1", dev, ino, c, m, d, j, n] = head[..] else {
+        let ["watt-admission-v2", dev, ino, epoch, nsdev, nsino, mount, c, m, d, j, n] = head[..]
+        else {
             return Err(invalid("invalid ledger header"));
         };
         let mut ledger = Self {
             gate: (num(dev)?, num(ino)?),
+            epoch: unhex(epoch)?
+                .try_into()
+                .map_err(|_| invalid("invalid ledger epoch"))?,
+            namespace: (num(nsdev)?, num(nsino)?),
+            mount: num(mount)?,
             budget: Budget {
                 cpus: cpus(c)?,
                 memory: num(m)?,
@@ -562,47 +685,85 @@ pub struct Pool {
     root: PathBuf,
     identity: Identity,
     gate: Option<Identity>,
+    epoch: Option<Epoch>,
+    namespace: Identity,
+    mount: u64,
     budget: Budget,
 }
 impl Pool {
-    pub fn open(root: &Path, budget: Budget) -> Result<Self> {
+    /// Explicit operator provisioning. Never use an existing directory, even
+    /// if both durable control files are absent. An incomplete new directory
+    /// is retained on error and cannot be reopened as a new epoch.
+    pub fn initialize_new(root: &Path, budget: Budget) -> Result<Self> {
         check(
             !budget.cpus.is_empty() && budget.memory > 0 && budget.disk > 0 && budget.jobs > 0,
             "invalid admission budget",
         )?;
         trusted_ancestors(root)?;
-        let mut pool = Self {
-            root: root.to_owned(),
-            identity: private_directory(root)?,
-            gate: None,
-            budget,
-        };
-        let initialize = match fs::symlink_metadata(root.join("ledger")) {
-            Ok(m) => {
-                control(&m)?;
-                false
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-            Err(e) => return Err(e),
-        };
-        let (gate, created) = pool.lock(initialize)?;
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(root)?;
+        let mut pool = Self::checked(root, budget)?;
+        let (gate, created) = pool.lock(true)?;
+        check(created, "new admission gate already exists")?;
         pool.gate = Some(id(&gate.metadata()?));
-        match fs::symlink_metadata(pool.root.join("ledger")) {
-            Ok(m) => control(&m)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && created => pool.store(&Ledger {
-                gate: pool.gate.unwrap(),
-                budget: pool.budget.clone(),
-                next: 1,
-                entries: BTreeMap::new(),
-            })?,
-            Err(e) => return Err(e),
-        }
+        pool.epoch = Some(new_epoch()?);
+        check(
+            matches!(fs::symlink_metadata(root.join("ledger")),Err(e) if e.kind()==io::ErrorKind::NotFound),
+            "new admission ledger already exists",
+        )?;
+        pool.store(&Ledger {
+            gate: pool.gate.unwrap(),
+            epoch: pool.epoch.unwrap(),
+            namespace: pool.namespace,
+            mount: pool.mount,
+            budget: pool.budget.clone(),
+            next: 1,
+            entries: BTreeMap::new(),
+        })?;
         pool.load()?;
         drop(gate);
         Ok(pool)
     }
+    /// Reopen only an already-provisioned epoch. Missing or damaged controls
+    /// are never interpreted as an empty pool, even after a controller crash.
+    pub fn open(root: &Path, budget: Budget) -> Result<Self> {
+        let mut pool = Self::checked(root, budget)?;
+        let (gate, _) = pool.lock(false)?;
+        pool.gate = Some(id(&gate.metadata()?));
+        pool.epoch = Some(pool.load()?.epoch);
+        drop(gate);
+        Ok(pool)
+    }
+    fn checked(root: &Path, budget: Budget) -> Result<Self> {
+        check(
+            !budget.cpus.is_empty() && budget.memory > 0 && budget.disk > 0 && budget.jobs > 0,
+            "invalid admission budget",
+        )?;
+        trusted_ancestors(root)?;
+        let pool = Self {
+            root: root.to_owned(),
+            identity: private_directory(root)?,
+            gate: None,
+            epoch: None,
+            namespace: namespace_id()?,
+            mount: mount_id(root)?,
+            budget,
+        };
+        pool.mount_view()?;
+        Ok(pool)
+    }
+    fn mount_view(&self) -> Result<Vec<PathBuf>> {
+        check(
+            namespace_id()? == self.namespace && mount_id(&self.root)? == self.mount,
+            "admission mount namespace changed",
+        )?;
+        let points = mountpoints()?;
+        no_nested_mount(&self.root, &points)?;
+        Ok(points)
+    }
     fn lock(&self, initialize: bool) -> Result<(File, bool)> {
         trusted_ancestors(&self.root)?;
+        self.mount_view()?;
         check(
             private_directory(&self.root)? == self.identity,
             "admission directory changed",
@@ -633,7 +794,22 @@ impl Pool {
             (existing()?, false)
         };
         control(&f.metadata()?)?;
-        f.lock()?;
+        let start = std::time::Instant::now();
+        loop {
+            match f.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= LOCK_WAIT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "admission transaction lock busy",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
         let m = fs::symlink_metadata(&p)?;
         control(&m)?;
         check(
@@ -658,8 +834,12 @@ impl Pool {
         )?;
         let ledger = Ledger::decode(&text)?;
         check(
-            ledger.budget == self.budget && self.gate == Some(ledger.gate),
-            "host admission policy or gate identity differs",
+            ledger.budget == self.budget
+                && self.gate == Some(ledger.gate)
+                && self.epoch.is_none_or(|epoch| epoch == ledger.epoch)
+                && self.namespace == ledger.namespace
+                && self.mount == ledger.mount,
+            "host admission policy, epoch, mount or gate identity differs",
         )?;
         Ok(ledger)
     }
@@ -708,14 +888,16 @@ impl Pool {
     }
     fn ticket(&self, ticket: Ticket) -> Result<u64> {
         check(
-            ticket.pool == self.identity,
-            "ticket belongs to another host ledger",
+            ticket.pool == self.identity
+                && Some(ticket.gate) == self.gate
+                && Some(ticket.epoch) == self.epoch,
+            "ticket belongs to another host ledger epoch",
         )?;
         Ok(ticket.number)
     }
     pub fn submit(&self, claim: Claim) -> Result<Ticket> {
-        claim.verify(&self.root)?;
         self.transaction(|l| {
+            claim.verify(self, &self.mount_view()?)?;
             check(
                 l.entries.len() < l.budget.jobs
                     && claim.cpus.is_subset(&l.budget.cpus)
@@ -737,6 +919,8 @@ impl Pool {
             );
             Ok(Ticket {
                 pool: self.identity,
+                gate: l.gate,
+                epoch: l.epoch,
                 number,
             })
         })
@@ -746,7 +930,14 @@ impl Pool {
         let granted = self.transaction(|l| {
             let e = l.entries.get(&n).ok_or_else(|| invalid("unknown ticket"))?;
             check(!e.active, "ticket already active")?;
-            e.claim.verify(&self.root)?;
+            let points = self.mount_view()?;
+            e.claim.verify(self, &points)?;
+            // A moved/replaced active root cannot become an untracked writer
+            // via a different spelling. Only explicit post-reap release may
+            // clear a drifted active record; cancellation remains available.
+            for active in l.entries.values().filter(|entry| entry.active) {
+                active.claim.verify(self, &points)?;
+            }
             if !l.ready(n, available) {
                 return Ok(false);
             }

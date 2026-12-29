@@ -56,7 +56,7 @@ impl Fixture {
         p
     }
     fn pool(&self) -> Pool {
-        Pool::open(&self.dir("ledger"), budget()).unwrap()
+        Pool::initialize_new(&self.0.join("ledger"), budget()).unwrap()
     }
     fn light(&self, name: &str, artifact: &Path, cpus: &[u32], memory: u64, disk: u64) -> Claim {
         Claim::isolated(
@@ -280,7 +280,27 @@ fn separate_worker_process_shares_the_host_ledger() {
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }
-    let out = command.output().unwrap();
+    // Bound a regression that accidentally retains the ledger lock across
+    // the heavy lease. Kill/reap only our direct, test-owned child on timeout.
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("admission worker did not finish: {result:?}");
+            }
+        }
+    }
+    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "{} {}",
@@ -403,4 +423,100 @@ fn missing_ledger_or_replaced_gate_cannot_reset_durable_reservations() {
     fs::rename(root.join("ledger"), root.join("old-ledger")).unwrap();
     assert!(Pool::open(&root, budget()).is_err());
     assert!(!root.join("ledger").exists());
+}
+
+#[test]
+fn removing_both_controls_does_not_reset_epoch_or_reauthorize_old_ticket() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let old = p.submit(f.heavy("old", &cache, &[0], 5, 5)).unwrap();
+    drop(p.try_start(old, &free()).unwrap().unwrap());
+    let root = f.0.join("ledger");
+    fs::remove_file(root.join("ledger")).unwrap();
+    fs::remove_file(root.join("gate")).unwrap();
+    assert!(Pool::open(&root, budget()).is_err());
+    assert!(Pool::initialize_new(&root, budget()).is_err());
+    assert!(!root.join("ledger").exists() && !root.join("gate").exists());
+    // Explicit replacement simulates an operator who independently reconciled
+    // the old process tree. The old ticket cannot address a new ticket 1.
+    fs::rename(&root, f.0.join("retired-ledger")).unwrap();
+    let q = Pool::initialize_new(&root, budget()).unwrap();
+    let new = q.submit(f.heavy("new", &cache, &[0], 5, 5)).unwrap();
+    assert_eq!(old.number, new.number);
+    assert_ne!(old.epoch, new.epoch);
+    assert!(q.try_start(old, &free()).is_err());
+    assert!(q.cancel(old).is_err());
+    q.try_start(new, &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn moved_active_root_blocks_new_admission_until_explicit_reap_release() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let old = p.submit(f.heavy("old", &cache, &[0], 5, 5)).unwrap();
+    let active = p.try_start(old, &free()).unwrap().unwrap();
+    let moved = f.0.join("moved");
+    fs::rename(&cache, &moved).unwrap();
+    let nested = moved.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let candidate = p.submit(f.heavy("nested", &nested, &[1], 5, 5)).unwrap();
+    assert!(p.try_start(candidate, &free()).is_err());
+    // Explicit post-reap release is still allowed even when the active path drifted.
+    active.release().unwrap();
+    p.try_start(candidate, &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn ledger_ancestor_and_mount_alias_checks_fail_closed() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let root = f.0.join("ledger");
+    assert!(p.submit(f.heavy("root", &root, &[0], 5, 5)).is_err());
+    let outside = f.dir("sibling");
+    let mountpoints = vec![outside.join("nested-bind")];
+    assert!(no_nested_mount(&outside, &mountpoints).is_err());
+    assert!(no_nested_mount(&root, &mountpoints).is_ok());
+    assert_eq!(mount_path("/a\\040b\\134c").unwrap(), Path::new("/a b\\c"));
+    assert!(mount_path("/bad\\999").is_err());
+    // A real different mount, when present, cannot be declared as an
+    // independent resource even if its owner/permissions are otherwise safe.
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    if mount_id(&temp).unwrap() != p.mount {
+        let external = temp.join(format!("watt-admission-external-{}", std::process::id()));
+        let mut dir = fs::DirBuilder::new();
+        use std::os::unix::fs::DirBuilderExt;
+        dir.mode(0o700);
+        dir.create(&external).unwrap();
+        let result = p.submit(f.heavy("other-mount", &external, &[1], 5, 5));
+        fs::remove_dir(&external).unwrap();
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn busy_short_ledger_lock_has_bounded_wait_and_no_mutation() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let gate = File::open(f.0.join("ledger/gate")).unwrap();
+    gate.lock().unwrap();
+    let claim = f.heavy("queued", &cache, &[0], 5, 5);
+    let start = std::time::Instant::now();
+    let err = p.submit(claim.clone()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    drop(gate);
+    let t = p.submit(claim).unwrap();
+    assert_eq!(t.number, 1);
+    p.cancel(t).unwrap();
 }
