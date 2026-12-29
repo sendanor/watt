@@ -303,16 +303,17 @@ impl Broker {
                 );
                 terminal(p, &job)?;
                 let product = p.product(&job, &artifact)?;
-                // Check the whole immutable artifact, not only the requested
-                // slice. Bound encoded response size before copying any part.
+                // Bound the offset against the validated manifest row before
+                // triggering payload validation. The sealed product checks
+                // the entire immutable payload once before any bytes escape.
+                ensure!(offset < product.info().length, "invalid artifact offset");
                 let bytes = product.verified()?;
-                ensure!(offset < bytes.len() as u64, "invalid artifact offset");
                 let offset_usize = usize::try_from(offset)?;
                 let size = usize::min(length as usize, bytes.len() - offset_usize);
                 let bytes = bytes[offset_usize..offset_usize + size].to_vec();
                 Response::Get {
                     job,
-                    artifact: product.info.clone(),
+                    artifact: product.info().clone(),
                     offset,
                     bytes,
                 }

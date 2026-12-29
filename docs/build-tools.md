@@ -276,3 +276,18 @@ RAM and disk admission, queue fairness, cancellation/release, private resource
 identity changes, active-root drift, epoch replacement, bounded contention,
 and fail-closed orphan/corruption handling. The full native
 acceptance and coverage gates still apply when integrated.
+
+### Immutable in-process artifact reads (candidate)
+
+A completed product owns the fixed manifest row and immutable boxed bytes
+inside a private module. The first authorized read verifies the exact digest,
+length and, for Wasm, the complete build-profile module validation; the result
+is cached only for that object, including a failure. A new or replaced product
+cannot inherit another product's validation even when names or digests match.
+Every bounded broker chunk still checks the current authenticated session,
+project, read grant, completed receipt/manifest and offset/length before
+copying at most 64 KiB. No full-size rehash or payload copy is needed per chunk.
+Local and remote installation continue to revalidate before publishing; the
+wire protocol and remote client verification are unchanged. This scope is
+in-process immutable lifetime only, not durable artifact storage or a remote
+streaming protocol; persistence across service restart remains separate.

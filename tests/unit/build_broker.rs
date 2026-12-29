@@ -387,7 +387,7 @@ fn broker_checks_successful_recipe_outputs_before_returning_a_result_or_list() -
                 b"PASS test_main (1)\n".to_vec(),
             ),
         };
-        let expected = output.info.clone();
+        let expected = output.info().clone();
         for (id, status, products) in [
             ("empty", Status::Succeeded, vec![]),
             ("diagnostic", Status::Succeeded, vec![diagnostic()]),
@@ -424,7 +424,7 @@ fn broker_checks_successful_recipe_outputs_before_returning_a_result_or_list() -
         }
         for (id, status, item) in [
             ("complete", Status::Succeeded, expected),
-            ("failed", Status::Failed, diagnostic().info),
+            ("failed", Status::Failed, diagnostic().info().clone()),
         ] {
             assert!(
                 matches!(broker.dispatch(&reader, Request::Result { job: id.into() })?,
@@ -439,5 +439,104 @@ fn broker_checks_successful_recipe_outputs_before_returning_a_result_or_list() -
             .next()
             .is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn broker_checks_each_chunk_grant_but_validates_each_immutable_product_only_once() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let (_cleanup, mut p) = fixture("project")?;
+    let (_other_cleanup, other) = fixture("other")?;
+    let size = 2 * CHUNK_BYTES as usize + 17;
+    let source = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    p.limits.output_bytes = size as u64;
+    let good = Product::new("stdout", "application/octet-stream", source.clone());
+    let bad = good.corrupted_for_test();
+    assert_eq!(good.info(), bad.info());
+    for (id, product) in [("good", good), ("bad", bad)] {
+        let mut saved = receipt(&p, id, Status::Succeeded);
+        saved.identity.recipe = Recipe::Test;
+        p.jobs.insert(
+            id.into(),
+            Job {
+                receipt: saved,
+                cancel: Arc::new(AtomicBool::new(false)),
+                worker: None,
+                products: vec![product],
+            },
+        );
+    }
+    let mut broker = Broker::new(2, 4)?;
+    broker.register(p)?;
+    broker.register(other)?;
+    let cli = broker.authorize("project", READER)?;
+    let mcp = broker.authorize("project", READER)?;
+    let outsider = broker.authorize("other", READER)?;
+    let denied = broker.authorize("project", EMPTY)?;
+    let chunk = |job: &str, offset: u64, length: u32| Request::Get {
+        job: job.into(),
+        artifact: "stdout".into(),
+        offset,
+        length,
+    };
+    let checks = |broker: &Broker, id: &str| {
+        broker.projects["project"]
+            .product(id, "stdout")
+            .unwrap()
+            .validation_count()
+    };
+    // Unauthorized and invalid-bound requests do not validate or expose bytes.
+    for session in [&outsider, &denied] {
+        assert!(broker
+            .dispatch(session, chunk("good", 0, CHUNK_BYTES))
+            .is_err());
+    }
+    for (offset, length) in [
+        (size as u64, 1),
+        (u64::MAX, 1),
+        (0, 0),
+        (0, CHUNK_BYTES + 1),
+    ] {
+        assert!(broker
+            .dispatch(&cli, chunk("good", offset, length))
+            .is_err());
+    }
+    assert_eq!(checks(&broker, "good"), 0);
+    let mut received = Vec::new();
+    for (index, session) in [(0, &cli), (1, &mcp), (2, &cli)] {
+        let offset = index * CHUNK_BYTES as u64;
+        let Response::Get {
+            artifact,
+            offset: actual,
+            bytes,
+            ..
+        } = broker.dispatch(session, chunk("good", offset, CHUNK_BYTES))?
+        else {
+            panic!("unexpected artifact chunk")
+        };
+        assert_eq!(actual, offset);
+        assert_eq!(artifact.length, size as u64);
+        assert_eq!(artifact.sha256, format!("{:x}", Sha256::digest(&source)));
+        assert_eq!(
+            bytes.len(),
+            (size - offset as usize).min(CHUNK_BYTES as usize)
+        );
+        received.extend(bytes);
+        assert_eq!(checks(&broker, "good"), 1);
+    }
+    assert_eq!(received, source);
+    broker.revoke(&cli)?;
+    assert!(broker.dispatch(&cli, chunk("good", 0, 1)).is_err());
+    assert!(
+        matches!(broker.dispatch(&mcp,chunk("good",0,1))?,Response::Get{bytes,..} if bytes==source[..1])
+    );
+    assert_eq!(checks(&broker, "good"), 1);
+    // Same manifest digest, different sealed payload: no validation state
+    // is shared across products, and repeated failed requests never return bytes.
+    for offset in [0, CHUNK_BYTES as u64] {
+        assert!(broker.dispatch(&mcp, chunk("bad", offset, 1)).is_err());
+        assert_eq!(checks(&broker, "bad"), 1);
+    }
+    assert_eq!(checks(&broker, "good"), 1);
     Ok(())
 }

@@ -34,8 +34,12 @@ fn receipt() -> Result<Receipt> {
 #[test]
 fn remote_products_match_the_receipt_manifest_and_both_limits() -> Result<()> {
     let mut result = receipt()?;
-    let wasm = Product::new("module.wasm", "application/wasm", MODULE.to_vec()).info;
-    let out = Product::new("stdout", "application/octet-stream", b"ok".to_vec()).info;
+    let wasm = Product::new("module.wasm", "application/wasm", MODULE.to_vec())
+        .info()
+        .clone();
+    let out = Product::new("stdout", "application/octet-stream", b"ok".to_vec())
+        .info()
+        .clone();
     let list = [wasm.clone(), out.clone()];
     check_manifest(&result, &list, 10)?;
     wasm.check_listing("module.wasm", &list)?;
@@ -45,7 +49,7 @@ fn remote_products_match_the_receipt_manifest_and_both_limits() -> Result<()> {
     assert!(wasm.verify_bytes(&MODULE[..7]).is_err());
     assert!(wasm.verify_bytes(b"01234567").is_err());
     let other = Product::new("module.wasm", "application/wasm", b"01234567".to_vec());
-    assert!(other.info.check_listing("module.wasm", &list).is_err());
+    assert!(other.info().check_listing("module.wasm", &list).is_err());
     assert!(other.verified().is_err());
     // A module header followed by an incomplete type section has an honest
     // length and digest. Reject the payload without trying to run it.
@@ -54,7 +58,7 @@ fn remote_products_match_the_receipt_manifest_and_both_limits() -> Result<()> {
         "application/wasm",
         [MODULE, &[1, 1]].concat(),
     );
-    check_manifest(&result, std::slice::from_ref(&truncated.info), 10)?;
+    check_manifest(&result, std::slice::from_ref(truncated.info()), 10)?;
     assert!(truncated
         .verified()
         .unwrap_err()
@@ -150,8 +154,8 @@ fn remote_pulls_bind_the_original_job_connection_and_local_generation() -> Resul
         project.install(
             "local",
             &submission.local,
-            &wasm.info,
-            &wasm.bytes,
+            wasm.info(),
+            wasm.verified()?,
             "out.wasm",
         )
     };

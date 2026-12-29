@@ -140,9 +140,13 @@ fn build_test_and_pull_use_saved_dependency_and_test_bytes() -> Result<()> {
         .unwrap()
         .products
         .iter_mut()
-        .find(|prod| prod.info.name == MODULE)
+        .find(|prod| prod.info().name == MODULE)
         .unwrap();
-    file.bytes[0] ^= 1;
+    // The verified payload cannot be mutated. Replace the whole object with
+    // a test-only unverified payload carrying the original pinned metadata;
+    // the old object's cached validation must never attach to the replacement.
+    file.verified()?;
+    *file = file.corrupted_for_test();
     assert!(p.get(&back.job, MODULE).is_err());
     assert!(p.pull(&back.job, MODULE, "bad.wasm").is_err());
     assert_eq!(fs::read_dir(&p.output)?.count(), 2);
