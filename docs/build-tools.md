@@ -857,6 +857,68 @@ in-process immutable lifetime only, not durable artifact storage or a remote
 streaming protocol; persistence across service restart remains separate.
 
 
+### Durable receipt metadata prerequisite (candidate)
+
+The host-only [journal](../src/build_jobs/journal.rs) provides explicit
+initialization and restart of one owner-private project metadata directory.
+It is not yet attached to the broker or the remote worker. The operator
+binds the directory to a digest of the project, exact configuration and
+admission-ledger epoch. Never supply that binding from a request or
+initialize an empty replacement as a restart. Separate configured metadata
+byte and job budgets bound the snapshot; exhausting either fails before
+publication. An operator must define verified retention before operational
+use, rather than silently deleting old records or resetting generations.
+
+The journal holds an exclusive lock on its pinned directory. Each mutation
+writes a private staged snapshot, checks its length and SHA-256, syncs the
+file, renames it over the previous state and syncs the directory. Reopen
+requires exactly one valid state file under the same binding, refuses an
+unfinished staging file, and confirms directory durability. Live reads
+and mutations refuse a changed file digest or inode. Ancestor validation,
+non-following `O_PATH` descriptors and the pinned directory prevent an
+input path from redirecting the state read to an arbitrary file. As with
+the admission ledger, the operator and same-UID local writers are trusted;
+this is not protection against an administrator rolling back the whole
+storage volume, or against malicious software running under that UID.
+
+Wire this prerequisite into the service in the following order:
+
+1. Explicitly initialize the journal during operator provisioning. On
+   restart only open the original directory under the exact binding.
+   Allocate a new generation durably before returning any identity using
+   that number. Multiple jobs of the same captured generation may use
+   that number, but never allocate it again. Create a queued record before
+   acknowledging submission; durably change it to running before spawn.
+2. Before terminal publication, the trusted external supervisor must
+   independently establish retirement of the exact generation-specific
+   worker containment: no surviving process tree, all owned children
+   reaped, output pipes and profile writers closed. Verify and durably
+   flush the exact products and manifest, including original project,
+   job, generation, recipe, snapshot, compiler and expected producer
+   inventory. Retire the exact admission token only with that evidence.
+   The terminal envelope stores the canonical receipt and product manifest;
+   the caller must validate them against retained immutable artifact bytes.
+   A terminal call is not itself proof of a stopped process or a valid
+   artifact. The journal cannot release a lease or authorize an MCP read.
+3. On restart, reauthorize each new session and verify the terminal
+   envelope, manifest and actual product bytes before exposing any result.
+   A queued or running record is unresolved even if it has no current
+   process in the broker table. Reconcile it against the original ledger
+   epoch and ticket, generation-specific supervisor evidence and durable
+   product store. Never rerun or reclaim it automatically, reset the
+   journal, or allow an unknown token to retire an active reservation.
+   If a crash occurred between retirement and publication, retain the
+   unresolved record until its exact disposition is verified.
+
+The focused journal tests cover exact terminal and unresolved state across
+reopen, generation high-water after an unused allocation, exclusive lock,
+conflicting transitions, different project/epoch binding, malformed and
+interrupted state, live state replacement, symlink/root replacement and
+explicit metadata limits. Run the `journal::tests` native unit filter on a
+matching candidate. Operational acceptance still needs the actual broker,
+supervisor and product store integration, a process-crash/restart test with
+real worker receipts, and independent exact profile inventory checks.
+
 ### Required external worker containment (operator contract; not implemented)
 
 Direct child wait and actual pipe EOF are necessary, not sufficient, for a

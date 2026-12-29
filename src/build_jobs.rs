@@ -13,6 +13,7 @@ mod commands;
 pub mod compiler_features;
 mod execute;
 pub mod frontend;
+pub mod journal;
 pub mod local;
 mod product;
 pub mod reserved;
