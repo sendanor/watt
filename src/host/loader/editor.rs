@@ -17,14 +17,26 @@ fn new_store(engine: &Engine) -> Result<Store<StoreLimits>> {
 }
 
 fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Result<Instance> {
+    instantiate_driver(linker, store, bytes, &mut None)
+}
+
+fn instantiate_driver<T>(
+    linker: &Linker<T>,
+    store: &mut Store<T>,
+    bytes: &[u8],
+    compiled: &mut Option<Module>,
+) -> Result<Instance> {
     ensure!(
         !wasmparser::Parser::new(0)
             .parse_all(bytes)
             .any(|p| matches!(p, Ok(wasmparser::Payload::StartSection { .. }))),
         "editor start functions are forbidden"
     );
-    let module = Module::from_binary(store.engine(), bytes)?;
-    linker.instantiate(store, &module)
+    let module = match compiled {
+        Some(module) => module,
+        None => compiled.insert(Module::from_binary(store.engine(), bytes)?),
+    };
+    linker.instantiate(store, module)
 }
 
 /// Only the host can supply this immutable single-file query scope.
@@ -167,4 +179,39 @@ pub(super) fn lsp(disk: &Disk) -> Result<u32> {
         std::io::stdin().lock(),
         crate::output::Stdout,
     )
+}
+
+#[test]
+fn lsp_shutdown_is_local_to_one_session() -> Result<()> {
+    let engine = crate::host::engine()?;
+    let run = |driver: &[u8], input: &str| {
+        let scope = Scope {
+            saved: Default::default(),
+            compiler: vec![],
+            program: vec![],
+            path: "buffer.watt".into(),
+            text: vec![],
+        };
+        protocol::serve(
+            &engine,
+            driver,
+            scope,
+            (8192, 8 << 20),
+            input.as_bytes(),
+            std::io::sink(),
+        )
+    };
+    let forbidden = wat::parse_str("(module (func) (start 0))")?;
+    assert_eq!(
+        run(&forbidden, "").unwrap_err().to_string(),
+        "editor start functions are forbidden"
+    );
+
+    let driver = wat::parse_str(include_str!("../../../bootstrap/editor.watt"))?;
+    let frame = |body: &str| format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    let shutdown = frame(r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#);
+    let exit = frame(r#"{"jsonrpc":"2.0","method":"exit"}"#);
+    assert_eq!(run(&driver, &(shutdown + &exit))?, 0);
+    assert_eq!(run(&driver, &exit)?, 1);
+    Ok(())
 }

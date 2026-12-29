@@ -1,5 +1,6 @@
 use super::*;
 use crate::output::single_line;
+use native::{Bound, Invocation, Results};
 use probes::Site;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -27,12 +28,11 @@ impl Policy {
     fn execute(
         &self,
         bytes: &[u8],
-        name: &str,
-        n: u32,
+        invocation: &mut Invocation,
         sites: &mut [Site],
         sample: bool,
         prefix: &str,
-    ) -> Result<(Vec<i32>, u64, Vec<Stack>)> {
+    ) -> Result<(Results, u64, Vec<Stack>)> {
         let engine = Engine::new(
             Config::new()
                 // Precompiled inputs run once before the counter pass.
@@ -48,12 +48,13 @@ impl Policy {
         )
         .context("create profiling engine")?;
         let module = Module::from_binary(&engine, bytes)?;
+        let buffers = invocation.prepare(&module)?;
         let mut store = host::store(&engine)?;
         store.set_fuel(self.fuel.limit)?;
         store.set_epoch_deadline(1);
+        // TODO WATT-034 Check typed profile calls across the native CLI, WATTLE and Studio.
         let instance = Instance::new(&mut store, &module, &[]).map_err(self.fuel.on_error())?;
-        // TODO WATT-034 Bind checked profile arguments and compare original and instrumented results.
-        let function = host::entry_point(&instance, &mut store, name)?;
+        let mut calls = Bound::bind(invocation, buffers, &instance, &mut store)?;
         let stacks = Arc::new(Mutex::new(Vec::new()));
         if sample {
             let stacks = stacks.clone();
@@ -82,7 +83,6 @@ impl Policy {
                 Ok(UpdateDeadline::Continue(1))
             });
         }
-        let mut results = Vec::with_capacity(n as usize);
         let elapsed = std::thread::scope(|scope| -> Result<u64> {
             let (stop, rx) = mpsc::channel::<()>();
             if sample {
@@ -101,9 +101,7 @@ impl Policy {
                 });
             }
             let start = Instant::now();
-            for _ in 0..n {
-                results.push(function.call(&mut store, ())?);
-            }
+            calls.run(&mut store, invocation.iterations)?;
             let elapsed = start.elapsed().as_nanos().max(1) as u64;
             drop(stop);
             Ok(elapsed)
@@ -124,7 +122,7 @@ impl Policy {
             }
         }
         let data = std::mem::take(&mut *stacks.lock().unwrap());
-        Ok((results, elapsed, data))
+        Ok((calls.finish()?, elapsed, data))
     }
 }
 
@@ -221,6 +219,7 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
     ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
+    let mut invocation = Invocation::new(name, n, Some(&o.arguments));
     let mut sources = ProfileSources::default();
     let prebuilt = binary(path);
     let (bytes, map) = if prebuilt {
@@ -231,10 +230,9 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     // Only C0 has a native location table. Typed sources carry the WATT
     // map, while standalone binaries use instruction offsets.
     let Some(map) = map else {
-        let report = profile_guest(
+        let report = profile_wasm(
             &bytes,
-            name,
-            n,
+            &mut invocation,
             if o.json { "json" } else { "text" },
             o.pprof.is_some(),
             (!prebuilt).then_some(&sources),
@@ -255,14 +253,15 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
         site.file = source_label(&sources.root, &site.file);
     }
     let policy = Policy::read()?;
-    let (results, plain, _) = policy.execute(&bytes, name, n, &mut [], false, &prefix)?;
-    let (observed, counted, _) = policy.execute(&copy, name, n, &mut sites, false, &prefix)?;
+    let (results, plain, _) = policy.execute(&bytes, &mut invocation, &mut [], false, &prefix)?;
+    let (observed, counted, _) =
+        policy.execute(&copy, &mut invocation, &mut sites, false, &prefix)?;
     ensure!(results == observed, "instrumentation changed results");
     let (sampling, stacks) = if o.no_sampling {
         (None, vec![])
     } else {
         let (observed, time, stacks) =
-            policy.execute(&bytes, name, n, &mut sites, true, &prefix)?;
+            policy.execute(&bytes, &mut invocation, &mut sites, true, &prefix)?;
         ensure!(results == observed, "sampling changed results");
         (Some(time), stacks)
     };
@@ -287,23 +286,25 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
         unavailable.push("cpu_samples");
     }
     let wasm_sha256 = sha(&bytes);
+    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel.limit,
+        "sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
+    let timing = durations(plain, counted, sampling);
+    let instructions: u64 = sites.iter().map(|s| s.hits).sum();
+    let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
+    let report = results.report(&invocation, json!({"wasm_sha256":wasm_sha256,"instrumented_sha256":sha(&copy),"export":name,
+        "timing":timing,"cpu":cpu,"instructions":instructions,"growth_bytes":pages*65536,"sites":sites,"unavailable":unavailable}))?;
     if let Some(file) = &o.pprof {
         write(
             file,
             &pprof::encode(&sites, &stacks, &wasm_sha256, &unavailable),
         )?;
     }
-    let cpu = json!({"enabled":!o.no_sampling,"samples":stacks.len(),"unattributed":unattributed,"period_us":policy.period_us,"tick_limit":policy.ticks,"fuel_per_pass":policy.fuel.limit,
-        "sample_limit_reached":stacks.len() as u64 == policy.ticks,"stacks":stacks});
-    let timing = durations(plain, counted, sampling);
-    let instructions: u64 = sites.iter().map(|s| s.hits).sum();
-    let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
-    o.print(&json!({"wasm_sha256":wasm_sha256,"instrumented_sha256":sha(&copy),"export":name,"results":results,
-        "timing":timing,"cpu":cpu,"instructions":instructions,"growth_bytes":pages*65536,"sites":sites,"unavailable":unavailable}))?;
+    o.print(&report)?;
     if !o.json {
         println!(
-            "{} results={results:?} instructions={instructions} growth_bytes={} timing={timing}",
+            "{} {} instructions={instructions} growth_bytes={} timing={timing}",
             single_line(name),
+            results.summary(&report),
             pages * 65536
         );
         if stacks.is_empty() {
@@ -352,17 +353,81 @@ fn driver_store(engine: &Engine) -> Result<(wasmtime::Store<host::StoreLimits>, 
     host::store_with_fuel(engine, "WATT_PROFILE_DRIVER_FUEL", 100_000_000)
 }
 
+// Both disk and native profiles run the original binary before asking the
+// guest for counters. Reject malformed hints here to retain the offending
+// byte and to prevent a target trap from hiding the input error.
+fn preflight(bytes: &[u8]) -> Result<()> {
+    use crate::compiler::hints;
+    use wasmparser::{BinaryReader, Parser, Payload, TypeRef};
+
+    let mut hints = hints::Section::default();
+    let mut code = false;
+    let mut function = 0;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload? {
+            Payload::StartSection { .. } => bail!("profile disallows start functions"),
+            Payload::ImportSection(imports) => {
+                for import in imports {
+                    if matches!(import?.ty, TypeRef::Func(_)) {
+                        function += 1;
+                    }
+                }
+            }
+            Payload::CustomSection(section) if section.name() == hints::NAME => {
+                let reader = BinaryReader::new(section.data(), section.data_offset());
+                hints.decode(reader, code).map_err(|error| {
+                    if let Some(reason) = error.downcast_ref::<wasmparser::BinaryReaderError>() {
+                        return anyhow::anyhow!(
+                            "invalid branch hint at byte {}: {}",
+                            reason.offset(),
+                            reason.message()
+                        );
+                    }
+                    error
+                })?;
+            }
+            Payload::CodeSectionStart { .. } => code = true,
+            Payload::CodeSectionEntry(body) => {
+                hints.check_body(function, &body)?;
+                function += 1;
+            }
+            _ => {}
+        }
+    }
+    hints.finish(code)
+}
+
 // Run the trusted rewriter in its own store. Only original offsets are
 // available for a binary, so never synthesize source positions.
 pub(crate) fn profile_guest(
     bytes: &[u8],
-    name: &str,
+    (name, literals): (&str, Option<&[String]>),
     n: u32,
     format: &str,
     pprof: bool,
     sources: Option<&ProfileSources>,
     sample: bool,
 ) -> Result<GuestProfile> {
+    profile_wasm(
+        bytes,
+        &mut Invocation::new(name, n, literals),
+        format,
+        pprof,
+        sources,
+        sample,
+    )
+}
+
+fn profile_wasm(
+    bytes: &[u8],
+    invocation: &mut Invocation,
+    format: &str,
+    pprof: bool,
+    sources: Option<&ProfileSources>,
+    sample: bool,
+) -> Result<GuestProfile> {
+    let name = invocation.name;
+    let n = invocation.iterations;
     let policy = Policy::read()?;
     // The WATT attribute and pprof ABIs accept at most 4096 stacks.
     ensure!(
@@ -403,13 +468,12 @@ pub(crate) fn profile_guest(
         bytes.len() <= 1048576 && (1..=100).contains(&n),
         "invalid profile size or iterations"
     );
-    for payload in wasmparser::Parser::new(0).parse_all(bytes) {
-        ensure!(
-            !matches!(payload?, wasmparser::Payload::StartSection { .. }),
-            host::Rejection("profile disallows start functions".into())
-        );
-    }
-    let (results, plain, _) = policy.execute(bytes, name, n, &mut [], false, "")?;
+    // Prebuilt profiles bypass the normal module cache. Apply the same
+    // execution profile before any target can be instantiated.
+    compiler::validate(bytes)?;
+    preflight(bytes)
+        .map_err(|error| host::Rejection(single_line(&error.to_string()).into_owned()))?;
+    let (results, plain, _) = policy.execute(bytes, invocation, &mut [], false, "")?;
     let (mut store, fuel) = driver_store(&engine)?;
     let meter = module.instantiate(&mut store)?;
     let memory = meter
@@ -442,7 +506,7 @@ pub(crate) fn profile_guest(
         });
     }
     let copy = &data[2097152..2097152 + size];
-    let (observed, counted, _) = policy.execute(copy, name, n, &mut sites, false, &prefix)?;
+    let (observed, counted, _) = policy.execute(copy, invocation, &mut sites, false, &prefix)?;
     ensure!(results == observed, "instrumentation changed results");
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
@@ -450,7 +514,8 @@ pub(crate) fn profile_guest(
     let instrumented_sha256 = sha(copy);
     // Only the original module is sampled. Never sample the inserted probes.
     let (sampling, stacks) = if sample {
-        let (actual, time, frames) = policy.execute(bytes, name, n, &mut sites, true, &prefix)?;
+        let (actual, time, frames) =
+            policy.execute(bytes, invocation, &mut sites, true, &prefix)?;
         ensure!(actual == results, "sampling changed results");
         (Some(time), frames)
     } else {
@@ -499,18 +564,19 @@ pub(crate) fn profile_guest(
     } else {
         Vec::new()
     };
-    let json =
-        json!({"wasm_sha256":digest,"instrumented_sha256":instrumented_sha256,"export":name,"results":results,"instructions":instructions,
+    let report = results.report(invocation,
+        json!({"wasm_sha256":digest,"instrumented_sha256":instrumented_sha256,"export":name,"instructions":instructions,
         "growth_bytes":growth_bytes,"sites":sites,"cpu":cpu,"timing":timing,
-        "unavailable":unavailable})
-        .to_string();
+        "unavailable":unavailable}))?;
+    let json = report.to_string();
     let text = if format == "json" {
         None
     } else {
         let mut text = format!(
-            "{} results={results:?} instructions={instructions} growth_bytes={growth_bytes} timing={timing}\n\
+            "{} {} instructions={instructions} growth_bytes={growth_bytes} timing={timing}\n\
              CPU samples={} unattributed={missing}\n",
             single_line(name),
+            results.summary(&report),
             stacks.len()
         );
         let row = site_writer(&meter, &mut store)?;
@@ -631,6 +697,43 @@ fn encode_counters(
         .context("encode WATT counter profile")
         .map_err(fuel.on_error())?;
     Ok(memory.data(&store)[2097152..2097152 + size as usize].to_vec())
+}
+
+#[test]
+fn profile_checks_affected_bodies_and_section_boundaries() -> Result<()> {
+    let target = r#"(module
+        (import "source" "f" (func))
+        (@custom "metadata.code.branch_hint" (before code) "HINTS")
+        (func i32.const 1 if end))"#;
+    // The host rejects unresolved imports later. Metadata uses the index
+    // space of the original binary, including imports and empty rows.
+    let check = |data: &str| preflight(&wat::parse_str(target.replace("HINTS", data))?);
+    check(r"\01\01\01\03\01\00")?;
+    check(r"\01\01\00")?;
+    for (data, reason) in [
+        (r"\01\00\00", "missing or imported function 0"),
+        (r"\01\02\00", "missing or imported function 2"),
+        (r"\01\01\01\01\01\01", "requires if or br_if"),
+        (r"\01\01\01\ff\ff\ff\ff\0f\01\00", "outside body"),
+        (r"\01\01\01\03\01", "invalid branch hint at byte"),
+        (
+            r"\01\01\01\03\80\80\80\80\10\00",
+            "invalid branch hint at byte",
+        ),
+        (r"\00\00", "trailing branch hint bytes"),
+    ] {
+        let error = check(data).unwrap_err().to_string();
+        assert!(error.contains(reason) && error.contains("byte "), "{error}");
+    }
+    let late = target
+        .replace("HINTS", r"\00")
+        .replace("before code", "after code");
+    let error = preflight(&wat::parse_str(late)?).unwrap_err().to_string();
+    assert!(
+        error.contains("expected one branch hint section before code"),
+        "{error}"
+    );
+    Ok(())
 }
 
 #[test]

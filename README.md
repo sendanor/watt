@@ -46,6 +46,10 @@ Use [extended constant expressions](bootstrap/compatibility.md#extended-constant
 
 Use `return_call` for direct tail recursion and `return_call_indirect` for dispatch through a function table. The [tail-call example](tests/tail-calls.watt.txt) runs both forms for 20,000 steps. Try `target/debug/watt test tests/tail-calls.watt.txt`.
 
+The [native C0 compiler](bootstrap/seed.md#c0-profile) and the [guest compiler](bootstrap/compatibility.md) preserve explicit custom sections in ordinary WAT and remap [branch hints](tests/branch-hints.md) when linking. Other well-formed WAT annotations act as whitespace.
+
+The native and self-hosted compilers can build [standard exception handlers](bootstrap/compatibility.md#exception-handling) for an external engine. Try `target/debug/watt build tests/exceptions.wat.txt -o target/exceptions.wasm`. The current WATT hosts cannot run these modules.
+
 ## Use the CLI written in WATT
 
 [**WATTLE**](bootstrap/mvp2.md) stands for **WATT Light Environment**. It’s the WebAssembly development environment where you can edit, build and test WATT programs, including the compiler itself. Run it locally or open [WATT Studio](https://studio.wattlang.site/) for a browser terminal and editor.
@@ -287,6 +291,8 @@ Run the [square benchmark](examples/measure/square.watt), then profile a [loop t
 target/debug/watt bench examples/measure/square.watt --report target/bench.json
 target/debug/watt profile examples/measure/profile.watt --report target/profile.json --pprof target/profile.pb
 ```
+
+The native CLI and local WATTLE accept [one argument per parameter](docs/measurement-values.md). Try `target/debug/watt profile tests/measurement-args.wat.txt --invoke sum --arg 42 --arg -1 --json`. Its signed i64 result is 41, reported as `0x0000000000000029`.
 
 Use `watt profile app.wasm --json` to inspect a compiled binary by instruction offset. For source lines, profile the original WATT file. See [profiling budgets](bootstrap/measure.md#profile-typed-source-and-binaries).
 

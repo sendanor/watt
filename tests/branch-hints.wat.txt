@@ -1,0 +1,22 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(module
+  ;; The constants 4 and 13 have the same bytes as if and br_if. An offset
+  ;; into either immediate must fail the instruction-boundary check.
+  (func $classify (export "classify") (param $input i32) (result i32)
+    (local $answer i32)
+    i32.const 4
+    local.set $answer
+    block $done
+      local.get $input
+      (@metadata.code.branch_hint "\00")
+      br_if $done
+      i32.const 13
+      local.set $answer
+    end
+    local.get $input
+    (@metadata.code.branch_hint "\01")
+    (if (result i32)
+      (then (local.get $answer))
+      (else (i32.add (local.get $answer) (i32.const 29))))))

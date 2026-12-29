@@ -51,6 +51,7 @@ export async function shell(env, owner, body, modules) {
   const artifacts = (disk.artifacts ??= {});
   const resolve = (path) => resolvePath(disk, cwd, path);
   const pending = new Map();
+  let testOrigin;
   const result = { revision, output: "", passed: true };
   let changed = false,
     compute = false;
@@ -305,7 +306,13 @@ export async function shell(env, owner, body, modules) {
     }
     requireInput(!outputs.includes(candidatePath), "Choose a separate output for the compiler.");
     const override = candidatePath ? decode(artifacts[candidatePath]) : undefined;
-    const { writes } = compileWith(modules, toolset, args, sources, outputs, override);
+    const { writes, origin } = compileWith(modules, toolset, args, sources, outputs, override);
+    // The shell can request a probe or a separate suite between the
+    // implementation build and the test. Neither replaces that object.
+    // The final launch must still present the exact pending outputs.
+    const probes = temporary && args[1] === "cover";
+    const suiteOnly = temporary && testOrigin?.target && args[1] === "test" && !args.includes("--module");
+    if (!probes && !suiteOnly) testOrigin = temporary || origin?.suite ? origin : undefined;
     for (const [path, bytes] of writes) {
       requireInput(!pending.has(path), "Outputs must be distinct.");
       pending.set(path, bytes);
@@ -440,12 +447,14 @@ export async function shell(env, owner, body, modules) {
           requireInput(!args[5], "Use --mcp-port in a local shell. Studio uses your profile.");
           requireInput(Object.hasOwn(files, pathOf(resolve(name))), "Source file not found.");
         }
-        if (op === "bench" || op === "profile") {
+        if (op === "bench" || op === "profile" || op === "profile2") {
           if (body.dirty) return { save: true };
           if (!compute) requireInput(await allowed(env.DB, owner, "compute"), "Compute limit reached.");
           let report;
-          if (op === "profile") {
-            const [, program, source, entry, count, format, root, destination, profile, sampling] = args;
+          if (op === "profile" || op === "profile2") {
+            requireInput(op === "profile2" ? args.length > 10 : [6, 8, 9, 10].includes(args.length),
+              "Invalid profile request.");
+            const [, program, source, entry, count, format, root, destination, profile, sampling, ...literals] = args;
             const path = destination ? pathOf(resolve(destination), true) : "";
             requireInput(!destination || path.endsWith(".json"), "Choose a JSON report.");
             const pb = profile ? pathOf(resolve(profile), true) : "";
@@ -463,7 +472,8 @@ export async function shell(env, owner, body, modules) {
               ["compiler.wasm", "mapped", pathOf(input), "-o", "work.wasm"], sources, ["work.wasm"],
               program ? binary(resolve(program)) : undefined).writes.get("work.wasm"));
             const requested = sampling === "";
-            const { results, sites, instrumented, timing, cpu } = collectCounters(modules, bytes, entry, Number(count), requested);
+            const { sites, instrumented, timing, cpu, ...values } =
+              collectCounters(modules, bytes, entry, Number(count), requested, literals);
             for (const site of sites) {
               Object.assign(site, locations.get(site.offset) ?? { file: "", line: 0, column: 0 });
             }
@@ -476,7 +486,7 @@ export async function shell(env, owner, body, modules) {
             const wasm_sha256 = await digest(bytes);
             const instrumented_sha256 = await digest(instrumented);
             const { unavailable, rows } = profileDetails(modules.measure, sites, cpu, timing, format !== "json");
-            const data = { wasm_sha256, instrumented_sha256, export: entry, results, timing, instructions,
+            const data = { wasm_sha256, instrumented_sha256, export: entry, ...values, timing, instructions,
               growth_bytes, sites, cpu, unavailable };
             if (pb) {
               const mapped = sites.map(site => ({ ...site,
@@ -486,8 +496,13 @@ export async function shell(env, owner, body, modules) {
               result.download = { path: pb, wasm: artifacts[pb] };
             }
             const json = JSON.stringify(data);
-            const output = format === "json" ? json :
-              `${measurementLine(entry)} results=[${results.join(", ")}] instructions=${instructions} growth_bytes=${growth_bytes} timing=${JSON.stringify(timing)}\nCPU sampling ${cpu.samples || (requested ? "unavailable" : "disabled")}\n${rows.map(measurementLine).join("\n")}`;
+            let output = json;
+            if (format !== "json") {
+              const summary = values.format
+                ? `format=${values.format} signature=${JSON.stringify(values.signature)} args=${JSON.stringify(values.args)} results=${JSON.stringify(values.results)}`
+                : `results=[${values.results.join(", ")}]`;
+              output = `${measurementLine(entry)} ${summary} instructions=${instructions} growth_bytes=${growth_bytes} timing=${JSON.stringify(timing)}\nCPU sampling ${cpu.samples || (requested ? "unavailable" : "disabled")}\n${rows.map(measurementLine).join("\n")}`;
+            }
             // Stage both artifacts in one revision, even if only pprof was requested.
             report = { path, json, output, passed: true };
             if (pb && !path) Object.assign(result, await commit(env.DB, owner, disk));
@@ -786,7 +801,9 @@ export async function shell(env, owner, body, modules) {
             modules.runtime, binary(resolve(args[1])), binary(path), "",
             args.length === 3 ? binary(resolve(args[2])) : undefined,
             args.length === 7 ? measure : undefined,
+            testOrigin,
           );
+          testOrigin = undefined;
         } else {
           result.output = invoke(modules.runtime, binary(path), undefined, args.slice(1));
         }

@@ -7,7 +7,7 @@ export const encode = (bytes) => btoa(Array.from(bytes, (v) => String.fromCharCo
 export const decode = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 export function buildTools(modules, files, folder, revision) {
-  const snapshot = { folder, revision, paired: true, policy: true, repl: true, inspect: true, quoted: true, index: true, explain: true, turns: true, bench: true, measure: true, comparison: true, sampling: true, lowering: true };
+  const snapshot = { folder, revision, paired: true, policy: true, repl: true, inspect: true, quoted: true, index: true, explain: true, turns: true, bench: true, measure: true, comparison: true, sampling: true, profile2: true, lowering: true };
   for (const name of ["compiler", "tools", "source", "shell"]) {
     const path = folder + "/" + name + ".watt";
     if (!Object.hasOwn(files, path)) throw Error("Missing " + path + ". Copy WATT toolchain from Library.");
@@ -55,6 +55,8 @@ export function dispatch(modules, snapshot, args, stdin) {
   const [mode, request] = calls[0] ?? [];
   if (!snapshot || (!snapshot.bench && (mode & 3) === 0 && request?.[1] === "bench") || (mode === 3 && (
     (!snapshot.sampling && request[0] === "profile") ||
+    // A pin that predates --arg cannot authorize a shortened request.
+    (!snapshot.profile2 && request[0] === "profile2") ||
     (!snapshot.comparison && request[0] === "bench") ||
     (!snapshot.turns && ["generate", "optimize"].includes(request[0])) ||
     (!snapshot.explain && request[0] === "explain") ||
@@ -119,8 +121,20 @@ export function tool(modules, snapshot, name, args, files, outputs, names = [], 
 export function compiler(modules, snapshot, args, files, outputs, override) {
   const pinned = snapshot && (args[1] !== "bench" || snapshot.bench);
   const code = override ?? (pinned && decode(snapshot.compiler));
-  if (code) return candidate(modules.runtime, code, args, files, outputs);
-  return executeWasi(modules.compiler, args, files, "", null, { outputs });
+  const result = code
+    ? candidate(modules.runtime, code, args, files, outputs)
+    : executeWasi(modules.compiler, args, files, "", null, { outputs });
+  // The host knows which compiler actually ran. Keep the receipt on this
+  // invocation, never on a disk, a path or a user-controlled module.
+  const paired = args[1] === "test" && args[2] === "--emit-wasm" &&
+    args[4] === "-o" && args[6] === "--module";
+  if (!paired && args[1] !== "target") return result;
+  if (code && (code.length !== modules.compilerBytes?.length ||
+      !code.every((value, i) => value === modules.compilerBytes[i]))) return result;
+  const origin = paired
+    ? { binary: result.writes.get(args[7]), suite: result.writes.get(args[5]) }
+    : { target: result.writes.get(args[4]) };
+  return { ...result, origin };
 }
 
 export function cover(modules, snapshot, files, path, override) {
@@ -128,7 +142,12 @@ export function cover(modules, snapshot, files, path, override) {
   return compiler(modules, snapshot, args, files, ["cov.wasm"], override).writes.get("cov.wasm");
 }
 
-export function build(modules, snapshot, files, path, test = false, override, external) {
+export function build(...args) {
+  const { binary, suite } = buildWithOrigin(...args);
+  return { binary, suite };
+}
+
+export function buildWithOrigin(modules, snapshot, files, path, test = false, override, external) {
   if (test && snapshot && !snapshot.paired && !override && !external) {
     const { binary } = build(modules, snapshot, files, path);
     const args = ["compiler.wasm", "test", "--emit-wasm", path, "-o", "tests.wasm"];
@@ -140,8 +159,8 @@ export function build(modules, snapshot, files, path, test = false, override, ex
     : ["compiler.wasm", "build", path, "-o", "result.wasm"];
   if (external) args.push("--suite", external);
   const outputs = test ? ["tests.wasm", "result.wasm"] : ["result.wasm"];
-  const { writes } = compiler(modules, snapshot, args, files, outputs, override);
-  return { binary: writes.get("result.wasm"), suite: writes.get("tests.wasm") };
+  const { writes, origin } = compiler(modules, snapshot, args, files, outputs, override);
+  return { binary: writes.get("result.wasm"), suite: writes.get("tests.wasm"), origin };
 }
 
 // Neither reader receives private files. The reviewed guest authorizes an

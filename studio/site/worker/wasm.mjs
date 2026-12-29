@@ -5,6 +5,13 @@ const utf8 = new TextEncoder();
 const fileBytes = input => input instanceof Uint8Array ? input : utf8.encode(input);
 const decode = (bytes) => new TextDecoder().decode(bytes);
 
+// A profile operand is one complete WAT literal. Neither the bundled
+// shell nor a pin may drop a leading U+FEFF or replace malformed UTF-8.
+const profileWord = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function launchWord(mode, words, bytes) {
+  return mode === 3 && words[0] === "profile2" ? profileWord.decode(bytes) : decode(bytes);
+}
+
 export function executeWasi(module, args, files, prompt, generate, host = {}) {
   const argv = args.map((s) => utf8.encode(s + "\0"));
   const handles = new Map([[0, { bytes: fileBytes(prompt), offset: 0 }]]);
@@ -103,7 +110,7 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
         const args = [];
         for (let i = 0; i < count; i++) {
           const start = get(table + i * 4);
-          args.push(decode(memory.subarray(start, memory.indexOf(0, start))));
+          args.push(launchWord(mode, args, memory.subarray(start, memory.indexOf(0, start))));
         }
         host.launch(mode, args);
         return 0;
@@ -188,7 +195,7 @@ export function evaluate(modules, operation, source) {
   }
 }
 
-export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure) {
+export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure, origin) {
   const vm = runtimeExports(runtime);
   // The trusted shell already parsed the arguments. WASI words cannot
   // contain NUL. Keep an explicit empty export distinct from no export.
@@ -202,10 +209,18 @@ export function invoke(runtime, binary, suite = new Uint8Array(), call = "main",
   bytes.set(suite, binary.length);
   bytes.set(input, binary.length + suite.length);
   // Match execute in studio/runtime. Text calls retain their original format.
-  const length = vm.execute(binary.length, suite.length, probes !== undefined ? 1 : argv ? 2 : 0);
+  const mode = probes !== undefined ? 1 : argv ? 2 : 0;
+  // A paired build puts its entire policy in the suite. Both objects
+  // must still belong to the same invocation, including a coverage retry.
+  let role = 0;
+  if (suite.length && origin) {
+    if (binary === origin.target) role = 4;
+    else if (binary === origin.binary && suite === origin.suite) role = 8;
+  }
+  const length = vm.execute(binary.length, suite.length, mode | role);
   if (length === -1) {
     if (!measure) return "Error: required coverage unavailable: provide source";
-    return invoke(runtime, binary, suite, call, measure());
+    return invoke(runtime, binary, suite, call, measure(), undefined, origin);
   }
   return decode(new Uint8Array(vm.memory.buffer, vm.output(), length));
 }
@@ -278,7 +293,7 @@ function runCandidate(runtime, code, args, files, outputs, role, stdin, names, c
     const argv = [];
     for (let j = 0; j < count; j++) {
       const end = data.indexOf(0, i);
-      argv.push(decode(data.subarray(i, end)));
+      argv.push(launchWord(mode, argv, data.subarray(i, end)));
       i = end + 1;
     }
     calls.push([mode, argv]);

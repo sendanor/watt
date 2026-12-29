@@ -1,15 +1,16 @@
-//! Offline measurements are host operations. Never link a timer or profiler
-//! into the module being shipped.
+//! Keep timing and profiling outside the production module.
+mod abi;
 mod bench;
-pub(crate) use bench::guest::{measure_guest, recheck_guest};
+mod declaration;
+mod native;
 mod pprof;
 mod probes;
 mod profile;
-pub use probes::Locations;
-pub(crate) use profile::{profile_guest, ProfileSources};
-
 use crate::{binary, compiler, destination, host, read, source::spec, write};
 use anyhow::{bail, ensure, Context, Result};
+pub(crate) use bench::guest::{measure_guest, recheck_guest};
+pub use probes::Locations;
+pub(crate) use profile::{profile_guest, ProfileSources};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,18 +28,8 @@ pub struct Case {
     pub range: [i32; 2],
 }
 
-impl Case {
-    // TODO WATT-033 Check argument and result types across benchmark targets and saved harnesses.
-    pub fn bind(&mut self, name: &str, ty: &wasmparser::FuncType) -> Result<()> {
-        use wasmparser::ValType::I32;
-        ensure!(
-            ty.params() == [I32] && ty.results() == [I32],
-            "benchmark requires (i32) -> i32"
-        );
-        self.target = name.to_owned();
-        Ok(())
-    }
-}
+// TODO WATT-033 Check argument and result types across benchmark targets and saved harnesses.
+pub(crate) use declaration::Declaration;
 
 pub fn validate(cases: &[Case]) -> Result<()> {
     validate_cases(cases.iter(), |_, message| anyhow::Error::msg(message))
@@ -93,6 +84,7 @@ struct Options {
     seed: Option<u64>,
     limit: Option<u64>,
     invoke: Option<String>,
+    arguments: Vec<String>,
 }
 
 impl Options {
@@ -108,8 +100,7 @@ impl Options {
     }
 }
 
-pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
-    let profile = command == "profile";
+fn options(profile: bool, args: Vec<String>) -> Result<(Options, Option<PathBuf>)> {
     let mut o = Options {
         root: ".".into(),
         ..Default::default()
@@ -118,6 +109,16 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
     let mut args = args.into_iter();
     let mut flags = BTreeSet::new();
     while let Some(arg) = args.next() {
+        // A profile argument owns exactly one argv entry. Keep signs, spaces
+        // inside vector constants and repeated values until the export is known.
+        if profile && arg == "--arg" {
+            let value = args
+                .next()
+                .filter(|s| !s.is_empty() && !s.starts_with("--") && s != "-o")
+                .context("missing value for --arg")?;
+            o.arguments.push(value);
+            continue;
+        }
         ensure!(flags.insert(arg.clone()), "duplicate argument {arg}");
         let mut next = || {
             args.next()
@@ -147,6 +148,37 @@ pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
             _ => bail!("unexpected argument {arg}"),
         }
     }
+    Ok((o, input))
+}
+
+#[test]
+fn profile_operands_keep_order_spelling_and_multiplicity() -> Result<()> {
+    let args = [
+        "--arg",
+        "42",
+        "call.wasm",
+        "--arg",
+        "-1",
+        "--invoke",
+        "sample",
+        "--arg",
+        "(v128.const i32x4 0 1 -2 3)",
+        "--arg",
+        "-1",
+    ];
+    let (o, input) = options(true, args.map(String::from).into())?;
+    assert_eq!(input.as_deref(), Some(Path::new("call.wasm")));
+    assert_eq!(o.invoke.as_deref(), Some("sample"));
+    assert_eq!(
+        o.arguments,
+        ["42", "-1", "(v128.const i32x4 0 1 -2 3)", "-1"]
+    );
+    Ok(())
+}
+
+pub fn cli(command: &str, args: Vec<String>) -> Result<u8> {
+    let profile = command == "profile";
+    let (o, input) = options(profile, args)?;
     let mut outputs = Vec::new();
     for file in [&o.output, &o.pprof, &o.report].into_iter().flatten() {
         let dest = destination(file)?;

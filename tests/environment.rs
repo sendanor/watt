@@ -1851,6 +1851,66 @@ fn guest_coverage_matches_native_and_only_publishes_clean_artifacts() {
 }
 
 #[test]
+fn guest_source_pairs_keep_user_sections_out_of_coverage_policy() {
+    let p = workspace("policy-origin", true);
+    let source = r#"(module
+  FIELD
+  (func (export "main") (result i32)
+    (test (args) (expect 42))
+    i32.const 42)
+  (func (export "unused") (result i32)
+    i32.const 13))
+"#;
+    let json = r#"{"effects":{},"traps":{},"samples":{},"minimum":100}"#;
+    let field = |bytes: &str| format!(r#"(@custom "watt.tests.v1" "{bytes}")"#);
+    let named = source.replace("FIELD", &field(&json.replace('"', r"\22")));
+    let opaque = source.replace("FIELD", &field(r"\ff"));
+    put(&p, "plain.watt", &source.replace("FIELD", ""));
+    put(&p, "named.watt", &named);
+    put(&p, "opaque.watt", &opaque);
+    put(
+        &p,
+        "strict.watt",
+        &format!("{opaque};; @coverage lines >= 100%\n"),
+    );
+    let pass = "PASS test_main (1)\n";
+    for path in ["plain.watt", "named.watt", "opaque.watt"] {
+        assert_eq!(shell(&p, &["test", path], 0), pass);
+    }
+
+    // An explicit compiler and cover step move a published pair into
+    // scratch. The real suite still owns the only applicable threshold.
+    let log = script(
+        &p,
+        "--compiler /home/compiler.wasm test named.watt --coverage app.wasm cases.wasm\nrun app.wasm\n",
+        0,
+    );
+    assert_eq!(
+        log,
+        format!("PASS coverage 1/2 lines, missing [7]\n{pass}42\n")
+    );
+    let app = p.read("dev/files/app.wasm");
+    let cases = p.read("dev/files/cases.wasm");
+    assert!(app
+        .windows(json.len())
+        .any(|bytes| bytes == json.as_bytes()));
+
+    // Once saved, this exact binary no longer carries an origin proof.
+    let replay = shell(&p, &["test", "cases.wasm", "--target", "app.wasm"], 2);
+    assert!(
+        replay.contains("ambiguous watt.tests.v1 in saved target"),
+        "{replay}"
+    );
+    let strict = shell(&p, &["test", "strict.watt", "app.wasm", "cases.wasm"], 1);
+    assert_eq!(
+        strict,
+        format!("FAIL coverage 1/2 lines, missing [7]\n{pass}")
+    );
+    assert_eq!(p.read("dev/files/app.wasm"), app);
+    assert_eq!(p.read("dev/files/cases.wasm"), cases);
+}
+
+#[test]
 fn guest_preserves_the_strictest_coverage_policy_through_replay() {
     let p = workspace("policy", true);
     let source = include_str!("../examples/contracts/clamp.watt");
@@ -6868,4 +6928,107 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
     }
     assert_eq!(lines.next(), None);
     assert_eq!(p.read("dev"), before);
+}
+
+#[test]
+fn disk_profiles_keep_ordered_arguments_and_preserve_reports_on_rejection() {
+    use serde_json::{json, Value};
+
+    let p = workspace("profile-arguments", false);
+    put(&p, "values.wat", include_str!("measurement-args.wat.txt"));
+    let output = script(
+        &p,
+        "build values.wat values.wasm\n\
+         profile values.wat --arg 42 --invoke sum --arg -1 --iterations 2 --json --report result.json --pprof result.pb\n\
+         profile values.wasm --invoke echo --no-sampling --json --arg 0x2a --arg 18446744073709551615 --arg -0.0 --arg -nan:0x8000000000001 --arg '(v128.const i32x4 1 2 -1 0x03020100)'\n\
+         profile values.wasm --invoke pair --no-sampling --json\n\
+         profile values.wasm --no-sampling --json\n",
+        0,
+    );
+    let reports: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [sum, echo, pair, legacy] = reports.as_slice() else {
+        panic!("{output}")
+    };
+    let saved: Value =
+        serde_json::from_str(&p.cli(&["disk", "cat", "dev", "result.json"], 0)).unwrap();
+    assert_eq!(sum, &saved);
+    assert_eq!(sum["format"], "watt.profile.v2");
+    assert_eq!(
+        sum["signature"],
+        json!({"params":["i32","i32"],"results":["i64"]})
+    );
+    assert_eq!(sum["args"], json!(["0x0000002a", "0xffffffff"]));
+    assert_eq!(
+        sum["results"],
+        json!([["0x0000000000000029"], ["0x0000000000000029"]])
+    );
+    assert_eq!(sum["sites"][0]["file"], "values.wat");
+    assert_eq!(sum["cpu"]["enabled"], true);
+    assert!(p.cli(&["disk", "list", "dev"], 0).contains("result.pb"));
+
+    let values = json!([
+        "0x0000002a",
+        "0xffffffffffffffff",
+        "0x80000000",
+        "0xfff8000000000001",
+        "0x03020100ffffffff0000000200000001"
+    ]);
+    assert_eq!(echo["args"], values);
+    assert_eq!(echo["results"], json!([values]));
+    assert_eq!(echo["cpu"]["enabled"], false);
+    assert_eq!(echo["wasm_sha256"], sum["wasm_sha256"]);
+    assert_eq!(pair["args"], json!([]));
+    assert_eq!(
+        pair["results"],
+        json!([["0xffffffff", "0x8000000000000001"]])
+    );
+    assert!(legacy.get("format").is_none());
+    assert_eq!(legacy["results"], json!([-1]));
+
+    // A shell must never send the new operation without the operands.
+    // These ten fields would otherwise make a valid call to main.
+    command(
+        &p,
+        "empty-args",
+        r#"(module
+        (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "\40\00\00\00\48\00\00\00\50\00\00\00\60\00\00\00\65\00\00\00")
+        (data (i32.const 20) "\48\00\00\00\48\00\00\00\48\00\00\00\48\00\00\00\48")
+        (data (i32.const 64) "profile2\00")
+        (data (i32.const 80) "values.wasm\00")
+        (data (i32.const 96) "main\001\00")
+        (func (export "_start") i32.const 3 i32.const 10 i32.const 0 call $launch drop))"#,
+    );
+    let before = p.read("dev");
+    let error = p.cli(&["run", "--shell", "--disk", "dev", "empty-args.wasm"], 2);
+    assert!(error.contains("invalid profile2 request"), "{error}");
+    for (name, value, reason) in [
+        ("sum", "42", "expected 2 --arg values, got 1"),
+        ("main", "-1", "expected 0 --arg values, got 1"),
+        ("discard", "4294967296", "invalid --arg"),
+    ] {
+        let error = shell(
+            &p,
+            &[
+                "profile",
+                "values.wasm",
+                "--invoke",
+                name,
+                "--arg",
+                value,
+                "--report",
+                "result.json",
+                "--pprof",
+                "result.pb",
+            ],
+            2,
+        );
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("command trapped"), "{error}");
+        assert_eq!(p.read("dev"), before);
+    }
 }

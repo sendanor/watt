@@ -449,7 +449,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
                 compiler::snapshot(&entry, &root, Some(&text))?;
             }
         }
-        "check" => compiler::validate(&load(&path, &root)?)?,
+        "check" => compiler::validate_for_build(&load(&path, &root)?)?,
         "build" => {
             let output = output.context("build requires -o")?;
             let cache = build_cache::Options::from_host(no_cache, verify_cache)?;

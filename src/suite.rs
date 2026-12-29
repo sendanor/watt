@@ -347,6 +347,7 @@ impl Case {
 pub const META: &str = "watt.tests.v1";
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Metadata {
     #[serde(deserialize_with = "unique_policy_map")]
     pub effects: effects::Limits,

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use wasm_encoder::{self as enc, reencode::Reencode};
 use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, Validator, WasmFeatures};
 
+pub(crate) mod hints;
+
 pub struct Build {
     pub benchmarks: Vec<crate::measure::Case>,
     pub code_sha256: String,
@@ -34,17 +36,37 @@ impl std::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-// Keep the feature set aligned with the self-hosted compiler and Studio.
-pub fn validate(bytes: &[u8]) -> Result<()> {
+// The runtime profile is deliberately narrower than the C0 build profile.
+// Keep ordinary modules on the single validation path. If validation fails,
+// retry with only standard exceptions added. This recognizes exception types
+// and instructions even without tags, and keeps malformed module diagnostics.
+fn runtime_profile() -> WasmFeatures {
     // WASM2 includes fixed-width SIMD and nullable function and external
-    // references. Typed references, Wasm GC and relaxed SIMD remain disabled.
-    // Extended constants add integer add/sub/mul. Reading a defined global
-    // would require GC, which remains outside this profile.
-    let profile = WasmFeatures::WASM2
+    // references. Extended constants add integer add/sub/mul. Reading a
+    // defined global would require GC, which remains outside this profile.
+    WasmFeatures::WASM2
         | WasmFeatures::TAIL_CALL
         | WasmFeatures::EXTENDED_CONST
-        | WasmFeatures::MULTI_MEMORY;
-    Validator::new_with_features(profile)
+        | WasmFeatures::MULTI_MEMORY
+}
+
+pub fn validate(bytes: &[u8]) -> Result<()> {
+    if Validator::new_with_features(runtime_profile())
+        .validate_all(bytes)
+        .is_err()
+    {
+        validate_for_build(bytes)?;
+        bail!(crate::host::Rejection(
+            "WebAssembly exception handling is not supported by the Wasmtime runtime".into()
+        ));
+    }
+    Ok(())
+}
+
+// Typed function references, Wasm GC, legacy exceptions and relaxed SIMD
+// remain disabled. Successful compilation does not authorize execution.
+pub(crate) fn validate_for_build(bytes: &[u8]) -> Result<()> {
+    Validator::new_with_features(runtime_profile() | WasmFeatures::EXCEPTIONS)
         .validate_all(bytes)
         .map_err(ValidationError)
         .context("invalid WebAssembly or unsupported C0 feature")?;
@@ -158,6 +180,8 @@ struct Linker<'a> {
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
     code: enc::CodeSection,
+    hints: hints::Section,
+    customs: Vec<source::custom::Declaration>,
     native_count: u32,
     tests: Vec<Case>,
 }
@@ -569,7 +593,7 @@ fn prepare_snapshot(
         }
     };
     if let Prepared::Native(build, _) = &prepared {
-        validate(&build.wasm)?;
+        validate_for_build(&build.wasm)?;
     }
     Ok((snapshot, prepared))
 }
@@ -610,7 +634,7 @@ pub fn isolated(input: Input<'_>) -> Result<()> {
             )?;
             linker.tests = build.tests;
         }
-        result => validate(&result?.1)?,
+        result => validate_for_build(&result?.1)?,
     }
     Case::normalize_with_location(&mut linker.tests, |span| {
         Span::at(raw, expansion.original(span.start), 1)
@@ -968,7 +992,7 @@ impl Linker<'_> {
         } else {
             local_expansion
         };
-        if let Err(e) = validate(&source.wasm) {
+        if let Err(e) = validate_for_build(&source.wasm) {
             let at = e
                 .downcast_ref::<ValidationError>()
                 .and_then(|error| {
@@ -1117,7 +1141,7 @@ impl Linker<'_> {
             map.record(start, file, &source.wat, raw, expanded)?;
         }
         let mut benchmarks = vec![];
-        for (index, span, mut case) in source.benchmarks {
+        for (index, span, case) in source.benchmarks {
             let located = |message| {
                 source::expand::Located(span.start, format!("{}: {message}", display(&span)))
             };
@@ -1127,8 +1151,8 @@ impl Linker<'_> {
                 .find(|(_, i)| **i == index)
                 .with_context(|| located("benchmark requires an exported function"))?
                 .0;
-            case.bind(name, &types[signatures[index as usize] as usize])
-                .with_context(|| located("invalid inline benchmark"))?;
+            let bound = case.bind(name, &types[signatures[index as usize] as usize]);
+            let case = bound.with_context(|| located("invalid inline benchmark"))?;
             benchmarks.push((span, case));
         }
         crate::measure::validate_cases(
@@ -1298,7 +1322,16 @@ impl Linker<'_> {
                 )
             })
             .collect();
-        let bytes = self.encode(&source.wasm, &source.imports, &mut map, entry)?;
+        self.customs.extend(source.customs);
+        let encoded = self.encode(&source.wasm, &source.imports, &mut map, entry);
+        let bytes = if let Some(at) = source.hint_site {
+            encoded.with_context(|| {
+                let byte = location.map_or(at, |(_, expansion)| expansion.original(at));
+                source::expand::Located(at, format!("branch hint at byte {byte}"))
+            })?
+        } else {
+            encoded?
+        };
         if entry {
             if self.probes.is_none() {
                 source::effects::check_linked(
@@ -1342,11 +1375,15 @@ impl Linker<'_> {
         let mut elements = enc::ElementSection::new();
         let mut tables = enc::TableSection::new();
         let mut memories = enc::MemorySection::new();
+        let mut tags = enc::TagSection::new();
         let mut globals = enc::GlobalSection::new();
         let mut start = None;
         let mut count = None;
         let mut data = enc::DataSection::new();
         let mut imported = 0;
+        let first = self.code.len();
+        let mut input_hints = hints::Section::default();
+        let mut code_started = false;
         for item in Parser::new(0).parse_all(bytes) {
             match item? {
                 Payload::TypeSection(r) => map.parse_type_section(&mut self.types, r)?,
@@ -1365,27 +1402,47 @@ impl Linker<'_> {
                 Payload::FunctionSection(r) => {
                     map.parse_function_section(&mut self.functions, r)?
                 }
-                // A library export can be the sole declaration authorizing
-                // ref.func in a library body. That export disappears at the
-                // entry boundary. Remember only the actual references, using
-                // the same post-contract indices as the emitted instructions.
-                Payload::CodeSectionEntry(body) if !entry => {
-                    let mut function = map.new_function_with_parsed_locals(&body)?;
-                    let mut ops = body.get_operators_reader()?;
-                    while !ops.eof() {
-                        let instruction = map.parse_instruction(&mut ops)?;
-                        if let enc::Instruction::RefFunc(index) = instruction {
-                            self.library_references.insert(index);
-                        }
-                        function.instruction(&instruction);
-                    }
-                    self.code.function(&function);
+                Payload::CodeSectionStart { .. } => code_started = true,
+                // TODO WATT-059 Check the same remapping in guest compilation and measurement.
+                Payload::CustomSection(section) if section.name() == hints::NAME => {
+                    input_hints.read(section.data(), code_started, &mut self.hints)?;
                 }
-                // TODO WATT-059 Remap branch hint offsets when linking or instrumenting function bodies.
-                Payload::CodeSectionEntry(body) => match &mut self.probes {
-                    Some(probes) if entry => probes.body(map, &mut self.code, body)?,
-                    _ => map.parse_function_body(&mut self.code, body)?,
-                },
+                Payload::CodeSectionEntry(body) => {
+                    // A contract wrapper redirects calls and exports. The
+                    // hints still belong to the original, emitted body.
+                    let mut sites = input_hints.body(
+                        imported + (self.code.len() - first),
+                        self.native_count + self.code.len(),
+                        body.range().start,
+                        &mut self.hints,
+                    );
+                    match &mut self.probes {
+                        Some(probes) if entry => {
+                            probes.body(map, &mut self.code, body, &mut sites)?
+                        }
+                        _ if !entry || !sites.is_empty() => {
+                            let mut function = map.new_function_with_parsed_locals(&body)?;
+                            let mut reader = body.get_operators_reader()?;
+                            while !reader.eof() {
+                                let position = reader.original_position();
+                                let instruction = map.parse_instruction(&mut reader)?;
+                                // A library export can be the sole declaration authorizing
+                                // ref.func. Record the emitted post-contract reference
+                                // before dropping the export at the entry boundary.
+                                if !entry {
+                                    if let enc::Instruction::RefFunc(index) = instruction {
+                                        self.library_references.insert(index);
+                                    }
+                                }
+                                sites.record(position, &instruction, &function)?;
+                                function.instruction(&instruction);
+                            }
+                            self.code.function(&function);
+                        }
+                        _ => map.parse_function_body(&mut self.code, body)?,
+                    }
+                    sites.finish()?;
+                }
                 Payload::ExportSection(r) if entry => map.parse_export_section(&mut exports, r)?,
                 Payload::StartSection { func, .. } => {
                     start = Some(enc::StartSection {
@@ -1397,6 +1454,9 @@ impl Linker<'_> {
                 Payload::TableSection(r) => map.parse_table_section(&mut tables, r)?,
                 // TODO WATT-063 Retain memory indices for operations, segments, ownership and limits.
                 Payload::MemorySection(r) => map.parse_memory_section(&mut memories, r)?,
+                // Only the entry owns tags. Their indices keep imported tags
+                // first, but signatures move after the linked library types.
+                Payload::TagSection(r) => map.parse_tag_section(&mut tags, r)?,
                 // WATT-062 Validate extended initializer operands and remap imported globals.
                 Payload::GlobalSection(r) => map.parse_global_section(&mut globals, r)?,
                 Payload::DataCountSection { count: n, .. } => {
@@ -1404,13 +1464,13 @@ impl Linker<'_> {
                 }
                 Payload::DataSection(r) => map.parse_data_section(&mut data, r)?,
                 Payload::Version { .. }
-                | Payload::CodeSectionStart { .. }
                 | Payload::End(_)
                 | Payload::CustomSection(_)
                 | Payload::ExportSection(_) => {}
                 _ => bail!("unsupported module section"),
             }
         }
+        input_hints.finish(code_started)?;
         for (ty, body) in self.wrappers.drain(..) {
             self.functions.function(ty);
             self.code.function(&body);
@@ -1436,6 +1496,9 @@ impl Linker<'_> {
         if !memories.is_empty() {
             module.section(&memories);
         }
+        if !tags.is_empty() {
+            module.section(&tags);
+        }
         if !globals.is_empty() {
             module.section(&globals);
         }
@@ -1457,13 +1520,16 @@ impl Linker<'_> {
         if let Some(count) = count {
             module.section(&count);
         }
+        if !source::custom::declares_hints(&self.customs) {
+            self.hints.emit(&mut module);
+        }
         if !self.code.is_empty() {
             module.section(&self.code);
         }
         if !data.is_empty() {
             module.section(&data);
         }
-        Ok(module.finish())
+        source::custom::insert(module.finish(), &mut self.customs, Some(&self.hints))
     }
 }
 

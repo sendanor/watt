@@ -589,7 +589,14 @@ fn enforce_both_thresholds_before_running_any_case() {
     .unwrap();
     let check = |target: &[u8], suite: &[u8], measured| {
         INPUT.with_borrow_mut(|mem| *mem = [target, suite, &copy].concat());
-        if execute(target.len(), suite.len(), u32::from(measured)) == usize::MAX {
+        // This fixture represents the private target output, including
+        // the compiler's minimum. Saved copies are checked separately.
+        if execute(
+            target.len(),
+            suite.len(),
+            COMPILER_TARGET | u32::from(measured),
+        ) == usize::MAX
+        {
             return "request".to_owned();
         }
         OUTPUT.with_borrow(Clone::clone)
@@ -616,6 +623,61 @@ fn enforce_both_thresholds_before_running_any_case() {
     }
     let double = policy(policy(tests, "50"), "0");
     assert!(check(&source, &double, false).contains("Duplicate"));
+}
+
+#[test]
+fn policy_sections_require_a_known_role_before_decoding() {
+    fn with_section(source: &str, data: &[u8]) -> Vec<u8> {
+        let mut bytes = wat::parse_str(source).unwrap();
+        assert!(data.len() + 14 < 128);
+        bytes.extend([0, (data.len() + 14) as u8, 13]);
+        bytes.extend(b"watt.tests.v1");
+        bytes.extend(data);
+        bytes
+    }
+    let program = r#"(module (func (export "main") (result i32) i32.const 42))"#;
+    let tests = r#"(module (func (export "test_f") (result i32) i32.const 1))"#;
+    let suite = wat::parse_str(tests).unwrap();
+    let valid = br#"{"effects":{},"traps":{},"samples":{},"minimum":66}"#;
+    for data in [valid.as_slice(), b"\0\xff", b"[]"] {
+        let bytes = with_section(program, data);
+        INPUT.with_borrow_mut(|mem| *mem = [&bytes[..], b"main"].concat());
+        execute(bytes.len(), 0, 0);
+        assert_eq!(OUTPUT.with_borrow(Clone::clone), "42");
+        INPUT.with_borrow_mut(|mem| *mem = [&bytes[..], &suite].concat());
+        assert_ne!(execute(bytes.len(), suite.len(), SOURCE_PAIR), usize::MAX);
+        assert_eq!(OUTPUT.with_borrow(Clone::clone), "PASS test_f");
+        for mode in [0, COVERAGE, COMPILER_TARGET | SOURCE_PAIR] {
+            INPUT.with_borrow_mut(|mem| *mem = [&bytes[..], &suite].concat());
+            assert_ne!(execute(bytes.len(), suite.len(), mode), usize::MAX);
+            assert!(OUTPUT
+                .with_borrow(|out| out.starts_with("Error: Ambiguous watt.tests.v1 in target")));
+        }
+    }
+    let engine = interpreter();
+    for source in [
+        "(module)",
+        program,
+        r#"(module (func (export "test_f") (param i32) (result i32) local.get 0))"#,
+        r#"(module (func (export "test_f") (result i64) i64.const 1))"#,
+        r#"(module (memory (export "test_mem") 1))"#,
+        r#"(module (import "other" "f" (func)) (func (export "test_f") (result i32) i32.const 1))"#,
+    ] {
+        let module = Module::new(&engine, &with_section(source, b"\xff")).unwrap();
+        let err = policy(&module, PolicyRole::Suite)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("expected a test suite interface"), "{err}");
+    }
+    for data in [
+        &b"[{},{},{},0]"[..],
+        br#"{"effects":{},"traps":{},"samples":{},"minimum":null}"#,
+        br#"{"effects":{},"traps":{"test_f":"unreachable"},"samples":{},"minimum":0}"#,
+    ] {
+        let module = Module::new(&engine, &with_section(tests, data)).unwrap();
+        assert!(policy(&module, PolicyRole::CompilerTarget).is_err());
+    }
 }
 
 #[test]
@@ -956,6 +1018,20 @@ fn record_queries_use_the_open_document_and_reject_incomplete_tool_output() {
 }
 
 #[test]
+fn language_server_rejects_an_editor_start_before_replay() {
+    let editor = include_str!("../../../bootstrap/editor.watt");
+    // A no-op start would otherwise produce the same successful transcript.
+    let changed = editor.replacen("(module", "(module (func $init) (start $init)", 1);
+    let forbidden = wat::parse_str(changed).unwrap();
+    let driver = wat::parse_str(editor).unwrap();
+    let wire = frame(&serde_json::json!({"id":1,"method":"shutdown"}))
+        + &frame(&serde_json::json!({"method":"exit"}));
+    assert!(replay_editor(&forbidden, &[], &[], &wire) < 0);
+    OUTPUT.with_borrow(|error| assert!(error.contains("unexpected start function"), "{error}"));
+    assert!(replay_editor(&driver, &[], &[], &wire) > 8);
+}
+
+#[test]
 fn language_server_replays_an_isolated_transcript() {
     let editor = include_str!("../../../bootstrap/editor.watt");
     let driver = wat::parse_str(editor).unwrap();
@@ -1072,6 +1148,86 @@ fn stable_simd_runs_but_relaxed_instructions_fail_before_execution() {
             error.starts_with("Error:") && error.contains("relaxed SIMD"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn profiles_numeric_tuples_with_empty_inputs_and_resumable_outputs() {
+    fn start(body: &str, count: u32, prefix: usize) -> usize {
+        let module = wat::parse_str(format!("(module {body})")).unwrap();
+        INPUT.with_borrow_mut(|input| {
+            input.clone_from(&module);
+            input.extend_from_slice(b"read");
+        });
+        profile(module.len(), count, prefix)
+    }
+    fn finish() -> serde_json::Value {
+        assert_ne!(profile_finish(), 0);
+        OUTPUT.with_borrow(|out| serde_json::from_str(out).unwrap())
+    }
+    let body = r#"(func (export "read") (result i32 i64 f32 f64 v128)
+        i32.const -1 i64.const 0x8000000000000001 f32.const -0.0 f64.const -nan:0x8000000000001
+        v128.const i32x4 1 2 -1 0x03020100)"#;
+    assert_eq!(start(body, 2, 0), 0);
+    assert_eq!(profile_run(), 0);
+    let result = finish();
+    let row = serde_json::json!([
+        "0xffffffff",
+        "0x8000000000000001",
+        "0x80000000",
+        "0xfff8000000000001",
+        "0x03020100ffffffff0000000200000001"
+    ]);
+    assert_eq!(
+        result,
+        serde_json::json!({
+            "format":"watt.profile.v2", "signature":{"params":[],"results":["i32","i64","f32","f64","v128"]},
+            "args": [], "results":[row, row], "counters":{}
+        })
+    );
+    assert_eq!(start(r#"(func (export "read"))"#, 2, 0), 0);
+    assert_eq!(profile_run(), 0);
+    assert_eq!(finish()["results"], serde_json::json!([[], []]));
+
+    let traced = r#"(import "watt" "tick" (func $t (param i32)))
+        (global $n (mut i64) (i64.const 0))
+        (func (export "read") (result i64 i32)
+            global.get $n i64.const 1 i64.add global.set $n
+            i32.const 5 call $t global.get $n i32.const 42)"#;
+    assert_eq!(start(traced, 100, 2), 0);
+    assert_eq!(profile_run(), usize::MAX);
+    assert_eq!(trace_length(), 64);
+    assert_eq!(profile_run(), 0);
+    assert_eq!(trace_length(), 36);
+    let series = finish();
+    let rows = series["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 100);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            *row,
+            serde_json::json!([format!("0x{:016x}", i + 1), "0x0000002a"])
+        );
+    }
+    assert_eq!(start(traced, 64, 2), 0);
+    assert_eq!(profile_run(), usize::MAX);
+    assert_eq!(finish()["error"], "Profile was not executed");
+    assert_ne!(profile_run(), 0);
+
+    for body in [
+        r#"(func (export "read") (param i32) unreachable)"#,
+        r#"(func (export "read") (result funcref) ref.null func)"#,
+        r#"(func (export "other"))"#,
+    ] {
+        assert_ne!(start(body, 1, 0), 0);
+        assert_ne!(profile_run(), 0);
+    }
+    for body in [
+        r#"(func (export "read") (result i64) unreachable)"#,
+        r#"(func (export "read") (result i64) (loop br 0) unreachable)"#,
+    ] {
+        assert_eq!(start(body, 1, 2), 0);
+        assert!(![0, usize::MAX].contains(&profile_run()));
+        assert_ne!(profile_run(), 0);
     }
 }
 

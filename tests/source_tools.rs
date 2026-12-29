@@ -3698,18 +3698,25 @@ fn rejected_tags_and_type_forms_keep_their_own_source_location() {
     let prefix = "(module ;; λ🌊\r\n  (type $T (func (param i32)))\r\n  ";
     let query = ["query", "input.wat"];
     let build = ["build", "--no-cache", "input.wat", "-o", "saved.wasm"];
-    p.put("input.wat", &format!("{prefix}(func (type $T)))"));
-    p.cli(&build, 0);
+    for valid in [
+        "(func (type $T))",
+        "(func) (tag (type $T))",
+        "(tag (param i32))",
+        "(func) (tag (param v128))",
+    ] {
+        p.put("input.wat", &format!("{prefix}{valid})"));
+        p.cli(&build, 0);
+        assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    }
     let saved = p.read("saved.wasm");
-    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
 
     // Tags and functions may use one synthesized signature but appear in
     // opposite order in the binary. The first written use owns the error.
     for (before, rejected) in [
-        ("(func) ", "(tag (type $T))"),
-        ("", "(tag (param i32))"),
         ("(func) ", "(tag (param anyref))"),
-        ("(func) ", "(tag (param v128))"),
+        ("(func) ", "(tag (param v128) (result i32))"),
+        ("(tag) ", "(tag (result i32))"),
+        (r#"(tag (import "m" "t")) (tag) "#, "(tag (result i32))"),
         ("(tag (param i32)) ", "(tag (param anyref))"),
         ("", "(tag (param anyref)) (func (param anyref))"),
         ("(func (param ", "anyref)) (tag (param anyref))"),
@@ -3842,15 +3849,22 @@ fn vector_results_do_not_hide_an_unsupported_synthesized_signature() {
     p.cli(&build, 0);
     let previous = p.read("mixed.wasm");
 
-    // Both results share an implicit function type. Even when the instruction
-    // has no source mapping, the second result must still fail validation.
-    for (mixed, reason) in [
+    // Both results share an implicit function type. A supported first result
+    // must not hide the source location of the second, unsupported result.
+    for (mixed, operand, reason) in [
         (
             "(module (func try_table (result v128 anyref) unreachable end drop drop))",
+            "anyref",
+            "heap types not supported without the gc feature",
+        ),
+        (
+            "(module (func try_table (result exnref anyref) unreachable end drop drop))",
+            "anyref",
             "heap types not supported without the gc feature",
         ),
         (
             "(module (func try_table (result v128 (ref func)) unreachable end drop drop))",
+            "(ref func)",
             "function references required for non-nullable types",
         ),
     ] {
@@ -3860,6 +3874,11 @@ fn vector_results_do_not_hide_an_unsupported_synthesized_signature() {
         let issue = &report["diagnostics"][0];
         assert_eq!(issue["code"], "INVALID_SOURCE");
         assert_eq!(issue["file"], "mixed.wat");
+        assert_eq!(
+            issue["span"]["start"],
+            mixed.find(operand).unwrap(),
+            "{issue}"
+        );
         assert!(
             issue["message"].as_str().unwrap().contains(reason),
             "{issue}"

@@ -19,22 +19,79 @@ export function readLocations(measure, mapped) {
   return { bytes: mapped.subarray(0, end), locations };
 }
 
+// Only the interpreter resolves the export and parses WAT. Keep its
+// integer, float and vector bits as fixed-width strings in all three passes.
+const digits = new Map([["i32", 8], ["i64", 16], ["f32", 8], ["f64", 16], ["v128", 32]]);
+function tuple(types, values) {
+  return Array.isArray(values) && values.length === types.length && values.every((value, i) =>
+    typeof value === "string" && value.length === 2 + digits.get(types[i]) && /^0x[0-9a-f]+$/.test(value));
+}
+
+function profileValues({ format, signature, args, results }, iterations, arity) {
+  if (!Array.isArray(results) || results.length !== iterations) throw Error("Invalid profile result count.");
+  if (format === undefined) {
+    if (arity || signature !== undefined || args !== undefined || !results.every(n => n === (n | 0)))
+      throw Error("Invalid scalar profile results.");
+    return { results };
+  }
+  const { params, results: types } = signature ?? {};
+  if (format !== "watt.profile.v2" || !Array.isArray(params) || !Array.isArray(types) ||
+      params.length !== arity || !tuple(params, args) || !results.every(row => tuple(types, row)) ||
+      (!arity && types.length === 1 && types[0] === "i32"))
+    throw Error("Invalid numeric profile results.");
+  return { format, signature: { params, results: types }, args, results };
+}
+
+// Compare the checked tuples without serializing an entire series again.
+// Both result arrays already have exactly one row per requested iteration.
+function sameValues(a, b) {
+  const same = (left, right) => left.length === right.length && left.every((value, i) => value === right[i]);
+  if (a.format !== b.format) return false;
+  if (!a.format) return same(a.results, b.results);
+  return same(a.signature.params, b.signature.params) && same(a.signature.results, b.signature.results) &&
+    same(a.args, b.args) && a.results.every((row, i) => same(row, b.results[i]));
+}
+
 // Instantiate only the bundled driver and interpreter in the Worker.
 // The interpreter validates and executes both binaries without capabilities.
-export function collectCounters(modules, binary, name, iterations, requested = false) {
+export function collectCounters(modules, binary, name, iterations, requested = false, literals = []) {
   const vm = runtimeExports(modules.runtime);
-  const label = new TextEncoder().encode(name);
+  const utf8 = new TextEncoder();
+  const label = utf8.encode(name);
+  // Append a UTF-8 JSON array with one string per argv entry. A quoted
+  // v128.const stays one string. Empty calls keep the original ABI.
+  const operands = literals.length ? utf8.encode(JSON.stringify(literals)) : null;
   const stacks = [];
+  let meter, instrumented;
   function run(code, prefix, sampler) {
-    const size = code.length + label.length;
+    const size = code.length + label.length + (operands?.length ?? 0);
     if (size > 1048576) throw Error("Profile input exceeds 1 MiB.");
+    if (operands && typeof vm.profile2 !== "function") throw Error("Profile runtime does not support --arg.");
     const start = vm.prepare(size);
     const input = new Uint8Array(vm.memory.buffer, start, size);
     input.set(code);
     input.set(label, code.length);
-    let length = vm.profile(code.length, iterations, prefix);
+    if (operands) input.set(operands, code.length + label.length);
+    let length = operands
+      ? vm.profile2(code.length, iterations, prefix, label.length)
+      : vm.profile(code.length, iterations, prefix);
     let elapsed = null;
     if (!length) {
+      // Wasmi has validated the original module and prepared its export.
+      // Check known metadata before the first call, outside the timer.
+      if (prefix === 0) {
+        meter = new WebAssembly.Instance(modules.measure).exports;
+        const bytes = new Uint8Array(meter.memory.buffer);
+        bytes.set(binary);
+        try {
+          const count = meter.instrument(binary.length);
+          instrumented = bytes.subarray(2097152, 2097152 + count);
+        } catch (error) {
+          const offset = new DataView(bytes.buffer).getUint32(4001212, true);
+          if (offset) throw Error(`Invalid metadata.code.branch_hint payload at byte ${offset}.`);
+          throw error;
+        }
+      }
       const before = performance.now();
       let next = before + 0.2;
       do {
@@ -60,18 +117,13 @@ export function collectCounters(modules, binary, name, iterations, requested = f
     }
     const result = JSON.parse(new TextDecoder().decode(new Uint8Array(vm.memory.buffer, vm.output(), length)));
     if (result.error) throw Error(result.error);
-    return { ...result, elapsed };
+    return { values: profileValues(result, iterations, literals.length), counters: result.counters, elapsed };
   }
-  const { results, elapsed: plain_ns } = run(binary, 0);
-  const meter = new WebAssembly.Instance(modules.measure).exports;
-  const bytes = new Uint8Array(meter.memory.buffer);
-  bytes.set(binary);
-  const size = meter.instrument(binary.length);
-  const view = new DataView(bytes.buffer);
+  const { values, elapsed: plain_ns } = run(binary, 0);
+  const view = new DataView(meter.memory.buffer);
   const word = at => view.getUint32(at, true);
-  const instrumented = bytes.subarray(2097152, 2097152 + size);
   const measured = run(instrumented, word(4001204));
-  if (results.some((n, i) => measured.results[i] !== n)) throw Error("Instrumented results differ.");
+  if (!sameValues(values, measured.values)) throw Error("Instrumented results differ.");
   const sites = Array.from({ length: word(4001200) }, (_, i) => {
     const at = 1048576 + 16 * i;
     const offset = word(at + 4);
@@ -84,14 +136,14 @@ export function collectCounters(modules, binary, name, iterations, requested = f
   const cpu = { requested, enabled: false, period_us: 200, stacks, samples: 0,
     unattributed: 0, sample_limit_reached: false };
   const timing = { plain_ns, instrumented_ns, instrumented_ratio, sampled_ns: null, sampled_ratio: null };
-  const report = { results, sites, instrumented, timing, cpu };
+  const report = { ...values, sites, instrumented, timing, cpu };
   if (!requested) return report;
   const sampler = new WebAssembly.Instance(modules.measure).exports;
   const memory = new Uint8Array(sampler.memory.buffer);
   memory.set(binary);
   const length = sampler.trace(binary.length);
   const sampled = run(memory.subarray(2097152, 2097152 + length), 2, sampler);
-  if (results.some((n, i) => sampled.results[i] !== n)) throw Error("Sampled results differ.");
+  if (!sameValues(values, sampled.values)) throw Error("Sampled results differ.");
   cpu.enabled = true;
   cpu.samples = stacks.length;
   cpu.sample_limit_reached = stacks.length === 4096;

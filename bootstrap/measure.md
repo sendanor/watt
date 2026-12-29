@@ -209,7 +209,7 @@ Run `scripts/pprof.sh` for an independent read of sampled and counter-only profi
 
 ## Profiling limits
 
-Profiling accepts C0 text modules with no remaining imports and a `() -> i32` export (`main` by default, selectable with `--invoke`). Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The native host imposes no additional Wasmtime memory-size cap unless `WATT_MEMORY_BYTES` is configured.
+The native CLI and local WATTLE profile closed modules with [numeric parameters and results](../docs/measurement-values.md). They select `main` by default. Use `--invoke NAME` and supply one `--arg VALUE` for each parameter. The original `() -> i32` signature keeps its scalar report. Use the WAT-based frontend, including local source links and macro expansion. Typed modules carry a separate WATT source map. Standalone binaries use offsets. Lines and byte columns start at 1. Function indices and byte offsets refer to the ordinary linked module. The limit is 16,384 source instructions, 1 to 100 calls per instance and a default of 500 million fuel units per pass. The native host imposes no additional Wasmtime memory-size cap unless `WATT_MEMORY_BYTES` is configured.
 
 ## Portable instruction counters
 
@@ -222,7 +222,7 @@ The WATT measurement module can instrument a private copy of a closed Wasm binar
     (memory.grow (i32.const 1))))
 ```
 
-Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls return 1 and -1. Only the first grows memory, so the report counts four instructions and 65,536 bytes of growth. Use `--invoke NAME` for another zero-argument i32 export. A saved Wasm binary works too. Each run starts fresh and repeats 1 to 100 times. Both the original and the counted copy must finish within their respective execution limits and agree on every result.
+Run `profile grow.watt --iterations 2 --no-sampling --json`. The two calls return 1 and -1. Only the first grows memory, so the report counts four instructions and 65,536 bytes of growth. Use `--invoke NAME` to choose another export. A saved Wasm binary works too. Each run starts fresh and repeats 1 to 100 times. Both the original and the counted copy must finish within their respective execution limits and agree on every result.
 
 Use `profile pkg/grow.watt --root pkg --report counts.json` to restrict compilation to sources under `pkg`. The input path is still relative to the working directory. For source input, `--root` must resolve to a directory. The native CLI uses that same directory to label the source locations in JSON and pprof, even if a directory link changes during compilation. An already compiled Wasm target can live elsewhere on the disk. Use `cat counts.json` to read the saved JSON even when the terminal printed a text summary. A failed run leaves an existing report unchanged.
 
@@ -274,10 +274,16 @@ The WATT driver's `attribute(size, sites, stacks)` consumes a buffer at offset z
 
 ### Driver ABI
 
-1. Validate the original module in the host using the supported scalar Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, empty code, more than 16,384 sites and exhausted output space.
+1. Validate the original module in the host using the supported Wasm profile. Copy up to 1 MiB to offset 0 in a fresh measurement instance. The rewriter assumes valid instruction encodings. It rejects imports, unsupported opcodes, empty code, more than 16,384 sites and exhausted output space.
 2. Call `instrument(size)`. Read the returned number of bytes at 2097152. Validate and run this copy with the normal sandbox limits. Keep the original bytes for publication and digests.
 3. Read three little-endian u32 values starting at 4001200 for site count, export prefix length and counter count. Site records start at 1048576. Each contains four little-endian u32 values for function index, original instruction byte offset, absolute hit global index and a memory growth flag.
 4. Start the prefix with `__watt` and append `x` to the reported length to avoid existing exports. Read the exported i64 global `<prefix>_hits_<offset>` for each site. A flagged site also exports `<prefix>_pages_<offset>` at the next global index. It counts pages actually added, including zero on failed growth.
+
+Before calling the profiled function, check that the counter pass can rewrite any
+`metadata.code.branch_hint` section. If a counter or trace rewrite traps,
+the little-endian u32 at 4001212 gives the start of the offending hint payload
+in the original binary. Zero means no hint error was reported. Each rewrite
+clears the word. Never publish a report or consume a copy after a trap.
 
 Offsets are decimal positions in the original binary. Counters include generated instructions without source locations and exclude `else` and `end`. Match locations against the original source map before comparing mapped counts with a native report. Counter totals alone cannot reconstruct sampled stacks.
 

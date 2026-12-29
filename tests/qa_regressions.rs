@@ -231,10 +231,17 @@ fn unsupported_or_opaque_bodies_remain_validation_errors() {
     p.cli(&["check", "input.wat"], 0);
     // Tags introduce an implicit type without a corresponding function
     // signature or block, whether or not a function section exists.
+    for valid in [
+        "(module (tag (param v128)))",
+        "(module (func) (tag (param v128)))",
+    ] {
+        p.put("input.wat", valid);
+        p.cli(&["check", "input.wat"], 0);
+    }
     for bad in [
         binary.replace(r"\01\0b", r"\1a\0b"),
-        "(module (tag (param v128)))".to_owned(),
-        "(module (func) (tag (param v128)))".to_owned(),
+        "(module (tag (param v128) (result i32)))".to_owned(),
+        "(module (func) (tag (param v128) (result i32)))".to_owned(),
     ] {
         p.put("input.wat", &bad);
         let error = p.cli(&["check", "input.wat"], 2);

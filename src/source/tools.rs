@@ -251,7 +251,8 @@ impl<'a> Tree<'a> {
         let mut line = true;
         for t in tokens {
             let raw = t.src(text);
-            if t.kind == TokenKind::Whitespace {
+            // Unknown WAT annotations are trivia with an opaque spelling.
+            if t.kind == TokenKind::Whitespace && !raw.starts_with("(@") {
                 let mut bare_cr = false;
                 for (index, ending) in raw.match_indices(['\r', '\n']) {
                     // Dropping all horizontal space here would turn two line
@@ -286,7 +287,10 @@ impl<'a> Tree<'a> {
             out.push_str(raw);
             line = false;
             last = Some(t.kind);
-            if !matches!(t.kind, TokenKind::LineComment | TokenKind::BlockComment) {
+            if !matches!(
+                t.kind,
+                TokenKind::LineComment | TokenKind::BlockComment | TokenKind::Whitespace
+            ) {
                 form_head = t.kind == TokenKind::LParen;
             }
             if t.kind == TokenKind::LParen {

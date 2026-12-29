@@ -3,7 +3,7 @@ import { commit, DiskError, pathOf, snapshot, loadSources, loadArtifacts } from 
 import { ask, compile, invoke, executeWasi } from "./wasm.mjs";
 import { digest } from "./access.mjs";
 import { parent } from "./paths.mjs";
-import { build, compiler, cover, decode, encode } from "./toolset.mjs";
+import { build, buildWithOrigin, compiler, cover, decode, encode } from "./toolset.mjs";
 
 function requireInput(ok, message) {
   if (!ok) throw new DiskError(message);
@@ -157,9 +157,11 @@ function checkDraft(modules, inputs, path, source, original, external) {
   // Independent suites need the draft's policy too. Keep this temporary
   // section out of the production byte count shown in the preview.
   const independent = original || external;
-  const { binary, suite: inline } = independent
-    ? { binary: compiler(modules, null, ["compiler.wasm", "target", path, "-o", "tmp.wasm"], draft, ["tmp.wasm"]).writes.get("tmp.wasm") }
-    : build(modules, null, draft, path, true);
+  const target = independent &&
+    compiler(modules, null, ["compiler.wasm", "target", path, "-o", "tmp.wasm"], draft, ["tmp.wasm"]);
+  const { binary, suite: inline, origin } = target
+    ? { binary: target.writes.get("tmp.wasm"), origin: target.origin }
+    : buildWithOrigin(modules, null, draft, path, true);
   const checks = [];
   if (original) checks.push(original.suite);
   if (inline) checks.push(inline);
@@ -168,7 +170,7 @@ function checkDraft(modules, inputs, path, source, original, external) {
   let probes;
   const measure = () => (probes ??= cover(modules, null, draft, path));
   for (const test of checks) {
-    const log = invoke(modules.runtime, binary, test, "", undefined, measure);
+    const log = invoke(modules.runtime, binary, test, "", undefined, measure, origin);
     requireInput(/^PASS /.test(log) && !/^FAIL /m.test(log), "Draft rejected by tests. " + log.slice(0, 400));
     results.push(log);
   }

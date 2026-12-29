@@ -176,8 +176,17 @@ pub(super) fn run(mount: &mut Mount, args: &[String]) -> Result<u32> {
 }
 
 pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
+    // A profile2 header without operands is incomplete. Never interpret
+    // extra words of the unversioned operation as arguments.
+    let (header, literals) = if args[0] == "profile2" {
+        ensure!(args.len() > 10, "invalid profile2 request");
+        let (header, words) = args.split_at(10);
+        (header, Some(words))
+    } else {
+        (args, (args.len() == 10).then_some(&[][..]))
+    };
     // Older disk shells only requested counters. Preserve their execution budget.
-    let mut fields = args.to_vec();
+    let mut fields = header.to_vec();
     if matches!(fields.len(), 6 | 8) {
         fields.resize(9, String::new());
     }
@@ -238,7 +247,7 @@ pub(super) fn profile(mount: &mut Mount, args: &[String]) -> Result<u32> {
     };
     let mut result = crate::measure::profile_guest(
         &bytes,
-        name,
+        (name, literals),
         count.parse()?,
         format,
         profile.is_some(),

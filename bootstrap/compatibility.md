@@ -64,7 +64,13 @@ The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
-The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC, memory64, components and annotations fall outside this profile.
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC, memory64 and components fall outside this shared profile.
+
+The compilers recognize `@custom` and `@metadata.code.branch_hint`. Other well-formed [WAT annotations](https://webassembly.github.io/spec/core/text/lexical.html#annotations) act as whitespace, including between instructions and their operands. Write `(@note "text")` with no gap after the opening parenthesis. A quoted annotation ID must decode to a UTF-8 name. Balance nested forms and close all comments and strings. Code, declarations and directives inside ignored annotations have no effect. An explicit `@custom "name"` section keeps its payload.
+
+The guest compiler accepts explicit module-level [`@custom` declarations](../tests/custom-sections.wat.txt). Names are UTF-8. Payloads are arbitrary byte strings. Place a record before the first section, before or after a named section present in the source module, or after the last section (the default). Records at the same placement retain source order. The linker contributes records once per runtime dependency before those of its importer. Generated analysis trailers follow user sections. Generated suites keep their own metadata. Linking preserves opaque payload bytes without adjusting embedded offsets. The disposable `target` command rejects a user `watt.tests.v1` section because its coverage policy would be ambiguous. Ordinary builds keep the user section.
+
+For a [branch hint](../tests/branch-hints.wat.txt), write `(@metadata.code.branch_hint "\01")` immediately before a likely taken `if` or `br_if`, or use `"\00"` for unlikely taken. Alternatively, supply one `@custom "metadata.code.branch_hint"` section before code. Its function indices include local imports. Its offsets start at the first byte of the locals vector in that compiler's unlinked function body. Prefer instruction annotations when encoders lay out the same WAT differently. The guest updates indices and offsets when linking and when emitting coverage probes. Malformed records stop compilation before publication. Profiling remaps hints in its [private instrumented copies](../tests/branch-hints.md).
 
 ### Reference types and tables
 
@@ -88,6 +94,51 @@ Use `add`, `sub` and `mul` on `i32` or `i64` operands of one width. The expressi
 
 With a base of `-1` the byte goes to address zero. A base of `65535` produces an out-of-bounds offset and instantiation fails. Use an explicit `(offset ...)` for a flat instruction sequence or a single folded instruction as above. The [compatibility check](../scripts/check-extended-const.mjs) compares C0, C1 and C3 with WABT using `--enable-extended-const`, checks that ordinary literals work without that flag and verifies [rejections](../tests/extended-const-invalid.txt) without replacing the previous output.
 
+## Exception handling
+
+C0 and the guest compilers C1 and C3 can encode standard `tag`, `throw`,
+`try_table`, `exnref` and `throw_ref` in ordinary WAT. The
+[handler example](../tests/exceptions.wat.txt) uses all four clause kinds.
+Each clause targets an enclosing label, before the new `try_table` label
+comes into scope. A matching `catch` delivers the tag parameters.
+`catch_ref` adds an exception reference after them. `catch_all` delivers
+nothing and `catch_all_ref` delivers just the reference. Throwing a null
+reference traps. The legacy `try`, `catch`, `delegate` and `rethrow`
+instructions remain disabled.
+
+A tag has parameters and no results. Its identity is distinct even from
+a second tag with an identical signature. Only the entry can define or
+import tags. Ordinary tag imports stay in the binary. The
+[index example](../tests/exceptions-indices.wat.txt) re-exports an imported
+tag and uses a separate local tag with two parameters. C1 and C3 share
+4,096 signature slots between explicit function type declarations and tag
+payloads. Function declarations have their own 4,096 slots. Tags do not
+take a visible type index or function index.
+
+The [metadata example](../tests/exceptions-metadata.wat.txt) places custom
+sections around a defined tag and hints a branch inside a handler scope.
+The tag section follows memory and precedes globals. An imported tag adds
+a signature and an import, so by itself it cannot anchor `(before tag)`
+or `(after tag)`.
+
+Use native `build` and `check` for ordinary WAT or invoke a guest compiler's
+`build` via WASI. The pinned Wasmtime host rejects a valid exception module
+before execution, even when the selected function uses only scalar
+instructions. A failed launch cannot satisfy a trap expectation. Paths that
+require an executable module still reject these outputs, including native
+typed compilation. WATT Studio's pinned Wasmi interpreter cannot run them.
+
+With WABT 1.0.41 (including `wasm-objdump`) and Node.js 24, the [independent check](../scripts/check-exceptions.mjs)
+validates compiler output and runs it separately in V8. It checks tag
+identity, payloads, forwarding, uncaught exceptions, traps and invalid
+handlers. Node is a test dependency only. Run from the repository root
+with a matching CLI and bootstrap compilers.
+
+```sh
+WATT="$PWD/target/debug/watt" node --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --native-compile
+WATT="$PWD/target/debug/watt" node --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --guest-compile target/bootstrap/c1.wasm target/bootstrap/c3.wasm
+```
+
 ## Combined tests
 
 `test main.watt --suite checks.watt` runs the entry's inline cases followed by the independent suite. The entry may have no inline cases. An external suite may just declare required bindings if the entry already has tests. Use `check checks.watt` to validate such a declaration on its own. Emitting or running a suite requires at least one case. When emitting a combined suite, the compiler checks the core signature of every declared member against the implementation's exports before writing outputs. This includes members without cases. Extraction does not instantiate the implementation or run any cases. Unnamed cases match by target name and argument bits, including equivalent integer patterns such as `-1` and `0xffff_ffff` for i32. Identical expectations across files produce one test. Conflicting expectations or repeated unnamed cases in one file stop compilation. The diagnostic lists both files and byte offsets.
@@ -106,7 +157,9 @@ Use `test entry.watt --coverage` in the shell. Add `--suite checks.watt` to incl
 
 A standalone line comment such as `;; @coverage lines >= 90%` requests measurement automatically. Write one per file, with an integer from 0 to 100. Even 0 requires a measurement. The strictest minimum across the entry, external suite and implementation wins. The compiler also validates directives in source dependencies. A dependency's minimum applies when you test it as an entry. Both runners compare `covered * 100 >= minimum * total` without rounding. See the [clamp example](contracts.md#enforce-line-coverage-offline).
 
-The guest records the minimum in the report and in a `watt.tests.v1` custom section before hashing the suite. For example, a suite with only a line requirement uses `{"effects":{},"traps":{},"samples":{},"minimum":90}`. Saved suites must declare each trap, effect binding and generated sample once. Trap entries must name existing test functions and supported traps. Studio rejects duplicate sections, malformed values and unsupported metadata. A temporary `target` build preserves the implementation's own minimum for independent tests. Ordinary production builds contain neither test metadata nor probes.
+The guest records the minimum in the report and in a `watt.tests.v1` custom section before hashing the suite. For example, a suite with only a line requirement uses `{"effects":{},"traps":{},"samples":{},"minimum":90}`. Saved suites must declare each trap, effect binding and generated sample once. Trap entries must name existing test functions and supported traps. Studio rejects duplicate sections, malformed values and unsupported metadata. A temporary `target` build preserves the implementation's own minimum for independent tests. Ordinary production builds add neither test metadata nor probes.
+
+In C0, an explicit `@custom "watt.tests.v1"` in an implementation remains user data. Normal execution ignores it. Source tests use the source coverage directive. For a saved target, the native test command cannot tell a user section from a disposable coverage policy and requires the source instead. To consume a saved suite's policy, the command checks that the supplied suite exports only `test_` functions of type `() -> i32`, imports only functions from `target` and contains one well-formed policy referring to those bindings. A collision stops the affected test operation before any report is written.
 
 The WATT compiler's `cover` command adds a mutable i32 flag for each executable entry line. Folded instructions keep their original lines. For example, a `record.get` counts only after its address operand completes. A return inside that operand skips the load. Generic specializations share the lines of their template. Imported libraries need their own test runs. A line with several operations counts once. Comments, tests and bare block, loop, else and end markers do not add probes.
 

@@ -332,13 +332,13 @@ pub fn review(text: &str) -> Result<serde_json::Value> {
     )
 }
 
-pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Case> {
+pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Declaration> {
     let name = form
         .children
         .get(at)
         .context("missing benchmark name")?
         .string()?;
-    let mut input = None;
+    let mut args = None;
     let mut expected = None;
     let mut range = None;
     for field in &form.children[at + 1..] {
@@ -348,19 +348,26 @@ pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Ca
                 &wast::parser::ParseBuffer::new(token)?,
             )?)
         };
+        // Preserve each child as one operand, including a complete v128.const.
+        // Its type comes from the function, which may use a named signature.
+        let words = || {
+            field.children[1..]
+                .iter()
+                .map(|operand| operand.text.to_owned())
+                .collect()
+        };
         match (field.head(), field.children.len()) {
-            ("args", 2) if input.is_none() => input = Some(number(1)?),
-            ("expect", 2) if expected.is_none() => expected = Some(number(1)?),
+            ("args", _) if args.is_none() => args = Some(words()),
+            ("expect", _) if expected.is_none() => expected = Some(words()),
             ("range", 3) if range.is_none() => range = Some([number(1)?, number(2)?]),
             _ => bail!("invalid benchmark clause {}", field.text),
         }
     }
-    Ok(crate::measure::Case {
+    Ok(crate::measure::Declaration {
         name,
-        target: String::new(),
-        input: input.context("missing benchmark args")?,
+        args: args.context("missing benchmark args")?,
         expected,
-        range: range.unwrap_or([0, 255]),
+        range,
     })
 }
 
@@ -398,9 +405,7 @@ fn benchmark_cases(
             let ty = types
                 .get(target.as_ref())
                 .context("unknown benchmark target")?;
-            let mut case = benchmark(entry, 2)?;
-            case.bind(target.as_ref(), ty)?;
-            Ok(case)
+            benchmark(entry, 2)?.bind(target.as_ref(), ty)
         })()
         .with_context(|| {
             let span = entry.span(text);
