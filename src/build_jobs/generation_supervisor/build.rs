@@ -386,12 +386,42 @@ impl Plan {
 
 // Build gates receive a length-delimited plan before permission to run.
 // A lost connection after even the last JSON byte is never permission.
+pub(super) struct Control {
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Control {
+    fn verify(&self, deadline: Instant, cancelled: &Arc<AtomicBool>) -> Result<()> {
+        require(
+            deadline == self.deadline && Arc::ptr_eq(&self.cancelled, cancelled),
+            "gated build deadline or cancellation token replaced",
+        )
+    }
+}
+
 pub(super) struct Pending<'a> {
     spec: &'a BuildCapture<'a>,
-    cancelled: &'a AtomicBool,
+    cancelled: &'a Arc<AtomicBool>,
     plan: Plan,
 }
 impl Pending<'_> {
+    pub(super) fn release(&self, active: &mut Active) -> Result<()> {
+        self.recheck()?;
+        active.control = Some(Control {
+            deadline: self.spec.deadline,
+            cancelled: Arc::clone(self.cancelled),
+        });
+        // Transmit the original remaining duration before GO. A partial
+        // frame cannot release the worker. Cancellation remains authoritative
+        // up to that final single-byte handoff.
+        let remaining = self.spec.deadline.saturating_duration_since(Instant::now());
+        let nanos =
+            u64::try_from(remaining.as_nanos()).map_err(|_| invalid("build deadline too large"))?;
+        active.channel.write_all(&nanos.to_le_bytes())?;
+        self.spec.check(self.cancelled)?;
+        active.channel.write_all(&[1])
+    }
     pub(super) fn stage(&self, active: &mut Active) -> Result<()> {
         let check = || self.spec.check(self.cancelled);
         self.recheck()?;
@@ -451,7 +481,7 @@ impl Supervisor {
         gate: &Tool,
         spec: &BuildCapture<'_>,
         approval: &mut impl Authorization,
-        cancelled: &AtomicBool,
+        cancelled: &Arc<AtomicBool>,
     ) -> Result<Active> {
         let check = || spec.check(cancelled);
         check()?;
@@ -501,7 +531,12 @@ impl BuildCapture<'_> {
     }
     /// Receive only the result for the exact authorized plan. There is no
     /// dispatch path here. Keep the Active handle for retirement on error.
-    pub fn capture(&self, active: &mut Active, cancelled: &AtomicBool) -> Result<Captured> {
+    pub fn capture(&self, active: &mut Active, cancelled: &Arc<AtomicBool>) -> Result<Captured> {
+        active
+            .control
+            .as_ref()
+            .ok_or_else(|| invalid("missing gated build control"))?
+            .verify(self.deadline, cancelled)?;
         let check = || self.check(cancelled);
         check()?;
         let plan = self.plan()?;
@@ -592,7 +627,7 @@ fn collect(
     }
 }
 
-fn run(request: &Request, worker: &Tool, check: Check<'_>) -> Result<Captured> {
+fn prepare_worker(request: &Request, worker: &Tool, check: Check<'_>) -> Result<Command> {
     let plan = &request.plan;
     require(
         worker.digest() == plan.compiler
@@ -633,6 +668,17 @@ fn run(request: &Request, worker: &Tool, check: Check<'_>) -> Result<Captured> {
         id(&pin_path(&worker.path)?.metadata()?) == id(&worker.pin.metadata()?),
         "changed build executable",
     )?;
+    check()?;
+    Ok(command)
+}
+
+fn run(
+    mut command: Command,
+    request: &Request,
+    worker: &Tool,
+    check: Check<'_>,
+) -> Result<Captured> {
+    let plan = &request.plan;
     check()?;
     let mut child = command
         .spawn()
@@ -704,6 +750,31 @@ fn read_plan(channel: &mut UnixStream) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Instant has no cross-process representation. The gate starts its
+// local clock *before* announcing readiness. The controller measures the
+// remaining duration only *after* observing it. This can shorten the
+// allowed interval by handshake latency but can never extend the grant.
+fn wait_for_release(
+    channel: &mut UnixStream,
+    ready: Instant,
+    outer: Instant,
+    dispatched: &mut bool,
+) -> Result<Instant> {
+    let mut duration = [0; 8];
+    channel.read_exact(&mut duration)?;
+    wait_for_go(channel)?;
+    // Even an expired affirmative frame needs an identifiable live gate
+    // for retirement, though it must not start a child.
+    *dispatched = true;
+    let granted = Duration::from_nanos(u64::from_le_bytes(duration));
+    let end = ready
+        .checked_add(granted)
+        .ok_or_else(|| invalid("gate deadline overflow"))?
+        .min(outer);
+    require(Instant::now() < end, "build deadline expired before spawn")?;
+    Ok(end)
+}
+
 /// Called only by the separately pinned cooperative gate binary. The
 /// operator supplies the independently provisioned compiler and digest.
 /// The protocol never contains an executable path. The manager's finite
@@ -729,16 +800,21 @@ pub fn serve_build(compiler: &Path, digest: [u8; 32], timeout: Duration) -> Resu
         check()?;
         stage = "verify pinned compiler";
         let worker = Tool::open(compiler, digest)?;
-        stage = "verify materialized sources";
-        request.plan.verify_sources(&check)?;
-        check()?;
+        stage = "verify worker and materialized sources";
+        let command = prepare_worker(&request, &worker, &check)?;
         stage = "wait for authorization";
+        let ready = Instant::now();
         channel.write_all(&[GATE_READY])?;
         channel.write_all(&seal(&bytes))?;
-        wait_for_go(&mut channel)?;
-        dispatched = true;
+        let cutoff = wait_for_release(&mut channel, ready, end, &mut dispatched)?;
         stage = "capture worker";
-        let captured = run(&request, &worker, &check)?;
+        let check = || {
+            require(
+                Instant::now() < cutoff,
+                "build gate worker deadline exceeded",
+            )
+        };
+        let captured = run(command, &request, &worker, &check)?;
         stage = "send receipt";
         check()?;
         send(&mut channel, &bytes, captured)
@@ -894,11 +970,22 @@ mod tests {
             client.write_all(&(payload.len() as u32).to_le_bytes())?;
             client.write_all(&payload)?;
             if let Some(byte) = permission {
+                client.write_all(&1_000_000_000u64.to_le_bytes())?;
                 client.write_all(&[byte])?;
             }
             client.shutdown(Shutdown::Write)?;
             assert_eq!(read_plan(&mut worker)?, payload);
-            assert_eq!(wait_for_go(&mut worker).is_ok(), permission == Some(1));
+            let ready = Instant::now();
+            assert_eq!(
+                wait_for_release(
+                    &mut worker,
+                    ready,
+                    ready + Duration::from_secs(3),
+                    &mut false
+                )
+                .is_ok(),
+                permission == Some(1)
+            );
         }
         let (mut client, mut worker) = UnixStream::pair()?;
         fail_gate(&mut worker, "verify compiler", &invalid(&"x".repeat(8192)))?;
@@ -917,7 +1004,7 @@ mod tests {
         struct Change<'a> {
             path: &'a Path,
             action: &'static str,
-            cancelled: &'a AtomicBool,
+            cancelled: &'a Arc<AtomicBool>,
         }
         impl Authorization for Change<'_> {
             fn record_running(&mut self, _: &Prepared) -> Result<()> {
@@ -958,7 +1045,7 @@ mod tests {
         };
         for action in ["change", "cancel", "accept"] {
             fs::write(&path, b"(module (func (result i32) i32.const 42))")?;
-            let cancelled = AtomicBool::new(false);
+            let cancelled = Arc::new(AtomicBool::new(false));
             let pending = Pending {
                 spec: &spec,
                 cancelled: &cancelled,
@@ -977,6 +1064,7 @@ mod tests {
                 identity,
                 pin: pin_path(&work)?,
                 channel,
+                control: None,
             };
             let mut approval = Change {
                 path: &path,
@@ -987,7 +1075,10 @@ mod tests {
             assert_eq!(outcome.is_ok(), action == "accept");
             drop(outcome);
             assert_eq!(read_plan(&mut gate)?, bytes);
-            assert_eq!(wait_for_go(&mut gate).is_ok(), action == "accept");
+            assert_eq!(
+                wait_for_release(&mut gate, Instant::now(), spec.deadline, &mut false).is_ok(),
+                action == "accept"
+            );
         }
         Ok(())
     }
@@ -1014,6 +1105,41 @@ mod tests {
                 _ => changed.input_limit += 1,
             }
             assert!(changed.request(&fixture.leaf).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn original_cancellation_and_deadline_survive_the_gate_handoff() -> Result<()> {
+        let token = Arc::new(AtomicBool::new(false));
+        let end = Instant::now() + Duration::from_secs(30);
+        let control = Control {
+            deadline: end,
+            cancelled: token.clone(),
+        };
+        control.verify(end, &token.clone())?;
+        assert!(control
+            .verify(end + Duration::from_secs(1), &token)
+            .is_err());
+        assert!(control
+            .verify(end, &Arc::new(AtomicBool::new(false)))
+            .is_err());
+        for nanos in [None, Some(0u64), Some(1_000_000_000)] {
+            let (mut client, mut worker) = UnixStream::pair()?;
+            client.write_all(&nanos.unwrap_or_default().to_le_bytes())?;
+            if nanos.is_some() {
+                client.write_all(&[1])?;
+            }
+            client.shutdown(Shutdown::Write)?;
+            let ready = Instant::now();
+            let mut dispatched = false;
+            let result = wait_for_release(&mut worker, ready, end, &mut dispatched);
+            assert_eq!(dispatched, nanos.is_some());
+            if nanos == Some(1_000_000_000) {
+                assert_eq!(result?, ready + Duration::from_secs(1));
+            } else {
+                assert!(result.is_err());
+            }
         }
         Ok(())
     }

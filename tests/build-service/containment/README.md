@@ -207,3 +207,11 @@ The supervisor pins both its own cgroup mount ID and the gate's view
 through the authenticated process root. The underlying device and inode
 must agree. A private gate error frame carries at most 512 bytes of
 diagnostic text and cannot count as a successful receipt.
+
+The controller retains the original cancellation token and monotonic
+deadline for capture. The gate prepares the command before reporting
+readiness. Immediately before release the controller sends the remaining
+duration and rechecks cancellation and deadline. The gate measures that
+duration from its earlier readiness instant. Handshake latency can shorten
+the allowance but cannot extend it. An expired release starts no child.
+The manager's longer runtime ceiling remains available for retirement.

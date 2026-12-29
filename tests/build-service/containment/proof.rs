@@ -325,7 +325,7 @@ fn builds(root: &Path, supervisor: &Supervisor, gate: &Tool, worker: &Tool) -> i
             deadline: now + Duration::from_secs(50),
             host_limits: &BTreeMap::new(),
         };
-        let cancelled = AtomicBool::new(false);
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let mut active =
             supervisor.start_build(prepared, gate, &build, &mut approval, &cancelled)?;
         // This is the verified identity held across the durable binding,

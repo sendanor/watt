@@ -224,6 +224,7 @@ fn one_go_only_after_two_observations_and_exact_durable_binding() -> Result<()> 
             identity,
             pin: pin_path(&scratch.0)?,
             channel,
+            control: None,
         };
         let mut approval = Approval {
             saved: None,
