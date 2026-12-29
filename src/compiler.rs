@@ -1403,7 +1403,7 @@ impl Linker<'_> {
                     map.parse_function_section(&mut self.functions, r)?
                 }
                 Payload::CodeSectionStart { .. } => code_started = true,
-                // TODO WATT-059 Check the same remapping in guest compilation and measurement.
+                // WATT-059 Check the same remapping in guest compilation and measurement.
                 Payload::CustomSection(section) if section.name() == hints::NAME => {
                     input_hints.read(section.data(), code_started, &mut self.hints)?;
                 }
@@ -1452,7 +1452,7 @@ impl Linker<'_> {
                 Payload::ElementSection(r) => map.parse_element_section(&mut elements, r)?,
                 // WATT-060 Preserve table indices and reference element types through linking and validation.
                 Payload::TableSection(r) => map.parse_table_section(&mut tables, r)?,
-                // TODO WATT-063 Retain memory indices for operations, segments, ownership and limits.
+                // WATT-063 Retain memory indices for operations, segments, ownership and limits.
                 Payload::MemorySection(r) => map.parse_memory_section(&mut memories, r)?,
                 // Only the entry owns tags. Their indices keep imported tags
                 // first, but signatures move after the linked library types.
