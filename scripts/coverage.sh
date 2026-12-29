@@ -77,6 +77,10 @@ case "${1:-}" in
     --resume|--finalize) coverage_resume "$@" ;;
 esac
 if [ "$four_gate" = 1 ]; then
+    [ -z "${WATT_TEST_RUST_LEAF+x}${WATT_TEST_RUST_LEAF_SHA256+x}${WATT_COVERAGE_RUST_LEAF+x}" ] || {
+        echo 'Joint coverage requires its own approved instrumented unit for the Rust worker.' >&2
+        exit 2
+    }
     [ "$jit_gate" = 1 ] && [ "$#" = 0 ] &&
         [ -n "${WATT_COVERAGE_SHARDS:-}" ] && [ -n "${WATT_COVERAGE_INVENTORY:-}" ] &&
         [ -n "${WATT_COVERAGE_INVENTORY_SHA256:-}" ] &&
@@ -130,6 +134,7 @@ if [ "$jit_gate" = 1 ]; then
         python3 -IB scripts/test-coverage-extra.py
         python3 -IB scripts/test-coverage-joint.py
         python3 -IB scripts/test-coverage-broker.py
+        python3 -IB scripts/test-coverage-rust-leaf.py
         python3 -IB scripts/coverage-broker.py preflight "$work" "$coverage_evidence"
     fi
 fi
@@ -159,6 +164,9 @@ coverage_tests() {
             # Build-script instrumentation is not suite execution. Keep its
             # raw records in a separate retained directory, never in the merge.
             mkdir -m 700 "$work/build-profiles" || return 2
+            if [ "$four_gate" = 1 ]; then
+                export WATT_COVERAGE_RUST_LEAF="$work"
+            fi
             env "$runner=$PWD/scripts/coverage-shards.py --register" \
                 LLVM_PROFILE_FILE="$work/build-profiles/%m-%p.profraw" \
                 cargo test --locked -- --show-output ;;
@@ -196,6 +204,8 @@ else
 fi
 test -f "$unit"
 if [ "$four_gate" = 1 ]; then
+    unset WATT_COVERAGE_RUST_LEAF
+    python3 -IB scripts/coverage-rust-leaf.py "$work" "$coverage_evidence" >> "$work/tests.log"
     python3 -IB scripts/coverage-broker.py run "$work" "$coverage_evidence" >> "$work/tests.log"
 else
     llvm-profdata merge -failure-mode=any -sparse "$work"/*.profraw -o "$work/merged"

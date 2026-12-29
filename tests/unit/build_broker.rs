@@ -1586,11 +1586,13 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
-    let fixture = MaintenanceFixture::new()?;
+    let mut fixture = MaintenanceFixture::new()?;
     let root = &fixture.root.0;
-    let mut project = fixture.project("rust")?;
-    project.limits.output_bytes = 1 << 20;
-    project.limits.time = Duration::from_secs(30);
+    let integrated = if profiled {
+        std::env::var_os("WATT_COVERAGE_RUST_LEAF").map(std::path::PathBuf::from)
+    } else {
+        None
+    };
 
     // An external instrumented leaf has a fixed, independently known
     // inventory. Never execute it to derive its own expected names or pin.
@@ -1612,7 +1614,38 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
     } else {
         "watt"
     };
-    let (original, inventory, names, source, instrumented) = if let Some(path) = leaf {
+    let approved = [
+        "build_jobs::compiler_features::tests::deterministic_selection_and_all_phases",
+        "build_jobs::compiler_features::tests::invalid_registry_and_unsafe_ids_rejected",
+    ];
+    let (original, inventory, names, source, instrumented) = if let Some(work) = &integrated {
+        // The entire reviewed inventory is the sealed source-tree manifest.
+        // Never derive the expected cases, or whether profiles are required,
+        // by probing the executable under test in the joint gate.
+        assert!(leaf.is_none() && leaf_pin.is_none());
+        assert_eq!(&work.canonicalize()?, work);
+        let group = std::path::PathBuf::from(
+            std::env::var_os("WATT_TEST_SCRATCH").context("missing group")?,
+        );
+        assert_eq!(group.parent(), Some(work.as_path()));
+        let source = fs::read(work.join("reviewed-inventory.json"))?;
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&source)),
+            std::env::var("WATT_COVERAGE_INVENTORY_SHA256")?
+        );
+        let reviewed: serde_json::Value = serde_json::from_slice(&source)?;
+        let inventory = serde_json::from_value(reviewed["targets"]["watt"].clone())?;
+        let original = std::env::current_exe()?;
+        let cli = original
+            .parent()
+            .and_then(Path::parent)
+            .context("missing Cargo target")?
+            .join("watt");
+        fixture.compiler = root.join("reviewed-watt");
+        fs::copy(cli, &fixture.compiler)?;
+        fs::set_permissions(&fixture.compiler, fs::Permissions::from_mode(0o500))?;
+        (original, inventory, approved, source, true)
+    } else if let Some(path) = leaf {
         let path = std::path::PathBuf::from(path);
         assert!(path.is_absolute() && path.canonicalize()? == path);
         assert!(fs::symlink_metadata(&path)?.is_file());
@@ -1626,7 +1659,7 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
             path,
             inventory,
             names,
-            Sha256::digest(include_bytes!("../build-service/profile-leaf.rs")),
+            Sha256::digest(include_bytes!("../build-service/profile-leaf.rs")).to_vec(),
             true,
         )
     } else {
@@ -1644,15 +1677,11 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
             .lines()
             .filter_map(|s| s.strip_suffix(": test").map(str::to_owned))
             .collect();
-        let names = [
-            "build_jobs::compiler_features::tests::deterministic_selection_and_all_phases",
-            "build_jobs::compiler_features::tests::invalid_registry_and_unsafe_ids_rejected",
-        ];
         (
             original,
             inventory,
-            names,
-            Sha256::digest(include_bytes!("../../src/build_jobs/compiler_features.rs")),
+            approved,
+            Sha256::digest(include_bytes!("../../src/build_jobs/compiler_features.rs")).to_vec(),
             probe.try_exists()?,
         )
     };
@@ -1668,13 +1697,18 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
         assert_eq!(expected, std::ffi::OsString::from(format!("{digest:x}")));
     }
     let build: [u8; 32] = digest.into();
+    let mut project = fixture.project("rust")?;
+    project.limits.output_bytes = 1 << 20;
+    project.limits.time = Duration::from_secs(30);
     let snapshot = project.root.join("compiler.snapshot");
-    fs::write(&snapshot, source)?;
+    fs::write(&snapshot, &source)?;
     fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o400))?;
+    let mut cli = Sha256::new();
+    std::io::copy(&mut fs::File::open(&fixture.compiler)?, &mut cli)?;
     let candidate = feature::Identity {
-        snapshot: Sha256::digest(source).into(),
+        snapshot: Sha256::digest(&source).into(),
         build,
-        toolchain: Sha256::digest(fs::read(&fixture.compiler)?).into(),
+        toolchain: cli.finalize().into(),
         adapter: if profiled {
             feature::rust_llvm_adapter_id()
         } else {
@@ -1841,6 +1875,25 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
             names,
             ticket,
         )?;
+        if let Some(work) = integrated {
+            // Preserve only this job's already verified evidence. The test
+            // fixture owns the originals and deletes them on teardown.
+            use std::os::unix::fs::MetadataExt;
+            let source = fixture.profiles.join(&job);
+            let meta = source.metadata()?;
+            let proof = work.join("rust-leaf");
+            DirBuilder::new().mode(0o700).create(&proof)?;
+            fs::write(proof.join("manifest.json"), bytes)?;
+            fs::write(
+                proof.join("identity.json"),
+                serde_json::to_vec(&(ticket, meta.dev(), meta.ino(), &receipt.identity))?,
+            )?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                assert!(entry.file_type()?.is_file());
+                fs::copy(entry.path(), proof.join(entry.file_name()))?;
+            }
+        }
         return Ok(());
     }
     let cancelled = broker.submit_rust_feature(&session, &profile, &policy)?.job;
