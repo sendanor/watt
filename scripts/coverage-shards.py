@@ -26,6 +26,11 @@ LOCK = 9
 PARENT = os.getppid()
 
 
+def phase(name):
+    if os.environ.get("WATT_COVERAGE_SHARDS"):
+        print("Coverage phase:", name, time.monotonic_ns(), file=sys.stderr, flush=True)
+
+
 def stop(_signum, _frame):
     STOP.set()
 
@@ -438,6 +443,7 @@ def register_target(work, kind, targets, registration):
 
 
 def test_target(work):
+    phase("register")
     collect = sys.argv[1:2] == ["--register"]
     preflight_cargo(callback=collect)
     args = sys.argv[2:] if collect else sys.argv[1:]
@@ -487,9 +493,12 @@ def test_target(work):
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=slots) as pool:
         kinds = sorted(selected)
+        phase("ordinary-discover")
         plans = dict(zip(kinds, pool.map(discover, kinds)))
         preflight_cargo(callback=collect)
+        phase("ordinary-dispatch")
         dispatch(pool, work, plans, cli, cli_identity)
+        phase("ordinary-dispatched")
 
 
 def list_target(work, binary, kind, names, slots, identity, cli_identity, runtime):
