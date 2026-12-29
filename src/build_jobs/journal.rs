@@ -3,7 +3,7 @@
 //! establish retirement and seal all products before publishing it. Recovery
 //! returns unsettled records unchanged; it never reclaims a ledger lease.
 use super::admission::{checked_private_root, descriptor, pin_path};
-use super::generation_supervisor::{LeafIdentity, Retired};
+use super::generation_supervisor::{LeafIdentity, PreparedSeal, Retired};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -70,6 +70,32 @@ pub enum TerminalStatus {
     Succeeded,
 }
 
+/// The canonical submitted identity is bound to the original prepared
+/// generation. A hash, unit name or entry path alone cannot authorize stop.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerPlan {
+    pub seal: PreparedSeal,
+    pub identity: Vec<u8>,
+}
+
+impl WorkerPlan {
+    fn validate(&self, binding: JobBinding, unit: &str, plan: Option<Binding>) -> Result<()> {
+        let digest: Binding = Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+            .chain_update(&self.identity)
+            .finalize()
+            .into();
+        require(
+            !self.identity.is_empty()
+                && binding == self.seal.binding
+                && binding.submission == digest
+                && self.seal.unit == unit
+                && plan == Some(self.seal.plan),
+            "different prepared worker or submission",
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "state", deny_unknown_fields)]
 pub enum State {
@@ -79,10 +105,14 @@ pub enum State {
     Starting {
         unit: String,
         plan: Binding,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<Box<WorkerPlan>>,
     },
     /// The exact active leaf was persisted before the one dispatch permit.
     Bound {
         leaf: Box<LeafIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<Box<WorkerPlan>>,
     },
     /// Only the generation supervisor can provide the retirement capability.
     WorkerTerminal {
@@ -161,8 +191,19 @@ impl Contents {
                 "duplicate journal reservation or submission identity",
             )?;
             match &record.state {
-                State::Starting { unit, .. } => require(!unit.is_empty(), "missing worker unit")?,
-                State::Bound { leaf } | State::WorkerTerminal { leaf, .. } => {
+                State::Starting { unit, plan, worker } => {
+                    require(!unit.is_empty(), "missing worker unit")?;
+                    if let Some(worker) = worker {
+                        worker.validate(record.binding, unit, Some(*plan))?;
+                    }
+                }
+                State::Bound { leaf, worker } => {
+                    require(leaf.binding == record.binding, "worker generation differs")?;
+                    if let Some(worker) = worker {
+                        worker.validate(record.binding, &leaf.unit, leaf.plan)?;
+                    }
+                }
+                State::WorkerTerminal { leaf, .. } => {
                     require(leaf.binding == record.binding, "worker generation differs")?;
                 }
                 _ => {}
@@ -505,34 +546,57 @@ impl Journal {
     pub(super) fn plan_worker(
         &mut self,
         job: &str,
-        binding: JobBinding,
-        unit: &str,
-        plan: Binding,
+        seal: &PreparedSeal,
+        identity: Vec<u8>,
     ) -> Result<()> {
-        self.transition(job, binding, |state| {
+        self.transition(job, seal.binding, |state| {
             require(*state == State::Queued, "generation already planned")?;
             Ok(State::Starting {
-                unit: unit.to_owned(),
-                plan,
+                unit: seal.unit.clone(),
+                plan: seal.plan,
+                worker: Some(Box::new(WorkerPlan {
+                    seal: seal.clone(),
+                    identity,
+                })),
             })
         })
     }
 
     pub(super) fn bind_worker(&mut self, job: &str, leaf: &LeafIdentity) -> Result<()> {
         self.transition(job, leaf.binding, |state| {
-            require(
-                matches!(state, State::Starting { unit, plan } if *unit == leaf.unit && leaf.plan == Some(*plan)),
-                "worker differs from planned unit",
-            )?;
-            Ok(State::Bound { leaf: Box::new(leaf.clone()) })
+            let State::Starting {
+                worker: Some(worker),
+                ..
+            } = state
+            else {
+                return Err(invalid("missing sealed startup"));
+            };
+            worker.validate(leaf.binding, &leaf.unit, leaf.plan)?;
+            Ok(State::Bound {
+                leaf: Box::new(leaf.clone()),
+                worker: Some(worker.clone()),
+            })
         })
     }
 
-    pub(super) fn worker(&self, job: &str, binding: JobBinding) -> Result<&LeafIdentity> {
+    // Earlier v2 Starting or Bound records without an owner seal remain
+    // readable as unresolved observations. Never recover them by inference.
+    pub(super) fn bound_worker(
+        &self,
+        job: &str,
+        binding: JobBinding,
+    ) -> Result<(&WorkerPlan, &LeafIdentity)> {
         match &self.record(job, binding)?.state {
-            State::Bound { leaf } => Ok(leaf),
+            State::Bound {
+                leaf,
+                worker: Some(worker),
+            } => Ok((worker, leaf)),
             _ => Err(invalid("worker identity not durably bound")),
         }
+    }
+
+    pub(super) fn worker(&self, job: &str, binding: JobBinding) -> Result<&LeafIdentity> {
+        Ok(self.bound_worker(job, binding)?.1)
     }
 
     /// Check the entire terminal replacement, including capacity, before

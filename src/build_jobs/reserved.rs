@@ -349,8 +349,16 @@ impl Policy {
         prepared: &super::generation_supervisor::Prepared,
         time: std::time::Duration,
     ) -> Result<()> {
+        self.check_placement(prepared.limits(), prepared.affinity(), time)
+    }
+
+    pub(super) fn check_placement(
+        &self,
+        limits: super::generation_supervisor::Limits,
+        affinity: &str,
+        time: std::time::Duration,
+    ) -> Result<()> {
         self.require_enforced()?;
-        let limits = prepared.limits();
         ensure!(
             limits.memory_bytes <= self.memory
                 && limits.tasks <= self.tasks
@@ -359,7 +367,7 @@ impl Policy {
             "worker exceeds the host reservation"
         );
         let mut allowed = self.cpus.iter().copied();
-        for group in prepared.affinity().split(',') {
+        for group in affinity.split(',') {
             let (low, high) = group.split_once('-').unwrap_or((group, group));
             let (low, high) = (low.parse::<u32>()?, high.parse::<u32>()?);
             ensure!(
@@ -368,6 +376,32 @@ impl Policy {
             );
         }
         ensure!(allowed.next().is_none(), "worker CPU placement incomplete");
+        Ok(())
+    }
+
+    pub(super) fn recovery_profiles(&self, job: &str) -> PathBuf {
+        self.profile_root.join(job)
+    }
+
+    pub(super) fn confirm_build_claim(
+        &self,
+        project: &Project,
+        job: &str,
+        ticket: [u8; 32],
+    ) -> Result<()> {
+        self.require_enforced()?;
+        self.retained_root()?;
+        self.check(project)?;
+        let claim = admission::Claim::isolated(
+            self.cpus.clone(),
+            self.memory,
+            self.disk,
+            &[(&project.compiler, &project.pin)],
+            &project.storage.join(job),
+            &self.recovery_profiles(job),
+        )?
+        .with_tasks(self.tasks)?;
+        self.pool.confirm_active(ticket, &claim)?;
         Ok(())
     }
 

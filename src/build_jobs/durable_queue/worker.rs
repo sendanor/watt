@@ -213,11 +213,19 @@ impl manager::Authorization for Approval<'_, '_> {
                 .policy
                 .check_worker_limits(prepared, self.identity.limits.time)?;
             self.check()?;
+            let seal = prepared.seal()?;
+            ensure!(
+                seal.binding == self.binding
+                    && seal.unit == prepared.unit()
+                    && Some(seal.plan) == prepared.plan()
+                    && seal.affinity == prepared.affinity()
+                    && seal.limits == prepared.limits(),
+                "prepared worker seal differs"
+            );
             self.queue.journal()?.plan_worker(
                 &self.identity.job,
-                self.binding,
-                prepared.unit(),
-                prepared.plan().context("missing worker plan")?,
+                seal,
+                serde_json::to_vec(self.identity)?,
             )?;
             self.check()
         };
@@ -242,6 +250,104 @@ impl manager::Authorization for Approval<'_, '_> {
 }
 
 impl Project {
+    /// Operator-only stop of a still-live original gate under exclusive
+    /// ownership of the same journal and retained store. The host grants
+    /// recovery separately, excluding other controllers and source writers.
+    /// No worker can be launched here. Even proven retirement leaves the
+    /// journal unresolved and the ticket charged pending reconciliation.
+    pub fn retire_bound_build(
+        &self,
+        journal: &journal::Journal,
+        job: &str,
+        expected: JobBinding,
+        owner: &mut SupervisedBuild<'_>,
+    ) -> Result<manager::Retired> {
+        ensure!(
+            self.current.is_none()
+                && self.editor.is_none()
+                && self.durable.is_none()
+                && self.jobs.is_empty()
+                && self.reservations.is_empty()
+                && self.pending.is_none(),
+            "worker recovery requires a fresh sealed project"
+        );
+        let policy = owner.policy;
+        policy.require_enforced()?;
+        policy.journal_separate(journal.root())?;
+        ensure!(
+            [&self.root, &self.storage, &self.output, &self.compiler]
+                .iter()
+                .all(|path| !path.starts_with(journal.root()) && !journal.root().starts_with(path)),
+            "journal overlaps project resources"
+        );
+        ensure!(
+            policy.journal_binding(self)? == journal.binding(),
+            "recovery policy differs"
+        );
+        let (worker, leaf) = journal.bound_worker(job, expected)?;
+        let saved: super::SavedInput = serde_json::from_slice(&worker.identity)?;
+        let identity = saved.restore(self, journal.record(job, expected)?)?;
+        let seal = &worker.seal;
+        ensure!(
+            serde_json::to_vec(&identity)? == worker.identity
+                && identity.recipe == Recipe::Build
+                && owner.worker.path() == self.compiler
+                && owner.limits == seal.limits,
+            "original build identity, compiler or limits differ"
+        );
+        policy.check_placement(seal.limits, &seal.affinity, self.limits.time)?;
+        let work = self.storage.join(job);
+        let profiles = policy.recovery_profiles(job);
+        let entry = Path::new(&identity.entry);
+        let capture = manager::BuildCapture {
+            worker: owner.worker,
+            entry,
+            work: &work,
+            profiles: &profiles,
+            snapshot: &identity.snapshot,
+            files: identity.limits.files,
+            input_limit: identity.limits.input_bytes,
+            output_limit: identity.limits.output_bytes,
+            // The previous execution grant cannot be renewed by reopening.
+            deadline: Instant::now(),
+            host_limits: identity.host_limits.worker_settings(),
+        };
+        let approve = &mut owner.check_grant_and_quota;
+        let cancelled = owner.cancelled;
+        let retirement = owner.supervisor.retire_recovered(
+            seal,
+            leaf,
+            owner.gate,
+            &capture,
+            |candidate, observed| {
+                let mut recheck = || -> Result<()> {
+                    ensure!(
+                        candidate == seal
+                            && observed == leaf
+                            && capture.plan_digest()? == seal.plan,
+                        "different recovery generation"
+                    );
+                    ensure!(
+                        self.capture(entry)?.digest == identity.snapshot,
+                        "changed recovery source"
+                    );
+                    policy.confirm_build_claim(self, job, expected.ticket)?;
+                    ensure!(
+                        policy.journal_binding(self)? == journal.binding()
+                            && journal.bound_worker(job, expected)? == (worker, leaf),
+                        "recovery authority changed"
+                    );
+                    approve(&identity)?;
+                    ensure!(!cancelled.load(Ordering::Acquire), "recovery cancelled");
+                    Ok(())
+                };
+                recheck().map_err(io::Error::other)
+            },
+        )?;
+        ensure!(retirement.identity() == leaf, "different retired worker");
+        Ok(retirement)
+    }
+
     pub(in crate::build_jobs) fn run_durable_build(
         &mut self,
         session: u64,

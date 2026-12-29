@@ -1023,8 +1023,11 @@ require separate producer evidence and cannot use this adapter.
 
 For a captured source build, the broker checks the submitting session and
 the exact pending ticket. Before the gate starts, the journal stores the
-generated unit name and command plan digest. Before dispatch it stores the
-exact invocation, control group, device, inode, mounts, main PID and plan.
+canonical submitted identity and the supervisor's prepared seal. The seal
+covers the generated unit, command plan digest, affinity and limits, boot,
+manager, executable pins and work directory identity. Before dispatch the
+journal also stores the exact invocation, control group, device, inode,
+mounts, main PID and plan.
 The supervisor verifies the active leaf again, and the adapter rechecks
 its journal, authority, input snapshot, quota, cancellation and live claim
 before a single dispatch. A successful capture must include the child exit
@@ -1055,6 +1058,17 @@ are removed only after successful settlement. Restart never relaunches or reclai
 generation. A fresh reader can use Result, List and Get only after the
 entire restored set passes verification. No old installation generation
 is recreated.
+
+A separate trusted operator with exclusive ownership can call
+`Project::retire_bound_build` on a fresh project under the original service
+and independently approved recovery grant. The controller checks the
+original prepared seal, canonical identity, current source, exact active
+ledger claim, storage and live manager generation before stopping the
+still-live gate. Earlier records without the seal, a planned name alone,
+a missing gate or a different reservation remain unresolved. Stop does not
+publish a result, replay work, issue a new lease or remove a ledger entry.
+Keep all private evidence for explicit owner reconciliation. There is no
+client command for this operation.
 
 The focused journal tests cover exact terminal and unresolved state across
 reopen, generation high-water after an unused allocation, exclusive lock,

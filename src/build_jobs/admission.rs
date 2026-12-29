@@ -920,6 +920,32 @@ impl Pool {
         })
     }
 
+    /// Reconcile an external supervisor observation against this epoch.
+    /// No matching digest creates a Lease or conveys release authority.
+    pub(super) fn confirm_active(&self, digest: [u8; 32], claim: &Claim) -> Result<()> {
+        self.transaction(|ledger| {
+            let mut matching = ledger.entries.iter().filter(|(number, _)| {
+                Ticket {
+                    pool: self.identity,
+                    gate: ledger.gate,
+                    epoch: ledger.epoch,
+                    number: **number,
+                }
+                .journal_digest()
+                    == digest
+            });
+            check(
+                matching
+                    .next()
+                    .is_some_and(|(_, entry)| entry.active && entry.claim == *claim)
+                    && matching.next().is_none(),
+                "missing or different active recovery claim",
+            )?;
+            claim.verify(self, &self.mount_view()?)?;
+            self.sync_root()
+        })
+    }
+
     pub(super) fn journal_root(&self) -> &Path {
         &self.root
     }

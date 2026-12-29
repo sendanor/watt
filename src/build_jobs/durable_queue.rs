@@ -34,9 +34,9 @@ struct SavedReceipt {
     error: Option<String>,
 }
 
-impl SavedReceipt {
-    fn restore(self, project: &Project, record: &journal::Record) -> Result<Receipt> {
-        let input = self.identity;
+impl SavedInput {
+    fn restore(self, project: &Project, record: &journal::Record) -> Result<Identity> {
+        let input = self;
         ensure!(
             !input.entry.is_empty()
                 && input.snapshot.len() == 64
@@ -64,8 +64,14 @@ impl SavedReceipt {
             DurableQueue::binding(&identity, record.binding.ticket)? == record.binding,
             "historical submission identity differs"
         );
+        Ok(identity)
+    }
+}
+
+impl SavedReceipt {
+    fn restore(self, project: &Project, record: &journal::Record) -> Result<Receipt> {
         Ok(Receipt {
-            identity,
+            identity: self.identity.restore(project, record)?,
             status: self.status,
             exit_code: self.exit_code,
             elapsed: self.elapsed,

@@ -540,6 +540,15 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
         }
         let (receipt, found) = read_all(&mut fresh, &reader, job)?;
         assert_eq!(&found, live);
+        std::println!(
+            "{}",
+            serde_json::json!({
+                "event": "restored-bytes-match",
+                "reader":std::process::id(),
+                "job":job,
+                "sha256":format!("{:x}", Sha256::digest(serde_json::to_vec(&found)?)),
+            })
+        );
         assert!(fresh
             .dispatch(
                 &reader,

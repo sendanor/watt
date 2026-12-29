@@ -1048,3 +1048,38 @@ fn generation_retirement_checks_exact_active_claim_before_removal() -> Result<()
     assert!(pool.load()?.entries.is_empty());
     Ok(())
 }
+
+#[test]
+fn recovery_observation_requires_the_original_active_claim_and_never_releases() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let artifact = f.artifact("compiler");
+    let own = f.light("main", &artifact, &[0], 10, 10);
+    let sibling = f.light("sibling", &artifact, &[1], 10, 10);
+    let ticket = pool.submit(own.clone())?;
+    let digest = ticket.journal_digest();
+    assert!(pool.confirm_active(digest, &own).is_err());
+    let mut lease = pool.try_start(ticket, &free())?.unwrap();
+    let other_ticket = pool.submit(sibling.clone())?;
+    let mut other = pool.try_start(other_ticket, &free())?.unwrap();
+    let before = pool.load()?.encode();
+    let reopened = Pool::open(&f.0.join("ledger"), budget())?;
+    assert!(reopened.confirm_active(digest, &sibling).is_err());
+    assert!(reopened
+        .confirm_active(other_ticket.journal_digest(), &own)
+        .is_err());
+    let mut changed = own.clone();
+    changed.tasks += 1;
+    assert!(reopened.confirm_active(digest, &changed).is_err());
+    reopened.inject_sync_failure(true);
+    assert!(reopened.confirm_active(digest, &own).is_err());
+    reopened.inject_sync_failure(false);
+    reopened.confirm_active(digest, &own)?;
+    assert_eq!(pool.load()?.encode(), before);
+    lease.release()?;
+    assert!(reopened.confirm_active(digest, &own).is_err());
+    reopened.confirm_active(other_ticket.journal_digest(), &sibling)?;
+    other.release()?;
+    assert!(pool.load()?.entries.is_empty());
+    Ok(())
+}

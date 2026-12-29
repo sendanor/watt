@@ -365,7 +365,12 @@ fn staged_drift_leaves_prior_journal_and_evidence_intact() -> Result<()> {
 fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
     let scratch = Scratch::new()?;
     let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
-    let ticket = binding("generation", journal.allocate_generation()?);
+    let input = br#"{"entry":"main.watt"}"#.to_vec();
+    let mut ticket = binding("generation", journal.allocate_generation()?);
+    ticket.submission = Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+        .chain_update(&input)
+        .finalize()
+        .into();
     journal.queue("generation", ticket)?;
     let mut leaf = LeafIdentity {
         binding: ticket,
@@ -380,12 +385,18 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
         main_pid: 4,
     };
     assert!(journal.bind_worker("generation", &leaf).is_err());
-    journal.plan_worker("generation", ticket, &leaf.unit, [5; 32])?;
+    let plan = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
+    assert!(journal.plan_worker("generation", &plan, vec![1]).is_err());
+    journal.plan_worker("generation", &plan, input.clone())?;
     drop(journal);
     let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
     assert!(journal
-        .plan_worker("generation", ticket, "other.service", [5; 32])
+        .plan_worker("generation", &plan, input.clone())
         .is_err());
+    assert!(journal.bound_worker("generation", ticket).is_err());
+    assert!(
+        matches!(&journal.record("generation", ticket)?.state, State::Starting {worker:Some(worker),..} if worker.seal == plan && worker.identity == input)
+    );
     leaf.unit = "different.service".into();
     assert!(journal.bind_worker("generation", &leaf).is_err());
     leaf.unit = "expected.service".into();
@@ -399,6 +410,24 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
     drop(journal);
     let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
     assert_eq!(journal.worker("generation", ticket)?, &leaf);
+    let (observed, _) = journal.bound_worker("generation", ticket)?;
+    assert_eq!(observed.seal, plan);
+    assert_eq!(observed.identity, input);
+    let mut changed = journal.contents.clone();
+    if let State::Bound {
+        worker: Some(worker),
+        ..
+    } = &mut changed.records[0].state
+    {
+        worker.seal.plan[0] ^= 1;
+    }
+    assert!(journal.commit(changed).is_err());
+    let mut legacy = journal.contents.clone();
+    if let State::Bound { worker, .. } = &mut legacy.records[0].state {
+        *worker = None;
+    }
+    journal.commit(legacy)?;
+    assert!(journal.bound_worker("generation", ticket).is_err());
     assert!(journal.bind_worker("generation", &leaf).is_err());
     assert!(journal
         .publish_terminal("generation", ticket, TerminalStatus::Succeeded, vec![1])
