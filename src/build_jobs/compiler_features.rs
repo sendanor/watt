@@ -71,6 +71,10 @@ pub enum Error {
     FailedCase,
     MissingArtifact,
     UnexpectedArtifact,
+    UnsupportedPhase,
+    MissingTarget,
+    UnexpectedTarget,
+    DuplicateTarget,
 }
 
 fn token(value: &str) -> bool {
@@ -247,6 +251,45 @@ pub struct ArtifactResult {
     pub sha256: [u8; 32],
 }
 
+/// Operator-verified Cargo/libtest object, never a path or client command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RustArtifact {
+    pub target: String,
+    pub sha256: [u8; 32],
+    pub inventory: Vec<String>,
+}
+
+/// The executor resolves the immutable artifact by digest in its trusted
+/// object store, checks the bytes, and supplies the usual sealed Cargo runtime
+/// environment. It must reserve resources and isolate/reap all descendants.
+/// No path, environment or shell words originate from a request.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RustInvocation {
+    target: String,
+    artifact_sha256: [u8; 32],
+    cases: Vec<String>,
+}
+
+impl RustInvocation {
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    pub fn artifact_sha256(&self) -> &[u8; 32] {
+        &self.artifact_sha256
+    }
+    pub fn cases(&self) -> &[String] {
+        &self.cases
+    }
+    pub fn arguments(&self) -> Vec<String> {
+        let mut result = ["--show-output", "--format", "pretty", "--exact"]
+            .map(str::to_owned)
+            .to_vec();
+        result.extend(self.cases.iter().cloned());
+        result.extend(["--test-threads=1", "--color", "never"].map(str::to_owned));
+        result
+    }
+}
+
 impl Selection {
     pub fn profile(&self) -> &Profile {
         &self.profile
@@ -256,6 +299,70 @@ impl Selection {
     }
     pub fn identity(&self) -> &Identity {
         &self.identity
+    }
+
+    /// Prepare a fixed Rust-only feature dispatch from the exact trusted build
+    /// inventory. Mixed-phase profiles fail closed until their adapters exist;
+    /// the Rust subset is never silently accepted as the complete feature.
+    /// This constructs plans, not a process or a passing result.
+    pub fn rust_dispatch(
+        &self,
+        verified_identity: &Identity,
+        artifacts: &[RustArtifact],
+    ) -> Result<Vec<RustInvocation>, Error> {
+        if verified_identity != &self.identity {
+            return Err(Error::IdentityMismatch);
+        }
+        if self
+            .profile
+            .cases
+            .iter()
+            .any(|case| case.phase != Phase::Rust)
+        {
+            return Err(Error::UnsupportedPhase);
+        }
+        let mut needed = BTreeMap::<String, Vec<String>>::new();
+        for case in &self.profile.cases {
+            needed
+                .entry(case.target.clone())
+                .or_default()
+                .push(case.name.clone());
+        }
+        let mut objects = BTreeMap::new();
+        for artifact in artifacts {
+            if !token(&artifact.target)
+                || artifact
+                    .inventory
+                    .iter()
+                    .any(|name| !label(name) || !name.split("::").all(rust_name))
+            {
+                return Err(Error::InvalidCase);
+            }
+            let available = exact_set(&artifact.inventory, Error::DuplicateCase)?;
+            if objects
+                .insert(artifact.target.clone(), (artifact.sha256, available))
+                .is_some()
+            {
+                return Err(Error::DuplicateTarget);
+            }
+        }
+        if objects.keys().any(|target| !needed.contains_key(target)) {
+            return Err(Error::UnexpectedTarget);
+        }
+        let mut result = Vec::new();
+        for (target, cases) in needed {
+            let (artifact_sha256, available) =
+                objects.remove(&target).ok_or(Error::MissingTarget)?;
+            if cases.iter().any(|name| !available.contains(name)) {
+                return Err(Error::MissingCase);
+            }
+            result.push(RustInvocation {
+                target,
+                artifact_sha256,
+                cases,
+            });
+        }
+        Ok(result)
     }
 
     /// Verify the selected feature's *complete* result, not a full coverage gate.
@@ -402,6 +509,127 @@ mod tests {
             Err(Error::IdentityMismatch)
         );
     }
+    #[test]
+    fn fixed_rust_dispatch_rejects_mixed_stale_missing_and_duplicate_objects() {
+        let mut p = fixture();
+        let identity = identity();
+        let mixed = registry(vec![p.clone()])
+            .unwrap()
+            .select(&p.id, &identity, &identity, &p.cases, JOB)
+            .unwrap();
+        assert_eq!(
+            mixed.rust_dispatch(&identity, &[]),
+            Err(Error::UnsupportedPhase)
+        );
+        p.cases.retain(|case| case.phase == Phase::Rust);
+        p.artifacts.retain(|artifact| artifact.phase == Phase::Rust);
+        let selected = registry(vec![p.clone()])
+            .unwrap()
+            .select(&p.id, &identity, &identity, &p.cases, JOB)
+            .unwrap();
+        let objects = p
+            .cases
+            .iter()
+            .map(|case| RustArtifact {
+                target: case.target.clone(),
+                sha256: [7; 32],
+                inventory: vec![case.name.clone(), "unrelated".into()],
+            })
+            .collect::<Vec<_>>();
+        let plan = selected.rust_dispatch(&identity, &objects).unwrap();
+        assert_eq!(
+            plan.iter().map(RustInvocation::target).collect::<Vec<_>>(),
+            vec!["measure", "watt"]
+        );
+        assert_eq!(plan[0].artifact_sha256(), &[7; 32]);
+        assert_eq!(
+            plan[0].arguments(),
+            vec![
+                "--show-output",
+                "--format",
+                "pretty",
+                "--exact",
+                "benchmark_v2_roundtrips_typed_inputs_and_observations",
+                "--test-threads=1",
+                "--color",
+                "never"
+            ]
+        );
+        assert_eq!(
+            selected.rust_dispatch(&identity, &objects[..1]),
+            Err(Error::MissingTarget)
+        );
+        let mut stale = identity.clone();
+        stale.build = [8; 32];
+        assert_eq!(
+            selected.rust_dispatch(&stale, &objects),
+            Err(Error::IdentityMismatch)
+        );
+        let mut bad = objects.clone();
+        bad.push(bad[0].clone());
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::DuplicateTarget)
+        );
+        let mut bad = objects.clone();
+        bad[0].inventory = vec!["other_case".into()];
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::MissingCase)
+        );
+        let mut bad = objects.clone();
+        bad[0].inventory.push("--help".into());
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::InvalidCase)
+        );
+        let mut bad = objects.clone();
+        let duplicate = bad[0].inventory[0].clone();
+        bad[0].inventory.push(duplicate);
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::DuplicateCase)
+        );
+        let mut bad = objects.clone();
+        bad.push(RustArtifact {
+            target: "cli".into(),
+            sha256: [8; 32],
+            inventory: vec!["other".into()],
+        });
+        assert_eq!(
+            selected.rust_dispatch(&identity, &bad),
+            Err(Error::UnexpectedTarget)
+        );
+    }
+
+    #[test]
+    fn dispatch_fixture_original() {
+        assert_eq!(2 + 2, 4);
+    }
+
+    #[test]
+    fn fixed_dispatch_arguments_run_only_the_exact_real_libtest_case() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::dispatch_fixture_original");
+        let invocation = RustInvocation {
+            target: "watt".into(),
+            artifact_sha256: [7; 32],
+            cases: vec![name.clone()],
+        };
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(invocation.arguments())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("running 1 test"), "{stdout}");
+        assert!(stdout.contains(&format!("test {name} ... ok")), "{stdout}");
+        assert!(
+            stdout.contains("1 passed; 0 failed; 0 ignored; 0 measured"),
+            "{stdout}"
+        );
+    }
+
     #[test]
     fn invalid_registry_and_unsafe_ids_rejected() {
         let p = fixture();

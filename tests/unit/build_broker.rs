@@ -1186,6 +1186,7 @@ fn rejected_ticket_leaves_no_private_paths_or_blocked_service() -> Result<()> {
 fn compiler_feature_admission_is_operator_pinned_and_project_scoped() -> Result<()> {
     use crate::build_jobs::compiler_features as feature;
     let (_a, a) = fixture("compiler-a")?;
+    fs::write(a.root.join("existing.watt"), "(module)")?;
     let (_b, b) = fixture("compiler-b")?;
     let mut broker = Broker::new(2, 4)?;
     broker.register(a)?;
@@ -1280,7 +1281,11 @@ fn compiler_feature_admission_is_operator_pinned_and_project_scoped() -> Result<
         .is_err());
     // Public wire protocol deliberately has no compiler-profile submission.
     assert!(serde_json::from_str::<Request>(
-        r#"{"op":"submit","recipe":"Test","profile":"feature-a"}"#
+        r#"{"op":"submit","recipe":"Test","entry":"existing.watt"}"#
+    )
+    .is_ok());
+    assert!(serde_json::from_str::<Request>(
+        r#"{"op":"submit","recipe":"Test","entry":"existing.watt","profile":"feature-a"}"#
     )
     .is_err());
     assert!(broker
