@@ -223,6 +223,7 @@ pub struct Active {
     identity: LeafIdentity,
     pin: File,
     channel: UnixStream,
+    control: Option<build::Control>,
 }
 impl Active {
     /// An authenticated channel to the exact gate. The host still needs to
@@ -494,9 +495,10 @@ fn dispatch(
     verify(&active)?;
     approval.authorize_dispatch(active.identity())?;
     if let Some(build) = build {
-        build.recheck()?;
+        build.release(&mut active)?;
+    } else {
+        active.channel.write_all(&[1])?;
     }
-    active.channel.write_all(&[1])?;
     Ok(active)
 }
 
@@ -997,6 +999,7 @@ impl Supervisor {
             identity,
             pin,
             channel,
+            control: None,
         })
     }
     fn verify_active(&self, active: &Active) -> Result<()> {

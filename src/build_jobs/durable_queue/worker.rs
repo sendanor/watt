@@ -130,7 +130,7 @@ pub struct SupervisedBuild<'a> {
     pub worker: &'a manager::Tool,
     pub gate: &'a manager::Tool,
     pub limits: manager::Limits,
-    pub cancelled: &'a AtomicBool,
+    pub cancelled: &'a Arc<AtomicBool>,
     pub check_grant_and_quota: &'a mut dyn FnMut(&Identity) -> Result<()>,
 }
 
