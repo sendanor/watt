@@ -49,3 +49,11 @@ validated emitter records in a caller-owned arena. External/numeric
 references, named fields, subtypes and function members are deliberately
 not accepted by this private slice. The ordinary compiler still rejects
 GC source.
+
+The private canonical aggregate interner owns immutable ordered records
+separately from existing canonical function IDs and each output's raw
+member indices. It compares all normalized kinds, field counts, storage
+tags, internal relative references and mutability, not source names or
+a digest alone. Its records survive compiler output reset and type-only
+member-index rollback. External canonical references, subtypes and
+function members remain outside this private aggregate slice.
