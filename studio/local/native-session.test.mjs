@@ -118,6 +118,74 @@ test("session MCP checks the live head after native exit and shares the UI compu
     assert.deepEqual(events.splice(0), steps);
     assert.deepEqual(readdirSync(scratch), []);
   }
+  // Start a real UI disconnect, then execute its SQLite deletion on the
+  // native process's spawn event, before observing exit or releasing output.
+  const link = await post("/api/studio",
+    { action: "connect", label: "In-flight read", writable: false }, auth);
+  assert.equal(link.status, 200);
+  const grant = await link.json();
+  const external = () => post("/api/mcp", {
+    jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run", arguments: { path } },
+  }, { Authorization: "Bearer " + grant.token });
+  const held = Promise.withResolvers();
+  const original = DB.prepare;
+  const barrier = t.mock.method(DB, "prepare", function(sql) {
+    const statement = original.call(this, sql);
+    if (sql !== "DELETE FROM grants WHERE owner=? AND id=?") return statement;
+    return {
+      bind(...args) {
+        const bound = statement.bind(...args);
+        return { run() {
+          const done = Promise.withResolvers();
+          held.resolve(() => {
+            done.resolve(bound.run());
+            assert.equal(database.prepare("SELECT count(*) AS n FROM grants WHERE id=?").get(grant.id).n, 0);
+            events.push("revoked");
+          });
+          return done.promise;
+        } };
+      },
+    };
+  });
+  const disconnect = post("/api/studio", { action: "disconnect", id: grant.id }, auth);
+  const prior = counts();
+  let rejected;
+  const release = await Promise.race([held.promise, disconnect.then(() => assert.fail("Missing grant deletion"))]);
+  let released = false;
+  atSpawn = () => { released = true; release(); };
+  try {
+    rejected = await external();
+  } finally {
+    // A launch failure must not leave the UI waiting on the test barrier.
+    atSpawn = undefined;
+    barrier.mock.restore();
+    if (!released) release();
+  }
+  const ended = await disconnect;
+  assert.equal(ended.status, 200);
+  assert.equal((await ended.json()).connected, false);
+  assert.equal(rejected.status, 200);
+  const { result } = await rejected.json();
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.structuredContent, {
+    revision: 1, path, executionProfile, passed: false,
+    errorCode: "host_error", output: "Error: Native execution failed",
+  });
+  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+  assert.deepEqual(events.splice(0), ["spawn", "revoked", ["exit", 0, null], "close"]);
+  for (const [i, row] of counts().entries()) {
+    assert.equal(row.used, row.until === prior[i]?.until ? prior[i].used + 1 : 1);
+  }
+  const after = counts();
+  const deniedBearer = await external();
+  assert.equal(deniedBearer.status, 401);
+  await deniedBearer.arrayBuffer();
+  assert.deepEqual(counts(), after);
+  assert.deepEqual(events, []);
+  assert.deepEqual(readdirSync(scratch), []);
+  assert.deepEqual(snapshot(), initial);
+  // The independent signed-in session can immediately submit another job.
+
   const ordinary = ["spawn", ["exit", 0, null], "close"];
   await check(1, { passed: true, output: "-123" }, ordinary);
   assert.deepEqual(snapshot(), initial);
