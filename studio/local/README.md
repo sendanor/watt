@@ -97,9 +97,21 @@ stage must be separate, canonical owner-only directories under trusted
 ancestors. Symlink ancestors, shared-writable directories (except a
 system-owned sticky temporary directory), foreign-owned non-system
 ancestors, multiply linked private files, unsafe SQLite sidecars and
-unsafe stage links are rejected. Conventional root system mount anchors
-on mapped-UID hosts may have system uid 65534. Check identity before and
-after opening private files. SQLite opens by path, so private ancestor
+unsafe stage links are rejected. Ordinary hosts trust only root and the
+current effective UID for ancestor ownership, never the real nobody UID.
+A restricted Linux user namespace can traverse unmapped conventional
+system ancestors (`/home`, `/tmp`, `/var`, `/var/tmp`) only if the
+kernel's actual UID map contains exactly one mapping: the current
+effective UID mapped to root or itself, count one. Check the kernel's
+actual overflow UID, never infer it from 65534. Every such ancestor must
+be above a canonical, actual-UID, owner-private directory, whose identity
+and mode are verified. No overflow owner is accepted below that anchor.
+This exception relies on a trusted outer host and namespace configuration;
+it is not protection against the host or a process able to alter its
+mounts. Create the private state or stage below an existing private
+mapped-user directory; outside the qualified namespace the exception
+fails closed. Check identity before and after opening private files. SQLite
+opens by path, so private ancestor
 ownership and the absence of other untrusted local writers remain
 essential. These checks do not protect against a malicious operator,
 another process with the same OS identity, root or a compromised machine.
@@ -147,8 +159,9 @@ The test exercises the actual shared service for persistent authenticated
 workspace reads/writes, stale revision denial, explicit MCP read scope and
 revocation, D1 rollback and migration history, port-bound session security
 and a real loopback HTTP listener with database close/reopen and logout.
-The additional focused controls verify unsafe ancestor/link/sidecar denial,
-dirty or hidden input rejection, complete sealed frontend receipts and denied
+The additional focused controls verify normal-host nobody-UID denial,
+qualified namespace/private-anchor checks, unsafe ancestor/link/sidecar
+denial, dirty or hidden input rejection, complete sealed frontend receipts and denied
 changed, extra, missing or linked assets with tiny synthetic Wasm and
 frontend files. They do not execute the real Wasm runtime or compile the
 production UI. There is no mock Cloudflare service in these tests.

@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { d1, migrate } from "./database.mjs";
 import { initialize, openState, listener, loadStage, cleanCheckout } from "./server.mjs";
 import { inventory, stageIgnored, sha } from "./ui/integrity.mjs";
+import { namespaceOverflowUid, validateAncestorEntries, secureAncestors } from "./ui/paths.mjs";
 import { initOwner, localAuth } from "./auth.mjs";
 import { localHandler } from "./handler.mjs";
 import { serve } from "../site/worker/service.mjs";
@@ -223,6 +224,57 @@ test("real loopback HTTP listener preserves login and shared Studio API over res
   }
 });
 
+test("normal-host nobody UID is denied; restricted namespace requires exact mapping and a canonical mapped-user private anchor", () => {
+  const owner = 1000, nobody = 65534;
+  const entry = (path, uid, mode, canonical = path) => ({
+    path, canonical,
+    info: { uid, mode, isDirectory: () => true, isSymbolicLink: () => false },
+  });
+  const fixtures = [
+    entry("/", 0, 0o755),
+    entry("/home", nobody, 0o755),
+    entry("/home/operator", owner, 0o700),
+    entry("/home/operator/studio", owner, 0o700),
+  ];
+  for (const map of [
+    "0 0 4294967295", // ordinary initial namespace; nobody is a real UID
+    "1000 1000 2", "1000 0 1\n0 1000 1", "1000 1001 1",
+    "1001 0 1", "65534 0 1", "1000 0 0", "1000 0 1 trailing",
+  ]) {
+    const overflow = namespaceOverflowUid(map, String(nobody), owner);
+    assert.equal(overflow, null, map);
+    assert.throws(() => validateAncestorEntries(fixtures, owner, overflow), /unsafe ancestor/, map);
+  }
+  assert.equal(namespaceOverflowUid("1000 0 1", "1000", owner), null);
+  assert.equal(namespaceOverflowUid("1000 0 1", "0", owner), null);
+  assert.equal(namespaceOverflowUid("1000 0 1", "65534\n1", owner), null);
+  for (const map of ["      1000          0          1\n", "1000 1000 1"]) {
+    const overflow = namespaceOverflowUid(map, String(nobody), owner);
+    assert.equal(overflow, nobody);
+    assert.equal(validateAncestorEntries(fixtures, owner, overflow).path, "/home/operator");
+    assert.throws(() => validateAncestorEntries(fixtures.slice(0, 2), owner, overflow), /private mapped-user anchor/);
+    const notPrivate = [fixtures[0], fixtures[1], entry("/home/operator", owner, 0o755)];
+    assert.throws(() => validateAncestorEntries(notPrivate, owner, overflow), /private mapped-user anchor/);
+    const notCanonical = [fixtures[0], fixtures[1], entry("/home/operator", owner, 0o700, "/elsewhere")];
+    assert.throws(() => validateAncestorEntries(notCanonical, owner, overflow), /unsafe ancestor/);
+    const belowAnchor = [entry("/", owner, 0o700), ...fixtures.slice(1)];
+    assert.throws(() => validateAncestorEntries(belowAnchor, owner, overflow), /unsafe ancestor/);
+    const arbitrary = [fixtures[0], entry("/foreign", nobody, 0o755), fixtures[2]];
+    assert.throws(() => validateAncestorEntries(arbitrary, owner, overflow), /unsafe ancestor/);
+    const writableHome = [fixtures[0], entry("/home", nobody, 0o777), fixtures[2]];
+    assert.throws(() => validateAncestorEntries(writableHome, owner, overflow), /unsafe ancestor/);
+    const sticky = [fixtures[0], entry("/tmp", nobody, 0o1777), entry("/tmp/fixture", owner, 0o700)];
+    assert.equal(validateAncestorEntries(sticky, owner, overflow).path, "/tmp/fixture");
+    assert.throws(() => validateAncestorEntries(sticky, owner, null), /unsafe ancestor/);
+  }
+  // The actual host's /proc mapping, if restricted, is independently read
+  // and applied by secureAncestors. A new private temporary directory is
+  // canonical and owned by the active effective UID.
+  const real = mkdtempSync(join(tmpdir(), "watt-local-namespace-"));
+  try { assert.equal(secureAncestors(real), real); }
+  finally { rmSync(real, { recursive: true, force: true }); }
+});
+
 test("private state rejects unsafe ancestors, symlinks, hardlinks and unsafe SQLite sidecars", () => {
   const root = mkdtempSync(join(tmpdir(), "watt-local-paths-"));
   const parent = join(root, "parent"), alias = join(root, "alias");
@@ -326,7 +378,7 @@ test("local stage and complete sealed UI inventory reject changed/added/missing/
     assert.throws(() => loadStage(stage, revision), /input inventory or digest mismatch/);
     writeFileSync(join(stage, "ui.tsx"), "original source");
     chmodSync(stage, 0o755);
-    assert.throws(() => loadStage(stage, revision), /directory must be private/);
+    assert.throws(() => loadStage(stage, revision), /directory must be private|private mapped-user anchor/);
     chmodSync(stage, 0o700);
     assert.throws(() => loadStage(stage, "different"), /source revisions differ/);
     assert.doesNotThrow(() => loadStage(stage, revision));
