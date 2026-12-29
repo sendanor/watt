@@ -280,6 +280,7 @@ def preflight_cargo(*, callback=False):
     # An include could introduce an unseen runner outside this search.
     cwd = Path.cwd()
     home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    marker_here = False
     for folder in dict.fromkeys([*(base / ".cargo" for base in (cwd, *cwd.parents)), home]):
         for name in ("config", "config.toml"):
             path = folder / name
@@ -290,6 +291,24 @@ def preflight_cargo(*, callback=False):
             require(path.is_file(), f"invalid Cargo config: {path}")
             with path.open("rb") as stream:
                 config = tomllib.load(stream)
+            # Cargo applies [env] to callbacks and can force a different
+            # cache, thread count or loader even with a clean parent.
+            injected = config.get("env", {})
+            protected = {"PATH", "LD_LIBRARY_PATH", "OUT_DIR", "LLVM_PROFILE_FILE",
+                         "CARGO_HOME", "CARGO_MANIFEST_DIR", "CARGO_TARGET_DIR",
+                         "RUST_TEST_THREADS", "RAYON_NUM_THREADS", "RUSTFLAGS",
+                         "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"}
+            require(isinstance(injected, dict), f"invalid Cargo environment: {path}")
+            for key, value in injected.items():
+                # This tracked Cargo setting invalidates shared-target
+                # builds when a different checkout supplies the sources.
+                if (key == "WATT_NATIVE_WORKTREE" and folder != home
+                        and (folder == cwd / ".cargo" or marker_here)
+                        and value == {"value": ".", "relative": True, "force": True}):
+                    marker_here = True
+                    continue
+                require(key not in protected and not key.startswith(("WATT_", "CARGO_TARGET_", "CARGO_BUILD_")),
+                        f"unapproved Cargo environment: {path}")
             build, targets = config.get("build", {}), config.get("target", {})
             require("include" not in config and isinstance(build, dict) and "target" not in build
                     and isinstance(targets, dict) and all(isinstance(item, dict) and "runner" not in item

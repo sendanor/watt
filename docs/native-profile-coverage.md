@@ -1,10 +1,9 @@
 # Optional native profile coverage evidence
 
-This verifier is an independent supplement for a future joint gate. It does not
-replace the ordinary exact 100% line/function gate, the JIT experiment's own
-test and evidence gate, or the feature-specific semantic tests. Until the
-combined gate calls it and validates all four scope receipts, a successful
-invocation is not a full coverage result.
+The joint gate requires ordinary, JIT, operator and thread receipts.
+Every scope uses its own objects and profile data. The ordinary Rust
+line and function thresholds remain at 100%. The JIT checks and the
+feature-specific semantic tests are mandatory.
 
 The baseline before the durable worker had 94 tracked Rust source files,
 89 ordinary mapped files (including the shared GC module), one JIT-only
@@ -133,6 +132,25 @@ builds. Any new operator-only mappings require independent hits even when
 the same lines run in unit tests. The exact inventories must come from the compiled
 libtest executables and independently reviewed lists, not source regex
 counts or a Cargo process's status alone.
+
+## Cargo target and runtime evidence
+
+Before registration, compare the ordinary test inventory with the targets
+reported by `cargo metadata --locked --offline --no-deps --format-version 1`.
+The current package has 35 targets including 30 ordinary test executables,
+four feature-gated targets and one build script. The manifest has no library
+and no doctest target. A new library or rustdoc suite requires separate
+review. The gate records the actual target kinds and flags in the base seal.
+
+Check both spellings of the Cargo configuration file in the checkout, its
+ancestors and Cargo home. Reject target runners including conditional
+runners, a forced build target, includes and overrides of the reviewed
+runtime, worker, profile or cache settings before dispatch. Only the
+explicit host runner installed by the coverage script may register
+targets. Every Cargo callback and every group must match the same digest
+of the working directory, PATH, LD_LIBRARY_PATH, CARGO_MANIFEST_DIR and
+OUT_DIR. The base seal and resume check the digest against the original
+registrations. Keep the underlying paths private.
 
 ## Authorized ordinary broker coverage
 

@@ -8,6 +8,32 @@ products. It covers graceful producer exit and a fresh reader. It does
 not authorize hostile native programs, recover a crashed process or
 expose a new command.
 
+## Standalone and joint receipts
+
+The standalone Linux harness `broker-proof.rs` keeps three tests outside Cargo discovery.
+With explicit operator and trusted cooperative storage grants, `supervised_build_provision_new_ledger`
+calls `provision()` once on a fresh ledger. `supervised_build_restart_on_verified_volume`
+calls `run()` then `restart(false)`, spawns `supervised_build_producer_on_verified_volume`
+through `produce()` then `produce_approved(false)` with a checked parent PID, then reaps it
+before reopening the journal. Ordinary Cargo runs use
+`build_jobs::server::broker_fixture::broker_coverage_needs_separate_operator_approval`
+to check refusal without authority. Only a separate, tree-bound approval for the reserved CPU,
+capped controller, storage floor, manager tools and sealed normal CLI lets joint coverage invoke
+that same exact Cargo case in four processes. The roles call `provision()`, `restart(true)`,
+`produce_approved(true)` on a sealed copy of the unit with an extra read-only service probe,
+and `exercise_gate()` for an independent protocol check. This leaves the three ignored
+selectors exclusive to the standalone harness. Merge only the four fresh broker profiles
+bound to the current unit, distinct PIDs and matching discovery schema with the approved
+ordinary shards. Retain the named Rust worker’s discovery and two-case execution profiles
+separately. Discovery, isolated pilots and historical runs earn no additional counters.
+
+The standalone [reserved wire test](wire-proof.rs) has its own ignored
+selector, `reserved_wire_authorized_session`. Its [relay](wire-run.py)
+checks an explicitly approved permit, two refused handshakes and two live
+compiler processes, one cancelled by command and one on end of input.
+Keep the SSH session, ledger and host diagnostics separate from the
+restart and coverage receipts.
+
 ## Run on a trusted cooperative worker
 
 Reserve one CPU under the existing physical host lock, with enough capacity

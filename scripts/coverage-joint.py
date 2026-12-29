@@ -107,6 +107,47 @@ def source_identity(root, receipt):
     return actual
 
 
+def cargo_targets(metadata, names):
+    # A libtest callback cannot prove absence of doctests. A new library
+    # or rustdoc suite requires a separate reviewed path before dispatch.
+    packages = metadata["packages"]
+    require(len(packages) == 1 and packages[0]["name"] == "watt"
+            and metadata["workspace_members"] == [packages[0]["id"]],
+            "expected one WATT package")
+    targets = packages[0]["targets"]
+    kinds = {"bin", "test", "custom-build"}
+    rows = []
+    for target in targets:
+        require(target["doctest"] is False, "unreviewed rustdoc tests")
+        require(len(target["kind"]) == 1 and target["kind"][0] in kinds,
+                "unreviewed Cargo library or target")
+        rows.append({"name": target["name"], "kind": target["kind"][0],
+                     "test": target["test"], "doctest": target["doctest"],
+                     "features": sorted(target.get("required-features", []))})
+    ordinary = [row["name"] for row in rows if row["test"] and not row["features"]]
+    require(sorted(ordinary) == sorted(names), "ordinary targets differ from Cargo metadata")
+    return {"package": "watt", "library_targets": [], "doctest_targets": [],
+            "ordinary": sorted(ordinary), "targets": sorted(rows, key=lambda x: (x["kind"], x["name"]))}
+
+
+def capture_cargo_targets(work):
+    SHARDS["preflight_cargo"]()
+    reviewed = json.loads((work / "reviewed-inventory.json").read_bytes())
+    raw = subprocess.check_output(["cargo", "metadata", "--locked", "--offline",
+                                   "--no-deps", "--format-version", "1"], timeout=30, pass_fds=(9,))
+    return cargo_targets(json.loads(raw), reviewed["targets"])
+
+
+def cargo_evidence(work, records, shards):
+    SHARDS["verify_runtimes"](work, records, shards)
+    receipt = work / "cargo-targets.json"
+    targets = capture_cargo_targets(work)
+    require(receipt.is_file() and not receipt.is_symlink()
+            and json.loads(receipt.read_bytes(), object_pairs_hook=SHARDS["unique_pairs"]) == targets,
+            "Cargo target metadata changed after registration")
+    return {"runtime_sha256": records["watt"]["runtime_sha256"], "cargo": targets}
+
+
 def ordinary(work, receipt, identity, inventory_sha, shards):
     file_status(receipt / "ordinary.status")
     expected = identity["scope_inventory"]["ordinary"]["mapped_sources"]
@@ -124,6 +165,7 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
     require(set(records) == set(reviewed["targets"])
             and SHARDS["SHARDED"] | {"watt", "guest_coverage"} <= set(records),
             "missing ordinary target receipts")
+    context = cargo_evidence(work, records, shards)
     cli = digest(receipt / "watt.instrumented")
     unit = digest(receipt / "unit.instrumented")
     require(records["watt"]["binary_sha256"] == unit, "ordinary unit object differs")
@@ -178,7 +220,7 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
     LEAF["verify"](receipt / "rust-leaf", records["watt"], inventory_sha, sealed=True)
     leaf = manifest_tree(receipt / "rust-leaf")
     require(leaf == manifest_tree(work / "rust-leaf"), "Rust leaf evidence differs from original")
-    return {"profile_count": len(all_profiles), "inventory_sha256": inventory_sha, "shards": shards,
+    return {**context, "profile_count": len(all_profiles), "inventory_sha256": inventory_sha, "shards": shards,
             "rust_leaf_manifest_sha256": leaf,
             "broker_manifest_sha256": manifest, "broker_profile_count": len(producers)}
 
@@ -464,7 +506,7 @@ def verify_publication(work, receipt, assessment_sha):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("seal", "verify", "finalize", "verify-publication"))
+    parser.add_argument("action", choices=("cargo-targets", "seal", "verify", "finalize", "verify-publication"))
     parser.add_argument("work", type=Path)
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--inventory-sha")
@@ -473,7 +515,12 @@ def main():
     parser.add_argument("--assessment-sha256")
     args = parser.parse_args()
     root = Path.cwd().resolve()
-    if args.action == "seal":
+    if args.action == "cargo-targets":
+        targets = capture_cargo_targets(args.work)
+        json_new(args.work / "cargo-targets.json", targets)
+        print(f"Cargo metadata: {len(targets['targets'])} targets, "
+              f"{len(targets['ordinary'])} ordinary, 0 libraries, 0 doctest targets")
+    elif args.action == "seal":
         require(args.inventory_sha is not None and args.shards is not None and args.shards > 0,
                 "missing reviewed ordinary inventory/admission")
         seal(root, args.work, args.receipt, args.inventory_sha, args.shards)

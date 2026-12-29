@@ -18,6 +18,42 @@ spec.loader.exec_module(joint)
 
 
 class Joint(unittest.TestCase):
+    def test_cargo_membership_includes_separate_rustdoc_decision(self):
+        target = dict(name="watt", kind=["bin"], test=True, doctest=False)
+        optional = {**target, "name": "pair", "required-features": ["threads"]}
+        package = dict(name="watt", id="p", targets=[target, optional])
+        data = dict(workspace_members=["p"], packages=[package])
+        scope = joint.cargo_targets(data, ["watt"])
+        self.assertEqual((scope["library_targets"], scope["doctest_targets"]), ([], []))
+        self.assertEqual([x["name"] for x in scope["targets"]], ["pair", "watt"])
+        for change in (dict(doctest=True), dict(kind=["lib"]), dict(test=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                package["targets"] = [{**target, **change}, optional]
+                joint.cargo_targets(data, ["watt"])
+
+    def test_cargo_receipts_bind_to_original_registration_at_seal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            pin = "a" * 64
+            registered = dict(binary="unit", binary_sha256="b" * 64,
+                              context=dict(cli_sha256="c" * 64, slots=2, runtime_sha256=pin))
+            joint.json_new(work / "registered-watt.json", registered)
+            joint.json_new(work / "cargo-targets.json", {"ordinary": ["watt"]})
+            row = dict(binary="unit", binary_sha256="b" * 64, cli_sha256="c" * 64,
+                       runtime_sha256=pin, groups=[dict(runtime_sha256=pin)])
+            with patch.object(joint, "capture_cargo_targets", return_value={"ordinary": ["watt"]}):
+                self.assertEqual(joint.cargo_evidence(work, {"watt": row}, 2)["runtime_sha256"], pin)
+                row["groups"][0]["runtime_sha256"] = "d" * 64
+                with self.assertRaises(ValueError):
+                    joint.cargo_evidence(work, {"watt": row}, 2)
+                row["runtime_sha256"] = "d" * 64
+                with self.assertRaises(ValueError):
+                    joint.cargo_evidence(work, {"watt": row}, 2)
+            with patch.object(joint, "capture_cargo_targets", return_value={}):
+                row["runtime_sha256"] = row["groups"][0]["runtime_sha256"] = pin
+                with self.assertRaisesRegex(ValueError, "metadata changed"):
+                    joint.cargo_evidence(work, {"watt": row}, 2)
+
     def test_source_checksums_require_the_whole_tracked_list(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

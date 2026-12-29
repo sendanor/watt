@@ -146,6 +146,22 @@ runner = ["other", "arg"]
         (self.root / ".cargo" / "config.toml").write_text('build.target="other"')
         self.assertEqual(self.preflight(CARGO_HOME="").returncode, 2)
 
+    def test_config_cannot_force_a_different_test_environment(self):
+        path = self.home / "config.toml"
+        for key in ("RUST_TEST_THREADS", "RAYON_NUM_THREADS", "WATT_TEST_CACHE_DIR",
+                    "WATT_BUILD_CACHE_DIR", "OUT_DIR", "LLVM_PROFILE_FILE"):
+            with self.subTest(key=key):
+                path.write_text('[env]\n' + key + ' = {value="other", force=true}\n')
+                self.assertEqual(self.preflight().returncode, 2)
+        local = self.cwd / ".cargo"
+        local.mkdir(exist_ok=True)
+        marker = '[env]\nWATT_NATIVE_WORKTREE={value=".",relative=true,force=true}\n'
+        path.write_text(marker)
+        self.assertEqual(self.preflight().returncode, 2)
+        (local / "config.toml").write_text(marker)
+        path.write_text('[env]\nUNRELATED_SETTING="value"\n')
+        self.assertEqual(self.preflight().returncode, 0)
+
     def test_inherited_dispatch_override(self):
         for name in ("CARGO_BUILD_TARGET", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"):
             self.assertEqual(self.preflight(**{name: "other"}).returncode, 2)

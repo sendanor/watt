@@ -10,6 +10,10 @@ cd "$(dirname "$0")/.."
 . ./scripts/coverage-evidence.sh
 jit_gate=$(coverage_jit_mode) || exit 2
 four_gate=$(coverage_four_mode) || exit 2
+if [ "$four_gate" = 1 ] || [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
+    # Cargo has already selected its runner by the time a callback starts.
+    python3 -IB scripts/coverage-shards.py --preflight-cargo
+fi
 PATH="$(rustc --print target-libdir)/../bin:$PATH"
 command -v llvm-cov >/dev/null && command -v llvm-profdata >/dev/null || {
     echo 'Install llvm-tools-preview or matching LLVM tools on PATH.' >&2
@@ -155,6 +159,9 @@ coverage_tests() {
             }
             case "$PWD" in *[[:space:]]*) echo 'Sharded coverage requires a checkout path without whitespace.' >&2; return 2;; esac
             python3 scripts/coverage-shards.py --prepare || return 2
+            if [ "$four_gate" = 1 ]; then
+                python3 -IB scripts/coverage-joint.py cargo-targets "$work" "$coverage_evidence" || return 2
+            fi
             host=$(rustc -vV | sed -n 's/^host: //p')
             [ -n "$host" ] || return 2
             runner="CARGO_TARGET_$(printf '%s' "$host" | tr '[:lower:]-' '[:upper:]_')_RUNNER"
