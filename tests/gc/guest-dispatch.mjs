@@ -67,6 +67,14 @@ const entry = `(module
     (call $read (array.new_fixed $Cells 1 (struct.new $Cell (i32.const 42)))))
   (func $read (param (ref $Cells)) (result i32)
     (struct.get $Cell 0 (array.get $Cells (local.get 0) (i32.const 0)))))`
+const packed = `(module
+  (rec (type $A (array (mut i8))))
+  (func (export "main") (result i32) (local (ref null $A))
+    (local.set 0 (array.new_fixed $A 1 (i32.const 0)))
+    (call $put (local.get 0))
+    (array.get_u $A (local.get 0) (i32.const 0)))
+  (func $put (param (ref null $A))
+    (array.set $A (local.get 0) (i32.const 0) (i32.const 298))))`
 const scalar = '(module (func (export "main") (result i32) i32.const 42))'
 const typed = `(module (type $F (func (result i32)))
   (func $answer (type $F) i32.const 42) (elem declare func $answer)
@@ -99,13 +107,20 @@ try {
   write("aggregate.watt", entry)
   const dependent = '(module (import-source "aggregate.watt" "main" (func $read (result i32))))'
   const outputs = []
+  const packedOutputs = []
   for (const c of authorized) {
+    const bytes = compile(c, packed)
+    answer(bytes)
+    packedOutputs.push(bytes)
+    compile(c, packed.replace("(mut i8)", "i8"), 2)
     outputs.push(compile(c, entry))
     for (const mode of ["check", "target", "cover", "mapped", "bound"]) compile(c, entry, 2, mode)
     for (const input of [...invalid, dependent]) compile(c, input, 2)
     outputs.push(compile(c, entry.replaceAll("$Cell", "$Renamed")))
   }
   for (const bytes of outputs) assert.deepEqual(bytes, outputs[0])
+  assert.deepEqual(packedOutputs[0], packedOutputs[1])
+  console.log("PASS C1/C3 packed mutation returns 42 and immutable rejection preserves output", digest(packedOutputs[0]))
   answer(outputs[0])
   console.log("PASS private GC dispatch, scalar and typed parity, ordinary and private denials", digest(outputs[0]))
 } finally { rmSync(root, { recursive: true, force: true }) }
