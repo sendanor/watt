@@ -48,6 +48,49 @@ fn bundled_tools_match_the_seed_assembler() -> Result<()> {
 }
 
 #[test]
+fn bundled_startup_requires_exact_named_or_bare_tool() -> Result<()> {
+    for named in [bundled_compiler(), bundled_source()] {
+        let mut bare = wasm_encoder::Module::new();
+        for payload in wasmparser::Parser::new(0).parse_all(named) {
+            if let Some((id, range)) = payload?.as_section() {
+                if id != 0 {
+                    bare.section(&wasm_encoder::RawSection {
+                        id,
+                        data: &named[range],
+                    });
+                }
+            }
+        }
+        let bare = bare.finish();
+        validate(&bare)?;
+        assert!(bare.len() < named.len());
+        assert!(bundled_tool(named, named));
+        assert!(bundled_tool(&bare, named));
+
+        // A replaced tool, partial prefix or added custom data is not an
+        // exact bundled variant, even if it is valid WebAssembly.
+        let mut changed = bare.clone();
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        assert!(!bundled_tool(&changed, named));
+        assert!(!bundled_tool(&bare[..8], named));
+        let mut extra = bare.clone();
+        extra.extend_from_slice(&[0, 2, 1, b'x']);
+        validate(&extra)?;
+        assert!(!bundled_tool(&extra, named));
+
+        let mut trailing = named.to_vec();
+        trailing.extend_from_slice(&[0, 2, 1, b'x']);
+        validate(&trailing)?;
+        assert!(!bundled_tool(&bare, &trailing));
+    }
+    // Defensive handling if an embedded parser input should ever become
+    // incomplete; the ordinary engine still performs normal validation.
+    assert!(!bundled_tool(b"\0", b"\0bad"));
+    Ok(())
+}
+
+#[test]
 fn deadline_interrupts_a_running_guest() -> Result<()> {
     let engine = Engine::new(Config::new().epoch_interruption(true))?;
     let module = load(

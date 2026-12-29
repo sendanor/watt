@@ -5815,6 +5815,7 @@
   ;; A specialization can refer back to a test in an earlier template.
   (func $json-span (param $t i32) (local $start i32) (local $c i32)
     (local $word i64) (local $lf i64) (local $cr i64) (local $origin i32) (local $at i32)
+    (local $plain i32)
     (local.set $origin (i32.load offset=12 (global.get $source)))
     (local.set $start (i32.sub (i32.load (local.get $t)) (i32.load offset=12 (global.get $source))))
     (if (global.get $extra)
@@ -5829,22 +5830,22 @@
     (block $done
       (loop $next
         (br_if $done (i32.ge_u (global.get $report-pos) (local.get $start)))
-        ;; Eight ASCII bytes without a line ending advance eight columns.
-        ;; XOR makes CR or LF a zero byte. Subtracting one per byte sets
-        ;; its high bit. Any non-ASCII input takes the scalar path too.
+        ;; The low bytes precede the high bytes in memory. Subtraction can
+        ;; borrow past a CR or LF, but not set a bit before the first hit.
+        ;; Skip the plain ASCII prefix. A zero mask gives eight bytes.
         (if (i32.ge_u (i32.sub (local.get $start) (global.get $report-pos)) (i32.const 8))
           (then
             (local.set $word (i64.load offset=12582912 (i32.add (local.get $origin) (global.get $report-pos))))
             (local.set $lf (i64.xor (local.get $word) (i64.const 0x0a0a0a0a0a0a0a0a)))
             (local.set $cr (i64.xor (local.get $word) (i64.const 0x0d0d0d0d0d0d0d0d)))
-            (if (i64.eqz (i64.and (i64.const 0x8080808080808080)
-                  (i64.or (local.get $word)
-                    (i64.or (i64.sub (local.get $lf) (i64.const 0x0101010101010101))
-                      (i64.sub (local.get $cr) (i64.const 0x0101010101010101))))))
-              (then
-                (global.set $report-pos (i32.add (global.get $report-pos) (i32.const 8)))
-                (global.set $report-column (i32.add (global.get $report-column) (i32.const 8)))
-                (br $next)))))
+            (local.set $plain (i32.shr_u (i32.wrap_i64 (i64.ctz
+                    (i64.and (i64.const 0x8080808080808080)
+                      (i64.or (local.get $word)
+                        (i64.or (i64.sub (local.get $lf) (i64.const 0x0101010101010101))
+                          (i64.sub (local.get $cr) (i64.const 0x0101010101010101))))))) (i32.const 3)))
+            (global.set $report-pos (i32.add (global.get $report-pos) (local.get $plain)))
+            (global.set $report-column (i32.add (global.get $report-column) (local.get $plain)))
+            (br_if $next (i32.eq (local.get $plain) (i32.const 8)))))
         (local.set $at (i32.add (i32.const 12582912) (i32.add (local.get $origin) (global.get $report-pos))))
         (local.set $c (i32.load8_u (local.get $at)))
         (if (call $newline-at (local.get $at) (local.get $c))
