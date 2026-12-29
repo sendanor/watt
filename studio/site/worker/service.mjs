@@ -113,6 +113,7 @@ async function mcp(body, env, owner, modules, writable, availableTools, localRun
   if (tool && !writable && !tool.annotations.readOnlyHint) return fail(-32003, "Read-only connection");
   if (
     !tool ||
+    (localRun && tool.name === "run" && args?.call !== undefined && typeof args.call !== "string") ||
     typeof args !== "object" ||
     Array.isArray(args) ||
     Object.keys(args).some((k) => !Object.hasOwn(tool.inputSchema.properties, k)) ||

@@ -577,6 +577,7 @@ export async function operate(env, owner, name, args, modules, localMcp = false,
   check(["build", "check", "test", "run"].includes(name), "Unknown operation.");
   if (args.revision !== undefined) check(revision === args.revision, "Disk changed. Reload before running.");
   check(args.coverage === undefined || (name === "test" && typeof args.coverage === "boolean"), "Invalid coverage request.");
+  if (localRun && name === "run") check(args.call !== null, "Invalid entry point.");
   const command = args.call ?? "main";
   check(typeof command === "string" && command.length <= 256, "Invalid entry point.");
   try {

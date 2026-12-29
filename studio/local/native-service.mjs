@@ -5,7 +5,7 @@ import { sep } from "node:path";
 import { serve } from "../site/worker/service.mjs";
 import { closedMain } from "./closed-main.mjs";
 import { localJobs } from "./jobs.mjs";
-import { nativeRunAdapter, nativeRunResult } from "./native.mjs";
+import { NativePreparationTimeout, nativeRunAdapter, nativeRunResult } from "./native.mjs";
 import { supervisedAdapter } from "./supervisor.mjs";
 import { privateDirectory } from "./ui/paths.mjs";
 
@@ -56,8 +56,12 @@ export function nativeService(context) {
           // The registry checks the credential and head before success.
           return { ...nativeRunResult(await job.result), executionProfile };
         }
-      } catch {
-        // This includes failed admission, pin changes and host setup errors.
+      } catch (error) {
+        if (error instanceof NativePreparationTimeout) {
+          const expired = { status: "failed", reason: "deadline_exceeded" };
+          return { ...nativeRunResult(expired), executionProfile };
+        }
+        // Other preparation errors stay private.
       }
       return { ...nativeRunResult(null), executionProfile };
     };

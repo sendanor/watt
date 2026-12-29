@@ -116,6 +116,8 @@ export function nativeRunAdapter(options) {
 
 // Only the operator supplies these settings. The caller supplies approved
 // bytes separately from the request used for job authorization.
+export class NativePreparationTimeout extends Error {}
+
 function runner({ executable, sha256, scratch, inputBytes, timeoutMs, outputBytes }, fuel) {
   const bounded = n => Number.isSafeInteger(n) && n > 0 && n <= buffers.MAX_LENGTH;
   if (!isAbsolute(scratch) || !bounded(inputBytes) || !bounded(outputBytes) ||
@@ -142,7 +144,7 @@ function runner({ executable, sha256, scratch, inputBytes, timeoutMs, outputByte
       staged = true;
       try { writeFileSync(fd, wasm); } finally { closeSync(fd); }
       const remaining = Math.floor(deadline - performance.now());
-      if (remaining < 1) throw Error("Native preparation exceeded deadline");
+      if (remaining < 1) throw new NativePreparationTimeout("Native preparation exceeded deadline");
       const run = localSupervisor({
         executable, cwd, args: ["run", "./input.wasm"], ticket: null, writesWorkspace: false,
         timeoutMs: remaining, outputBytes, fuel, beforeSpawn: unchanged,

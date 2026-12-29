@@ -98,11 +98,12 @@ operator paths and private identifiers stay on the host.
   stage. No alternate native engine/fixture binary acceptance.
 * Current Wasmi studio/runtime/src/lib.rs::run initializes 2,000,000 fuel;
   native src/host.rs::pure_store uses default 1,000,000 WATT_RUN_FUEL.
-  Engines count fuel differently. Wall deadline is not a fuel substitute.
-  Document operator policy, measure fuel-boundary programs on both actual
-  engines, and retain finite enforced budget. No claim of equal instruction
-  thresholds without evidence and no enable if an unintended contract weakening
-  remains. Runtime resource and trap behavior must be qualified explicitly.
+  The local native profile reports engine, version, effective fuel and
+  engine-specific units. Apply any tighter host limits. The same countdown
+  loop first exhausts 1,000,000 Wasmtime 48.0.12 fuel at 200,001 iterations
+  and 2,000,000 Wasmi 0.46.0 fuel at 999,999. Use
+  [the paired boundary test](check-engine-fuel.mjs) to check both. Do not
+  convert budgets, increase a limit or retry with the other engine.
 * Under existing Wasmi run, main 42 outputs exactly "42"; native.test.mjs
   accepts "42\n" from CLI. Verify canonical signed i32 response (full range,
   exact newline validation) and normalize only the verified CLI terminator
@@ -124,15 +125,15 @@ operator paths and private identifiers stay on the host.
   head captured only inside `localJobs.start` cannot detect this change.
 * Exercise both `run x.wasm` and `--compiler alt.wasm run x.wasm`. The
   [shared shell](../../bootstrap/shell.watt#L968) skips compilation for
-  saved modules and emits the same launch for both. Resolve whether an
-  unused override excludes native selection before enabling this path.
-  Keep any required distinction in the trusted shell plan.
-* Compare the public failure responses for a trap and exhausted fuel.
-  The [fixture supervisor](supervisor.mjs#L182) currently classifies both
-  nonzero exits as `native_failed`. Agree on the public mapping before
-  enabling the adapter. Keep raw child errors private.
+  saved modules and emits the same launch for both. Both can use the same
+  authorized saved bytes. Actual compilation with an alternate compiler
+  excludes native execution.
+* Both local routes expose the same short explanation and execution profile.
+  Allowed error codes are `fuel_exhausted`, `wasm_trap`, `timeout`,
+  `cancelled` and `host_error`. Report cancellation only after confirmed
+  teardown. Child stderr and host file paths remain private.
 
-## Targeted deterministic acceptance (not executed here)
+## Targeted deterministic acceptance
 
 Use actual shared public /api/studio, /mcp, /api/mcp, with local test-only
 injected counting runner, real SQLite and matching sealed modules; do not use
@@ -152,7 +153,7 @@ default-disabled baseline. Use deterministic race barriers, not timing guesses.
    credential or changed head after start: one supervised stop where launched
    and no successful publication. Record deterministic failure and confirmed
    reaping. Native denial or invalid result: no Wasmi retry.
-4. Dirty editor, mounted/alternate toolset/override, arguments, nonmain,
+4. Dirty editor, mounted toolset or actual alternate compilation, arguments, nonmain,
    unsupported modules (memory/imports, start, other return type), compound
    commands and pending writes take only existing paths; invalid input is
    not repaired by retry. Ordinary guarded workspace write/commit and tests/

@@ -26,7 +26,7 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
   assert.equal(createHash("sha256").update(receipt).digest("hex"), stageSha256);
   const manifest = JSON.parse(receipt);
   assert.equal(manifest.watt_sha256, sha256);
-  const staged = loadStage(stage, manifest.revision);
+  const staged = loadStage(stage);
   assert.equal(staged.wattSha256, sha256);
 
   const root = mkdtempSync(join(tmpdir(), "watt-native-route-"));
@@ -57,6 +57,9 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
   // override of source compilation. The custom section has no semantics.
   const alternate = Buffer.concat([staged.modules.compilerBytes, Buffer.from([0, 4, 3, 0x61, 0x6c, 0x74])]);
   assert.equal(WebAssembly.validate(alternate), true);
+  // Cross a real function boundary to trigger the next fuel check.
+  const fuelProgram = '(module (func $id (param i32) (result i32) local.get 0) ' +
+      '(func (export "main") (result i32) i32.const 0 ' + 'i32.const 1 i32.add '.repeat(fuel) + 'call $id))';
   const artifacts = {
     "answer.wasm": moduleArtifact(square),
     "alt.wasm": alternate.toString("base64"),
@@ -64,11 +67,12 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
     "memory.wasm": moduleArtifact('(module (memory 1) (func (export "main") (result i32) i32.const 17))'),
     "imports.wasm": moduleArtifact('(module (import "probe" "value" (func $value (result i32))) (func (export "main") (result i32) call $value))'),
     "trap.wasm": moduleArtifact('(module (func (export "main") (result i32) unreachable))'),
-    "fuel.wasm": moduleArtifact('(module (func (export "main") (result i32) i32.const 0 ' +
-      'i32.const 1 i32.add '.repeat(fuel) + '))'),
+    "fuel.wasm": moduleArtifact(fuelProgram),
   };
   const files = {
     "answer.watt": square,
+    "trap.watt": '(module (func (export "main") (result i32) unreachable))',
+    "fuel.watt": fuelProgram,
     "negative.watt": '(module (func (export "main") (result i32) i32.const -2147483648))',
   };
   assert.deepEqual(await commit(state.env.DB, owner, { revision: 0, directories: [], files, artifacts }),
@@ -142,6 +146,8 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
 
   const forged = await charge(0, () => rpc("run", { path: "answer.watt", nativeConfig: { enabled: true } }));
   assert.equal(forged.body.error.code, -32602);
+  const malformed = await charge(0, () => rpc("run", { path: "answer.watt", call: null }));
+  assert.equal(malformed.body.error.code, -32602);
   const denied = await charge(0, () => rpc("write_source", { path: "denied.watt", revision: 1, source: "(module)" }));
   assert.equal(denied.body.error.code, -32003);
 
@@ -165,11 +171,15 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
     assert.equal(result.output, output);
     assert.equal(result.errorCode, errorCode);
     const { executionProfile: profile, ...publicResult } = result;
-    if (profile !== undefined) assert.deepEqual(profile, executionProfile);
+    assert.deepEqual(profile, executionProfile);
     assert.deepEqual(publicResult, { revision: 1, output, passed: false, errorCode });
+    const path = file.slice(0, -4) + "watt";
+    const reply = await charge(1, () => rpc("run", { path }));
+    assert.equal(reply.body.result.isError, true);
+    assert.deepEqual(reply.body.result.structuredContent, { ...result, path });
   }
 
-  assert.equal(chargedRuns, 10);
+  assert.equal(chargedRuns, 12);
   const after = await ui({ action: "workspace" });
   assert.equal(after.status, 200);
   assert.deepEqual(after.body, before.body);
