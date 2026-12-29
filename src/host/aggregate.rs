@@ -31,12 +31,14 @@ impl ResourceLimiter for Aggregate {
         desired: usize,
         maximum: Option<usize>,
     ) -> Result<bool> {
-        // Wasmtime 25 reports a failed grow synchronously, before any next
-        // request. No success callback exists. Keep only the latest undo.
-        self.before_growth = None;
+        // A store without a byte grant never reserves bytes or sets an undo
+        // record. Delegate to the engine without writing that slot.
         let Some(grant) = self.grant else {
             return self.host.memory_growing(current, desired, maximum);
         };
+        // Wasmtime 25 reports a failed grow synchronously, before any next
+        // request. No success callback exists. Keep only the latest undo.
+        self.before_growth = None;
         if current > self.used || !self.host.memory_growing(current, desired, maximum)? {
             return Ok(false);
         }
