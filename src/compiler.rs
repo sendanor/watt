@@ -1301,7 +1301,7 @@ impl Linker<'_> {
         for item in Parser::new(0).parse_all(&source.wasm) {
             match item? {
                 Payload::TypeSection(reader) => {
-                    // TODO WATT-067 Confine recursive source validation to the explicit GC profile.
+                    // WATT-067 Count every group member before resolving function imports.
                     types = RawTypeLayout::decode(reader)?;
                 }
                 Payload::ImportSection(reader) => {

@@ -299,8 +299,9 @@ Source compilation can admit standard exceptions and memory64 separately
 from execution. No [operator profile](relaxed-simd-profile.md) combines
 typed calls with relaxed SIMD, exceptions or memory64. No new import,
 command argument type or public GC grant follows from this work.
-The separate [GC operator](gc-native-operator.md) can run a closed
-binary with typed references. This leaves ordinary validation unchanged.
+The private [GC operator](gc-native-operator.md) runs closed modules with
+typed references. On Linux it can compile an explicitly selected local
+source graph in memory for that run. Ordinary validation is unchanged.
 
 The [Studio interpreter](../studio/runtime/src/lib.rs) uses Wasmi 0.46.0.
 After a load failure it reports unsupported typed function references
