@@ -248,3 +248,31 @@ these counts from the fixture. Physical memory traffic, extra mapping
 work and host allocation remain separate questions. Recheck the affected
 limits with the current C1 and C3 before applying them to a changed
 signature, stack or memory representation.
+
+## Measured command and source limits
+
+The [sealed guest checks](../tests/studio-io/README.md#sealed-shell-and-library-transport-boundaries)
+used fresh instances of the library, shell and source tools from `07fa0d1`.
+The 44 inputs used bounded synthetic WASI reads and writes. The shell
+recorded launch vectors and received scripted return codes. No child
+process ran. The three guest sources still matched at `d4685bf`.
+
+| Guest and resource | Accepted | First rejected |
+| --- | --- | --- |
+| Library catalog input including any terminal LF | 4,194,303 and 4,194,304 bytes | 4,194,305 bytes |
+| Library combined UTF-8 catalog path | 511 and 512 bytes | 513 bytes |
+| Library or shell argument vector including NULs | 3,583 and 3,584 bytes | 3,585 bytes |
+| Shell direct argument count including the program name | 75 and 76 | 77 |
+| Interactive words | 74 and 75 | 76 |
+| Interactive line bytes before LF | 3,582 and 3,583 | 3,584 |
+| Source input | 4,194,303 and 4,194,304 bytes | 4,194,305 bytes |
+| Source syntax nodes | 196,607 and 196,608 | 196,609 |
+| Individual line comments | 65,535 and 65,536 | 65,537 |
+| Nesting depth including module and function | 255 and 256 | 257 |
+
+With 257-byte transfers the exact catalog took 16,322 reads including EOF.
+Export appended LF when the full catalog lacked it. The exact source
+round trip took 16,321 writes. A successful write reporting zero bytes
+caused both guests to stop after one attempt. A fresh request then
+succeeded. These direct limits leave the Studio outer frame, real
+filesystem names, formatter output and decoded symbol storage separate.

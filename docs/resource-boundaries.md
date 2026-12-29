@@ -259,3 +259,16 @@ memory64 encoding and effect checks. Verify the affected compiler limits
 on the accepted C1/C3 pair. Keep the remaining tool limits, recovery
 checks and physical copy costs in the audit. These records establish
 no change to public grants or deployment policy.
+
+## Staged tool recovery
+
+The [47 additional records](../tests/studio-io/README.md#sealed-shell-and-library-transport-boundaries)
+cover [44 direct guest inputs](guest-capacity-audit.md#measured-command-and-source-limits)
+and [three real editor sessions](studio-capacity-audit.md#staged-nested-editor-query-failure-and-recovery)
+on stage `07fa0d1`. The first group isolates transport limits. The second
+checks recovery from two compiler query errors in the same transcript.
+Through `d4685bf` the four guest tool sources and two Worker modules
+used by the probes were unchanged. The compiler source changed and the
+interpreter gained an explicit memory64 setting. Keep this evidence
+scoped to the measured stage. The wider WATT-070 audit, including
+other source buffers and in-flight cancellation, remains open.
