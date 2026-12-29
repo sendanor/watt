@@ -323,6 +323,23 @@ For a disk transfer, mode 0 launches `tools.wasm put SOURCE DEST PIN` or `tools.
 
 Mode 3 accepts `index MODE ROOT SELECTION`. The shell packs the relative names and optional pins into one LF-separated argument. An empty selection uses `list` mode. For `text` and `json` the compiler can read only the named files under the selected root. The host validates each scratch build and discards it. Each `source.wasm index-entry FILE MODE PIN` invocation reads one file, with an empty final argument for an unpinned revision. The host buffers up to 4 MiB of records. In JSON mode, `source.wasm index-join parts` reads alternating pin and entry lines from a temporary file. No child receives terminal input, an AI grant or a persistent output path. Update the shell, compiler and source tool together.
 
+The private `source.wasm index-entry FILE meta PIN` mode avoids sending
+the selected source back to a host that already holds its exact bytes. It
+performs the same pin check and analysis as `json`. Both output lines end in
+LF. The pin line is unchanged. On the entry line the top-level field
+`"source":STRING` becomes `"source":null,"sourceBytes":N` immediately before
+`"rules"`. The decimal count covers the original UTF-8 bytes, including
+any CR and LF bytes. All other fields retain their original encoding.
+
+Use this mode only with the matching bundled source tool. Check the
+canonical root-relative path and SHA-256 on both lines, the requested
+pin when present and the byte count against the selected input. Reject
+any mismatch. Before counting public report bytes or joining entries,
+restore the quoted source in place of both private fields. Escape quotes
+and backslashes with a backslash and bytes below 32 as lowercase
+`\u00xx`. Leave other UTF-8 bytes unchanged. The public JSON, its limits
+and the original `json` mode for older private tools remain unchanged.
+
 For `lint --duplicates FILE FILE ... --json`, mode 3 receives
 `index duplicates . SELECTION`. The host mounts only the selected saved
 sources for `source.wasm duplicates SELECTION`. Paths are LF-separated,

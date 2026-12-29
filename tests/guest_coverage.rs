@@ -1989,6 +1989,48 @@ fn duplicate_regions(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     Ok(())
 }
 
+fn index_metadata(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let file = dir.0.join("example");
+    let source = ";; λ💰\r\n(module (func $answer (export \"answer\") (result i32) i32.const 42))";
+    let pin = format!("{:x}", Sha256::digest(source.as_bytes()));
+    fs::write(&file, source)?;
+    let args = ["index-entry", "example", "meta", pin.as_str()];
+    let record = String::from_utf8(run(&args, "", 0)?)?;
+    assert_eq!(
+        run(&["index-entry", "example", "meta", ""], "", 0)?,
+        record.as_bytes()
+    );
+    let (header, entry) = record.split_once('\n').unwrap();
+    assert_eq!(header, format!("\"example\":\"{pin}\""));
+    let entry: serde_json::Value = serde_json::from_str(entry)?;
+    assert_eq!(entry["file"], "example");
+    assert_eq!(entry["sha256"], pin);
+    assert_eq!(entry["sourceBytes"], source.len());
+    assert_eq!(entry.get("source"), Some(&serde_json::Value::Null));
+
+    // The guest escapes each control byte with four lowercase hex digits.
+    // Reinserting the original text must reproduce both lines byte for byte.
+    let quoted = serde_json::to_string(source)?.replace("\\r\\n", "\\u000d\\u000a");
+    let restored = record.replacen(
+        &format!(r#""source":null,"sourceBytes":{},"rules":"#, source.len()),
+        &format!(r#""source":{quoted},"rules":"#),
+        1,
+    );
+    assert_eq!(
+        run(&["index-entry", "example", "json", &pin], "", 0)?,
+        restored.as_bytes()
+    );
+    assert_eq!(fs::read(&file)?, source.as_bytes());
+    assert!(run(&["index-entry", "example", "metadata", ""], "", 2)?.is_empty());
+    fs::write(&file, "(module)")?;
+    assert!(run(&args, "", 2)?.is_empty());
+    fs::write(&file, "(module")?;
+    assert!(run(&["index-entry", "example", "meta", ""], "", 2)?.is_empty());
+    Ok(())
+}
+
 fn private_indices(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     let file = dir.0.join("example");
     // Function 2 is private. Offset 2 in the element segment
@@ -3770,6 +3812,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
             assert_ne!(regions[0]["span"], regions[1]["span"]);
             assert_eq!(regions[2]["values"], serde_json::json!(["3"]));
             assert_eq!(rows[6]["blocks"][0]["shape"], regions[0]["shape"]);
+            index_metadata(&dir, &mut run)?;
             fs::write(&file, "(module)")?;
             let list = String::from_utf8(run(&["index-entry", "example", "list", ""], "", 0)?)?;
             let pin = list.split_whitespace().last().unwrap();

@@ -6962,3 +6962,6 @@ test("Studio's fixed benchmark report allowance counts UTF-8 bytes", () => {
   checkReportSize(full);
   assert.throws(() => checkReportSize(full + " "), /report limit/);
 });
+
+import { indexTransferTests } from "./test-index-transfer.mjs";
+indexTransferTests({ modules, env, post, dir });
