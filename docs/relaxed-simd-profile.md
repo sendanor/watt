@@ -11,11 +11,38 @@ module metadata, source text, the environment or engine defaults.
 This delivery parses `watt run FILE --wasm-profile PROFILE`. Explicit
 deterministic selection uses the existing native run path. Relaxed selection
 is restricted to a saved native `.wasm` with no WASI, disk, host root, shell,
-Git or AI grants, and is currently refused because the CLI has no independently
+Git or AI grants, and is refused because the ordinary CLI has no independently
 established operator capability. Neither a request argument nor an additional
 request-supplied flag can create the operator grant. Other commands retain
 their ordinary profile and reject this option; proof, replay, result reuse,
 benchmark/profile and coverage are not relaxed execution transports.
+
+## Separate local operator entrypoint (candidate)
+
+The optional `native-operator-profiles` Cargo feature builds
+`watt-native-profile`. Installation and invocation are controlled by the local
+host operator, separately from any ordinary CLI, agent, worker or Studio/MCP
+request. Do not install this executable in a hosted service account or expose
+it to request-driven command launchers. Its executable access is the local OS
+operator trust boundary, not a feature flag granting authority to `watt`. The compiled executable identity, not its filename, argv, environment
+or a module, establishes this trusted entrypoint. A closed request is still
+required:
+
+```sh
+watt-native-profile run FILE.wasm --wasm-profile relaxed-simd --invoke main
+```
+
+This path consumes one in-process authority bound to the exact raw binary and
+selected export. It grants no host, disk, WASI, Git or AI capabilities, uses the
+existing native memory and fuel budgets, and starts a fresh engine and store.
+Even a stable-only module uses this uncached profile when explicitly selected.
+The ordinary `watt` executable still refuses relaxed requests even when both
+executables are compiled with the feature. Unknown or repeated options and all
+other commands are rejected before the input is read. There is no profile
+fallback, persistent result reuse, proof, coverage, benchmark or profiling
+transport. Additional operator profiles require their own closed variant,
+validated authority and engine checks. This candidate is not a public release
+or a permission for Studio or MCP; actual native controls require QA.
 
 ## Host authority and later transports
 

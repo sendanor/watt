@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 // The standard printing macros panic on a closed stream. Route CLI text
 // through the same checked writer as raw output and protocol replies.
 macro_rules! print {
@@ -24,6 +22,8 @@ mod host;
 mod library;
 mod local_cache;
 mod measure;
+#[cfg(feature = "native-operator-profiles")]
+mod native_operator;
 mod output;
 mod proof;
 mod source;
@@ -369,8 +369,8 @@ fn cli(args: Vec<String>) -> Result<u8> {
         "--verify-cache requires native files"
     );
     let path = input.context("missing input file")?;
-    // TODO WATT-068 Bind this request to an independently authorized native
-    // operator capability before enabling the private relaxed engine.
+    // TODO WATT-068 The ordinary CLI still has no trusted operator capability.
+    // The separately built operator executable uses its own closed entrypoint.
     // Reject incompatible routes and missing authority before reading input,
     // creating a disk, compiling, or entering any deterministic cache.
     if wasm_profile == RequestedWasmProfile::RelaxedSimd {
@@ -538,6 +538,10 @@ fn cli(args: Vec<String>) -> Result<u8> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "native-operator-profiles")]
+    if env!("CARGO_BIN_NAME") == "watt-native-profile" {
+        return native_operator::main();
+    }
     let mut args = env::args_os().skip(1).peekable();
     let hint = args
         .peek()

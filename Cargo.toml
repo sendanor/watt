@@ -5,10 +5,28 @@ edition = "2021"
 license = "MIT"
 description = "WATT seed compiler and WebAssembly test runner"
 publish = false
+default-run = "watt"
 
 [features]
 # Explicit development experiment; ordinary builds never enable native disk caching.
 test-jit-cache = ["wasmtime/cache"]
+# Operator installs a separate local entrypoint; ordinary watt never grants this profile.
+native-operator-profiles = []
+
+[[bin]]
+name = "watt-native-profile"
+path = "src/native_profile_main.rs"
+required-features = ["native-operator-profiles"]
+test = false
+bench = false
+
+[[test]]
+name = "native-operator-profile"
+path = "tests/native_operator_profile.rs"
+required-features = ["native-operator-profiles"]
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [dependencies]
 anyhow = "=1.0.105"

@@ -40,12 +40,12 @@ impl std::error::Error for ValidationError {}
 // Keep ordinary modules on the single validation path. If validation fails,
 // retry with only standard exceptions added. This recognizes exception types
 // and instructions even without tags, and keeps malformed module diagnostics.
-// The opt-in is private to the native pilot until CLI, WATTLE and Studio
-// transport the same explicit per-operation authority. No global setting.
+// The opt-in is private to the dedicated native operator path. Ordinary
+// CLI, WATTLE and Studio do not carry that authority. No global setting.
 #[derive(Clone, Copy)]
 pub(crate) enum ExecutionProfile {
     Deterministic,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "native-operator-profiles"))]
     RelaxedSimd,
 }
 
@@ -59,7 +59,7 @@ fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
         | WasmFeatures::MULTI_MEMORY;
     match profile {
         ExecutionProfile::Deterministic => base - WasmFeatures::RELAXED_SIMD,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "native-operator-profiles"))]
         ExecutionProfile::RelaxedSimd => base | WasmFeatures::RELAXED_SIMD,
     }
 }

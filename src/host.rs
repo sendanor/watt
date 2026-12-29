@@ -69,7 +69,7 @@ fn runtime_config_for(profile: ExecutionProfile) -> Config {
         Features::WASM2 | Features::TAIL_CALL | Features::EXTENDED_CONST | Features::MULTI_MEMORY;
     let allowed = match profile {
         ExecutionProfile::Deterministic => base - Features::RELAXED_SIMD,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "native-operator-profiles"))]
         ExecutionProfile::RelaxedSimd => base | Features::RELAXED_SIMD,
     };
     let mut config = Config::new();
@@ -211,7 +211,7 @@ fn run_module(bytes: &[u8], profile: ExecutionProfile) -> Result<(Engine, Module
             let module = load(&engine, bytes)?;
             Ok((engine, module))
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "native-operator-profiles"))]
         ExecutionProfile::RelaxedSimd => {
             // Validate before creating an engine. The experimental lane is
             // fresh and never enters the ordinary module/JIT/result caches.
@@ -225,6 +225,18 @@ fn run_module(bytes: &[u8], profile: ExecutionProfile) -> Result<(Engine, Module
 
 pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
     run_with_profile(bytes, name, ExecutionProfile::Deterministic)
+}
+
+// Only the separate trusted operator entrypoint can construct this grant.
+// A request to the ordinary CLI, Studio, MCP or a child never receives it.
+#[cfg(feature = "native-operator-profiles")]
+pub(crate) fn run_operator(grant: crate::native_operator::OperatorRun<'_>) -> Result<i32> {
+    let (bytes, name, profile) = grant.into_parts();
+    match profile {
+        crate::native_operator::OperatorProfile::RelaxedSimd => {
+            run_with_profile(bytes, name, ExecutionProfile::RelaxedSimd)
+        }
+    }
 }
 
 fn run_with_profile(bytes: &[u8], name: &str, profile: ExecutionProfile) -> Result<i32> {

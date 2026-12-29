@@ -39,13 +39,13 @@ V8 can independently reject the same binary.
 
 ## Private native execution pilot
 
-The typed native execution profile is an internal test-only seam. The ordinary
+The initial typed native execution pilot was an internal test-only seam. The ordinary
 C0 build/runtime validator, production engine configurations, profiler,
 WATTLE, Studio, proof/replay and public interfaces keep their existing gates.
 The separate native test engine allows only the additional relaxed SIMD
 proposal, keeps fuel and existing pure execution limits, uses no WASI imports,
 and does not enter the ordinary module, disk-JIT or test-result caches.
-There is no environment switch, Cargo release feature or module metadata grant.
+That pilot had no environment switch, Cargo release feature or module metadata grant.
 
 The focused native tests use the same swizzle and Q15 fixture sources as the
 independent reference. Their allowed-result assertions check every lane, all
@@ -81,3 +81,15 @@ artifacts and receipts do not authorize a relaxed request. Compiled code reuse,
 if later enabled, needs a separately reviewed profile and engine identity key;
 no cached test verdicts may be imported. This pilot does not enable public
 operations or claim WATT-068 completion.
+
+### Local operator entrypoint candidate
+
+The optional `watt-native-profile` executable exposes only an explicit raw
+native run. The same private engine and proposals are selected through a
+consumed per-operation authority. The ordinary CLI still denies the request,
+including when built with the optional feature. `cargo test --locked
+--features native-operator-profiles --test native-operator-profile` checks
+actual CLI result sets, malformed requests, invalid lanes, other proposals,
+no imports, existing fuel budgets, stable controls and untouched cache paths.
+The private native unit fixtures remain the exhaustive lane controls. No
+Studio, MCP, WATTLE, compiler or measurement profile is enabled.
