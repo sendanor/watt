@@ -12,9 +12,7 @@ pub(crate) enum OperatorProfile {
     RelaxedSimd,
     Exceptions,
     Memory64,
-    // Internal raw-byte probe only. No selectable GC profile before
-    // independent WATT-061 and WATT-067 acceptance.
-    #[cfg(test)]
+    // A pure byte grant never authorizes source compilation or WASI.
     Gc,
 }
 
@@ -55,7 +53,7 @@ impl<'a> OperatorRun<'a> {
     }
 }
 
-const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile memory64 [--invoke NAME]\n       watt-native-profile profile FILE.wasm --wasm-profile memory64 [--invoke NAME] [--arg VALUE] [--iterations N] [--no-sampling]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. Only the memory64 profile admits raw measured execution with a JSON report on stdout. No build, test, proof, benchmark or output file transport.";
+const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile gc [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile memory64 [--invoke NAME]\n       watt-native-profile profile FILE.wasm --wasm-profile memory64 [--invoke NAME] [--arg VALUE] [--iterations N] [--no-sampling]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. Only the memory64 profile admits raw measured execution with a JSON report on stdout. No build, test, proof, benchmark or output file transport.";
 
 // This is a separate operation grant, not permission to measure arbitrary
 // selected profiles. Reject every option outside the raw profile grammar
@@ -222,6 +220,10 @@ fn execute(args: &[String]) -> Result<u8> {
             OperatorProfile::RelaxedSimd
         }
         RequestedWasmProfile::Exceptions => OperatorProfile::Exceptions,
+        RequestedWasmProfile::Gc => {
+            ensure!(crate::binary(path), "gc requires a pure native .wasm run");
+            OperatorProfile::Gc
+        }
         RequestedWasmProfile::Memory64 => {
             ensure!(
                 crate::binary(path),
@@ -444,5 +446,113 @@ mod tests {
             error.to_string(),
             "operator profile authority requires the dedicated local executable"
         );
+    }
+
+    #[test]
+    fn gc_grant_checks_typed_alias_writes_and_store_bounds() -> anyhow::Result<()> {
+        use wasmtime::Trap;
+
+        // Only the write index varies. Reading slot zero distinguishes a
+        // failed array store from a successful store leaving that slot null.
+        let source = r#"(module
+          (type $Cell (struct (field $value (mut i32))))
+          (type $Slots (array (mut (ref null $Cell))))
+          (type $Write (func (param (ref $Cell))))
+          (func $write (type $Write) (param $item (ref $Cell))
+            local.get $item i32.const 42 struct.set $Cell $value)
+          (elem declare func $write)
+          (func $through_alias (param $index i32) (result i32)
+            (local $cell (ref $Cell)) (local $slots (ref $Slots))
+            i32.const 7 struct.new $Cell local.set $cell
+            i32.const 2 array.new_default $Slots local.set $slots
+            local.get $slots local.get $index local.get $cell array.set $Slots
+            local.get $cell ref.func $write call_ref $Write
+            local.get $slots i32.const 0 array.get $Slots struct.get $Cell $value)
+          (func (export "alias") (result i32) i32.const 0 call $through_alias)
+          (func (export "null") (result i32) i32.const 1 call $through_alias)
+          (func (export "end") (result i32) i32.const 2 call $through_alias)
+          (func (export "negative") (result i32) i32.const -1 call $through_alias))"#;
+        let bytes = wat::parse_str(source)?;
+        assert_eq!(gc(&bytes, "alias")?, 42);
+        for (entry, trap) in [
+            ("null", Trap::NullReference),
+            ("end", Trap::ArrayOutOfBounds),
+            ("negative", Trap::ArrayOutOfBounds),
+        ] {
+            let error = gc(&bytes, entry).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<Trap>(),
+                Some(&trap),
+                "{entry}: {error:#}"
+            );
+        }
+        let denied = crate::host::run(&bytes, "alias").unwrap_err();
+        assert!(
+            format!("{denied:#}").contains("unsupported C0 feature"),
+            "{denied:#}"
+        );
+
+        // Assemble each variant first. Neither a parser failure nor an
+        // execution trap can stand in for rejection by the grant validator.
+        for (from, to, reason) in [
+            (
+                "struct.set $Cell $value",
+                "struct.set $Cell 1",
+                "field index out of bounds",
+            ),
+            ("i32.const 42", "i64.const 42", "type mismatch"),
+            ("(mut i32)", "i32", "struct field is immutable"),
+            (
+                "(mut (ref null $Cell))",
+                "(ref null $Cell)",
+                "array is immutable",
+            ),
+        ] {
+            let invalid = wat::parse_str(source.replace(from, to))?;
+            let error = gc(&invalid, "alias").unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.starts_with("invalid WebAssembly or unsupported GC feature:")
+                    && message.contains(reason),
+                "{from}: {error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gc_grant_and_memory64_cannot_be_combined() -> anyhow::Result<()> {
+        use wasmparser::{Validator, WasmFeatures as F};
+
+        // Use a real wide memory and only scalar signatures so each grant
+        // reaches the check for the other proposal on exactly the same bytes.
+        let bytes = wat::parse_str(
+            r#"(module (memory i64 1)
+          (func (export "main") (result i32) i32.const 42 ref.i31 i31.get_s))"#,
+        )?;
+        Validator::new_with_features(F::WASM2 | F::FUNCTION_REFERENCES | F::GC | F::MEMORY64)
+            .validate_all(&bytes)?;
+        let error = gc(&bytes, "main").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("memory64 must be enabled for 64-bit memories"),
+            "{error:#}"
+        );
+        let wide = super::OperatorRun {
+            bytes: &bytes,
+            operation: super::OperatorOperation::Pure {
+                name: "main",
+                profile: super::OperatorProfile::Memory64,
+            },
+        };
+        let Err(error) = crate::host::run_operator(wide) else {
+            panic!("Memory64 accepted a GC instruction");
+        };
+        assert!(
+            format!("{error:#}").contains("gc support is not enabled"),
+            "{error:#}"
+        );
+        Ok(())
     }
 }

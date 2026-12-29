@@ -20,8 +20,8 @@ pub(crate) use aggregate::Aggregate as StoreLimits;
 mod ai;
 mod cache;
 pub(crate) mod expression;
-// WATT-067: independent native operator groundwork; no public grant yet.
-#[cfg(test)]
+// Raw GC gets an isolated store only through the dedicated companion.
+#[cfg(any(test, feature = "native-operator-profiles"))]
 mod gc_profile;
 pub(crate) mod type_query;
 use cache::load;
@@ -313,7 +313,6 @@ pub(crate) fn run_operator(
                 OperatorProfile::RelaxedSimd => ExecutionProfile::RelaxedSimd,
                 OperatorProfile::Exceptions => ExecutionProfile::Exceptions,
                 OperatorProfile::Memory64 => ExecutionProfile::Memory64,
-                #[cfg(test)]
                 OperatorProfile::Gc => {
                     return gc_profile::run(bytes, name).map(OperatorResult::Scalar)
                 }

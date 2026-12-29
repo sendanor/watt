@@ -1077,14 +1077,59 @@ fn operator_exceptions_keep_throw_trap_and_caller_frames_on_pure_and_wasi_paths(
 }
 
 #[test]
-fn gc_is_not_selectable_or_inherited_by_other_operator_profiles() {
+fn gc_requires_the_dedicated_pure_grant_and_is_never_inherited() {
     let p = Project::new("gc-operator-denials");
     let request = &["run", "missing.wasm", "--wasm-profile", "gc"];
-    for error in [p.cli(request, 2), operator(&p, request, 2, &[])] {
-        assert!(error.contains("expected --wasm-profile"), "{error}");
-        assert!(!error.contains("read missing.wasm"), "{error}");
+    let denied = p.cli(request, 2);
+    assert!(denied.contains("gc is not authorized"), "{denied}");
+    assert!(!denied.contains("read missing.wasm"));
+    for (args, reason) in [
+        (
+            vec!["run", "missing.wat", "--wasm-profile", "gc"],
+            "gc requires a pure native .wasm",
+        ),
+        (
+            vec!["run", "missing.wasm", "--wasm-profile", "gc", "--wasi"],
+            "pure native run",
+        ),
+        (
+            vec!["run", "missing.wasm", "--wasm-profile", "gc", "--disk", "a"],
+            "pure native run",
+        ),
+        (
+            vec!["profile", "missing.wasm", "--wasm-profile", "gc"],
+            "only memory64",
+        ),
+        (
+            vec![
+                "run",
+                "missing.wasm",
+                "--wasm-profile",
+                "gc",
+                "--wasm-profile",
+                "exceptions",
+            ],
+            "duplicate",
+        ),
+    ] {
+        let error = operator(&p, &args, 2, &[]);
+        assert!(
+            error.contains(reason) && !error.contains("read missing"),
+            "{args:?}: {error}"
+        );
     }
     let bytes = put(&p, include_str!("gc/tree.wat.txt"));
+    let invoke = |name, rc| {
+        operator(
+            &p,
+            &["run", "raw.wasm", "--wasm-profile", "gc", "--invoke", name],
+            rc,
+            &[],
+        )
+    };
+    assert_eq!(invoke("nullable", 0), "1\n");
+    assert!(invoke("visit", 2).contains("() -> i32"));
+    assert!(invoke("wrong_type", 2).contains("execution failed"));
     assert!(p
         .cli(&["run", "raw.wasm", "--invoke", "nullable"], 2)
         .contains("unsupported C0 feature"));
@@ -1109,5 +1154,47 @@ fn gc_is_not_selectable_or_inherited_by_other_operator_profiles() {
         assert!(error.contains(reason), "{profile}: {error}");
     }
     assert_eq!(p.read("raw.wasm"), bytes);
+    assert!(!p.0.join("cache").exists());
+}
+
+#[test]
+fn gc_operator_enforces_combined_heap_capacity_fuel_and_fresh_stores() {
+    let p = Project::new("gc-mixed-stores");
+    let args = ["run", "raw.wasm", "--wasm-profile", "gc"];
+    let raw = put(
+        &p,
+        r#"(module
+        (type $A (array (mut i32)))
+        (memory 1)
+        (func (export "main") (result i32) (local $v (ref $A))
+          i32.const 32 array.new_default $A local.set $v
+          local.get $v i32.const 0 i32.const 42 array.set $A
+          local.get $v i32.const 0 array.get $A))"#,
+    );
+    let at = [("WATT_MEMORY_BYTES", "131072")];
+    assert_eq!(operator(&p, &args, 0, &[]), "42\n");
+    assert_eq!(operator(&p, &args, 0, &at), "42\n");
+    // A linear page leaves less than the first GC heap page available.
+    let denied = operator(&p, &args, 2, &[("WATT_MEMORY_BYTES", "131071")]);
+    assert!(denied.contains("execution failed"), "{denied}");
+    assert!(operator(&p, &args, 2, &[("WATT_RUN_FUEL", "1")]).contains("fuel limit 1"));
+    assert_eq!(operator(&p, &args, 0, &at), "42\n");
+    assert_eq!(p.read("raw.wasm"), raw);
+    put(
+        &p,
+        r#"(module (import "env" "x" (func))
+        (func (export "main") (result i32) i32.const 42))"#,
+    );
+    assert!(operator(&p, &args, 2, &[]).contains("import-free raw module"));
+    put(
+        &p,
+        r#"(module (func (export "main") (result (ref i31)) i32.const 42 ref.i31)
+        (func $bad unreachable) (start $bad))"#,
+    );
+    let error = operator(&p, &args, 2, &[]);
+    assert!(
+        error.contains("() -> i32") && !error.contains("unreachable"),
+        "{error}"
+    );
     assert!(!p.0.join("cache").exists());
 }

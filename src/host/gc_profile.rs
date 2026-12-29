@@ -1,7 +1,4 @@
-//! WATT-067: isolated native GC operator groundwork, compiled only in tests.
-//!
-//! The public operator grant is deliberately not wired until the shared C0/C1
-//! typed-reference mapping and this profile's independent gates are accepted.
+//! Isolated raw GC execution for a single explicit operator grant.
 //! No ordinary module cache, guest child, WASI, filesystem or other host grant.
 use super::{entry_point, pure_store, runtime_config, StoreLimits};
 use anyhow::{ensure, Context, Result};
@@ -53,7 +50,7 @@ fn prepare(bytes: &[u8]) -> Result<(Engine, Module)> {
     Ok((engine, module))
 }
 
-/// Test-only pure operator grant consumer. The only host ABI is () -> i32.
+/// Pure operator grant consumer. The only host ABI is () -> i32.
 pub(super) fn run(bytes: &[u8], name: &str) -> Result<i32> {
     let (engine, module) = prepare(bytes)?;
     // A module start function may trap or consume the entire fuel grant.

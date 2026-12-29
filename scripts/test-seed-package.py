@@ -70,8 +70,8 @@ class ManifestTests(unittest.TestCase):
     def test_operator_requires_the_exact_platform_results(self):
         source = (here.parent / "tests/native_operator_profile.rs").read_bytes()
         tests = re.findall(rb'^(?:#\[cfg\((.+)\)\]\r?\n)?#\[test\]\r?\nfn (\w+)\(', source, re.MULTILINE)
-        for platform, condition, count in (("linux", b'target_os = "linux"', 11),
-                                           ("darwin", b'not(target_os = "linux")', 10)):
+        for platform, condition, count in (("linux", b'target_os = "linux"', 12),
+                                           ("darwin", b'not(target_os = "linux")', 11)):
             names = [name for guard, name in tests if not guard or guard == condition]
             self.assertEqual(len(names), count)
             rows = [b"test " + name + b" ... ok\n" for name in reversed(names)]

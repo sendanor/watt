@@ -43,7 +43,8 @@ OPERATOR_TESTS = {
     b"operator_memory64_refuses_combined_proposals_and_ungranted_routes_before_execution",
     b"operator_exceptions_keep_original_source_sites_before_dispatch",
     b"operator_exceptions_keep_throw_trap_and_caller_frames_on_pure_and_wasi_paths",
-    b"gc_is_not_selectable_or_inherited_by_other_operator_profiles",
+    b"gc_requires_the_dedicated_pure_grant_and_is_never_inherited",
+    b"gc_operator_enforces_combined_heap_capacity_fuel_and_fresh_stores",
 }
 LINUX_OPERATOR_TESTS = {
     b"operator_memory64_profile_reports_exact_mixed_growth_and_numeric_results",

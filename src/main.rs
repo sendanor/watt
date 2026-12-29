@@ -167,6 +167,7 @@ enum RequestedWasmProfile {
     RelaxedSimd,
     Exceptions,
     Memory64,
+    Gc,
 }
 
 impl RequestedWasmProfile {
@@ -176,8 +177,9 @@ impl RequestedWasmProfile {
             "relaxed-simd" => Ok(Self::RelaxedSimd),
             "exceptions" => Ok(Self::Exceptions),
             "memory64" => Ok(Self::Memory64),
+            "gc" => Ok(Self::Gc),
             _ => {
-                bail!("expected --wasm-profile deterministic, relaxed-simd, exceptions or memory64")
+                bail!("expected --wasm-profile deterministic, relaxed-simd, exceptions, memory64 or gc")
             }
         }
     }
@@ -393,6 +395,11 @@ fn cli(args: Vec<String>) -> Result<u8> {
             "relaxed-simd requires a pure native .wasm run without host or disk grants"
         );
         bail!("relaxed-simd is not authorized by the native host operator");
+    }
+    if wasm_profile == RequestedWasmProfile::Gc {
+        // Only the private companion can mint a raw GC grant. Never pass
+        // an ordinary request through to the compiler or a host adapter.
+        bail!("gc is not authorized by the native host operator");
     }
     if wasm_profile == RequestedWasmProfile::Memory64 {
         ensure!(
