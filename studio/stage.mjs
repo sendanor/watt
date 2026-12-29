@@ -36,10 +36,12 @@ if (local) {
   writeFileSync(manifest, JSON.stringify(settings, null, 2) + "\n");
 }
 const siteSource = join(root, "studio/site");
-const hostingOnly = new Set(["app/page.tsx", "app/layout.tsx", "worker/index.ts", "cloudflare-env.d.ts", "db"]);
+const hostingOnly = new Set(["app/page.tsx", "app/layout.tsx", "worker/index.ts", "cloudflare-env.d.ts", "db", "public/sitemap.xml", "public/robots.txt"]);
 cpSync(siteSource, site, { recursive: true,
   filter: source => !local || !hostingOnly.has(source.slice(siteSource.length + 1)),
 });
+// A loopback-only Studio has no public sitemap or crawler-accessible routes.
+if (local) writeFileSync(join(site, "public/robots.txt"), "User-agent: *\nDisallow: /\n");
 // Package the same MIT evidence validator for the ESM Worker.
 const validator = readFileSync(join(root, "scripts/mcp/evidence.cjs"), "utf8");
 writeFileSync(join(site, "worker/evidence.mjs"),
