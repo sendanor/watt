@@ -1,7 +1,8 @@
 //! Wasmi owns the values for one pass. Each pass gets fresh argument and
 //! result buffers. Only numeric bit patterns cross back to the Worker.
+use super::ProgramLimits;
 use serde_json::{json, Value};
-use wasmi::{core::ValType, Func, ResumableCall, ResumableCallHostTrap, Store, StoreLimits, Val};
+use wasmi::{core::ValType, Func, ResumableCall, ResumableCallHostTrap, Store, Val};
 
 type Error = Box<dyn std::error::Error>;
 
@@ -16,7 +17,7 @@ pub(super) struct Series {
 impl Series {
     pub fn new(
         call: Func,
-        store: &Store<StoreLimits>,
+        store: &Store<ProgramLimits>,
         args: Vec<Val>,
         count: usize,
     ) -> Result<Self, Error> {
@@ -46,7 +47,7 @@ impl Series {
 
     // A trace batch can stop mid-call. Resume with no values for the tick
     // import and the same output row for the function being profiled.
-    pub fn run(&mut self, store: &mut Store<StoreLimits>, trace: bool) -> Result<bool, Error> {
+    pub fn run(&mut self, store: &mut Store<ProgramLimits>, trace: bool) -> Result<bool, Error> {
         while let Some(row) = self.rows.get_mut(self.finished) {
             if trace {
                 let step = match self.paused.take() {

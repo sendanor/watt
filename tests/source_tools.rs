@@ -3262,7 +3262,6 @@ fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
         let direct = format!(r#"(import "env" "second" ({resource} $b 3 2{element}))"#);
         let inline = format!(r#"({resource} $b (import "env" "second") 3 2{element})"#);
         let local = format!(r#"({resource} $b (export "2") 3 2{element})"#);
-        let opener = format!("({resource}");
         for field in [&direct, &inline, &local] {
             let valid = field.replace("3 2", "3 4");
             let query = ["query", "limits.wat"];
@@ -3274,22 +3273,19 @@ fn resource_limit_diagnostics_select_the_maximum_or_second_declaration() {
 
             let reversed = "size minimum must not be greater than maximum";
             let mut cases = vec![("", field, "2", reversed)];
-            if resource == "memory" {
-                cases.push((first.as_str(), &valid, opener.as_str(), "multiple memories"));
-            } else {
-                // Both import forms may precede a second table. Only
-                // definitions consume slots in the binary table section.
-                for setup in [
-                    first.as_str(),
-                    r#"(table (import "env" "first") 1 funcref)"#,
-                ] {
-                    p.put(
-                        "limits.wat",
-                        &format!("{prefix}  {setup}\r\n  {valid})\r\n"),
-                    );
-                    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
-                    cases.push((setup, field, "2", reversed));
-                }
+            // Both import forms may precede a second memory or table.
+            // Definitions alone consume slots in the corresponding section.
+            let inline_first = match resource {
+                "memory" => r#"(memory (import "env" "first") 1)"#,
+                _ => r#"(table (import "env" "first") 1 funcref)"#,
+            };
+            for setup in [first.as_str(), inline_first] {
+                p.put(
+                    "limits.wat",
+                    &format!("{prefix}  {setup}\r\n  {valid})\r\n"),
+                );
+                assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+                cases.push((setup, field, "2", reversed));
             }
             for (setup, bad, needle, message) in cases {
                 let head = format!("{prefix}  {setup}\r\n  (; 2 π 🚀 ;) ");
@@ -3530,6 +3526,63 @@ fn single_result_blocks_select_only_unsupported_operands() {
     );
     let issue = &parse(&p.cli(&["query", "block.watt"], 0))["diagnostics"][0];
     assert_eq!(issue["span"]["start"], prefix.len(), "{issue}");
+}
+
+#[test]
+fn invalid_simd_lanes_select_the_written_index() {
+    let p = Project::new("simd-lane-sites");
+    let build = ["build", "input.wat", "--no-cache", "-o", "saved.wasm"];
+    let query = ["query", "input.wat"];
+    for (fields, before, valid, invalid, after) in [
+        (
+            "",
+            "(i32x4.extract_lane ",
+            "3",
+            "4",
+            " (v128.const i32x4 11 17 39 42))",
+        ),
+        (
+            "",
+            "v128.const i32x4 0 0 0 0 i32.const 42 i32x4.replace_lane (; 🌊 4 ;) ",
+            "1",
+            "0x4",
+            " i32x4.extract_lane 1",
+        ),
+        (
+            "(memory 1) ",
+            "i32.const 0 v128.const i32x4 1 2 3 4 v128.store16_lane 0 offset=1_28 align=1 ",
+            "7",
+            "8",
+            " i32.const 42",
+        ),
+        (
+            "",
+            "(i8x16.extract_lane_u 0 (i8x16.shuffle 0 1 2 (; 32 ;) ",
+            "31",
+            "32",
+            " 4 5 6 7 8 9 10 11 12 13 14 15 (v128.const i32x4 42 0 0 0) (v128.const i32x4 0 0 0 0)))",
+        ),
+    ] {
+        let prefix = format!(";; Δ\r\n(module {fields}(func (export \"main\") (result i32)\r\n  {before}");
+        let at = prefix.len();
+        let column = before.chars().count() + 3;
+        p.put("input.wat", &format!("{prefix}{valid}{after}))\r\n"));
+        p.cli(&build, 0);
+        let saved = p.read("saved.wasm");
+        p.put("input.wat", &format!("{prefix}{invalid}{after}))\r\n"));
+        let error = p.cli(&build, 2);
+        assert!(error.contains("invalid lane index"), "{error}");
+        assert!(error.contains(&format!("near byte {at}:")), "{error}");
+        let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        assert_eq!(
+            issue["span"],
+            json!({"start":at, "end":at+1, "line":3, "column":column}),
+            "{issue}"
+        );
+        assert_eq!(p.read("saved.wasm"), saved);
+        assert_eq!(p.cli(&["run", "saved.wasm"], 0), "42\n");
+    }
 }
 
 #[test]
@@ -4102,4 +4155,49 @@ fn documentation_compares_quoted_type_lists_and_preserves_tag_text() {
         assert_eq!(field["ty"], wrong);
         assert_eq!(field["value"], "Pair.");
     }
+}
+
+#[test]
+fn memory32_offset_errors_keep_priority_over_a_later_simd_lane() {
+    let p = Project::new("memory32-offset-diagnostics");
+    let source = |offset: u64, lane: u8| {
+        format!(
+            ";; Δ\r\n(module (memory 1)\r\n  (func (export \"main\") (result i32) \
+             i32.const 0 i32.load offset={offset} drop \
+             v128.const i32x4 42 0 0 0 i32x4.extract_lane {lane}))\r\n"
+        )
+    };
+    let build = ["build", "input.wat", "-o", "saved.wasm"];
+    p.put("input.wat", &source(0, 0));
+    p.cli(&build, 0);
+    let saved = p.read("saved.wasm");
+    for lane in [0, 4] {
+        let wat = source(1 << 32, lane);
+        p.put("input.wat", &wat);
+        let error = p.cli(&build, 2);
+        let issue = &parse(&p.cli(&["query", "input.wat"], 0))["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE");
+        for message in [&error[..], issue["message"].as_str().unwrap()] {
+            assert!(
+                message.contains("invalid var_u32: integer too large"),
+                "{message}"
+            );
+            assert!(!message.contains("invalid lane index"), "{message}");
+        }
+        let at = issue["span"]["start"].as_u64().unwrap() as usize;
+        assert!(at <= wat.find("i32.load").unwrap());
+        if lane == 0 {
+            assert_eq!(at, wat.find("func").unwrap());
+        }
+        assert!(error.contains(&format!("near byte {at}:")), "{error}");
+        assert_eq!(p.read("saved.wasm"), saved);
+    }
+    assert_eq!(p.cli(&["run", "saved.wasm"], 0), "42\n");
+    p.put("input.wat", &source(0, 4));
+    let err = p.cli(&build, 2);
+    assert!(err.contains("invalid lane index"), "{err}");
+    assert_eq!(p.read("saved.wasm"), saved);
+    p.put("input.wat", &source(0, 0));
+    p.cli(&build, 0);
+    assert_eq!(p.read("saved.wasm"), saved);
 }

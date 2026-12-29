@@ -1,8 +1,8 @@
 //! Execute an editor with no WASI, filesystem or loader imports.
 use super::{source_record, Disk, Workspace};
-use crate::host::type_query;
+use crate::host::{type_query, StoreLimits};
 use anyhow::{ensure, Result};
-use wasmtime::{Caller, Engine, Instance, Linker, Memory, Module, Store, StoreLimits};
+use wasmtime::{Caller, Engine, Instance, Linker, Memory, Module, Store};
 mod bridge;
 mod protocol;
 

@@ -1,0 +1,5 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (import "host" "bytes" (memory 2 1))
+  (memory 1))

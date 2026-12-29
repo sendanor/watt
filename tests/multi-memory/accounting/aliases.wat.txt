@@ -1,0 +1,20 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  ;; The host can bind two names to one allocation or to distinct memories.
+  (import "host" "left" (memory $left 1 2))
+  (import "host" "right" (memory $right 1 2))
+  (export "left" (memory $left))
+  (export "right" (memory $right))
+  (export "again" (memory 1))
+
+  ;; A write through right reaches left only when their bindings alias.
+  (func (export "write") (result i32)
+    (i32.store8 $left (i32.const 5) (i32.const 17))
+    (i32.store8 1 (i32.const 5) (i32.const 42))
+    (i32.load8_u 0 (i32.const 5)))
+
+  (func (export "growRight") (param $pages i32) (result i32)
+    (memory.grow $right (local.get $pages)))
+  (func (export "growLeft") (result i32)
+    (memory.grow 0 (i32.const 1))))
