@@ -299,6 +299,11 @@ impl Prepared {
             "--property=UMask=0077".into(),
             format!("--setenv=WATT_GENERATION_UNIT={}", self.unit).into(),
             format!("--setenv=WATT_GENERATION_PARENT={}", std::process::id()).into(),
+            format!(
+                "--setenv=WATT_GENERATION_RUNTIME_MS={}",
+                l.runtime.as_millis()
+            )
+            .into(),
             format!("--unit={}", self.unit).into(),
             "--service-type=exec".into(),
             "--property=ExitType=cgroup".into(),
@@ -713,6 +718,54 @@ fn wait_for_go(channel: &mut UnixStream) -> Result<()> {
     let mut permit = [0; 1];
     channel.read_exact(&mut permit)?;
     require(permit == [1], "no permission to dispatch worker")
+}
+
+/// Internal entry point for the service's own CLI. A socket request cannot
+/// select the executable. Bind the running image to the launcher's sealed
+/// compiler digest before accepting a plan. The manager enforces the outer
+/// lifetime even when no controller survives to close the socket.
+pub fn serve_self() -> Result<()> {
+    let name = std::env::var("WATT_GENERATION_UNIT")
+        .map_err(|_| invalid("missing operator gate environment"))?;
+    let member = fs::read_to_string("/proc/self/cgroup")?;
+    let suffix = format!("/{name}\n");
+    require(
+        name.starts_with("watt-generation-")
+            && name.ends_with(".service")
+            && !name.contains(['/', '\n'])
+            && member.starts_with("0::/")
+            && member.ends_with(&suffix),
+        "gate outside worker generation",
+    )?;
+    let millis = std::env::var("WATT_GENERATION_RUNTIME_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .ok_or_else(|| invalid("invalid operator gate lifetime"))?;
+    let limit = deadline(Duration::from_millis(millis))?;
+    let path = std::env::current_exe()?;
+    let mut image = File::open("/proc/self/exe")?;
+    require(
+        id(&image.metadata()?) == id(&pin_path(&path)?.metadata()?),
+        "running gate image changed",
+    )?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        require(Instant::now() < limit, "gate lifetime exceeded")?;
+        let count = image.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    serve_build(
+        &path,
+        hash.finalize().into(),
+        limit
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| invalid("gate lifetime exceeded"))?,
+    )
 }
 
 fn connect_gate(timeout: Duration) -> Result<UnixStream> {

@@ -2283,3 +2283,33 @@ fn precompiled_vector_immediates_are_validated_before_execution() {
         assert_eq!(p.read("entry.wasm"), bad);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn generation_gate_needs_its_own_manager_and_cannot_accept_a_command() {
+    let p = Project::new("generation-gate");
+    let run = |arg: Option<&str>, unit: Option<&str>, message: &str| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_watt"));
+        command.current_dir(&p.0).env_remove("WATT_GENERATION_UNIT");
+        if let Some(unit) = unit {
+            command.env("WATT_GENERATION_UNIT", unit);
+        }
+        let out = command
+            .arg("--watt-generation-gate")
+            .args(arg)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(message), "{err}");
+    };
+    run(None, None, "missing operator gate environment");
+    run(Some("build"), None, "operator gate takes no arguments");
+    run(
+        None,
+        Some("watt-generation-1-unowned.service"),
+        "gate outside worker generation",
+    );
+    assert_eq!(fs::read_dir(&p.0).unwrap().count(), 0);
+}

@@ -188,6 +188,15 @@ impl RequestedWasmProfile {
 // TODO WATT-143 Admit build jobs against shared resource reservations before launch.
 fn cli(args: Vec<String>) -> Result<u8> {
     #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--watt-generation-gate")
+    {
+        ensure!(args.len() == 1, "operator gate takes no arguments");
+        build_jobs::generation_supervisor::serve_self()?;
+        return Ok(0);
+    }
+    #[cfg(target_os = "linux")]
     if let Some(action) = build_jobs::cli::select(&args)? {
         return build_jobs::cli::execute(action);
     }
