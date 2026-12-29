@@ -112,6 +112,19 @@ pub struct StopEvidence {
     pub cancelled: bool,
 }
 
+impl StopEvidence {
+    fn validate(&self, binding: JobBinding, leaf: &LeafIdentity) -> Result<()> {
+        self.worker.validate(binding, &leaf.unit, leaf.plan)?;
+        if let Some((pid, code)) = self.captured {
+            require(
+                pid != 0 && pid != leaf.main_pid && (0..=255).contains(&code),
+                "invalid retired child identity or exit status",
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "state", deny_unknown_fields)]
 pub enum State {
@@ -286,15 +299,11 @@ impl Contents {
                             && !envelope.is_empty(),
                         "missing exact cancelled generation",
                     )?;
-                    evidence
-                        .worker
-                        .validate(record.binding, &leaf.unit, leaf.plan)?;
+                    evidence.validate(record.binding, leaf)?;
                 }
                 State::Stopped { leaf, evidence } => {
                     require(leaf.binding == record.binding, "stopped worker differs")?;
-                    evidence
-                        .worker
-                        .validate(record.binding, &leaf.unit, leaf.plan)?;
+                    evidence.validate(record.binding, leaf)?;
                 }
                 State::WorkerTerminal {
                     leaf,
@@ -305,9 +314,7 @@ impl Contents {
                 } => {
                     require(leaf.binding == record.binding, "worker generation differs")?;
                     if let Some(evidence) = evidence {
-                        evidence
-                            .worker
-                            .validate(record.binding, &leaf.unit, leaf.plan)?;
+                        evidence.validate(record.binding, leaf)?;
                         require(
                             !evidence.cancelled
                                 && evidence.captured.is_some_and(|(pid, code)| {

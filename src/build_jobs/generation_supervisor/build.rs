@@ -466,6 +466,7 @@ fn receive(
     require(
         header.request == seal(request)
             && header.child_pid > 0
+            && header.child_pid != expected.leaf.main_pid
             && (0..=255).contains(&header.exit_code)
             && (header.exit_code == 0) == (header.streams[2] > 0),
         "wrong request, exit or result in build receipt",
@@ -1185,6 +1186,18 @@ mod tests {
         assert!(parse(&plan, &trailing).is_err());
         plan.leaf.binding.ticket[0] ^= 1;
         assert!(parse(&plan, &data).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gate_cannot_report_itself_as_the_build_child() -> Result<()> {
+        let mut plan = request();
+        for status in [0, 2] {
+            plan.leaf.main_pid = 4;
+            assert_eq!(parse(&plan, &envelope(&plan, status)?)?.child_pid, 9);
+            plan.leaf.main_pid = 9;
+            assert!(parse(&plan, &envelope(&plan, status)?).is_err());
+        }
         Ok(())
     }
 
