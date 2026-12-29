@@ -201,6 +201,10 @@ Run `index` to list saved files and digests below the current directory. Use `in
 
 ## Build and host a copy
 
+For the Cloudflare-independent, loopback-only Node hosting groundwork, see
+[Host WATT Studio locally](local/README.md). Local UI and execution acceptance
+remain separate from the existing Sites deployment below.
+
 Apply [migration 0003](site/drizzle/0003_disk_parts.sql) before using the indexed Worker. Back up the database first. Existing one-row workspaces stay readable and convert on the first successful save. After conversion, older Workers cannot read those workspaces. Restore the matching backup if rolling back the Worker. Each owner has a manifest and separately addressed source, artifact and toolset rows. A transactional batch checks the expected head and replaces changed rows only. Erasure removes both tables' owner records.
 
 The browser requests file names and one focused buffer. Studio reads saved sources at file granularity. The bundled shell handles help, navigation, directory edits and file names using metadata. Opening a file in the browser then requests that buffer. Builds follow imports within the selected root. The host checks the root before reading the entry or its dependencies, including for `query` and both expansion modes. A pinned shell must run to validate its launch plan, so even navigation reads its shell module. Other pinned tools have separate rows and load only when needed.

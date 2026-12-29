@@ -1,20 +1,47 @@
-// Populate a private Sites Vinext checkout without copying Site identity or credentials.
-import { cpSync, readFileSync, writeFileSync } from "node:fs";
+// Stage Studio assets for a private Sites checkout or a separate local host.
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { inventory, stageIgnored, sha } from "./local/ui/integrity.mjs";
+import { privateDirectory, secureAncestors } from "./local/ui/paths.mjs";
 import { execFileSync } from "node:child_process";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
-if (process.argv.length !== 3) throw Error("Usage: node studio/stage.mjs SITES_CHECKOUT");
-const site = resolve(process.argv[2]);
+const local = process.argv[2] === "--local";
+if (process.argv.length !== (local ? 4 : 3))
+  throw Error("Usage: node studio/stage.mjs SITES_CHECKOUT | --local NEW_STAGE");
+const site = resolve(process.argv[local ? 3 : 2]);
 const watt = process.env.WATT ? resolve(process.env.WATT) : join(root, "target/debug/watt");
 // TODO WATT-050 Compare the approved staged toolset, catalog and access boundaries with the deployed installation.
-const manifest = join(site, ".openai/hosting.json");
-const settings = JSON.parse(readFileSync(manifest));
-if (!settings.project_id || settings.static) throw Error("Select a registered Worker checkout");
-settings.d1 = "DB";
-settings.capabilities = [...new Set([...(settings.capabilities ?? []), "mcp"])];
-writeFileSync(manifest, JSON.stringify(settings, null, 2) + "\n");
-cpSync(join(root, "studio/site"), site, { recursive: true });
+const cleanRevision = () => {
+  const status = execFileSync("git", ["-C", root, "status", "--porcelain", "--untracked-files=all"], { encoding: "utf8" });
+  if (status) throw Error("Stage a local host from a clean Git checkout");
+  const flags = execFileSync("git", ["-C", root, "ls-files", "-v"], { encoding: "utf8" });
+  if (flags.trimEnd().split("\n").some(line => !line.startsWith("H ")))
+    throw Error("Stage a local host from ordinary tracked files");
+  return execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+};
+const localRevision = local ? cleanRevision() : null;
+if (local) {
+  // Never overwrite an existing local stage or copy Sites metadata.
+  secureAncestors(resolve(site, ".."));
+  mkdirSync(site, { mode: 0o700 });
+  privateDirectory(site);
+  cpSync(join(root, "studio/local/ui"), site, { recursive: true });
+} else {
+  const manifest = join(site, ".openai/hosting.json");
+  const settings = JSON.parse(readFileSync(manifest));
+  if (!settings.project_id || settings.static) throw Error("Select a registered Worker checkout");
+  settings.d1 = "DB";
+  settings.capabilities = [...new Set([...(settings.capabilities ?? []), "mcp"])];
+  writeFileSync(manifest, JSON.stringify(settings, null, 2) + "\n");
+}
+const siteSource = join(root, "studio/site");
+const hostingOnly = new Set(["app/page.tsx", "app/layout.tsx", "worker/index.ts", "cloudflare-env.d.ts", "db", "public/sitemap.xml", "public/robots.txt"]);
+cpSync(siteSource, site, { recursive: true,
+  filter: source => !local || !hostingOnly.has(source.slice(siteSource.length + 1)),
+});
+// A loopback-only Studio has no public sitemap or crawler-accessible routes.
+if (local) writeFileSync(join(site, "public/robots.txt"), "User-agent: *\nDisallow: /\n");
 // Package the same MIT evidence validator for the ESM Worker.
 const validator = readFileSync(join(root, "scripts/mcp/evidence.cjs"), "utf8");
 writeFileSync(join(site, "worker/evidence.mjs"),
@@ -64,4 +91,14 @@ for (const [source, name] of [
 for (const name of ["editor", "source", "compiler"]) {
   const bytes = readFileSync(join(site, "worker", name + ".wasm"));
   writeFileSync(join(site, "worker", name === "editor" ? "editor.mjs" : name + "-bytes.mjs"), "export default new Uint8Array([" + bytes.join(",") + "]);\n");
+}
+
+if (local) {
+  const names = ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure", "editor"];
+  const files = Object.fromEntries([...names.map(name => "worker/" + name + ".wasm"), "public/library.json"]
+    .map(name => [name, sha(readFileSync(join(site, name)))]));
+  if (localRevision !== cleanRevision()) throw Error("Local source revision changed during staging");
+  writeFileSync(join(site, "local-stage.json"),
+    JSON.stringify({ version: 2, revision: localRevision, watt_sha256: sha(readFileSync(watt)), files,
+      inputs: inventory(site, stageIgnored) }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
 }

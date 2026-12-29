@@ -1,0 +1,386 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
+import { request as httpRequest } from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { d1, migrate } from "./database.mjs";
+import { initialize, openState, listener, loadStage, cleanCheckout } from "./server.mjs";
+import { inventory, stageIgnored, sha } from "./ui/integrity.mjs";
+import { namespaceOverflowUid, validateAncestorEntries, secureAncestors } from "./ui/paths.mjs";
+import { initOwner, localAuth } from "./auth.mjs";
+import { localHandler } from "./handler.mjs";
+import { serve } from "../site/worker/service.mjs";
+import { digest } from "../site/worker/access.mjs";
+
+const origin = "http://127.0.0.1:8787";
+const migrations = new URL("../site/drizzle/", import.meta.url);
+
+test("ordered persistent D1 adapter applies original migrations once and rolls back a failed batch", async () => {
+  const database = new DatabaseSync(":memory:");
+  try {
+    const directory = new URL(migrations).pathname;
+    migrate(database, directory);
+    migrate(database, directory);
+    assert.deepEqual(database.prepare("SELECT idx FROM watt_local_migrations ORDER BY idx").all().map(row => row.idx), [0, 1, 2, 3, 4]);
+    const DB = d1(database);
+    assert.equal(await DB.prepare("SELECT * FROM disks WHERE owner=?").bind("missing").first(), null);
+    await assert.rejects(DB.batch([
+      DB.prepare("INSERT INTO disks VALUES(?,?,?)").bind("fixture", 1, "{}"),
+      DB.prepare("INSERT INTO disks VALUES(?,?,?)").bind("fixture", 2, "{}"),
+    ]));
+    assert.deepEqual((await DB.prepare("SELECT * FROM disks").bind().all()).results, []);
+    const other = d1(database);
+    await assert.rejects(DB.batch([other.prepare("INSERT INTO disks VALUES(?,?,?)").bind("other", 1, "{}")]), /Invalid database batch statement/);
+    database.prepare("UPDATE watt_local_migrations SET sha256='wrong' WHERE idx=2").run();
+    assert.throws(() => migrate(database, directory), /Applied migration changed/);
+  } finally { database.close(); }
+});
+
+test("persistent local owner uses the actual Studio and MCP service, never Sites or forwarded headers", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-test-"));
+  const statePath = join(root, "state");
+  const publicRoot = join(root, "public");
+  mkdirSync(publicRoot);
+  writeFileSync(join(publicRoot, "index.html"), "<h1>Local UI fixture</h1>");
+  const token = initialize(statePath);
+  assert.throws(() => initialize(statePath));
+  let state = openState(statePath);
+  const assets = inventory(publicRoot);
+  let dispatch = localHandler({ origin, ...state, modules: {}, publicRoot, assets });
+  const call = (path, body, headers = {}, method = "POST") => dispatch(new Request(origin + path, {
+    method,
+    headers: { Host: new URL(origin).host, Origin: origin, "Content-Type": "application/json", ...headers },
+    body: method === "GET" ? undefined : JSON.stringify(body),
+  }));
+  try {
+    const forged = { "oai-authenticated-user-id": "foreign", "x-forwarded-user": "foreign",
+      "X-Watt-Studio": "1", "X-Watt-Profile": await digest("profile:foreign") };
+    assert.equal((await call("/api/studio", { action: "workspace" }, forged)).status, 401);
+    assert.equal((await call("/mcp", { jsonrpc: "2.0", id: 1, method: "ping" }, forged)).status, 401);
+    assert.equal((await call("/api/mcp", { jsonrpc: "2.0", id: 1, method: "ping" }, forged)).status, 401);
+    assert.equal((await call("/api/local/sign-in", { token }, { Origin: "https://other.invalid" })).status, 403);
+    assert.equal((await call("/api/local/sign-in", { token: "wrong" })).status, 401);
+    const login = await call("/api/local/sign-in", { token });
+    assert.equal(login.status, 200);
+    const setCookie = login.headers.get("set-cookie");
+    assert.match(setCookie, /HttpOnly; SameSite=Strict; Max-Age=86400/);
+    const cookie = setCookie.split(";")[0];
+    const session = await call("/api/local/session", undefined, { Cookie: cookie }, "GET");
+    assert.equal(session.status, 200);
+    const { profile } = await session.json();
+    assert.match(profile, /^[0-9a-f]{64}$/);
+    const headers = { ...forged, Cookie: cookie, "X-Watt-Profile": profile };
+    const studio = async data => {
+      const result = await call("/api/studio", data, headers);
+      return { status: result.status, body: await result.json() };
+    };
+    const before = await studio({ action: "workspace" });
+    assert.equal(before.status, 200);
+    assert.equal(before.body.revision, 0);
+    const source = "(module (func))";
+    const saved = await studio({ action: "write_source", path: "local.watt", source, revision: 0 });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.body.revision, 1);
+    assert.equal((await studio({ action: "write_source", path: "local.watt", source: "changed", revision: 0 })).status, 400);
+    // Session and saved disk persist across actual close/reopen.
+    state.database.close();
+    state = openState(statePath);
+    dispatch = localHandler({ origin, ...state, modules: {}, publicRoot, assets });
+    const after = await studio({ action: "workspace" });
+    assert.equal(after.body.revision, 1);
+    assert.equal(after.body.files["local.watt"], source);
+    const grant = await studio({ action: "connect", label: "Fixture", writable: false });
+    assert.equal(grant.status, 200);
+    assert.match(grant.body.token, /^watt_[a-f0-9]{64}$/);
+    const mcp = async (name, args = {}) => {
+      return call("/api/mcp", { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } },
+        { Authorization: "Bearer " + grant.body.token, ...forged });
+    };
+    const contents = await (await mcp("read_source", { path: "local.watt" })).json();
+    assert.equal(contents.result.structuredContent.source, source);
+    const denied = await (await mcp("write_source", { path: "local.watt", source: "changed", revision: 1 })).json();
+    assert.equal(denied.error.code, -32003);
+    assert.equal((await studio({ action: "disconnect", id: grant.body.id })).status, 200);
+    assert.equal((await mcp("read_source", { path: "local.watt" })).status, 401);
+    assert.equal((await call("/.well-known/oauth-authorization-server", undefined, {}, "GET")).status, 404);
+    assert.equal((await call("/", undefined, {}, "GET")).status, 200);
+    assert.equal((await call("/state/settings.key", undefined, {}, "GET")).status, 404);
+    assert.equal((await call("/local/sign-out", {}, { Cookie: cookie })).status, 303);
+    assert.equal((await call("/api/local/session", undefined, { Cookie: cookie }, "GET")).status, 401);
+    // The existing Sites ingress still owns its existing identity path.
+    const sites = new Request(origin + "/api/studio", { method: "POST",
+      headers: { ...forged, Origin: origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "workspace" }) });
+    const siteResult = await serve(sites, state.env, {});
+    assert.equal(siteResult.status, 200);
+    assert.equal((await siteResult.json()).revision, 0);
+    assert(!readFileSync(join(statePath, "studio.sqlite")).includes(Buffer.from(token)));
+  } finally {
+    state.database.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("session expiry, duplicate-cookie rejection, hashed token and login rate cap", () => {
+  const database = new DatabaseSync(":memory:");
+  try {
+    let clock = 600_000;
+    const token = initOwner(database);
+    const auth = localAuth(database, () => clock);
+    assert.equal(database.prepare("SELECT digest FROM watt_local_owner").get().digest.length, 64);
+    assert(!database.prepare("SELECT digest FROM watt_local_owner").get().digest.includes(token));
+    const { cookie } = auth.login(token, origin);
+    const head = new Headers({ Cookie: cookie.split(";")[0] });
+    assert(auth.session(head, origin));
+    const otherOrigin = "http://127.0.0.1:8788";
+    assert.equal(auth.session(head, otherOrigin), null);
+    const copied = new Headers({ Cookie: head.get("Cookie").replace("8787=", "8788=") });
+    assert.equal(auth.session(copied, otherOrigin), null);
+    assert.equal(auth.session(new Headers({ Cookie: head.get("Cookie") + "; " + head.get("Cookie") }), origin), null);
+    clock += 86_400_000;
+    assert.equal(auth.session(head, origin), null);
+    for (let i = 0; i < 10; i++) assert.deepEqual(auth.login("invalid", origin), {});
+    assert.deepEqual(auth.login(token, origin), { limited: true });
+    clock += 60_000;
+    assert(auth.login(token, origin).cookie);
+  } finally { database.close(); }
+});
+
+test("upgrade early local session rows without preserving host-wide unbound sessions", () => {
+  const database = new DatabaseSync(":memory:");
+  try {
+    const token = initOwner(database);
+    const owner = database.prepare("SELECT id,digest FROM watt_local_owner").get();
+    database.exec("DROP TABLE watt_local_sessions; CREATE TABLE watt_local_sessions (digest text PRIMARY KEY, expires integer NOT NULL); INSERT INTO watt_local_sessions VALUES ('old', 9999999999999)");
+    const auth = localAuth(database);
+    assert.equal(database.prepare("SELECT count(*) AS n FROM watt_local_sessions").get().n, 0);
+    assert.deepEqual(database.prepare("SELECT id,digest FROM watt_local_owner").get(), owner);
+    assert(auth.login(token, origin).cookie);
+    assert.equal(database.prepare("SELECT audience FROM watt_local_sessions").get().audience, origin);
+  } finally { database.close(); }
+});
+
+test("real loopback HTTP listener preserves login and shared Studio API over restart, rejects Host spoofing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-http-"));
+  const statePath = join(root, "state");
+  const token = initialize(statePath);
+  let state = openState(statePath);
+  let server = listener({ ...state, modules: {}, publicRoot: root });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.equal(address.address, "127.0.0.1");
+    const base = "http://127.0.0.1:" + address.port;
+    const response = await fetch(base + "/api/local/session", { headers: { "oai-authenticated-user-id": "foreign", Connection: "close" } });
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    // Fetch intentionally ignores a caller's Host override; use the raw
+    // loopback HTTP client to model a hostile request target.
+    const forged = await new Promise((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port: address.port, path: "/api/local/session",
+        headers: { Host: "attacker.invalid" } }, res => { res.resume(); resolve(res.statusCode); });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(forged, 403);
+    const login = await fetch(base + "/api/local/sign-in", {
+      method: "POST", headers: { Origin: base, "Content-Type": "application/json", Connection: "close" },
+      body: JSON.stringify({ token }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const session = await fetch(base + "/api/local/session", { headers: { Cookie: cookie, Connection: "close" } });
+    assert.equal(session.status, 200);
+    const profile = (await session.json()).profile;
+    const workspace = async () => fetch(base + "/api/studio", {
+      method: "POST", headers: { Origin: base, Cookie: cookie, "X-Watt-Studio": "1", "X-Watt-Profile": profile,
+        "Content-Type": "application/json", "oai-authenticated-user-id": "foreign", Connection: "close" },
+      body: JSON.stringify({ action: "workspace" }),
+    });
+    { const result = await workspace(); assert.equal(result.status, 200); assert.equal((await result.json()).revision, 0); }
+    // Stop the actual server and SQLite connection, then reopen the same
+    // local files at the same origin. No external service participates.
+    await new Promise(resolve => server.close(resolve));
+    state.database.close();
+    state = openState(statePath);
+    server = listener({ ...state, modules: {}, publicRoot: root });
+    server.listen(address.port, "127.0.0.1");
+    await once(server, "listening");
+    { const result = await workspace(); assert.equal(result.status, 200); assert.equal((await result.json()).revision, 0); }
+    const signOut = await fetch(base + "/local/sign-out", {
+      method: "POST", redirect: "manual", headers: { Origin: base, Cookie: cookie, Connection: "close" },
+    });
+    assert.equal(signOut.status, 303);
+    assert.equal((await workspace()).status, 401);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    state.database.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("normal-host nobody UID is denied; restricted namespace requires exact mapping and a canonical mapped-user private anchor", () => {
+  const owner = 1000, nobody = 65534;
+  const entry = (path, uid, mode, canonical = path) => ({
+    path, canonical,
+    info: { uid, mode, isDirectory: () => true, isSymbolicLink: () => false },
+  });
+  const fixtures = [
+    entry("/", 0, 0o755),
+    entry("/home", nobody, 0o755),
+    entry("/home/operator", owner, 0o700),
+    entry("/home/operator/studio", owner, 0o700),
+  ];
+  for (const map of [
+    "0 0 4294967295", // ordinary initial namespace; nobody is a real UID
+    "1000 1000 2", "1000 0 1\n0 1000 1", "1000 1001 1",
+    "1001 0 1", "65534 0 1", "1000 0 0", "1000 0 1 trailing",
+  ]) {
+    const overflow = namespaceOverflowUid(map, String(nobody), owner);
+    assert.equal(overflow, null, map);
+    assert.throws(() => validateAncestorEntries(fixtures, owner, overflow), /unsafe ancestor/, map);
+  }
+  assert.equal(namespaceOverflowUid("1000 0 1", "1000", owner), null);
+  assert.equal(namespaceOverflowUid("1000 0 1", "0", owner), null);
+  assert.equal(namespaceOverflowUid("1000 0 1", "65534\n1", owner), null);
+  for (const map of ["      1000          0          1\n", "1000 1000 1"]) {
+    const overflow = namespaceOverflowUid(map, String(nobody), owner);
+    assert.equal(overflow, nobody);
+    assert.equal(validateAncestorEntries(fixtures, owner, overflow).path, "/home/operator");
+    assert.throws(() => validateAncestorEntries(fixtures.slice(0, 2), owner, overflow), /private mapped-user anchor/);
+    const notPrivate = [fixtures[0], fixtures[1], entry("/home/operator", owner, 0o755)];
+    assert.throws(() => validateAncestorEntries(notPrivate, owner, overflow), /private mapped-user anchor/);
+    const notCanonical = [fixtures[0], fixtures[1], entry("/home/operator", owner, 0o700, "/elsewhere")];
+    assert.throws(() => validateAncestorEntries(notCanonical, owner, overflow), /unsafe ancestor/);
+    const belowAnchor = [entry("/", owner, 0o700), ...fixtures.slice(1)];
+    assert.throws(() => validateAncestorEntries(belowAnchor, owner, overflow), /unsafe ancestor/);
+    const arbitrary = [fixtures[0], entry("/foreign", nobody, 0o755), fixtures[2]];
+    assert.throws(() => validateAncestorEntries(arbitrary, owner, overflow), /unsafe ancestor/);
+    const writableHome = [fixtures[0], entry("/home", nobody, 0o777), fixtures[2]];
+    assert.throws(() => validateAncestorEntries(writableHome, owner, overflow), /unsafe ancestor/);
+    const sticky = [fixtures[0], entry("/tmp", nobody, 0o1777), entry("/tmp/fixture", owner, 0o700)];
+    assert.equal(validateAncestorEntries(sticky, owner, overflow).path, "/tmp/fixture");
+    assert.throws(() => validateAncestorEntries(sticky, owner, null), /unsafe ancestor/);
+  }
+  // The actual host's /proc mapping, if restricted, is independently read
+  // and applied by secureAncestors. A new private temporary directory is
+  // canonical and owned by the active effective UID.
+  const real = mkdtempSync(join(tmpdir(), "watt-local-namespace-"));
+  try { assert.equal(secureAncestors(real), real); }
+  finally { rmSync(real, { recursive: true, force: true }); }
+});
+
+test("private state rejects unsafe ancestors, symlinks, hardlinks and unsafe SQLite sidecars", () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-paths-"));
+  const parent = join(root, "parent"), alias = join(root, "alias");
+  mkdirSync(parent, { mode: 0o700 });
+  try {
+    chmodSync(parent, 0o777);
+    assert.throws(() => initialize(join(parent, "unsafe")), /unsafe ancestor/);
+    chmodSync(parent, 0o700);
+    symlinkSync(parent, alias);
+    assert.throws(() => initialize(join(alias, "unsafe")), /unsafe ancestor/);
+    const state = join(parent, "state");
+    initialize(state);
+    const linked = join(root, "linked");
+    linkSync(join(state, "settings.key"), linked);
+    assert.throws(() => openState(state), /regular, unlinked/);
+    unlinkSync(linked);
+    linkSync(join(state, "studio.sqlite"), linked);
+    assert.throws(() => openState(state), /regular, unlinked/);
+    unlinkSync(linked);
+    symlinkSync(join(root, "missing"), join(state, "studio.sqlite-journal"));
+    assert.throws(() => openState(state), /regular, unlinked/);
+    unlinkSync(join(state, "studio.sqlite-journal"));
+    const reopened = openState(state);
+    reopened.database.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("serve source pin rejects dirty, untracked and hidden index changes", () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-source-"));
+  try {
+    const git = (...args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    writeFileSync(join(root, "source"), "verified");
+    git("add", "source");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+    assert.equal(cleanCheckout(root), git("rev-parse", "HEAD"));
+    writeFileSync(join(root, "source"), "changed");
+    assert.throws(() => cleanCheckout(root), /clean matching/);
+    git("restore", "source");
+    writeFileSync(join(root, "untracked"), "");
+    assert.throws(() => cleanCheckout(root), /clean matching/);
+    unlinkSync(join(root, "untracked"));
+    git("update-index", "--assume-unchanged", "source");
+    assert.throws(() => cleanCheckout(root), /ordinary tracked/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("local stage and complete sealed UI inventory reject changed/added/missing/link assets and stale inputs", async () => {
+  const stage = mkdtempSync(join(tmpdir(), "watt-local-stage-"));
+  const revision = "fixture";
+  const names = ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure", "editor"];
+  try {
+    for (const dir of ["worker", "public", "dist", "dist/assets"]) mkdirSync(join(stage, dir));
+    // Minimal valid empty Wasm fixtures verify manifest plumbing only.
+    const binary = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+    const files = Object.fromEntries(names.map(name => {
+      const file = "worker/" + name + ".wasm";
+      writeFileSync(join(stage, file), binary);
+      return [file, sha(binary)];
+    }));
+    const catalog = Buffer.from("[]\n");
+    writeFileSync(join(stage, "public/library.json"), catalog);
+    files["public/library.json"] = sha(catalog);
+    writeFileSync(join(stage, "ui.tsx"), "original source");
+    const manifest = { version: 2, revision, files, inputs: inventory(stage, stageIgnored) };
+    writeFileSync(join(stage, "local-stage.json"), JSON.stringify(manifest), { mode: 0o600 });
+    const asset = join(stage, "dist/assets/app.js");
+    const original = "console.log('fixture');";
+    writeFileSync(asset, original);
+    writeFileSync(join(stage, "dist/index.html"), "<script src='/assets/app.js'></script>");
+    writeFileSync(join(stage, "dist/library.json"), catalog);
+    const seal = new URL("./ui/seal-build.mjs", import.meta.url).pathname;
+    execFileSync(process.execPath, [seal, "--check-inputs"], { cwd: stage });
+    execFileSync(process.execPath, [seal, "--seal"], { cwd: stage });
+    const staged = loadStage(stage, revision);
+    assert.deepEqual(Object.keys(staged.assets).sort(), ["assets/app.js", "index.html", "library.json"]);
+    // The local handler receives only the validated asset set. A changed
+    // asset after server verification is denied rather than served.
+    const handler = localHandler({ origin, auth: { session: () => null }, ...staged });
+    const get = path => handler(new Request(origin + path, { headers: { Host: new URL(origin).host } }));
+    assert.equal((await get("/assets/app.js")).status, 200);
+    writeFileSync(asset, "modified");
+    assert.equal((await get("/assets/app.js")).status, 404);
+    assert.throws(() => loadStage(stage, revision), /UI receipt, inventory/);
+    writeFileSync(asset, original);
+    writeFileSync(join(stage, "dist/extra.js"), "extra");
+    assert.equal((await get("/extra.js")).status, 404);
+    assert.throws(() => loadStage(stage, revision), /UI receipt, inventory/);
+    unlinkSync(join(stage, "dist/extra.js"));
+    unlinkSync(asset);
+    assert.throws(() => loadStage(stage, revision), /UI receipt, inventory/);
+    symlinkSync(join(stage, "ui.tsx"), asset);
+    assert.throws(() => loadStage(stage, revision), /Unsafe local stage file/);
+    unlinkSync(asset);
+    writeFileSync(asset, original);
+    linkSync(asset, join(stage, "other"));
+    assert.throws(() => loadStage(stage, revision), /Unsafe local stage file/);
+    unlinkSync(join(stage, "other"));
+    assert.doesNotThrow(() => loadStage(stage, revision));
+    writeFileSync(join(stage, "ui.tsx"), "changed source");
+    assert.throws(() => loadStage(stage, revision), /input inventory or digest mismatch/);
+    writeFileSync(join(stage, "ui.tsx"), "original source");
+    chmodSync(stage, 0o755);
+    assert.throws(() => loadStage(stage, revision), /directory must be private|private mapped-user anchor/);
+    chmodSync(stage, 0o700);
+    assert.throws(() => loadStage(stage, "different"), /source revisions differ/);
+    assert.doesNotThrow(() => loadStage(stage, revision));
+  } finally { rmSync(stage, { recursive: true, force: true }); }
+});
