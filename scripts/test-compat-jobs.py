@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +82,29 @@ job() { check_node node node "$CONTROL/job.cjs" "$@" "two words"; }
         for count, name in [(None, "a"), (1, "b")]:
             r = self.invoke(count, f"job {name} - ok; job {name}2 {name}.done ok; barrier", False)
             self.assertEqual((r.returncode, r.stdout), (0, f"{name}\n{name}2\n"), r.stderr)
+
+    def test_term_to_shell_reaps_active_batch(self):
+        setup = SETUP.replace("target/compat.XXXXXXXX", '"$CONTROL/compat.XXXXXXXX"')
+        env = os.environ | {"CONTROL": str(self.root), "WATT_COMPAT_JOBS": "2"}
+        env.pop("WATT_COMPAT_TIMING_FILE", None)
+        with subprocess.Popen(["sh", "-c", setup + """
+check_node node node "$CONTROL/job.cjs" started - block "two words"
+barrier
+touch "$CONTROL/unreachable"
+"""], cwd=ROOT, env=env) as shell:
+            for _ in range(500):
+                try:
+                    pid = json.loads((self.root / "started").read_text())[0]
+                    break
+                except (FileNotFoundError, json.JSONDecodeError):
+                    time.sleep(.01)
+            else:
+                shell.terminate()
+                self.fail("batch did not start")
+            shell.terminate()
+            self.assertEqual(shell.wait(timeout=5), 143)
+        self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertFalse((self.root / "unreachable").exists())
 
     def test_invalid_budget_before_launch(self):
         for count in ("", "0", "1.5", "-1", "two", len(os.sched_getaffinity(0)) + 1):

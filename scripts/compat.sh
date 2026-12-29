@@ -41,9 +41,31 @@ check_node() {
         WATT="$watt" timed node "$@"
     fi
 }
+interrupt_batch() {
+    trap '' HUP INT TERM
+    kill -TERM "$scheduler" 2>/dev/null || :
+    wait "$scheduler" || :
+    # A supervisor killed without notice may have left children holding
+    # the private lease. Let watt_testdir recover it after their exit.
+    trap - EXIT
+    exit "$1"
+}
 barrier() {
     if [ "$jobs" != 1 ]; then
-        python3 -IB scripts/compat-jobs.py "$watt" < "$work/node-commands"
+        python3 -IB scripts/compat-jobs.py "$watt" < "$work/node-commands" &
+        scheduler=$!
+        trap 'interrupt_batch 129' HUP
+        trap 'interrupt_batch 130' INT
+        trap 'interrupt_batch 143' TERM
+        status=0
+        wait "$scheduler" || status=$?
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        if [ "$status" -ne 0 ]; then
+            if [ "$status" -ge 128 ]; then trap - EXIT; fi
+            return "$status"
+        fi
         : > "$work/node-commands"
     fi
 }
