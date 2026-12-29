@@ -85,9 +85,16 @@ def parse_lcov(root, tracked, text):
                 require(line > 0 and line not in seen, "duplicate/invalid LCOV line")
                 seen.add(line)
                 hit(lines, (name, line), int(count))
+        covered = sum(lines[(name, line)] for line in seen)
+        # LLVM's LCOV file summary counts some lines that the DA exporter
+        # does not emit. The matching JSON summary is verified separately.
+        # Do not silently fill missing DA rows or infer full coverage from
+        # their count. Every emitted row still has an independent identity.
         require(set(counters) == {"LF", "LH", "FNF", "FNH"}
-                and counters["LF"] == len(seen)
-                and counters["LH"] == sum(lines[(name, line)] for line in seen)
+                and 0 <= counters["LH"] <= counters["LF"]
+                and len(seen) <= counters["LF"]
+                and covered <= counters["LH"]
+                and len(seen) - covered <= counters["LF"] - counters["LH"]
                 and 0 <= counters["FNH"] <= counters["FNF"],
                 f"inconsistent LCOV totals for {name}")
         totals[name] = counters
@@ -128,6 +135,47 @@ def parse_json(root, tracked, document):
         key = tuple(sorted(code))
         hit(functions, key, function["count"])
     return functions, regions
+
+
+def verify_line_evidence(root, tracked, document, files, lines, totals):
+    # Both summaries come from independently requested exports of the same
+    # exact object/indexed profile. LLVM segment coverage can span source
+    # lines absent from DA, but never invent DA rows for those lines.
+    seen = set()
+    for entry in document["data"][0]["files"]:
+        name = source_path(root, entry["filename"], tracked)
+        require(name not in seen and name in files, "unexpected JSON source summary")
+        seen.add(name)
+        summary = entry["summary"]
+        expected = {"LF": summary["lines"]["count"], "LH": summary["lines"]["covered"],
+                    "FNF": summary["functions"]["count"], "FNH": summary["functions"]["covered"]}
+        require(expected == totals[name], f"LLVM LCOV/JSON summary differs: {name}")
+        segments = entry["segments"]
+        mapped = {}
+        previous = (0, 0)
+        for index, row in enumerate(segments):
+            require(len(row) == 6 and all(type(value) is int for value in row[:3])
+                    and all(type(value) is bool for value in row[3:]), "invalid LLVM segment")
+            line, col, count, has_count, _, gap = row
+            require(line > 0 and col > 0 and count >= 0 and (line, col) > previous,
+                    "invalid segment position/count")
+            previous = (line, col)
+            if not has_count or gap:
+                continue
+            if index + 1 == len(segments):
+                # The final segment has no active following span.
+                continue
+            end, end_col = segments[index + 1][:2]
+            require((end, end_col) > (line, col), "invalid segment end")
+            last = end if end_col > 1 else end - 1
+            if end == line:
+                last = line
+            for number in range(line, last + 1):
+                mapped[number] = mapped.get(number, False) or count > 0
+        for (path, line), covered in lines.items():
+            if path == name:
+                require(mapped.get(line) is covered, f"LCOV/JSON DA line differs: {name}:{line}")
+    require(seen == files, "missing JSON file summary")
 
 
 def union(mappings):
@@ -235,7 +283,9 @@ def export(root, tracked, item):
         require(not result.stderr, f"LLVM export warnings: {result.stderr!r}")
         return result.stdout.decode()
     files, lines, totals = parse_lcov(root, tracked, invoke("lcov"))
-    functions, regions = parse_json(root, tracked, json.loads(invoke("text")))
+    document = json.loads(invoke("text"))
+    functions, regions = parse_json(root, tracked, document)
+    verify_line_evidence(root, tracked, document, files, lines, totals)
     require({key[0] for key in lines} == files and
             {key[0] for key in regions} <= files, "inconsistent LLVM source mappings")
     for kind, path in paths.items():
@@ -287,7 +337,7 @@ def main():
                                          "scope_inventory", "toolchain")}
     binding["delta"] = review
     delta = hashlib.sha256(canonical(binding)).hexdigest()
-    print(json.dumps({"delta_sha256": delta, "delta": review, "uncovered": missed}, sort_keys=True))
+    print(json.dumps({"delta_sha256": delta, "delta": review, "uncovered": missed}, sort_keys=True), flush=True)
     require(args.reviewed_delta_sha256 == delta, "exact feature mapping review required")
     require(not any(keys for mode in missed.values() for keys in mode.values()),
             "additional feature coverage is incomplete")

@@ -27,6 +27,20 @@ coverage_jit_mode() {
     printf '%s\n' 1
 }
 
+coverage_four_mode() {
+    # Old JIT-only revisions retain their legacy gate. Once any new scope
+    # source/declaration exists or is tracked, four-mode preflight is required.
+    if grep -Eq '^[[:space:]]*(native-operator-profiles|native-threads)[[:space:]]*=' Cargo.toml ||
+       [ -e src/native_operator.rs ] || [ -L src/native_operator.rs ] ||
+       [ -e src/thread_pair/main.rs ] || [ -L src/thread_pair/main.rs ] ||
+       git ls-files --error-unmatch -- src/native_operator.rs >/dev/null 2>&1 ||
+       git ls-files --error-unmatch -- src/thread_pair/main.rs >/dev/null 2>&1; then
+        printf '%s\n' 1
+    else
+        printf '%s\n' 0
+    fi
+}
+
 coverage_evidence_begin() {
     coverage_evidence=
     requested=${WATT_COVERAGE_EVIDENCE_DIR:-}
@@ -124,7 +138,7 @@ coverage_evidence_finish() {
         joint_status=$1
         printf 'coverage_gate_exit=%s\n' "$joint_status" > outcome.txt || exit 1
         set --
-        if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
+        if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "${four_gate:-0}" = 1 ]; then
             set -- reviewed-inventory.json shard-receipts.json build-profile-receipts.json
             for profile in build-profiles/*.profraw; do
                 [ -f "$profile" ] || continue
@@ -140,6 +154,15 @@ coverage_evidence_finish() {
                     (cd jit && sha256sum --quiet -c SHA256SUMS) || exit 1
                 set -- "$@" jit.measured jit/SHA256SUMS
             fi
+        fi
+        if [ "${four_gate:-0}" = 1 ]; then
+            # A pending or failed extra gate must never become COMPLETE.
+            [ "$joint_status" = 0 ] && [ -f four-profile-final.json ] &&
+                [ -f base-seal.json ] && [ -f four-profile-spec.json ] || exit 1
+            set -- "$@" base-seal.json base-spec.json jit-cli-joint.profdata \
+                approved-extra-plan.json approved-extra-plan.sha256 four-profile-spec.json \
+                four-profile-review.log four-profile-status.json four-profile-final.json \
+                extra-operator/SHA256SUMS extra-threads/SHA256SUMS
         fi
         sha256sum identity.txt source-files.nul source.sha256 watt.instrumented unit.instrumented \
             summary.profdata rust.lcov rust.txt tests.log outcome.txt "$@" > SHA256SUMS &&

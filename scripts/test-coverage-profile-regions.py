@@ -119,6 +119,22 @@ class MappingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 profile.parse_lcov(self.root, self.sources, bad)
 
+    def test_lcov_summary_may_include_non_da_lines(self):
+        text = f"SF:{self.root / self.a}\nFNF:1\nFNH:1\nDA:1,1\nLF:2\nLH:2\nend_of_record\n"
+        files, lines, totals = profile.parse_lcov(self.root, self.sources, text)
+        doc = {"data": [{"files": [{"filename": str(self.root / self.a),
+            "summary": {"lines": {"count": 2, "covered": 2},
+                        "functions": {"count": 1, "covered": 1}},
+            "segments": [[1, 1, 1, True, True, False], [3, 1, 0, False, False, False]]}]}]}
+        profile.verify_line_evidence(self.root, self.sources, doc, files, lines, totals)
+        bad = dict(lines)
+        bad[(self.a, 1)] = False
+        with self.assertRaisesRegex(ValueError, "DA line differs"):
+            profile.verify_line_evidence(self.root, self.sources, doc, files, bad, totals)
+        doc["data"][0]["files"][0]["summary"]["lines"]["count"] = 1
+        with self.assertRaisesRegex(ValueError, "summary differs"):
+            profile.verify_line_evidence(self.root, self.sources, doc, files, lines, totals)
+
     def test_json_exact_lexical_shape_not_symbol_name(self):
         def function(name, count, end):
             return {"name": name, "count": count, "filenames": [str(self.root / self.a)],

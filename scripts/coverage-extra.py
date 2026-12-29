@@ -178,6 +178,7 @@ def traced_profile_writers(directory):
                 require(child not in threads, "duplicate traced thread identity")
                 threads[child] = tid
             if (line.startswith(("open(", "openat(", "openat2("))
+                    and re.search(r"\bO_(?:WRONLY|RDWR)\b", line)
                     and re.search(r"\)\s+= [0-9]+(?:<[^>]+>)?$", line)):
                 for path in re.findall(r'"([^"\\]+\.profraw)"', line):
                     opens.setdefault(path, set()).add(tid)
@@ -214,14 +215,18 @@ def bind_raw(directory, processes, references, allow_killed):
         require(allow_killed and producer["role"] == "watt-thread-pair"
                 and producer["worker"] and producer["exit"] == "killed by SIGKILL",
                 "normally exiting instrumented executable has no raw profile")
-    # PID+actual exec path+module identity on every raw, and independently
-    # decode one actual snapshot of each present role against discovery.
-    # llvm-profdata merges *all* selected raw files in failure-mode=any.
+    # Verify the exact counter schema of every actual raw, not a sampled
+    # first producer. Cache an identical byte digest within this group only;
+    # all selected raw files are also decoded by failure-mode=any merge.
+    schemas = {}
     for role, values in grouped.items():
-        if values:
-            path = directory / values[0]["id"]
-            require(SHARDS["profile_schema"](path) == references[role]["schema"]
-                    and SHARDS["profile_record"](path) == values[0], "raw layout differs")
+        for raw in values:
+            path = directory / raw["id"]
+            key = raw["sha256"]
+            if key not in schemas:
+                schemas[key] = SHARDS["profile_schema"](path)
+            require(schemas[key] == references[role]["schema"]
+                    and SHARDS["profile_record"](path) == raw, "raw layout differs")
     return grouped
 
 

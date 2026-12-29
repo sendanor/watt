@@ -114,11 +114,11 @@ Cargo, run WATT, or claim a native coverage result.
 
 ## Current joint gate handoff
 
-The original ordinary/JIT shell gate still pins the old 89/88 inventory
-and has no mandatory operator or threads receipt. Do not start a full
-ordinary run until the four-mode preflight, exact Linux integration
-inventories, isolated profile-producer receipts and the joint success
-condition are wired. Preserve the existing JIT guard and independent
+The shell gate now requires the current four-mode preflight, reviewed
+ordinary sharded inventory, retained exact base seal, Linux integration
+inventories, isolated profile-producer receipts and joint success
+condition. Historical JIT-only revisions retain their legacy behavior;
+the current optional feature declarations cannot use that fallback. Preserve the existing JIT guard and independent
 negative checks. Add the GC test-only module to ordinary rather than
 dropping it. The exact test inventories must come from the compiled
 libtest executables and independently reviewed lists, not source regex
@@ -196,3 +196,62 @@ with `coverage-profile-regions.py four-profile-spec.json
 need repeat. A scope runner success is not a joint coverage PASS until
 the full final classifier, original ordinary/JIT statuses, reviewed
 inventory and independent QA all succeed.
+
+## Mandatory shell workflow
+
+Run the existing `scripts/coverage.sh` only with the independently
+reviewed full ordinary inventory (`WATT_COVERAGE_INVENTORY` and its
+SHA-256), actual admitted `WATT_COVERAGE_SHARDS`/`CARGO_BUILD_JOBS`,
+the original serial test settings and a new private
+`WATT_COVERAGE_EVIDENCE_DIR`. The current four-feature-source tree refuses
+an unsharded ordinary suite or filtered Cargo arguments before compilation.
+Set optional `WATT_COVERAGE_OPERATOR_WARM_TARGET` and
+`WATT_COVERAGE_THREADS_WARM_TARGET` to already completed authorized
+dependency targets if available; only reflink copying is permitted.
+
+The first invocation completes the ordinary and original JIT gates
+once, seals the real objects, profiles, case lists, source/config/toolchain
+and same-run lease, then discovers the two extra scopes' actual inventories.
+It exits nonzero while awaiting independent review. It prints the private
+work and evidence paths. The original JIT strict and environment-pair
+profiles remain distinct; a separate same-CLI indexed union is used only
+for source mapping coverage.
+
+Review the generated `<work>/extra-review-plan.json` and its exact digest.
+Then resume with the same retained work/evidence (no rebuilding and no
+ordinary/JIT rerun):
+
+```sh
+scripts/coverage.sh --resume "$work" "$receipt" "$reviewed_plan" "$reviewed_plan_sha"
+```
+
+This executes the two exact feature scopes and retains their actual
+producer evidence, four-profile spec and mapping review log. It still
+exits nonzero until the exact mapping digest is independently approved.
+If a feature fails, completed same-run scopes remain verifiable and
+incomplete evidence is not silently overwritten.
+
+After reviewing every additional mapping/uncovered record, finalize:
+
+```sh
+scripts/coverage.sh --finalize "$work" "$receipt" "$reviewed_delta_sha"
+```
+
+Finalization revalidates the same source/config/toolchain, retained
+ordinary/JIT objects, case/producer inventories, raw and indexed profile
+identities, approved extra plan and all four statuses. It recomputes
+the reviewed exact mapping digest from the already evaluated immutable
+spec/log, so it does not rerun tests or LLVM exports. Any missing,
+changed, failed or uncovered evidence returns nonzero and preserves the
+private directory. Only an actual joint pass writes
+`four-profile-final.json`, the complete receipt and the final pass status.
+No phase may accept evidence from another checkout, lease or run.
+
+LLVM may report more summary lines than explicit LCOV DA rows; compare
+LF/LH/FNF/FNH with the exact matching LLVM JSON file summary, check each
+unique emitted DA line against the JSON counted segments, and check
+feature-only lexical function and code region identities independently.
+No synthetic DA row or borrowed feature counter is added. Every actual
+raw file must match its exact module and decoded counter schema and have
+a successful write-capable traced open by its real process or a traced
+thread of that process.

@@ -9,11 +9,83 @@ fi
 cd "$(dirname "$0")/.."
 . ./scripts/coverage-evidence.sh
 jit_gate=$(coverage_jit_mode) || exit 2
+four_gate=$(coverage_four_mode) || exit 2
 PATH="$(rustc --print target-libdir)/../bin:$PATH"
 command -v llvm-cov >/dev/null && command -v llvm-profdata >/dev/null || {
     echo 'Install llvm-tools-preview or matching LLVM tools on PATH.' >&2
     exit 1
 }
+# Resume/finalize only an existing exact same-run seal; never start the
+# ordinary suite again for a pending case or delta review.
+coverage_resume() {
+    action=$1
+    shift
+    [ "$four_gate" = 1 ] && [ "$jit_gate" = 1 ] || exit 2
+    [ "$#" -ge 3 ] || { echo 'Expected work, receipt and reviewed input.' >&2; exit 2; }
+    work=$1
+    coverage_evidence=$2
+    shift 2
+    [ -d "$work" ] && [ ! -L "$work" ] && [ -d "$coverage_evidence" ] &&
+        [ ! -L "$coverage_evidence" ] || exit 2
+    [ ! -e "$coverage_evidence/COMPLETE" ] && [ ! -L "$coverage_evidence/COMPLETE" ] ||
+        { echo 'Coverage receipt already complete.' >&2; exit 2; }
+    exec 9<"$work/.watt-test-lock"
+    flock -n 9 || { echo 'Coverage run has an active lease holder.' >&2; exit 2; }
+    export WATT_TEST_SCRATCH="$work"
+    python3 -IB scripts/coverage-joint.py verify "$work" "$coverage_evidence"
+    if [ "$action" = --resume ]; then
+        [ "$#" = 2 ] || { echo 'Expected reviewed plan and its SHA-256.' >&2; exit 2; }
+        approved=$coverage_evidence/approved-extra-plan.json
+        approved_sha=$coverage_evidence/approved-extra-plan.sha256
+        actual=$(sha256sum "$1")
+        [ "${actual%% *}" = "$2" ] || { echo 'Reviewed plan hash differs.' >&2; exit 2; }
+        if [ -e "$approved" ] || [ -e "$approved_sha" ]; then
+            [ -f "$approved" ] && [ ! -L "$approved" ] && [ -f "$approved_sha" ] &&
+                [ ! -L "$approved_sha" ] && [ "$(cat "$approved_sha")" = "$2" ] &&
+                cmp -s "$1" "$approved" || exit 2
+        else
+            (umask 077; set -C; cat "$1" > "$approved"; printf '%s\n' "$2" > "$approved_sha")
+        fi
+        if python3 -IB scripts/coverage-extra.py "$work" "$coverage_evidence" \
+                "$coverage_evidence/base-spec.json" "$approved" --reviewed-plan-sha256 "$2" --resume; then
+            # Even an already reviewed mapping must have its same-run final
+            # seal, not a standalone extra-run exit code.
+            echo 'Exact extra profile evidence requires joint finalization.' >&2
+        else
+            echo "Extra coverage evidence retained: $coverage_evidence" >&2
+        fi
+        exit 2
+    fi
+    [ "$action" = --finalize ] && [ "$#" = 1 ] || exit 2
+    python3 -IB scripts/coverage-joint.py finalize "$work" "$coverage_evidence" \
+        --reviewed-delta-sha256 "$1"
+    coverage_commit=$(git rev-parse HEAD)
+    coverage_tree=$(git rev-parse 'HEAD^{tree}')
+    coverage_evidence_finish 0
+    # Only the current approved complete gate may collect its own private
+    # scratch. Retained receipt objects, profiles and manifests stay intact.
+    exec 9>&-
+    (
+        flock -n 8 || exit 2
+        [ "$(cat "$work/.watt-test-owner")" = watt-sharded-retained-v1 ] || exit 2
+        rm -rf "$work"
+    ) 8<"$work/.watt-test-lock"
+    exit 0
+}
+case "${1:-}" in
+    --resume|--finalize) coverage_resume "$@" ;;
+esac
+if [ "$four_gate" = 1 ]; then
+    [ "$jit_gate" = 1 ] && [ "$#" = 0 ] &&
+        [ -n "${WATT_COVERAGE_SHARDS:-}" ] && [ -n "${WATT_COVERAGE_INVENTORY:-}" ] &&
+        [ -n "${WATT_COVERAGE_INVENTORY_SHA256:-}" ] &&
+        [ -n "${WATT_COVERAGE_EVIDENCE_DIR:-}" ] &&
+        [ -n "${CARGO_BUILD_JOBS:-}" ] || {
+        echo 'Four-mode coverage requires the reviewed unfiltered sharded inventory, explicit admitted jobs and retained evidence.' >&2
+        exit 2
+    }
+    python3 -IB scripts/coverage-profile-regions.py --inventory-only >/dev/null
+fi
 export CARGO_TARGET_DIR="$PWD/target"
 out="$CARGO_TARGET_DIR/coverage"
 mkdir -p "$out"
@@ -52,6 +124,11 @@ if [ "$jit_gate" = 1 ]; then
     python3 -IB scripts/test-coverage-jit.py
     python3 -IB scripts/test-coverage-jit-lifecycle.py
     python3 -IB scripts/coverage-jit.py --preflight "$work" "$coverage_evidence"
+    if [ "$four_gate" = 1 ]; then
+        python3 -IB scripts/test-coverage-profile-regions.py
+        python3 -IB scripts/test-coverage-extra.py
+        python3 -IB scripts/test-coverage-joint.py
+    fi
 fi
 if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
     [ -n "$coverage_evidence" ] || { echo 'Sharded coverage requires retained evidence.' >&2; exit 2; }
@@ -135,9 +212,13 @@ cargo build --locked "$@"
 find src -type f -name '*.rs' -print | sort > "$work/expected"
 sed -n 's|^SF:.*/src/|src/|p' "$out/rust.lcov" | sort > "$work/measured"
 gate=0
-if [ "$jit_gate" = 1 ]; then
-    # The complete inventory includes all 89 files. The ordinary executable
-    # cannot contain the feature-only guard, whose own counters must follow.
+if [ "$four_gate" = 1 ]; then
+    python3 -IB scripts/coverage-profile-regions.py --inventory-only | \
+        python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin)["scope_inventory"]["ordinary"]["mapped_sources"]))' \
+        > "$work/ordinary.expected"
+    diff -u "$work/ordinary.expected" "$work/measured" || gate=$?
+elif [ "$jit_gate" = 1 ]; then
+    # Historical JIT-only source inventory.
     grep -vxF 'src/host/test_jit_cache.rs' "$work/expected" > "$work/ordinary.expected"
     [ "$(wc -l < "$work/expected" | tr -d ' ')" = 89 ] &&
         [ "$(wc -l < "$work/ordinary.expected" | tr -d ' ')" = 88 ] || gate=2
@@ -163,7 +244,7 @@ if [ "$jit_gate" = 1 ]; then
             if [ -f "$work/jit.measured" ] &&
                 [ "$(cat "$work/jit.measured")" = 'src/host/test_jit_cache.rs' ] &&
                 (cat "$work/measured" "$work/jit.measured" | sort > "$work/joint.measured") &&
-                diff -u "$work/expected" "$work/joint.measured" &&
+                { [ "$four_gate" = 1 ] || diff -u "$work/expected" "$work/joint.measured"; } &&
                 cp "$work/jit.measured" "$coverage_evidence/jit.measured" &&
                 (cd "$coverage_evidence/jit" && sha256sum --quiet -c SHA256SUMS); then
                 printf '%s\n' 0 > "$coverage_evidence/jit.status"
@@ -187,6 +268,27 @@ if [ "$jit_gate" = 1 ]; then
     else
         printf '%s\n' not-run > "$coverage_evidence/jit.status"
     fi
+fi
+if [ "$four_gate" = 1 ]; then
+    [ "$gate" = 0 ] || { echo "Ordinary/JIT coverage failed; evidence retained: $coverage_evidence" >&2; exit "$gate"; }
+    export WATT_TEST_SCRATCH="$work"
+    python3 -IB scripts/coverage-joint.py seal "$work" "$coverage_evidence" \
+        --inventory-sha "$WATT_COVERAGE_INVENTORY_SHA256" --shards "$WATT_COVERAGE_SHARDS"
+    # Mandatory extra scope discovery. It does not execute any test case,
+    # and preserves exact objects for the subsequent independently reviewed
+    # plan. Both normal and pending paths exit nonzero before COMPLETE.
+    set -- "$work" "$coverage_evidence" "$coverage_evidence/base-spec.json" --discover-only
+    if [ -n "${WATT_COVERAGE_OPERATOR_WARM_TARGET:-}" ]; then
+        set -- "$@" --operator-warm-target "$WATT_COVERAGE_OPERATOR_WARM_TARGET"
+    fi
+    if [ -n "${WATT_COVERAGE_THREADS_WARM_TARGET:-}" ]; then
+        set -- "$@" --threads-warm-target "$WATT_COVERAGE_THREADS_WARM_TARGET"
+    fi
+    if python3 -IB scripts/coverage-extra.py "$@"; then
+        echo 'Unexpected discovery success; joint coverage still pending.' >&2
+    fi
+    echo "Four-mode coverage pending review; work=$work receipt=$coverage_evidence" >&2
+    exit 2
 fi
 # The receipt records the actual joint outcome, including a coverage miss.
 # Neither an ordinary-only pass nor a missing feature receipt can pass.

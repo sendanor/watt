@@ -64,6 +64,9 @@ class Tests(unittest.TestCase):
         (self.root / "trace.101").write_text(
             f'openat(AT_FDCWD, "{raw}", O_RDWR|O_CREAT, 0600) = 4\n')
         self.assertEqual(extra.traced_profile_writers(self.root), {str(raw): {100}})
+        (self.root / "trace.201").write_text(
+            f'openat(AT_FDCWD, "{raw}", O_RDONLY) = 5\n')
+        self.assertEqual(extra.traced_profile_writers(self.root), {str(raw): {100}})
         (self.root / "trace.200").write_text(
             f'openat(AT_FDCWD, "{raw}", O_RDWR|O_CREAT, 0600) = 7\n')
         self.assertEqual(extra.traced_profile_writers(self.root), {str(raw): {100, 200}})
@@ -71,7 +74,7 @@ class Tests(unittest.TestCase):
     def test_missing_normal_exit_or_wrong_writer_fail_closed(self):
         raw = self.root / "1_0-100.profraw"
         raw.write_bytes(b"synthetic")
-        record = {"id": raw.name, "module": "1_0", "pid": 100}
+        record = {"id": raw.name, "module": "1_0", "pid": 100, "sha256": "fixture"}
         refs = {"watt-thread-pair": {"module": "1_0", "schema": "test"}}
         processes = {100: {"role": "watt-thread-pair", "exit": "exited with 0", "worker": False},
                      101: {"role": "watt-thread-pair", "exit": "killed by SIGKILL", "worker": True}}
@@ -93,6 +96,27 @@ class Tests(unittest.TestCase):
                 f'openat(AT_FDCWD, "{raw}", O_RDWR|O_CREAT, 0600) = 4\n')
             with self.assertRaisesRegex(ValueError, "profile writer"):
                 extra.bind_raw(self.root, processes, refs, True)
+        finally:
+            extra.SHARDS.clear()
+            extra.SHARDS.update(previous)
+
+    def test_second_raw_schema_is_verified(self):
+        refs = {"watt-thread-pair": {"module": "1_0", "schema": "good"}}
+        records = {}
+        processes = {}
+        previous = extra.SHARDS.copy()
+        try:
+            for pid in (100, 101):
+                path = self.root / f"1_0-{pid}.profraw"
+                path.write_bytes(b"synthetic")
+                records[path.name] = {"id": path.name, "module": "1_0", "pid": pid, "sha256": str(pid)}
+                processes[pid] = {"role": "watt-thread-pair", "exit": "exited with 0", "worker": False}
+                (self.root / f"trace.{pid}").write_text(
+                    f'openat(AT_FDCWD, "{path}", O_RDWR|O_CREAT, 0600) = 4\n')
+            extra.SHARDS["profile_record"] = lambda path: records[path.name]
+            extra.SHARDS["profile_schema"] = lambda path: "good" if path.name.endswith("100.profraw") else "bad"
+            with self.assertRaisesRegex(ValueError, "raw layout differs"):
+                extra.bind_raw(self.root, processes, refs, False)
         finally:
             extra.SHARDS.clear()
             extra.SHARDS.update(previous)

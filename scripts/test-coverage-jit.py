@@ -22,7 +22,7 @@ def record(path):
 class Admission(unittest.TestCase):
     def test_inventory(self):
         all_files = sorted(str(path) for path in Path("src").rglob("*.rs") if path.is_file())
-        stock = [path for path in all_files if path != guard]
+        stock = sorted(gate["ordinary_paths"](all_files))
         self.assertEqual(len(gate["JOB_SOURCES"]), 19)
         gate["inventory"](all_files, stock)
         for invalid in (stock[:-1], all_files, stock[:-1] + [shared], stock[:-1] + [guard]):
@@ -35,7 +35,7 @@ class Admission(unittest.TestCase):
         for path in all_files:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 changed = ["src/unexpected.rs" if p == path else p for p in all_files]
-                gate["inventory"](changed, [p for p in changed if p != guard])
+                gate["inventory"](changed, sorted(gate["ordinary_paths"](changed)))
 
     def test_both_files_need_full_counts(self):
         paths = {guard: True, shared: True}

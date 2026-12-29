@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Fast independent seal/final-review controls; no WATT build or execution."""
+import copy
+import importlib.util
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+here = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("joint", here / "coverage-joint.py")
+joint = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(joint)
+
+
+class Joint(unittest.TestCase):
+    def mapping(self):
+        spec = {"commit": "commit", "tree": "tree", "sources": {}, "config": {},
+                "scope_inventory": {}, "toolchain": {}}
+        delta = {mode: {kind: [["source", 1]] for kind in ("lines", "functions", "regions")}
+                 for mode in ("jit", "operator", "threads")}
+        missed = {mode: {kind: [] for kind in ("lines", "functions", "regions")}
+                  for mode in delta}
+        binding = dict(spec, delta=delta)
+        sha = hashlib.sha256(joint.REGIONS.canonical(binding)).hexdigest()
+        return spec, {"delta_sha256": sha, "delta": delta, "uncovered": missed}
+
+    def review(self, spec, value, status=2, message="Coverage profile supplement: exact feature mapping review required"):
+        joint.reviewed_mapping(spec, status, json.dumps(value) + "\n" + message + "\n",
+                               value["delta_sha256"])
+
+    def test_exact_pending_mapping_can_finalize_without_reexecution(self):
+        spec, value = self.mapping()
+        self.review(spec, value)
+        self.review(spec, value, 0, "Verified independently mapped additional feature source coverage.")
+        # Stderr may precede the buffered finding on an older invocation.
+        joint.reviewed_mapping(spec, 2, "Coverage profile supplement: exact feature mapping review required\n"
+                               + json.dumps(value) + "\n", value["delta_sha256"])
+
+    def test_missing_stale_or_uncovered_mapping_never_passes(self):
+        spec, value = self.mapping()
+        for kind in ("lines", "functions", "regions"):
+            altered = copy.deepcopy(value)
+            altered["uncovered"]["threads"][kind].append(["source", 1])
+            with self.assertRaisesRegex(ValueError, "uncovered"):
+                self.review(spec, altered)
+        altered = copy.deepcopy(value)
+        del altered["delta"]["operator"]
+        with self.assertRaises(ValueError):
+            self.review(spec, altered)
+        altered = dict(spec, commit="another")
+        with self.assertRaisesRegex(ValueError, "reviewed exact mapping"):
+            self.review(altered, value)
+        with self.assertRaisesRegex(ValueError, "classifier failed"):
+            self.review(spec, value, 2, "arbitrary failure")
+
+    def test_manifest_exact_membership_and_content(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            data = root / "artifact"
+            data.write_bytes(b"fixture")
+            (root / "SHA256SUMS").write_text(joint.digest(data) + "  artifact\n")
+            self.assertEqual(joint.manifest_tree(root), joint.digest(root / "SHA256SUMS"))
+            (root / "extra").write_bytes(b"extra")
+            with self.assertRaisesRegex(ValueError, "hash/file inventory"):
+                joint.manifest_tree(root)
+            (root / "extra").unlink()
+            data.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "hash/file inventory"):
+                joint.manifest_tree(root)
+
+    def test_failed_scope_status_is_not_success(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "scope.status"
+            with self.assertRaises(ValueError):
+                joint.file_status(path)
+            for value in ("2\n", "not-run\n", "0", "00\n"):
+                path.write_text(value)
+                with self.assertRaises(ValueError):
+                    joint.file_status(path)
+            path.write_text("0\n")
+            joint.file_status(path)
+
+
+if __name__ == "__main__":
+    unittest.main()
