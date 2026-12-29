@@ -5,7 +5,7 @@ import { closeSync, openSync, mkdtempSync, readFileSync, rmSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { WASI } from "node:wasi"
-// TODO WATT-130 Exercise every implemented lane, loop and byte rule on the same hosts.
+// Keep scalar controls for every accepted group and every rejected rewrite.
 const sourceTool = readFileSync(new URL("../bootstrap/source.watt", import.meta.url), "utf8")
 const work = mkdtempSync(join(tmpdir(), "watt-simd-hints-"))
 for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {

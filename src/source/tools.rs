@@ -474,7 +474,7 @@ impl Snapshot {
         Ok(one)
     }
 
-    // TODO WATT-100 Match opt-in text ranges to the exact original bytes reported in JSON.
+    // Opt-in text and JSON share the original byte interval.
     fn lint(&mut self, tree: &Tree<'_>) {
         for top in &tree.root.children {
             let Some(f) = top.function_body() else {

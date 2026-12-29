@@ -8,7 +8,7 @@ use wasm_encoder::{
 };
 use wasmparser::Payload;
 use wast::core::{FuncKind, ModuleField, ModuleKind};
-// TODO WATT-135 Match guest and native reports when a defined function has no counted sites.
+// A defined function can have no counted sites.
 struct Origin {
     file: String,
     name: String,
