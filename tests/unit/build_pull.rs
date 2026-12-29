@@ -81,10 +81,13 @@ fn remote_products_match_the_receipt_manifest_and_both_limits() -> Result<()> {
     let err = Artifact::checked("stderr", out.media_type, 2, out.sha256)?;
     result.identity.recipe = Recipe::Test;
     check_manifest(&result, &list[1..], 2)?;
+    assert!(check_manifest(&result, &[], 2).is_err());
+    assert!(check_manifest(&result, std::slice::from_ref(&err), 2).is_err());
     assert!(check_manifest(&result, &list, 10).is_err());
-    result.identity.recipe = Recipe::Build;
     result.status = Status::Failed;
     result.exit_code = Some(2);
+    check_manifest(&result, std::slice::from_ref(&err), 2)?;
+    result.identity.recipe = Recipe::Build;
     check_manifest(&result, &[err], 2)?;
     assert!(check_manifest(&result, &list, 10).is_err());
     result.exit_code = None;

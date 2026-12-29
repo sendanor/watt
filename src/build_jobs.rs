@@ -159,6 +159,11 @@ fn check_manifest(receipt: &Receipt, manifest: &[Artifact], max_bytes: u64) -> R
         names.contains("module.wasm") == built,
         "unexpected build artifact manifest"
     );
+    // The test recipe emits at least one result line on success. A
+    // diagnostic stream alone cannot stand in for the test report.
+    if receipt.identity.recipe == Recipe::Test && receipt.status == Status::Succeeded {
+        ensure!(names.contains("stdout"), "missing test output");
+    }
     Ok(())
 }
 
