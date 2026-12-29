@@ -638,12 +638,16 @@ impl Project {
     pub fn result(&mut self, id: &str) -> Result<&Receipt> {
         let job = self.jobs.get_mut(id).context("unknown build job")?;
         job.finish(false);
-        Ok(&job.receipt)
+        Ok(&self.completed(id)?.receipt)
     }
 
     fn completed(&self, id: &str) -> Result<&Job> {
         let job = self.jobs.get(id).context("unknown build job")?;
         ensure!(job.worker.is_none(), "read the completed job result first");
+        // Apply the same manifest contract as the worker client before a
+        // local reader sees a receipt, list or product. Only copy metadata.
+        let manifest: Vec<_> = job.products.iter().map(|p| p.info.clone()).collect();
+        check_manifest(&job.receipt, &manifest, self.limits.output_bytes)?;
         Ok(job)
     }
 

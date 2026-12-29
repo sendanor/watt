@@ -234,7 +234,7 @@ fn broker_polls_without_joining_running_job() -> Result<()> {
                 status: 0,
                 stdout: vec![],
                 stderr: vec![],
-                wasm: None,
+                wasm: Some(b"\0asm\x01\0\0\0".to_vec()),
             });
         (Duration::ZERO, result)
     });
@@ -363,5 +363,81 @@ fn broker_rejects_and_reaps_preexisting_active_worker() -> Result<()> {
     assert!(cancel.load(Ordering::Acquire));
     assert_eq!(broker.projects.len(), 1);
     assert!(!broker.projects.contains_key("active"));
+    Ok(())
+}
+
+#[test]
+fn broker_checks_successful_recipe_outputs_before_returning_a_result_or_list() -> Result<()> {
+    for (recipe, missing) in [
+        (Recipe::Build, "unexpected build artifact manifest"),
+        (Recipe::Test, "missing test output"),
+    ] {
+        let (_cleanup, mut p) = fixture("project")?;
+        let diagnostic =
+            || Product::new("stderr", "application/octet-stream", b"detail\n".to_vec());
+        let output = match recipe {
+            Recipe::Build => Product::new(
+                "module.wasm",
+                "application/wasm",
+                b"\0asm\x01\0\0\0".to_vec(),
+            ),
+            Recipe::Test => Product::new(
+                "stdout",
+                "application/octet-stream",
+                b"PASS test_main (1)\n".to_vec(),
+            ),
+        };
+        let expected = output.info.clone();
+        for (id, status, products) in [
+            ("empty", Status::Succeeded, vec![]),
+            ("diagnostic", Status::Succeeded, vec![diagnostic()]),
+            ("complete", Status::Succeeded, vec![output]),
+            ("failed", Status::Failed, vec![diagnostic()]),
+        ] {
+            let mut receipt = receipt(&p, id, status);
+            receipt.identity.recipe = recipe;
+            if status == Status::Failed {
+                receipt.exit_code = Some(2);
+            }
+            p.jobs.insert(
+                id.into(),
+                Job {
+                    receipt,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    worker: None,
+                    products,
+                },
+            );
+        }
+        let mut broker = Broker::new(1, 1)?;
+        broker.register(p)?;
+        let reader = broker.authorize("project", READER)?;
+        for id in ["empty", "diagnostic"] {
+            for request in [
+                Request::List { job: id.into() },
+                Request::Result { job: id.into() },
+            ] {
+                assert!(
+                    matches!(broker.dispatch(&reader, request), Err(err) if err.to_string() == missing)
+                );
+            }
+        }
+        for (id, status, item) in [
+            ("complete", Status::Succeeded, expected),
+            ("failed", Status::Failed, diagnostic().info),
+        ] {
+            assert!(
+                matches!(broker.dispatch(&reader, Request::Result { job: id.into() })?,
+                Response::Result { receipt } if receipt.status == status)
+            );
+            assert!(
+                matches!(broker.dispatch(&reader, Request::List { job: id.into() })?,
+                Response::List { artifacts, .. } if artifacts.as_slice() == std::slice::from_ref(&item))
+            );
+        }
+        assert!(fs::read_dir(&broker.projects["project"].output)?
+            .next()
+            .is_none());
+    }
     Ok(())
 }
