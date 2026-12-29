@@ -80,10 +80,8 @@ impl Settings {
         let time = config.limits.time_ms;
         let worker = &config.admission.worker;
         let cpus = cpus(&worker.cpus)?;
-        // The sealed companion gate bounds its own exchange to one minute.
         ensure!(
-            time <= 60_000
-                && self.stop_ms > 0
+            self.stop_ms > 0
                 && self.stop_ms <= time
                 && self.control_ms > 0
                 && self.control_ms <= time

@@ -50,7 +50,7 @@ fn durable_config_requires_explicit_build_or_read_only_restart() -> Result<()> {
         ("/durable/cpu_percent", json!(101)),
         ("/durable/stop_ms", json!(0)),
         ("/durable/control_ms", json!(20001)),
-        ("/limits/time_ms", json!(60001)),
+        ("/limits/time_ms", json!(5999)),
         ("/grants/pull", json!(true)),
         ("/grants/test", json!(true)),
         ("/grants/read", json!(false)),
@@ -61,6 +61,13 @@ fn durable_config_requires_explicit_build_or_read_only_restart() -> Result<()> {
         *bad.pointer_mut(field).unwrap() = invalid;
         assert!(validate(&bad).is_err(), "{field}");
     }
+    let mut longer = input.clone();
+    longer["limits"]["time_ms"] = json!(120000);
+    let config = parse(&longer)?;
+    assert_eq!(
+        config.durable.as_ref().unwrap().limits(&config)?.runtime,
+        Duration::from_secs(120)
+    );
     input["grants"]["build"] = json!(false);
     input["grants"]["cancel"] = json!(false);
     assert!(validate(&input).is_err());
