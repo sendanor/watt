@@ -108,6 +108,42 @@ impl Body {
     }
 }
 
+// Do not infer heap effects from linear-memory labels or silently treat a
+// newly available GC instruction as pure. Derive the complete proposal set
+// from the pinned decoder, not a hand-maintained subset of mutating ops.
+// This boundary can be removed only once C0, C1 and C3 agree on GC effects.
+fn require_reviewed_effects(op: &Operator<'_>) -> Result<()> {
+    macro_rules! proposal_is_gc {
+        (gc) => {
+            true
+        };
+        ($other:ident) => {
+            false
+        };
+    }
+    macro_rules! match_proposal {
+        ($( @$proposal:ident $variant:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident)*) => {
+            match op {
+                $(Operator::$variant $({ $($arg: _),* })? => proposal_is_gc!($proposal),)*
+            }
+        };
+    }
+    ensure!(
+        !wasmparser::for_each_operator!(match_proposal),
+        "GC_EFFECTS_UNSUPPORTED: declared effects require reviewed GC semantics"
+    );
+    Ok(())
+}
+
+// The GC proposal permits allocation in constant expressions. Check all
+// reference-valued initializers, even when no function reads the result.
+fn check_initializer(expr: wasmparser::ConstExpr<'_>) -> Result<()> {
+    for op in expr.get_operators_reader() {
+        require_reviewed_effects(&op?)?;
+    }
+    Ok(())
+}
+
 pub fn check(bytes: &[u8], limits: &Limits) -> Result<()> {
     check_linked(bytes, limits, &LinkedLimits::new())
 }
@@ -138,10 +174,35 @@ pub(crate) fn check_linked(bytes: &[u8], limits: &Limits, linked: &LinkedLimits)
                     }
                 }
             }
+            Payload::GlobalSection(globals) => {
+                for global in globals {
+                    check_initializer(global?.init_expr)?;
+                }
+            }
+            Payload::TableSection(tables) => {
+                for table in tables {
+                    if let wasmparser::TableInit::Expr(expr) = table?.init {
+                        check_initializer(expr)?;
+                    }
+                }
+            }
+            Payload::ElementSection(elements) => {
+                for segment in elements {
+                    if let wasmparser::ElementItems::Expressions(_, items) = segment?.items {
+                        for expr in items {
+                            check_initializer(expr?)?;
+                        }
+                    }
+                }
+            }
             Payload::CodeSectionEntry(code) => {
                 let mut body = Body::default();
                 for op in code.get_operators_reader()? {
-                    body.observe(op?);
+                    let op = op?;
+                    // A declared bound applies this check to the entire
+                    // linked module, independently of call-graph precision.
+                    require_reviewed_effects(&op)?;
+                    body.observe(op);
                 }
                 bodies.push(body);
             }
@@ -226,4 +287,65 @@ pub fn check_literal_calls(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod gc_effect_tests {
+    use super::*;
+
+    #[test]
+    fn gc_operations_cannot_satisfy_unreviewed_declared_effects() -> Result<()> {
+        let empty = Limits::new();
+        let declared = Limits::from([("root".to_owned(), BTreeSet::new())]);
+        let linked = LinkedLimits::from([(0, ("linked".to_owned(), BTreeSet::new()))]);
+        for raw in [
+            "(module (type $T (struct (field i32))) (func (export \"root\") i32.const 1 struct.new $T drop))",
+            "(module (type $T (struct (field i32))) (func (export \"root\") (param (ref $T)) local.get 0 struct.get $T 0 drop))",
+            "(module (type $T (struct (field (mut i32)))) (func (export \"root\") (param (ref $T)) local.get 0 i32.const 1 struct.set $T 0))",
+            "(module (type $A (array (mut i32))) (func (export \"root\") (param (ref $A) (ref $A)) local.get 0 i32.const 0 local.get 1 i32.const 0 i32.const 1 array.copy $A $A))",
+            "(module (type $T (struct)) (func (export \"root\") (param anyref) local.get 0 ref.cast (ref $T) drop))",
+            "(module (func (export \"root\") i32.const 1 ref.i31 i31.get_s drop))",
+            "(module (func (export \"root\") (param eqref eqref) local.get 0 local.get 1 ref.eq drop))",
+            r#"(module (global i31ref (ref.i31 (i32.const 1))) (func (export "root")))"#,
+            r#"(module (table 1 i31ref (ref.i31 (i32.const 1))) (func (export "root")))"#,
+            r#"(module (elem i31ref (ref.i31 (i32.const 1))) (func (export "root")))"#,
+            // GC in a separate function must not be hidden by an incomplete
+            // future typed/indirect call graph or an unrelated export.
+            "(module (func (export \"root\")) (func i32.const 1 ref.i31 drop))",
+        ] {
+            let bytes = wat::parse_str(raw)?;
+            // Valid raw modules remain unaffected without a declared effect
+            // bound; the normal compiler's GC gate is independent of this.
+            let features = wasmparser::WasmFeatures::WASM2
+                | wasmparser::WasmFeatures::GC | wasmparser::WasmFeatures::FUNCTION_REFERENCES;
+            wasmparser::Validator::new_with_features(features).validate_all(&bytes)?;
+            check(&bytes, &empty)?;
+            for result in [check(&bytes, &declared), check_linked(&bytes, &empty, &linked)] {
+                let error = result.unwrap_err();
+                assert!(error.to_string().starts_with("GC_EFFECTS_UNSUPPORTED:"), "{error}");
+            }
+        }
+        // A declared pure scalar contract still passes. Ordinary linear
+        // memory remains tracked rather than being classified as GC.
+        let scalar = wat::parse_str("(module (func (export \"root\") (result i32) i32.const 42))")?;
+        check(&scalar, &declared)?;
+        let ordinary_references = wat::parse_str("(module (func (export \"root\") (result i32) ref.null func ref.is_null) (func (param externref) local.get 0 ref.is_null drop))")?;
+        wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::WASM2)
+            .validate_all(&ordinary_references)?;
+        check(&ordinary_references, &declared)?;
+        check_linked(&ordinary_references, &empty, &linked)?;
+        let linear = wat::parse_str(
+            "(module (memory 1) (func (export \"root\") i32.const 0 i32.load drop))",
+        )?;
+        let error = check(&linear, &declared).unwrap_err();
+        assert_eq!(error.to_string(), "UNDECLARED_EFFECT root: memory.read");
+        check(
+            &linear,
+            &Limits::from([(
+                "root".to_owned(),
+                BTreeSet::from(["memory.read".to_owned()]),
+            )]),
+        )?;
+        Ok(())
+    }
 }

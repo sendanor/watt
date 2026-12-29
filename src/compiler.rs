@@ -214,7 +214,8 @@ fn validate_source(
         Ok(checked) => return Ok(checked),
         Err(error) => error,
     };
-    let error = if profile == ExecutionProfile::Deterministic {
+    // Do not compose the test-only recursive source validator with memory64.
+    let error = if profile == ExecutionProfile::Deterministic && !validator.features().gc() {
         // Only C0 build validation can add memory64 here. The selected
         // exception and relaxed profiles never acquire this capability.
         match memory_widths(bytes) {
@@ -254,10 +255,22 @@ fn validate_library(validator: &mut Validator, bytes: &[u8]) -> Result<wasmparse
         .context("invalid WebAssembly or unsupported C0 feature")
 }
 
+// A function's parameters and results do not identify its enclosing
+// recursion group. Keep the validator identity beside the ABI for the
+// duration of this link. It must never become an emitted type index.
+#[derive(Debug)]
+struct CanonicalSignature<'a> {
+    id: wasmparser::types::CoreTypeId,
+    abi: &'a FuncType,
+}
+
 // Source type-only imports identify a raw module-local index. Bounds and
 // canonical kind must both be checked before accessing the function signature;
 // a recursive struct/array member is not a function even at a valid index.
-fn canonical_function_type(checked: &wasmparser::types::Types, index: u32) -> Result<&FuncType> {
+fn canonical_function_type(
+    checked: &wasmparser::types::Types,
+    index: u32,
+) -> Result<CanonicalSignature<'_>> {
     ensure!(
         (index as usize) < checked.type_count(),
         "missing function type"
@@ -268,11 +281,12 @@ fn canonical_function_type(checked: &wasmparser::types::Types, index: u32) -> Re
     let wasmparser::CompositeInnerType::Func(signature) = &checked[id].composite_type.inner else {
         bail!("missing function type");
     };
-    Ok(signature)
+    Ok(CanonicalSignature { id, abi: signature })
 }
 
 #[derive(Clone)]
 struct Function {
+    type_id: wasmparser::types::CoreTypeId,
     signature: FuncType,
     index: u32,
 }
@@ -376,6 +390,8 @@ struct Linker<'a> {
     linked_effects: source::effects::LinkedLimits,
     library_references: BTreeSet<u32>,
     types: enc::TypeSection,
+    // Encoder length counts groups. Binary indices count their members.
+    type_members: u32,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
     code: enc::CodeSection,
@@ -1085,7 +1101,13 @@ impl Linker<'_> {
         Ok(file)
     }
 
-    fn resolve(&mut self, path: &Path, module: &str, name: &str, ty: &FuncType) -> Result<u32> {
+    fn resolve(
+        &mut self,
+        path: &Path,
+        module: &str,
+        name: &str,
+        expected: CanonicalSignature<'_>,
+    ) -> Result<u32> {
         let parent = path.parent().context("missing parent")?;
         let file = if self.buffers.is_some() {
             self.editor_path(parent, module)?
@@ -1129,10 +1151,15 @@ impl Linker<'_> {
         let target = self.libraries[&file]
             .get(name)
             .with_context(|| format!("missing function export {name:?}"))?;
+        let ty = expected.abi;
         ensure!(
             &target.signature == ty,
             "incompatible signature for {name:?}: expected {ty:?}, found {:?}",
             target.signature
+        );
+        ensure!(
+            target.type_id == expected.id,
+            "incompatible signature for {name:?}: different recursive type identity"
         );
         Ok(target.index)
     }
@@ -1213,7 +1240,13 @@ impl Linker<'_> {
             e.context(source::expand::Located(at, format!("near byte {byte}")))
         })?;
         validator.reset();
-        let signature = |index| checked[checked.core_function_at(index)].unwrap_func();
+        let signature = |index| {
+            let id = checked.core_function_at(index);
+            CanonicalSignature {
+                id,
+                abi: checked[id].unwrap_func(),
+            }
+        };
         // Check type-only dependencies in a separate linker. Nothing emitted
         // during these checks may reserve a runtime function or import.
         if !source.type_imports.is_empty() {
@@ -1258,7 +1291,7 @@ impl Linker<'_> {
                 self.validator = checker.validator.take();
             }
         }
-        let mut types: Vec<FuncType> = Vec::new();
+        let mut types = RawTypeLayout::default();
         let mut signatures = Vec::new();
         let mut exports = BTreeMap::new();
         let mut native = 0;
@@ -1268,10 +1301,8 @@ impl Linker<'_> {
         for item in Parser::new(0).parse_all(&source.wasm) {
             match item? {
                 Payload::TypeSection(reader) => {
-                    types = reader
-                        // TODO WATT-067 Handle recursive types only in the optional GC profile and preserve scalar type mapping.
-                        .into_iter_err_on_gc_types()
-                        .collect::<Result<_, _>>()?;
+                    // TODO WATT-067 Keep recursive source validation private until the GC profile is approved.
+                    types = RawTypeLayout::decode(reader)?;
                 }
                 Payload::ImportSection(reader) => {
                     for import in reader {
@@ -1341,8 +1372,14 @@ impl Linker<'_> {
         let start = self.native_count + self.functions.len();
         functions
             .extend((import_count..signatures.len() as u32).map(|i| start + (i - import_count)));
+        // All dependencies have been emitted. Prove the full destination
+        // range before the infallible Reencode::type_index translation.
+        let type_end = self
+            .type_members
+            .checked_add(types.members()?)
+            .context("linked type member count overflow")?;
         let mut map = Indices {
-            type_base: self.types.len(),
+            type_base: self.type_members,
             functions,
         };
 
@@ -1362,7 +1399,7 @@ impl Linker<'_> {
                 .find(|(_, i)| **i == index)
                 .with_context(|| located("benchmark requires an exported function"))?
                 .0;
-            let bound = case.bind(name, &types[signatures[index as usize] as usize]);
+            let bound = case.bind(name, types.function(signatures[index as usize])?);
             let case = bound.with_context(|| located("invalid inline benchmark"))?;
             benchmarks.push((span, case));
         }
@@ -1400,7 +1437,7 @@ impl Linker<'_> {
                     )
                 })?;
             let ordinal = counts.entry(name).or_insert(0);
-            let ty = &types[signatures[test.function as usize] as usize];
+            let ty = types.function(signatures[test.function as usize])?;
             let start = test.span.start;
             let case =
                 Case::new_with_location(name, *ordinal, ty, test, display).with_context(|| {
@@ -1443,7 +1480,7 @@ impl Linker<'_> {
                 .next()
                 .with_context(|| at_contract("contract requires an exported function"))?;
             let ty = signatures[index as usize];
-            crate::suite::generate::apply(name, &types[ty as usize], &rule, &mut cases, display)?;
+            crate::suite::generate::apply(name, types.function(ty)?, &rule, &mut cases, display)?;
             if let Some(pre) = &rule.contract.requires {
                 preconditions.insert(index, (rule.arity, pre.evaluator()?));
             }
@@ -1524,10 +1561,12 @@ impl Linker<'_> {
         let exports = exports
             .into_iter()
             .map(|(name, i)| {
+                let signature = signature(i);
                 (
                     name.to_owned(),
                     Function {
-                        signature: signature(i).clone(),
+                        type_id: signature.id,
+                        signature: signature.abi.clone(),
                         index: map.function_index(i),
                     },
                 )
@@ -1543,6 +1582,7 @@ impl Linker<'_> {
         } else {
             encoded?
         };
+        self.type_members = type_end;
         if entry {
             if self.probes.is_none() {
                 source::effects::check_linked(
@@ -1744,6 +1784,66 @@ impl Linker<'_> {
     }
 }
 
+// The validator has already enforced the source profile. Keep the original
+// module-local signatures for inline metadata and diagnostics. Canonical
+// signatures from the shared validator are only for comparing imports.
+#[derive(Default)]
+struct RawTypeLayout {
+    signatures: Vec<Option<FuncType>>,
+}
+
+impl RawTypeLayout {
+    fn decode(reader: wasmparser::TypeSectionReader<'_>) -> Result<Self> {
+        let mut signatures = Vec::new();
+        for group in reader {
+            for ty in group?.into_types() {
+                signatures.push(match ty.composite_type.inner {
+                    wasmparser::CompositeInnerType::Func(func) => Some(func),
+                    _ => None,
+                });
+            }
+        }
+        Ok(Self { signatures })
+    }
+
+    fn members(&self) -> Result<u32> {
+        u32::try_from(self.signatures.len()).context("linked type member count overflow")
+    }
+
+    fn function(&self, index: u32) -> Result<&FuncType> {
+        self.signatures
+            .get(index as usize)
+            .and_then(Option::as_ref)
+            .with_context(|| format!("missing function type at raw index {index}"))
+    }
+}
+
+// The private GC linker fixture accepts immutable, preselected source
+// buffers only. No path is opened, no typed guest fallback is attempted,
+// and only the complete revalidated module may cross the operator boundary.
+#[cfg(test)]
+pub(crate) fn selected_gc_source(entry: &str, files: &BTreeMap<PathBuf, &str>) -> Result<Vec<u8>> {
+    let path = snapshot_import(Path::new(""), entry)
+        .filter(|path| !path.as_os_str().is_empty())
+        .context("invalid GC source entry")?;
+    let raw = *files
+        .get(&path)
+        .context("GC source entry outside selection")?;
+    let expansion = checked_expansion(raw.into())?;
+    let features = runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC;
+    let mut linker = Linker {
+        stack: vec![path.clone()],
+        buffers: Some(files),
+        selected_only: true,
+        entry_expansion: Some((raw, &expansion)),
+        validator: Some(Box::new(Validator::new_with_features(features))),
+        ..Default::default()
+    };
+    let (_, bytes) = linker.compile_entry(&path, expansion.text.as_str().into())?;
+    Validator::new_with_features(features).validate_all(&bytes)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/compiler.rs"]
 mod tests;
@@ -1792,18 +1892,22 @@ mod gc_canonical_import_tests {
         )
         .validate_all(&source.wasm)?;
         assert_eq!(checked.type_count(), 6);
-        assert!(canonical_function_type(&checked, 0)?.params().is_empty());
+        assert!(canonical_function_type(&checked, 0)?
+            .abi
+            .params()
+            .is_empty());
         assert!(canonical_function_type(&checked, 1).is_err());
         assert!(canonical_function_type(&checked, 2).is_err());
         assert!(canonical_function_type(&checked, 6).is_err());
         assert!(canonical_function_type(&checked, u32::MAX).is_err());
         let first = canonical_function_type(&checked, source.type_imports[0].type_index)?;
         let second = canonical_function_type(&checked, source.type_imports[1].type_index)?;
-        assert_eq!(first.params().len(), 1);
-        assert_eq!(second.params().len(), 1);
+        assert_eq!(first.abi.params().len(), 1);
+        assert_eq!(second.abi.params().len(), 1);
         // Canonical references to the different recursive members cannot be
         // mistaken for one another just because the signatures are scalar-sized.
-        assert_ne!(first, second);
+        assert_ne!(first.abi, second.abi);
+        assert_ne!(first.id, second.id);
         Ok(())
     }
 }

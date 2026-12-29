@@ -315,6 +315,77 @@ mod tests {
     }
 
     #[test]
+    fn gc_grant_runs_only_checked_local_source_graphs() -> anyhow::Result<()> {
+        use crate::compiler::selected_gc_source;
+        use std::{collections::BTreeMap, path::PathBuf};
+
+        let library = r#"(module
+            (rec (type $A (struct)) (type $F (func (result i32))))
+            (func (export "value") (type $F) i32.const 42))"#;
+        let entry = r#"(module
+            (rec (type $A (struct)) (type $F (func (result i32))))
+            (import-source "../lib/value.watt" "value" (func $v (type $F)))
+            (global $g (ref $F) (ref.func $v))
+            (func (export "main") (result i32) global.get $g call_ref $F))"#;
+        let compile = |name: &str, source: &str| {
+            let files = BTreeMap::from([
+                (PathBuf::from("src/main.watt"), source),
+                (PathBuf::from("lib/value.watt"), library),
+            ]);
+            selected_gc_source(name, &files)
+        };
+        let file = "src/main.watt";
+        let bytes = compile(file, entry)?;
+        assert!(crate::compiler::validate_for_build(&bytes).is_err());
+        assert_eq!(gc(&bytes, "main")?, 42);
+
+        // A failed source check cannot mint a raw operator request. Even
+        // a real file outside the selected buffers may not be opened.
+        for (path, text, reason) in [
+            (
+                "../src/main.watt",
+                entry.to_owned(),
+                "invalid GC source entry",
+            ),
+            ("other.watt", entry.to_owned(), "outside selection"),
+            (
+                file,
+                entry.replace("../lib/value.watt", "../../value.watt"),
+                "invalid workspace import path",
+            ),
+            (
+                file,
+                entry.replace("../lib/value.watt", "../Cargo.toml"),
+                "source unavailable: Cargo.toml",
+            ),
+            (
+                file,
+                entry.replace("(struct)", "(struct (field i32))"),
+                "different recursive type identity",
+            ),
+            (
+                file,
+                entry.replace(
+                    "global.get $g",
+                    "(effects) i32.const 1 ref.i31 drop global.get $g",
+                ),
+                "GC_EFFECTS_UNSUPPORTED:",
+            ),
+        ] {
+            let error = compile(path, &text).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+
+        // Ordinary imports stay in the linked bytes. The pure operator
+        // must independently reject them instead of resolving a capability.
+        let imported = entry.replace("(global $g", r#"(import "env" "f" (func)) (global $g"#);
+        let denied = gc(&compile(file, &imported)?, "main").unwrap_err();
+        assert!(denied.to_string().contains("import-free"), "{denied:#}");
+        assert_eq!(compile(file, entry)?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn gc_grant_uses_fresh_raw_instances_and_preserves_cast_traps() -> anyhow::Result<()> {
         let bytes = wat::parse_str(include_str!("../tests/gc/tree.wat.txt"))?;
         assert_eq!(gc(&bytes, "nullable")?, 1);

@@ -279,3 +279,27 @@ fn typed_profiles_match_source_offsets_and_preserve_reports_on_failure() {
         assert_eq!(p.read("saved.pb"), pprof);
     }
 }
+
+#[test]
+fn gc_source_entries_and_libraries_stay_outside_the_ordinary_build() {
+    let p = Project::new("gc-source-denials");
+    let scalar = r#"(module (func (export "main") (result i32) i32.const 42))"#;
+    let recursive = include_str!("gc/tree.wat.txt");
+    p.put("calls.wat", scalar);
+    p.cli(BUILD, 0);
+    let previous = p.read("calls.wasm");
+    p.put("lib.watt", recursive);
+    for source in [
+        recursive,
+        r#"(module (import-source "lib.watt" "nullable" (func (result i32))))"#,
+        r#"(module (import-source "lib.watt" "nullable" (type $F (func (result i32)))))"#,
+    ] {
+        p.put("calls.wat", source);
+        let error = p.cli(BUILD, 2);
+        let at = recursive.find("(rec").unwrap();
+        assert!(error.contains("rec group usage requires `gc`"), "{error}");
+        assert!(error.contains(&format!("near byte {at}:")), "{error}");
+        assert_eq!(p.read("calls.wasm"), previous);
+    }
+    assert_eq!(p.cli(&["run", "calls.wasm"], 0), "42\n");
+}

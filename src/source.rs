@@ -1110,28 +1110,78 @@ fn unsupported_signature_operand(
         })
 }
 
+// Group ordinals locate explicit WAT fields. Type indices count each member
+// instead, including all previous recursion groups. A validator diagnostic
+// may point to a group header or a member inside it; keep that distinction.
+struct TypeSite {
+    group_ordinal: usize,
+    member_base: usize,
+    offset: usize,
+    group: wasmparser::RecGroup,
+}
+
+fn type_section_item(reader: wasmparser::TypeSectionReader<'_>, offset: usize) -> Option<TypeSite> {
+    let mut member_base = 0usize;
+    let mut site = None;
+    for (group_ordinal, item) in reader.into_iter_with_offsets().enumerate() {
+        // Preserve the existing last decoded item on a later decode error.
+        let Ok((start, group)) = item else { break };
+        if start > offset {
+            break;
+        }
+        let members = group.types().len();
+        site = Some(TypeSite {
+            group_ordinal,
+            member_base,
+            offset,
+            group,
+        });
+        member_base = member_base.checked_add(members)?;
+    }
+    site
+}
+
 fn signature_location<'a>(
     wat: &str,
-    index: usize,
-    group: wasmparser::RecGroup,
+    site: TypeSite,
     mut sections: impl Iterator<Item = wasmparser::Result<wasmparser::Payload<'a>>>,
 ) -> Option<usize> {
     use wasmparser::{CompositeInnerType, Payload, TypeRef};
     let root = module(wat).ok()?;
-    // C0 rejects explicit recursion groups before checking their contents.
-    if group.is_explicit_rec_group() {
-        return root
-            .children
-            .iter()
-            .filter(|f| matches!(f.head(), "type" | "rec"))
-            .nth(index)
-            .map(|f| f.start);
+    let index = site.member_base;
+    let declared = root
+        .children
+        .iter()
+        .filter(|f| matches!(f.head(), "type" | "rec"))
+        .nth(site.group_ordinal);
+    // The ordinary C0 profile rejects at the explicit group header. A
+    // diagnostic addressing a decoded member belongs to that member, not
+    // a later standalone/synthesized type. This does not enable GC.
+    if site.group.is_explicit_rec_group() {
+        let group = declared.filter(|f| f.head() == "rec")?;
+        // The group header precedes every member. Consume the selected
+        // group directly so a diagnostic never clones its type graph.
+        let member = site
+            .group
+            .into_types_and_offsets()
+            .take_while(|(start, _)| *start <= site.offset)
+            .count()
+            .checked_sub(1);
+        return match member {
+            Some(member) => group
+                .children
+                .iter()
+                .filter(|f| f.head() == "type")
+                .nth(member)
+                .map(|f| f.start),
+            None => Some(group.start),
+        };
     }
     // Explicit types precede synthesized types, including declarations
     // written after their first use. Unsupported type forms have no
     // individual function operand to highlight.
-    let declared = root.declaration("type", &[], index);
-    let operand = match &group.types().next()?.composite_type.inner {
+    let declared = declared.filter(|f| f.head() == "type");
+    let operand = match &site.group.types().next()?.composite_type.inner {
         CompositeInnerType::Func(signature) => unsupported_signature_operand(signature, false),
         _ => None,
     };
@@ -1397,8 +1447,8 @@ pub fn binary_location(wat: &str, wasm: &[u8], offset: usize) -> Option<usize> {
     while let Some(section) = sections.next() {
         match section.ok()? {
             Payload::TypeSection(types) if types.range().contains(&offset) => {
-                let (index, group) = section_item(types.into_iter_with_offsets(), offset)?;
-                return signature_location(wat, index, group, sections);
+                let site = type_section_item(types, offset)?;
+                return signature_location(wat, site, sections);
             }
             Payload::ImportSection(imports) if imports.range().contains(&offset) => {
                 let (ordinal, import) = section_item(imports.into_iter_with_offsets(), offset)?;
@@ -1610,4 +1660,48 @@ fn code_location<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod recursive_type_site_tests {
+    use super::*;
+
+    #[test]
+    fn recursive_type_locations_distinguish_groups_members_and_synthesized_signatures() -> Result<()>
+    {
+        let wat = "(module (type $before (func (param i32)))
+            (rec (type $node (struct)) (type $items (array i32)))
+            (type $after (func (param (ref null $node) anyref)))
+            (func $implicit (param (ref null $items) eqref)))";
+        let bytes = wat::parse_str(wat)?;
+        for item in wasmparser::Parser::new(0).parse_all(&bytes) {
+            if let wasmparser::Payload::TypeSection(reader) = item? {
+                let groups = reader
+                    .clone()
+                    .into_iter_with_offsets()
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(groups.len(), 4);
+                assert_eq!(binary_location(wat, &bytes, groups[1].0), wat.find("(rec"));
+                for ((offset, _), spelling) in groups[1]
+                    .1
+                    .clone()
+                    .into_types_and_offsets()
+                    .zip(["(type $node", "(type $items"])
+                {
+                    assert_eq!(binary_location(wat, &bytes, offset), wat.find(spelling));
+                }
+                assert_eq!(
+                    binary_location(wat, &bytes, groups[2].0),
+                    wat.find("anyref")
+                );
+                assert_eq!(binary_location(wat, &bytes, groups[3].0), wat.find("eqref"));
+                let site = type_section_item(reader, groups[3].0)
+                    .context("missing synthesized type site")?;
+                assert_eq!(site.group_ordinal, 3);
+                assert_eq!(site.member_base, 4);
+                return Ok(());
+            }
+        }
+        bail!("missing type section")
+    }
 }
