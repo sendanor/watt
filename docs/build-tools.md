@@ -989,8 +989,8 @@ contents before replacement. Uncertain writes or failed cancellations
 retain the reservation and private evidence for operator reconciliation.
 Reopening never restores a session or installation grant. Before ordinary
 broker registration, the host can explicitly call
-`Project::restore_durable_history` to restore completed cancellations and
-admission timeouts. The host checks every canonical terminal envelope
+`Project::restore_durable_history` to restore completed cancellations,
+admission timeouts and sealed supervised builds. The host checks every canonical terminal envelope
 against this project, policy, submission and generation, confirms the
 tickets are absent from the original live ledger and imports the entire
 validated set together. A fresh read grant is required.
@@ -1004,23 +1004,46 @@ writes stay private for reconciliation. Successful reads own their exact
 immutable bytes. The store alone cannot authorize an active receipt or
 retire a generation.
 
-This scope intentionally **does not start a journaled active worker**:
-the current service-wide direct-child launcher cannot supply independent
-generation-specific retirement evidence. Immediate, legacy and remote
-launches are refused in this opt-in mode; adequate resources leave the
-original pending ticket queued, with explicit cancellation and the
-existing deadline still available. The future external launcher must
-record the exact binding as `Running` before spawning and supply verified
-whole-tree retirement and durable product/profile evidence before terminal
-publication. In the current adapter, the sole terminal hook verifies the
-exact still-pending ticket, no worker, no captured pending input or
-products, and an actual cancellation/failure without child exit. It
-retires only that pending reservation before publishing the canonical
-empty-product receipt. A failed ledger release or journal publication
-withholds status/results/artifacts; a discrepancy remains unresolved and
-cannot start another job or silently recover on restart. The ordinary
-unjournaled interface and behavior are unchanged. This is a safe admission
-prerequisite, not a fully operational durable worker mode.
+Ordinary broker maintenance keeps durable tickets queued. Cancellation
+and the existing admission deadline retire only an exact never-started
+ticket. An admission timeout requires a recorded wait at least as long
+as the original deadline. Immediate, legacy and remote launches remain
+closed for this queue.
+
+The separate [supervised source build](../src/build_jobs/durable_queue/worker.rs)
+is a synchronous host-only adapter. No wire request or public CLI enables
+it. The operator owns the cooperative user manager, the enclosing physical
+reservation and an independently enforced storage quota. The calling
+thread must use the exact reserved CPU affinity. The owner provides the
+pinned gate and compiler, explicit unit limits, a live cancellation flag
+and a mandatory grant and quota check. These checks complement the live
+ledger and configured service unit checks. The host must refuse activation
+without these prerequisites. Tests, saved pairs and instrumented workloads
+require separate producer evidence and cannot use this adapter.
+
+For a captured source build, the broker checks the submitting session and
+the exact pending ticket. Before the gate starts, the journal stores the
+generated unit name and command plan digest. Before dispatch it stores the
+exact invocation, control group, device, inode, mounts, main PID and plan.
+The supervisor verifies the active leaf again, and the adapter rechecks
+its journal, authority, input snapshot, quota, cancellation and live claim
+before a single dispatch. A successful capture must include the child exit
+and both stream closures. The named generation must also retire under the
+same supervisor. A failed command can publish its bounded diagnostics,
+never a module.
+
+The broker verifies and flushes products under a separate private
+`receipt-JOB` directory in project storage. The existing journal format
+adds unresolved `Starting` and `Bound` states and a distinct
+`WorkerTerminal` state. It records the product directory identity, child
+PID, generation proof, receipt and exact manifest. The writer validates the
+prospective record and metadata capacity, then retires the exact active
+claim before terminal publication. Incomplete proof withholds all results.
+A failure between retirement and publication leaves unresolved evidence
+for operator reconciliation. Restart never relaunches or reclaims such a
+generation. A fresh reader can use Result, List and Get only after the
+entire restored set passes verification. No old installation generation
+is recreated.
 
 The focused journal tests cover exact terminal and unresolved state across
 reopen, generation high-water after an unused allocation, exclusive lock,

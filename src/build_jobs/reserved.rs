@@ -282,6 +282,37 @@ impl Policy {
             .finalize()
             .into())
     }
+    pub(super) fn check_worker_limits(
+        &self,
+        prepared: &super::generation_supervisor::Prepared,
+        time: std::time::Duration,
+    ) -> Result<()> {
+        self.require_enforced()?;
+        let limits = prepared.limits();
+        ensure!(
+            limits.memory_bytes <= self.memory
+                && limits.tasks <= self.tasks
+                && limits.runtime <= time
+                && u64::from(limits.cpu_percent) <= u64::try_from(self.cpus.len())? * 100,
+            "worker exceeds the host reservation"
+        );
+        let mut allowed = self.cpus.iter().copied();
+        for group in prepared.affinity().split(',') {
+            let (low, high) = group.split_once('-').unwrap_or((group, group));
+            let (low, high) = (low.parse::<u32>()?, high.parse::<u32>()?);
+            ensure!(
+                low <= high && (low..=high).all(|cpu| allowed.next() == Some(cpu)),
+                "worker CPU placement differs"
+            );
+        }
+        ensure!(allowed.next().is_none(), "worker CPU placement incomplete");
+        Ok(())
+    }
+
+    pub(super) fn disk_bytes(&self) -> u64 {
+        self.disk
+    }
+
     pub(super) fn journal_separate(&self, root: &Path) -> Result<()> {
         ensure!(
             [self.profile_root.as_path(), self.pool.journal_root()]
@@ -338,7 +369,7 @@ impl Policy {
                 && digest(&project.compiler)? == project.pin,
             "sealed compiler identity changed or not executable"
         );
-        let ticket = match self.pool.submit(claim) {
+        let ticket = match self.pool.submit(claim.clone()) {
             Ok(ticket) => ticket,
             Err(error) => {
                 // A failed post-rename directory sync can leave a pending
@@ -353,6 +384,7 @@ impl Policy {
         };
         profile_guard.0.clear();
         Ok(Reservation {
+            claim,
             state: State::Pending {
                 pool: self.pool.clone(),
                 ticket,
@@ -420,6 +452,7 @@ enum State {
 /// Retained in the Project, not moved into the spawn closure. A lost or
 /// failed worker cannot lose its token or allow cleanup of live private files.
 pub(super) struct Reservation {
+    claim: admission::Claim,
     pub(super) resources: Option<Placement>,
     state: State,
     scratch: Scratch,
@@ -429,6 +462,24 @@ pub(super) struct Reservation {
     released: bool,
 }
 impl Reservation {
+    pub(super) fn check_worker(&self, ticket: [u8; 32], retire: bool) -> Result<()> {
+        let State::Active(lease) = &self.state else {
+            anyhow::bail!("missing active generation lease")
+        };
+        ensure!(
+            !self.released && !self.safe.load(Ordering::Acquire),
+            "unprotected generation lease"
+        );
+        lease.check_worker(ticket, &self.claim, retire)?;
+        Ok(())
+    }
+
+    // Only after both exact retirement and durable publication may Drop
+    // clean scratch. Preserve all private evidence if either step failed.
+    pub(super) fn worker_published(&mut self) {
+        self.released = true;
+    }
+
     pub(super) fn journal_ticket(&self) -> Result<super::journal::Binding> {
         let State::Pending { ticket, .. } = &self.state else {
             anyhow::bail!("expected a pending journal reservation")

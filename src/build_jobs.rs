@@ -28,6 +28,7 @@ mod tools;
 pub mod wire;
 
 use anyhow::{ensure, Context, Result};
+pub use durable_queue::SupervisedBuild;
 pub use execute::HostLimits;
 use product::Product;
 use serde::Serialize;
@@ -1262,6 +1263,12 @@ impl Project {
             job.finish(false);
         }
         let status = job.receipt.status;
+        // A supervised launch owns the broker synchronously. A Running
+        // record observable after it returns means its evidence is unsettled.
+        ensure!(
+            self.durable.is_none() || status != Status::Running,
+            "durable generation remains unresolved"
+        );
         if status == Status::Queued {
             if let Some(durable) = &self.durable {
                 durable.check_queued(
@@ -1352,7 +1359,7 @@ impl Project {
         let manifest: Vec<_> = job.products.iter().map(|p| p.info().clone()).collect();
         check_manifest(&job.receipt, &manifest, self.limits.output_bytes)?;
         if let Some(durable) = &self.durable {
-            durable.verified_terminal(&job.receipt)?;
+            durable.verified_terminal(job)?;
         }
         Ok(job)
     }

@@ -1005,3 +1005,33 @@ fn restrictive_umask_preserves_cancelled_ledger_and_next_ticket() -> Result<()> 
     assert_eq!(state.next, 3, "the child must exercise both tickets");
     Ok(())
 }
+
+#[test]
+fn generation_retirement_checks_exact_active_claim_before_removal() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let artifact = f.artifact("sealed");
+    let claim = f.light("one", &artifact, &[0], 10, 10);
+    let sibling = f.light("other", &artifact, &[1], 10, 10);
+    let ticket = pool.submit(claim.clone())?;
+    let other = pool.submit(sibling.clone())?;
+    let lease = pool.try_start(ticket, &free())?.unwrap();
+    let mut second = pool.try_start(other, &free())?.unwrap();
+    let original = pool.load()?.encode();
+    assert!(lease
+        .check_worker(other.journal_digest(), &claim, true)
+        .is_err());
+    assert!(lease
+        .check_worker(ticket.journal_digest(), &sibling, true)
+        .is_err());
+    lease.check_worker(ticket.journal_digest(), &claim, false)?;
+    assert_eq!(pool.load()?.encode(), original);
+    lease.check_worker(ticket.journal_digest(), &claim, true)?;
+    assert!(lease
+        .check_worker(ticket.journal_digest(), &claim, true)
+        .is_err());
+    second.check_worker(other.journal_digest(), &sibling, false)?;
+    second.release()?;
+    assert!(pool.load()?.entries.is_empty());
+    Ok(())
+}

@@ -1307,6 +1307,32 @@ pub struct Lease {
     released: bool,
 }
 impl Lease {
+    // A generation supervisor may proceed only with the same issued
+    // ticket and exact live claim. Recheck under the ledger gate, including
+    // during the final retirement mutation. An absent ticket is ambiguous
+    // on this path and cannot authorize publication.
+    pub(super) fn check_worker(&self, ticket: [u8; 32], claim: &Claim, retire: bool) -> Result<()> {
+        check(
+            !self.released && self.ticket.journal_digest() == ticket,
+            "different generation lease",
+        )?;
+        let n = self.pool.ticket(self.ticket)?;
+        self.pool.transaction(|ledger| {
+            check(
+                ledger
+                    .entries
+                    .get(&n)
+                    .is_some_and(|entry| entry.active && entry.claim == *claim),
+                "active generation claim differs",
+            )?;
+            claim.verify(&self.pool, &self.pool.mount_view()?)?;
+            if retire {
+                ledger.entries.remove(&n);
+            }
+            Ok(())
+        })
+    }
+
     /// Call only after the actual owned process tree has been stopped/reaped
     /// and all writes and private profile flushes have ended.
     pub fn release(&mut self) -> Result<()> {

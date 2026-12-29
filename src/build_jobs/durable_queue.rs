@@ -1,7 +1,7 @@
-//! Opt-in durable admission queue. The current service has no generation-
-//! specific external launcher/reaper, so this adapter permits only queued
-//! work and independently verifiable cancellation before spawn. The ordinary
-//! unjournaled path is unchanged. No wire request enables this mode.
+//! Opt-in host-only durable jobs. Regular maintenance never launches or
+//! reclaims a journaled worker. Only the authenticated host can choose the
+//! supervised build adapter, which requires a separate generation proof.
+mod worker;
 use super::{journal, reserved, Artifact, Identity, Job, Project, Receipt, Recipe, Status};
 use anyhow::{ensure, Context, Result};
 use serde::{de::IgnoredAny, Deserialize};
@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+pub use worker::SupervisedBuild;
 
 // Read only fields that vary per job. Rebuild all policy and platform
 // fields from the trusted owner, then compare the entire canonical envelope
@@ -83,10 +84,10 @@ impl DurableQueue {
     }
     pub(super) fn ready(&self) -> Result<()> {
         ensure!(
-            self.journal()?
-                .records()?
-                .iter()
-                .all(|record| matches!(record.state, journal::State::Terminal { .. })),
+            self.journal()?.records()?.iter().all(|record| matches!(
+                record.state,
+                journal::State::Terminal { .. } | journal::State::WorkerTerminal { .. }
+            )),
             "durable journal has unresolved work"
         );
         Ok(())
@@ -192,7 +193,8 @@ impl DurableQueue {
         );
         Ok(journal.publish_terminal(&receipt.identity.job, binding, status, envelope)?)
     }
-    pub(super) fn verified_terminal(&self, receipt: &Receipt) -> Result<()> {
+    pub(super) fn verified_terminal(&self, job: &Job) -> Result<()> {
+        let receipt = &job.receipt;
         let journal = self.journal()?;
         let prior = journal
             .records()?
@@ -200,6 +202,26 @@ impl DurableQueue {
             .find(|r| r.job == receipt.identity.job)
             .context("unknown durable job")?;
         let binding = Self::binding(&receipt.identity, prior.binding.ticket)?;
+        if let journal::State::WorkerTerminal {
+            leaf,
+            child_pid,
+            status,
+            envelope,
+            ..
+        } = &prior.state
+        {
+            let manifest: Vec<_> = job.products.iter().map(|p| p.info().clone()).collect();
+            let (expected, bytes) = worker::envelope(receipt, &manifest, leaf, *child_pid)?;
+            ensure!(
+                binding == prior.binding && *status == expected && bytes == *envelope,
+                "worker terminal publication unconfirmed"
+            );
+            return Ok(());
+        }
+        ensure!(
+            job.products.is_empty(),
+            "unexpected products from never-started job"
+        );
         let (status, envelope) = Self::envelope(receipt, binding)?;
         ensure!(
             journal.record(&receipt.identity.job, binding)?.state
@@ -268,6 +290,19 @@ impl Project {
         );
         let mut jobs = BTreeMap::new();
         for record in records {
+            if let journal::State::WorkerTerminal {
+                leaf,
+                products,
+                child_pid,
+                status,
+                envelope,
+            } = &record.state
+            {
+                let restored =
+                    worker::restore(self, record, leaf, *products, *child_pid, *status, envelope)?;
+                jobs.insert(record.job.clone(), restored);
+                continue;
+            }
             let journal::State::Terminal { status, envelope } = &record.state else {
                 anyhow::bail!("durable journal has unresolved work")
             };
@@ -303,14 +338,13 @@ impl Project {
             .get(id)
             .context("missing durable job; retain reservation")?;
         ensure!(
-            job.worker.is_none()
-                && job.products.is_empty()
-                && self.pending.as_ref().is_none_or(|pending| pending.id != id),
+            job.worker.is_none() && self.pending.as_ref().is_none_or(|pending| pending.id != id),
             "durable worker or pending input not retired"
         );
         if let Some(reservation) = self.reservations.get_mut(id) {
             // No active lease can retire here, even if a direct child was
             // reaped. Only the exact never-started pending ticket is legal.
+            ensure!(job.products.is_empty(), "unsettled job has products");
             durable.check_queued(&job.receipt.identity, reservation)?;
             let ticket = reservation.journal_ticket()?;
             // Validate terminal receipt shape before changing the ledger.
@@ -329,6 +363,6 @@ impl Project {
             // reservation or fabricate a recovered receipt.
             durable.publish_cancelled(&job.receipt, ticket)?;
         }
-        durable.verified_terminal(&job.receipt)
+        durable.verified_terminal(job)
     }
 }

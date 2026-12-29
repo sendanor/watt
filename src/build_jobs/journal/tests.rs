@@ -360,3 +360,222 @@ fn staged_drift_leaves_prior_journal_and_evidence_intact() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let ticket = binding("generation", journal.allocate_generation()?);
+    journal.queue("generation", ticket)?;
+    let mut leaf = LeafIdentity {
+        binding: ticket,
+        plan: Some([5; 32]),
+        unit: "expected.service".into(),
+        invocation: "a".repeat(32),
+        cgroup: "/fixture/expected.service".into(),
+        device: 1,
+        inode: 2,
+        mount: 3,
+        gate_mount: 4,
+        main_pid: 4,
+    };
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    journal.plan_worker("generation", ticket, &leaf.unit, [5; 32])?;
+    drop(journal);
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert!(journal
+        .plan_worker("generation", ticket, "other.service", [5; 32])
+        .is_err());
+    leaf.unit = "different.service".into();
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    leaf.unit = "expected.service".into();
+    leaf.binding.ticket = [9; 32];
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    leaf.binding = ticket;
+    leaf.plan = Some([6; 32]);
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    leaf.plan = Some([5; 32]);
+    journal.bind_worker("generation", &leaf)?;
+    drop(journal);
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert_eq!(journal.worker("generation", ticket)?, &leaf);
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    assert!(journal
+        .publish_terminal("generation", ticket, TerminalStatus::Succeeded, vec![1])
+        .is_err());
+    Ok(())
+}
+
+// Construct a synthetic on-disk fixture through the private codec, never
+// a retirement capability. This exercises the real startup and read paths
+// independently of the external systemd proof.
+#[test]
+fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result<()> {
+    use crate::build_jobs::{
+        admission,
+        broker::{Broker, Grants, Request, Response},
+        reserved, retained_products, Identity as JobIdentity, Limits, Product, Project, Receipt,
+        Recipe, Status,
+    };
+    use std::time::Duration;
+    let scratch = Scratch::new()?;
+    let make = |name: &str| -> Result<PathBuf> {
+        let path = scratch.0.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(path)
+    };
+    let compiler = scratch.0.join("compiler");
+    fs::write(&compiler, b"sealed fixture")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let pin = crate::build_jobs::digest(&compiler)?;
+    let source = make("source")?;
+    let storage = make("storage")?;
+    let output = make("output")?;
+    let journal_root = make("journal")?;
+    let new_project = || {
+        Project::open_reserved(
+            "restore".into(),
+            source.clone(),
+            storage.clone(),
+            output.clone(),
+            Limits {
+                files: 1,
+                input_bytes: 4096,
+                output_bytes: 4096,
+                jobs: 1,
+                time: Duration::from_secs(8),
+            },
+            compiler.clone(),
+            &pin,
+        )
+    };
+    let pool = admission::Pool::initialize_new(
+        &scratch.0.join("ledger"),
+        admission::Budget {
+            cpus: [0].into_iter().collect(),
+            tasks: 4,
+            jobs: 1,
+            disk: 100,
+            memory: 100,
+        },
+    )?;
+    let policy = reserved::Policy::new(pool, [0].into_iter().collect(), 50, 50, make("profiles")?)?;
+    let project = new_project()?;
+    let epoch = policy.journal_binding(&project)?;
+    let mut journal = Journal::initialize(&journal_root, epoch, LIMIT)?;
+    let identity = JobIdentity {
+        version: 1,
+        project: project.id.clone(),
+        job: "saved".into(),
+        recipe: Recipe::Build,
+        generation: journal.allocate_generation()?,
+        entry: "example.watt".into(),
+        snapshot: "b".repeat(64),
+        compiler_sha256: pin.clone(),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        limits: project.limits,
+        host_limits: project.host_limits.clone(),
+    };
+    let ticket = JobBinding {
+        generation: identity.generation,
+        submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+            .chain_update(serde_json::to_vec(&identity)?)
+            .finalize()
+            .into(),
+        ticket: [8; 32],
+    };
+    let receipt = Receipt {
+        identity,
+        status: Status::Succeeded,
+        exit_code: Some(0),
+        elapsed: Duration::from_secs(1),
+        queued_for: Some(Duration::ZERO),
+        error: None,
+    };
+    let leaf = LeafIdentity {
+        binding: ticket,
+        plan: Some([5; 32]),
+        unit: "fixture.service".into(),
+        invocation: "a".repeat(32),
+        cgroup: "/sys/fs/cgroup/fixture.service".into(),
+        device: 1,
+        inode: 2,
+        mount: 3,
+        gate_mount: 4,
+        main_pid: 4,
+    };
+    let bytes = b"\0asm\x01\0\0\0";
+    let module = Product::new("module.wasm", "application/wasm", bytes.to_vec());
+    let root = make("storage/receipt-saved")?;
+    let manifest = [module.info().clone()];
+    retained_products::seal(&root, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
+    let (dev, ino) = admission::checked_private_root(&root)?;
+    let mount = admission::fd_mount_id(&admission::pin_path(&root)?)?;
+    let envelope = serde_json::to_vec(&(&receipt, &manifest, "supervised-build-v1", &leaf, 5u32))?;
+    let mut next = journal.contents.clone();
+    next.records.push(Record {
+        job: "saved".into(),
+        binding: ticket,
+        state: State::WorkerTerminal {
+            leaf: Box::new(leaf),
+            products: (dev, ino, mount),
+            child_pid: 5,
+            status: TerminalStatus::Succeeded,
+            envelope,
+        },
+    });
+    journal.commit(next)?;
+    drop(journal);
+    let mut recovered = new_project()?;
+    recovered.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
+    recovered.restore_durable_history(&policy)?;
+    assert!(recovered
+        .pull("saved", "module.wasm", "stale.wasm")
+        .is_err());
+    let mut broker = Broker::new(1, 2)?;
+    broker.register(recovered)?;
+    let read = Grants {
+        build: false,
+        test: false,
+        read: true,
+        cancel: false,
+    };
+    let denied = broker.authorize(
+        "restore",
+        Grants {
+            read: false,
+            ..read
+        },
+    )?;
+    let fresh = broker.authorize("restore", read)?;
+    let get = || Request::Get {
+        job: "saved".into(),
+        artifact: "module.wasm".into(),
+        offset: 0,
+        length: 8,
+    };
+    assert!(broker.dispatch(&denied, get()).is_err());
+    assert!(
+        matches!(broker.dispatch(&fresh, Request::Result { job:"saved".into() })?, Response::Result{receipt} if receipt.status==Status::Succeeded)
+    );
+    assert!(
+        matches!(broker.dispatch(&fresh, Request::List { job:"saved".into() })?, Response::List{artifacts,..} if artifacts==manifest)
+    );
+    let path = root.join("module.wasm");
+    fs::remove_file(&path)?;
+    fs::write(&path, b"tampered")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+    assert!(
+        matches!(broker.dispatch(&fresh, get())?, Response::Get{bytes: actual,..} if actual==bytes)
+    );
+    broker.revoke(&fresh)?;
+    assert!(broker.dispatch(&fresh, get()).is_err());
+    drop(broker);
+    let mut corrupt = new_project()?;
+    corrupt.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
+    assert!(corrupt.restore_durable_history(&policy).is_err());
+    assert!(corrupt.jobs.is_empty());
+    assert!(!output.join("stale.wasm").exists());
+    Ok(())
+}

@@ -112,7 +112,7 @@ struct Outcome {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Item {
+pub(super) struct Item {
     name: String,
     media_type: String,
     length: u64,
@@ -120,7 +120,7 @@ struct Item {
 }
 
 impl Item {
-    fn checked(self) -> Result<Artifact> {
+    pub(super) fn checked(self) -> Result<Artifact> {
         Artifact::checked(&self.name, &self.media_type, self.length, self.sha256)
     }
 }

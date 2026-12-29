@@ -19,6 +19,9 @@ pub struct Verified {
 }
 
 impl Verified {
+    pub(super) fn into_products(self) -> Vec<Product> {
+        self.products
+    }
     pub fn manifest(&self) -> impl Iterator<Item = &Artifact> {
         self.products.iter().map(Product::info)
     }

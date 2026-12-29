@@ -3,6 +3,7 @@
 //! establish retirement and seal all products before publishing it. Recovery
 //! returns unsettled records unchanged; it never reclaims a ledger lease.
 use super::admission::{checked_private_root, descriptor, pin_path};
+use super::generation_supervisor::{LeafIdentity, Retired};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -74,6 +75,23 @@ pub enum TerminalStatus {
 pub enum State {
     Queued,
     Running,
+    /// External launch was authorized only for this freshly allocated unit.
+    Starting {
+        unit: String,
+        plan: Binding,
+    },
+    /// The exact active leaf was persisted before the one dispatch permit.
+    Bound {
+        leaf: Box<LeafIdentity>,
+    },
+    /// Only the generation supervisor can provide the retirement capability.
+    WorkerTerminal {
+        leaf: Box<LeafIdentity>,
+        products: (u64, u64, u64),
+        child_pid: u32,
+        status: TerminalStatus,
+        envelope: Vec<u8>,
+    },
     Terminal {
         status: TerminalStatus,
         envelope: Vec<u8>,
@@ -142,7 +160,16 @@ impl Contents {
                     && submissions.insert(record.binding.submission),
                 "duplicate journal reservation or submission identity",
             )?;
-            if let State::Terminal { envelope, .. } = &record.state {
+            match &record.state {
+                State::Starting { unit, .. } => require(!unit.is_empty(), "missing worker unit")?,
+                State::Bound { leaf } | State::WorkerTerminal { leaf, .. } => {
+                    require(leaf.binding == record.binding, "worker generation differs")?;
+                }
+                _ => {}
+            }
+            if let State::Terminal { envelope, .. } | State::WorkerTerminal { envelope, .. } =
+                &record.state
+            {
                 require(!envelope.is_empty(), "empty terminal receipt envelope")?;
             }
         }
@@ -161,6 +188,11 @@ pub struct Journal {
     contents: Contents,
     state_seal: Option<(Identity, [u8; 32])>,
     poisoned: bool,
+}
+
+pub(super) struct Publication {
+    next: Contents,
+    previous: Option<(Identity, [u8; 32])>,
 }
 
 impl Journal {
@@ -321,23 +353,14 @@ impl Journal {
         Ok(())
     }
 
-    fn commit(&mut self, next: Contents) -> Result<()> {
-        self.commit_with_sync(next, File::sync_all)
-    }
-
-    fn commit_with_sync(
-        &mut self,
-        next: Contents,
-        sync: impl Fn(&File) -> Result<()>,
-    ) -> Result<()> {
-        self.usable()?;
+    fn encode(&self, next: &Contents) -> Result<Vec<u8>> {
         // A budget refusal is deterministic. Other inconsistencies (for
         // example a repeated ticket) must keep the original evidence.
         if next.records.len() > self.budget.jobs {
             return Err(refused_before_write(invalid("journal job budget exceeded")));
         }
         next.validate(self.binding, self.budget)?;
-        let json = serde_json::to_vec(&next).map_err(io::Error::other)?;
+        let json = serde_json::to_vec(next).map_err(io::Error::other)?;
         let length = MAGIC
             .len()
             .checked_add(32)
@@ -348,6 +371,20 @@ impl Journal {
                 "journal metadata byte budget exceeded",
             )));
         }
+        Ok(json)
+    }
+
+    fn commit(&mut self, next: Contents) -> Result<()> {
+        self.commit_with_sync(next, File::sync_all)
+    }
+
+    fn commit_with_sync(
+        &mut self,
+        next: Contents,
+        sync: impl Fn(&File) -> Result<()>,
+    ) -> Result<()> {
+        self.usable()?;
+        let json = self.encode(&next)?;
         let directory = descriptor(&self.directory);
         // From here even a failed sync or rename may have visible effects.
         // Keep the staging file and fail closed instead of retrying blindly.
@@ -451,6 +488,84 @@ impl Journal {
             State::Queued => Ok(State::Running),
             _ => Err(invalid("journal job is not queued")),
         })
+    }
+
+    pub(super) fn plan_worker(
+        &mut self,
+        job: &str,
+        binding: JobBinding,
+        unit: &str,
+        plan: Binding,
+    ) -> Result<()> {
+        self.transition(job, binding, |state| {
+            require(*state == State::Queued, "generation already planned")?;
+            Ok(State::Starting {
+                unit: unit.to_owned(),
+                plan,
+            })
+        })
+    }
+
+    pub(super) fn bind_worker(&mut self, job: &str, leaf: &LeafIdentity) -> Result<()> {
+        self.transition(job, leaf.binding, |state| {
+            require(
+                matches!(state, State::Starting { unit, plan } if *unit == leaf.unit && leaf.plan == Some(*plan)),
+                "worker differs from planned unit",
+            )?;
+            Ok(State::Bound { leaf: Box::new(leaf.clone()) })
+        })
+    }
+
+    pub(super) fn worker(&self, job: &str, binding: JobBinding) -> Result<&LeafIdentity> {
+        match &self.record(job, binding)?.state {
+            State::Bound { leaf } => Ok(leaf),
+            _ => Err(invalid("worker identity not durably bound")),
+        }
+    }
+
+    /// Check the entire terminal replacement, including capacity, before
+    /// retiring a ledger entry. The caller still holds our single-writer
+    /// guard through release and publication.
+    pub(super) fn prepare_retired(
+        &self,
+        job: &str,
+        retired: &Retired,
+        products: (u64, u64, u64),
+        child_pid: u32,
+        status: TerminalStatus,
+        envelope: Vec<u8>,
+    ) -> Result<Publication> {
+        let leaf = retired.identity();
+        require(
+            self.worker(job, leaf.binding)? == leaf,
+            "retired worker differs",
+        )?;
+        let mut next = self.contents.clone();
+        let record = next
+            .records
+            .iter_mut()
+            .find(|r| r.job == job)
+            .ok_or_else(|| invalid("missing retired worker"))?;
+        record.state = State::WorkerTerminal {
+            leaf: Box::new(leaf.clone()),
+            products,
+            child_pid,
+            status,
+            envelope,
+        };
+        self.encode(&next)?;
+        Ok(Publication {
+            next,
+            previous: self.state_seal,
+        })
+    }
+
+    pub(super) fn publish_retired(&mut self, publication: Publication) -> Result<()> {
+        require(
+            self.state_seal == publication.previous,
+            "journal changed before publication",
+        )?;
+        self.commit(publication.next)
     }
 
     /// Only the trusted supervisor/broker may call this, after exact lease
