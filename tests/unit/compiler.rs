@@ -589,3 +589,180 @@ fn table64_rejection_preserves_message_and_binary_location() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn raw_type_members_distinguish_functions_from_heap_types() -> Result<()> {
+    let bytes = wat::parse_str(
+        "(module (type (func (param i32))) (rec (type (struct)) (type (array i32))) (type (func (result i64))))",
+    )?;
+    assert!(validate_for_build(&bytes).is_err());
+    for item in Parser::new(0).parse_all(&bytes) {
+        if let Payload::TypeSection(reader) = item? {
+            assert_eq!(reader.count(), 3);
+            let layout = RawTypeLayout::decode(reader)?;
+            assert_eq!(layout.members()?, 4);
+            assert_eq!(layout.function(0)?.params(), &[wasmparser::ValType::I32]);
+            assert_eq!(layout.function(3)?.results(), &[wasmparser::ValType::I64]);
+            for index in [1, 2, 4, u32::MAX] {
+                assert!(layout.function(index).is_err());
+            }
+            return Ok(());
+        }
+    }
+    bail!("missing type section")
+}
+
+// Only this test injects a different validator. Use the actual source loader,
+// type-only graph, local import checks, linker and metadata pipeline.
+fn link_gc_fixture(entry: &str, library: &str) -> Result<Vec<u8>> {
+    let root = std::env::current_dir()?;
+    let path = root.join("main.watt");
+    let buffers = BTreeMap::from([(root.join("lib.watt"), library)]);
+    let features = runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC;
+    let mut linker = Linker {
+        root,
+        stack: vec![path.clone()],
+        buffers: Some(&buffers),
+        selected_only: true,
+        validator: Some(Box::new(Validator::new_with_features(features))),
+        ..Default::default()
+    };
+    let (_, bytes) = linker.compile_entry(&path, entry.into())?;
+    Validator::new_with_features(features).validate_all(&bytes)?;
+    assert!(validate_for_build(&bytes).is_err());
+    assert!(validate(&bytes).is_err());
+    Ok(bytes)
+}
+
+fn run_linked_gc_fixture(bytes: &[u8]) -> Result<i32> {
+    let mut config = crate::host::runtime_config();
+    config
+        .wasm_gc(true)
+        .collector(wasmtime::Collector::DeferredReferenceCounting);
+    let engine = wasmtime::Engine::new(&config)?;
+    let module = wasmtime::Module::from_binary(&engine, bytes)?;
+    assert!(module.imports().next().is_none());
+    let mut store = wasmtime::Store::new(&engine, ());
+    store.set_fuel(100_000)?;
+    let instance = wasmtime::Instance::new(&mut store, &module, &[])?;
+    Ok(instance
+        .get_typed_func::<(), i32>(&mut store, "main")?
+        .call(&mut store, ())?)
+}
+
+#[test]
+fn recursive_groups_rebase_linked_signatures_and_metadata() -> Result<()> {
+    use wasmparser::{CompositeInnerType, HeapType, Operator, StorageType, UnpackedIndex, ValType};
+    let library = r#"(module
+        (rec (type $node (struct (field (ref null $items)) (field i32)))
+             (type $items (array (ref null $node))))
+        (func (export "value") (result i32)
+            ref.null $items i32.const 20 struct.new $node struct.get $node 1))"#;
+    let entry = r#"(module
+        (type $Base (sub (struct (field i32))))
+        (rec (type $Box (sub $Base (struct (field i32) (field (ref null $Items)))))
+             (type $Items (array (ref null $Box))))
+        (type $Read (func (param (ref null $Box)) (result i32)))
+        (import-source "lib.watt" "value" (func $value (result i32)))
+        (func $read (type $Read) local.get 0 struct.get $Base 0)
+        (func (export "main") (result i32)
+            (ensures (i32.eq (local.get $result) (i32.const 42)))
+            (test (args) (expect 42))
+            (benchmark "answer" (args) (expect 42))
+            call $value i32.const 22 ref.null $Items struct.new $Box call $read i32.add))"#;
+    let bytes = link_gc_fixture(entry, library)?;
+    assert_eq!(link_gc_fixture(entry, library)?, bytes);
+    assert_eq!(run_linked_gc_fixture(&bytes)?, 42);
+
+    // Library: two groups but three raw members. Entry: Base=3,
+    // Box=4, Items=5, Read=6. Never emit a canonical ID or group ordinal.
+    let mut groups = Vec::new();
+    let mut allocations = Vec::new();
+    for item in Parser::new(0).parse_all(&bytes) {
+        match item? {
+            Payload::TypeSection(reader) => {
+                groups = reader.into_iter().collect::<Result<Vec<_>, _>>()?;
+            }
+            Payload::CodeSectionEntry(body) => {
+                for op in body.get_operators_reader()? {
+                    if let Operator::StructNew { struct_type_index } = op? {
+                        allocations.push(struct_type_index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(allocations, [0, 4]);
+    assert!(groups[0].is_explicit_rec_group() && groups[3].is_explicit_rec_group());
+    let mut members = groups[3].types();
+    let subtype = members.next().unwrap();
+    assert_eq!(
+        subtype.supertype_idx.unwrap().unpack(),
+        UnpackedIndex::Module(3)
+    );
+    let CompositeInnerType::Struct(node) = &subtype.composite_type.inner else {
+        bail!("lost recursive struct");
+    };
+    let CompositeInnerType::Array(items) = &members.next().unwrap().composite_type.inner else {
+        bail!("lost recursive array");
+    };
+    let reference = |storage| match storage {
+        StorageType::Val(ValType::Ref(ty)) => ty.heap_type(),
+        _ => panic!("missing reference"),
+    };
+    assert_eq!(
+        reference(node.fields[1].element_type),
+        HeapType::Concrete(UnpackedIndex::Module(5))
+    );
+    let boxed = HeapType::Concrete(UnpackedIndex::Module(4));
+    assert_eq!(reference(items.0.element_type), boxed);
+    let read = groups[4].types().next().unwrap().unwrap_func();
+    assert_eq!(reference(StorageType::Val(read.params()[0])), boxed);
+    let bounded = entry.replace("(test (args)", "(effects) (test (args)");
+    let error = link_gc_fixture(&bounded, library).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("GC_EFFECTS_UNSUPPORTED:"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn recursive_imports_require_matching_canonical_members() -> Result<()> {
+    let library = r#"(module
+        (rec (type $N (struct (field (ref null $A)) (field i32)))
+             (type $A (array (ref null $N))))
+        (func (export "make") (result (ref $N))
+            ref.null $A i32.const 42 struct.new $N))"#;
+    let entry = r#"(module
+        (type $unused (func))
+        (rec (type $Node (struct (field (ref null $Items)) (field i32)))
+             (type $Items (array (ref null $Node))))
+        (import-source "lib.watt" "make" (type $Make (func (result (ref $Node)))))
+        (import-source "lib.watt" "make" (func $make (type $Make)))
+        (func (export "main") (result i32) call $make struct.get $Node 1))"#;
+    let bytes = link_gc_fixture(entry, library)?;
+    assert_eq!(run_linked_gc_fixture(&bytes)?, 42);
+    // Checking a type-only edge must emit neither code nor types.
+    let runtime_only = entry.replace(
+        r#"(import-source "lib.watt" "make" (type $Make (func (result (ref $Node)))))"#,
+        "(type $Make (func (result (ref $Node))))",
+    );
+    assert_eq!(link_gc_fixture(&runtime_only, library)?, bytes);
+    for text in [entry, runtime_only.as_str()] {
+        // Align the raw indices but change the mutability of the field.
+        // Both independently valid modules must now fail at the import.
+        let mismatch = text
+            .replace("(type $unused (func))", "")
+            .replace("(field i32)", "(field (mut i32))");
+        let error = link_gc_fixture(&mismatch, library).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("incompatible signature"), "{message}");
+        assert_eq!(message.contains("import-source type"), text == entry);
+    }
+    let combined = entry.replace("(func (export", "(memory i64 1) (func (export");
+    let error = link_gc_fixture(&combined, library).unwrap_err();
+    assert!(error.is::<ValidationError>(), "{error:#}");
+    Ok(())
+}

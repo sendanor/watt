@@ -214,7 +214,8 @@ fn validate_source(
         Ok(checked) => return Ok(checked),
         Err(error) => error,
     };
-    let error = if profile == ExecutionProfile::Deterministic {
+    // Do not compose the test-only recursive source validator with memory64.
+    let error = if profile == ExecutionProfile::Deterministic && !validator.features().gc() {
         // Only C0 build validation can add memory64 here. The selected
         // exception and relaxed profiles never acquire this capability.
         match memory_widths(bytes) {
@@ -376,6 +377,8 @@ struct Linker<'a> {
     linked_effects: source::effects::LinkedLimits,
     library_references: BTreeSet<u32>,
     types: enc::TypeSection,
+    // Encoder length counts groups. Binary indices count their members.
+    type_members: u32,
     imports: enc::ImportSection,
     functions: enc::FunctionSection,
     code: enc::CodeSection,
@@ -1258,7 +1261,7 @@ impl Linker<'_> {
                 self.validator = checker.validator.take();
             }
         }
-        let mut types: Vec<FuncType> = Vec::new();
+        let mut types = RawTypeLayout::default();
         let mut signatures = Vec::new();
         let mut exports = BTreeMap::new();
         let mut native = 0;
@@ -1268,10 +1271,8 @@ impl Linker<'_> {
         for item in Parser::new(0).parse_all(&source.wasm) {
             match item? {
                 Payload::TypeSection(reader) => {
-                    types = reader
-                        // TODO WATT-067 Handle recursive types only in the optional GC profile and preserve scalar type mapping.
-                        .into_iter_err_on_gc_types()
-                        .collect::<Result<_, _>>()?;
+                    // TODO WATT-067 Keep recursive source validation private until the GC profile is approved.
+                    types = RawTypeLayout::decode(reader)?;
                 }
                 Payload::ImportSection(reader) => {
                     for import in reader {
@@ -1341,8 +1342,14 @@ impl Linker<'_> {
         let start = self.native_count + self.functions.len();
         functions
             .extend((import_count..signatures.len() as u32).map(|i| start + (i - import_count)));
+        // All dependencies have been emitted. Prove the full destination
+        // range before the infallible Reencode::type_index translation.
+        let type_end = self
+            .type_members
+            .checked_add(types.members()?)
+            .context("linked type member count overflow")?;
         let mut map = Indices {
-            type_base: self.types.len(),
+            type_base: self.type_members,
             functions,
         };
 
@@ -1362,7 +1369,7 @@ impl Linker<'_> {
                 .find(|(_, i)| **i == index)
                 .with_context(|| located("benchmark requires an exported function"))?
                 .0;
-            let bound = case.bind(name, &types[signatures[index as usize] as usize]);
+            let bound = case.bind(name, types.function(signatures[index as usize])?);
             let case = bound.with_context(|| located("invalid inline benchmark"))?;
             benchmarks.push((span, case));
         }
@@ -1400,7 +1407,7 @@ impl Linker<'_> {
                     )
                 })?;
             let ordinal = counts.entry(name).or_insert(0);
-            let ty = &types[signatures[test.function as usize] as usize];
+            let ty = types.function(signatures[test.function as usize])?;
             let start = test.span.start;
             let case =
                 Case::new_with_location(name, *ordinal, ty, test, display).with_context(|| {
@@ -1443,7 +1450,7 @@ impl Linker<'_> {
                 .next()
                 .with_context(|| at_contract("contract requires an exported function"))?;
             let ty = signatures[index as usize];
-            crate::suite::generate::apply(name, &types[ty as usize], &rule, &mut cases, display)?;
+            crate::suite::generate::apply(name, types.function(ty)?, &rule, &mut cases, display)?;
             if let Some(pre) = &rule.contract.requires {
                 preconditions.insert(index, (rule.arity, pre.evaluator()?));
             }
@@ -1543,6 +1550,7 @@ impl Linker<'_> {
         } else {
             encoded?
         };
+        self.type_members = type_end;
         if entry {
             if self.probes.is_none() {
                 source::effects::check_linked(
@@ -1741,6 +1749,40 @@ impl Linker<'_> {
             module.section(&data);
         }
         source::custom::insert(module.finish(), &mut self.customs, Some(&self.hints))
+    }
+}
+
+// The validator has already enforced the source profile. Keep the original
+// module-local signatures for inline metadata and diagnostics. Canonical
+// signatures from the shared validator are only for comparing imports.
+#[derive(Default)]
+struct RawTypeLayout {
+    signatures: Vec<Option<FuncType>>,
+}
+
+impl RawTypeLayout {
+    fn decode(reader: wasmparser::TypeSectionReader<'_>) -> Result<Self> {
+        let mut signatures = Vec::new();
+        for group in reader {
+            for ty in group?.into_types() {
+                signatures.push(match ty.composite_type.inner {
+                    wasmparser::CompositeInnerType::Func(func) => Some(func),
+                    _ => None,
+                });
+            }
+        }
+        Ok(Self { signatures })
+    }
+
+    fn members(&self) -> Result<u32> {
+        u32::try_from(self.signatures.len()).context("linked type member count overflow")
+    }
+
+    fn function(&self, index: u32) -> Result<&FuncType> {
+        self.signatures
+            .get(index as usize)
+            .and_then(Option::as_ref)
+            .with_context(|| format!("missing function type at raw index {index}"))
     }
 }
 
