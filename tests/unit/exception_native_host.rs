@@ -96,10 +96,11 @@ fn native_exception_host_direct_wasi_route_preserves_exit_trap_and_owning_store(
           (func (export "_start") {body}))"#
         );
         std::fs::write(&path, wat::parse_str(source)?)?;
+        let bytes = crate::read(&path)?;
         let (status, mount) = execute_command_with_profile(
             &path,
             &[],
-            Workspace::Host(None),
+            Workspace::Isolated(&bytes),
             Role::Plain,
             None,
             false,
@@ -141,10 +142,11 @@ fn native_exception_host_direct_wasi_route_preserves_exit_trap_and_owning_store(
     let start = r#"(module (memory (export "memory") 1) (tag $value)
         (func $init (throw $value)) (start $init) (func (export "_start")))"#;
     std::fs::write(&path, wat::parse_str(start)?)?;
+    let bytes = crate::read(&path)?;
     let Err(error) = execute_command_with_profile(
         &path,
         &[],
-        Workspace::Host(None),
+        Workspace::Isolated(&bytes),
         Role::Plain,
         None,
         false,
@@ -166,10 +168,11 @@ fn native_exception_host_direct_wasi_route_preserves_exit_trap_and_owning_store(
         (memory (export "memory") 1) (tag) (func $init unreachable)
         (start $init) (func (export "_start")))"#;
     std::fs::write(&path, wat::parse_str(forbidden)?)?;
+    let bytes = crate::read(&path)?;
     let Err(error) = execute_command_with_profile(
         &path,
         &[],
-        Workspace::Host(None),
+        Workspace::Isolated(&bytes),
         Role::Plain,
         None,
         false,
@@ -202,7 +205,7 @@ fn native_exception_host_direct_wasi_route_preserves_exit_trap_and_owning_store(
     let Err(error) = execute_command_with_profile(
         &absent,
         &[],
-        Workspace::Host(None),
+        Workspace::Isolated(&[]),
         Role::Shell,
         None,
         false,
@@ -211,5 +214,80 @@ fn native_exception_host_direct_wasi_route_preserves_exit_trap_and_owning_store(
         panic!("native exception shell")
     };
     assert!(error.to_string().contains("without host or disk grants"));
+    // The ordinary Host(None) route, even without preopens, cannot execute
+    // selected exception bytes. Git and every non-exception native
+    // profile also reject before parsing a deliberately empty module.
+    for (workspace, git, profile) in [
+        (Workspace::Host(None), false, PROFILE),
+        (Workspace::Isolated(&[]), true, PROFILE),
+        (
+            Workspace::Isolated(&[]),
+            false,
+            NativeExecutionProfile::RelaxedSimd,
+        ),
+        (
+            Workspace::Isolated(&[]),
+            false,
+            NativeExecutionProfile::Memory64,
+        ),
+    ] {
+        let Err(error) =
+            execute_command_with_profile(&absent, &[], workspace, Role::Plain, None, git, profile)
+        else {
+            panic!("native profile command widened authority");
+        };
+        assert_eq!(
+            error.to_string(),
+            "native exception execution requires a direct WASI command without host or disk grants"
+        );
+    }
+    // The internal grant guard is a real production condition too. A
+    // valid local echo capability may be constructed, but an exception
+    // command must reject it without invoking its provider.
+    let workspace = Workspace::Isolated(&[]);
+    let grant = ai::Grant::new("echo".into(), &workspace, false, None, 1)?;
+    let Err(error) = execute_command_with_profile(
+        &absent,
+        &[],
+        workspace,
+        Role::Plain,
+        Some(grant),
+        false,
+        PROFILE,
+    ) else {
+        panic!("native exception command granted AI");
+    };
+    assert_eq!(
+        error.to_string(),
+        "native exception execution requires a direct WASI command without host or disk grants"
+    );
+    // The path is argv[0], not an executable lookup. Valid captured bytes
+    // still execute if this named path has never existed.
+    let bytes = wat::parse_str("(module (func (export \"_start\")))")?;
+    let (status, mount) = execute_command_with_profile(
+        &absent,
+        &[],
+        Workspace::Isolated(&bytes),
+        Role::Plain,
+        None,
+        false,
+        PROFILE,
+    )?;
+    assert_eq!(status, 0);
+    assert!(mount.is_none());
+    assert!(!absent.exists());
+    Ok(())
+}
+
+#[cfg(feature = "native-operator-profiles")]
+#[test]
+fn native_exception_host_operator_status_rejects_mount() -> Result<()> {
+    assert_eq!(operator_command_status(42, None)?, 42);
+    let mount = Mount::new(Disk::new(Path::new("unused"))?);
+    let error = operator_command_status(42, Some(mount)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "operator exception command must not mount a disk"
+    );
     Ok(())
 }

@@ -76,15 +76,31 @@ available only on the memory64 route. The allowance reserves no memory. The
 [reference tests](../unit/aggregate.rs) also compare memory32 and memory64
 under the same byte grants.
 
-## Remaining checks
+## Native measurements
 
 The [native probes](../../src/measure/probes.rs) and [guest driver](../../bootstrap/measure.watt)
 extend the size of a memory32 to i64 when counting growth. For a wide
 memory the size is already i64. The [guest test](../guest_coverage.rs)
 uses the [growth fixture](profile-grow.wat.txt) to check successful growth,
-failed growth and a trap on a private copy. The companion exposes no profiling command.
-Verify measurements, denied growth and unchanged trap reports on each
-host before claiming profiling support.
+failed growth and a trap on a private copy. The optional companion accepts a saved pure module on Linux with procfs.
+
+```sh
+watt-native-profile profile FILE.wasm --wasm-profile memory64 --invoke NAME
+```
+
+Specify typed inputs with `--arg`, request 1 to 100 iterations and use
+`--no-sampling` to omit the sampling pass. The raw profiler already uses
+a 1 MiB arena. Its input reader pins a regular file, checks the size
+against that arena, and verifies its identity and byte count before
+accepting the read. The compiler and normal run keep their own limits.
+The companion validates both original and instrumented modules with
+the selected profile. The rewriter uses its deterministic engine.
+Output is JSON on stdout only if results agree across all requested
+passes. Offsets refer to the raw module. Source locations are unavailable.
+This operation has no source, benchmark, WASI, disk, pprof or report file
+route. Other platforms reject the operation.
+
+## Studio checks
 
 The [recorded Studio probe](../../docs/wat-conformance.md#recorded-probes)
 ran an independently assembled one-page binary. Wasmi 0.46.0 enables
