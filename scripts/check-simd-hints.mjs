@@ -238,6 +238,90 @@ try {
     assert.deepEqual(bytes, before)
   }
 
+  const storeLane = (base, offset, value) =>
+    `(i32.store${offset === 0 ? "" : ` offset=${offset}`} (i32.const ${base}) (local.get $${value}))`
+  const storeParams = "(param $a i32) (param $b i32) (param $c i32) (param $d i32)"
+  const values = ["a", "b", "c", "d"]
+  const stores = (base, first = 0) => values.map((value, i) => storeLane(base, first + i * 4, value))
+  const storeFixture = (body, limit = "1 1") =>
+    `(module (memory (export "memory") ${limit})\n  (func (export "store") ${storeParams}\n    ${body.join("\n    ")}))`
+  const storeBody = stores(65520)
+  const storeSource = storeFixture(storeBody)
+  const storeDefault = report(storeSource, ["--strict"])
+  const { hints: storeHints, ...withoutStoreHints } = report(storeSource, ["--simd-hints", "--strict"])
+  assert.deepEqual(withoutStoreHints, storeDefault)
+  const storeBytes = Buffer.from(storeSource)
+  const storeStart = storeBytes.indexOf(storeBody[0])
+  const storeEnd = storeBytes.indexOf(storeBody[3]) + storeBody[3].length
+  const storeCode = "SIMD_I32_STORE_QUAD"
+  const storeMessage = "Four contiguous i32 stores fit in initial memory. Consider v128.store with packed lanes."
+  assert.deepEqual(storeHints, [{
+    code: storeCode, op: "i32.store", lanes: 4, message: storeMessage, file: "fixture.watt",
+    span: { line: 3, column: 5, start: storeStart, end: storeEnd },
+  }])
+  assert.deepEqual(lint(storeSource, "--simd-hints", "--strict"), {
+    status: 0, err: "", out: `fixture.watt:3:5 ${storeCode} ${storeMessage}\n`,
+  })
+  const unaligned = storeFixture(stores(3, 2))
+  assert.deepEqual(report(unaligned, ["--simd-hints", "--strict"]).hints.map(hint => hint.code), [storeCode])
+  const enoughInitial = storeFixture(stores(65521), "2 2")
+  assert.deepEqual(report(enoughInitial, ["--simd-hints", "--strict"]).hints.map(hint => hint.code), [storeCode])
+  const lastMemory32Bytes = storeFixture(stores(4294967280), "65536 65536")
+  assert.deepEqual(report(lastMemory32Bytes, ["--simd-hints", "--strict"]).hints.map(hint => hint.code), [storeCode])
+  const partial = storeFixture(stores(65521), "1 2")
+  for (const [label, source] of [
+    ["insufficient initial span", partial],
+    ["zero initial size", storeFixture(stores(0), "0 1")],
+    ["overflowing effective address", storeFixture(stores(4294967292, 4))],
+    ["overlapping byte ranges", storeFixture([...storeBody.slice(0, 3), storeLane(65520, 10, "d")])],
+    ["alias with another base and offset", storeFixture([...storeBody.slice(0, 3), storeLane(65528, 0, "d")])],
+    ["gapped ranges", storeFixture([...storeBody.slice(0, 3), storeLane(65520, 16, "d")])],
+    ["dynamic address", storeFixture(storeBody.map(lane => lane.replace("(i32.const 65520)", "(local.get $a)")))],
+    ["load after a prior store", storeFixture([...storeBody.slice(0, 3),
+      storeBody[3].replace("(local.get $d)", "(i32.load (i32.const 65520))")])],
+    ["shared writes", storeFixture(storeBody, "1 1 shared")],
+    ["between-group write", storeFixture([storeBody[0], storeLane(0, 0, "a"), ...storeBody.slice(1)])],
+    ["loop boundary", storeFixture([`(loop ${storeBody.join(" ")})`])],
+    ["three stores", storeFixture(storeBody.slice(0, 3))],
+  ]) {
+    assert.deepEqual(report(source, ["--simd-hints"]).hints, [], label)
+  }
+
+  const packed = (base, offset) => `(v128.store offset=${offset} (i32.const ${base})
+      (i32x4.replace_lane 3
+        (i32x4.replace_lane 2
+          (i32x4.replace_lane 1 (i32x4.splat (local.get $a)) (local.get $b))
+          (local.get $c))
+        (local.get $d)))`
+  const instantiateStore = source => {
+    writeFileSync(wat, source)
+    execFileSync(process.env.WAT2WASM || "wat2wasm", [wat, "-o", wasm], { stdio: "inherit" })
+    return new WebAssembly.Instance(new WebAssembly.Module(readFileSync(wasm))).exports
+  }
+  const inputWords = [0x1234_5678, -1, -0x8000_0000, 0x7fff_ffff]
+  const expectedMemory = (address, count) => {
+    const expected = new Uint8Array(65536).fill(0x5a)
+    const view = new DataView(expected.buffer)
+    for (let i = 0; i < count; i++) view.setInt32(address + i * 4, inputWords[i], true)
+    return expected
+  }
+  for (const [source, base, offset] of [[storeSource, 65520, 0], [unaligned, 3, 2]]) {
+    for (const specimen of [source, storeFixture([packed(base, offset)])]) {
+      const probe = instantiateStore(specimen)
+      const bytes = new Uint8Array(probe.memory.buffer).fill(0x5a)
+      probe.store(...inputWords)
+      assert.deepEqual(bytes, expectedMemory(base + offset, 4))
+    }
+  }
+  // With only 15 bytes left the scalar sequence writes three lanes before
+  // trapping. The vector version traps before any write, making this unsafe.
+  for (const [specimen, count] of [[partial, 3], [storeFixture([packed(65521, 0)], "1 2"), 0]]) {
+    const probe = instantiateStore(specimen)
+    const bytes = new Uint8Array(probe.memory.buffer).fill(0x5a)
+    assert.throws(() => probe.store(...inputWords), WebAssembly.RuntimeError)
+    assert.deepEqual(bytes, expectedMemory(65521, count))
+  }
+
   console.log("SIMD hints preserve lint reports and status, locate independent lanes, and suppress unsupported or rejected groups.")
 } finally {
   rmSync(work, { recursive: true, force: true })
