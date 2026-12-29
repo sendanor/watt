@@ -998,6 +998,36 @@ mod tests {
     }
 
     #[test]
+    fn short_plan_frames_report_eof_without_readiness_or_products() -> Result<()> {
+        let payload = serde_json::to_vec(&request())?;
+        let mut data = vec![BUILD_STAGE];
+        data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        data.extend_from_slice(&payload);
+        // No tag, no length, partial length, no payload, final byte missing.
+        for n in [0, 1, 4, 5, data.len() - 1] {
+            let (mut client, mut gate) = UnixStream::pair()?;
+            client.write_all(&data[..n])?;
+            client.shutdown(Shutdown::Write)?;
+            let refusal = read_plan(&mut gate).unwrap_err();
+            assert_eq!(refusal.kind(), io::ErrorKind::UnexpectedEof, "prefix {n}");
+            fail_gate(&mut gate, "read plan", &refusal)?;
+            gate.shutdown(Shutdown::Write)?;
+            let error = expect_frame(&mut client, GATE_READY, &|| Ok(())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                format!("gated build read plan: {refusal}")
+            );
+            assert_eq!(
+                client.read(&mut [0])?,
+                0,
+                "unexpected data after refusal at {n}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn changing_source_by_one_byte_or_cancelling_after_readiness_withholds_go() -> Result<()> {
         use super::super::tests::Scratch;
         use std::os::unix::fs::DirBuilderExt;
