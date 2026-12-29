@@ -328,7 +328,9 @@ export async function benchmark(modules, disk, args, resolve, binary) {
   const target = artifact(impl || source, false);
   const iterations = Number(count), samples = Number(repeats);
   const seed = BigInt(initial);
-  const retain = Boolean(path || old || format === "json");
+  // The saved baseline is verified independently. Text comparisons need
+  // only the workload and summary from the new run, even for cross-runs.
+  const retain = Boolean(path || format === "json");
   const { cases, runtime, clock, passed } = execute(modules, target, harness, iterations, samples, seed, max, retain);
   const workload = { cases, iterations, samples, seed: seed.toString() };
   const unavailable = ["allocations_per_op", "allocated_bytes_per_op", "source_build_ns", "cold_compile_ns", "instantiate_ns"];

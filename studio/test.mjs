@@ -6801,6 +6801,16 @@ test("Studio binds C0 fixed and mixed benchmark wrappers before invoking any cas
   assert.deepEqual(await snapshot(env.DB, tight), prior);
   assert.equal(prior.artifacts["row.json"], old.artifacts["row.json"]);
 
+  // 90,000 formatted i64 rows would exceed the JSON budget. A comparison
+  // sent only to the terminal still checks each result and the old report.
+  const compareText = "bench sum.wasm --target values.wasm --iterations 90000 --samples 1 --baseline row.json";
+  const summary = await atLimit(compareText);
+  assert.equal(summary.passed, true, summary.error);
+  assert.match(summary.output, /signed result=\[0x0000000000000029\] iterations=90000/);
+  assert.match(summary.output, /WORKLOAD_CHANGED/);
+  assert.match((await atLimit(compareText + " --json")).error, /report limit/);
+  assert.deepEqual(await snapshot(env.DB, tight), prior);
+
   // Six signed i64 results, folded byte-by-byte in little-endian order.
   // Both adjacent checksums round to the same binary64 value. Mutate the
   // raw token only, never reserialize the report through a JS number.
