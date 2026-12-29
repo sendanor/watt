@@ -526,48 +526,48 @@ impl Ledger {
             && disk <= self.budget.disk.min(available.disk)
     }
     fn ready(&self, number: u64, available: &Available) -> bool {
-        let current = &self.entries[&number].claim;
         let active: Vec<_> = self
             .entries
             .values()
             .filter(|e| e.active)
             .map(|e| &e.claim)
             .collect();
-        if active.iter().any(|e| !e.compatible(current))
-            || !self.fits(active.iter().copied().chain([current]), available)
-        {
-            return false;
+        let future = Available {
+            cpus: self.budget.cpus.clone(),
+            memory: self.budget.memory,
+            disk: self.budget.disk,
+        };
+        // Rank pending requests in ticket order, distinguishing an actually
+        // eligible older request from an older request blocked by a still
+        // older resource reservation. Looking only at the active set makes
+        // a nominally runnable but blocked middle ticket a global barrier.
+        let mut protected: Vec<&Claim> = Vec::new();
+        let mut eligible: Vec<&Claim> = Vec::new();
+        for (ticket, entry) in self.entries.range(..=number).filter(|(_, e)| !e.active) {
+            let current = &entry.claim;
+            let fits_now = active.iter().all(|a| a.compatible(current))
+                && eligible.iter().all(|a| a.compatible(current))
+                && self.fits(
+                    active.iter().chain(&eligible).copied().chain([current]),
+                    available,
+                );
+            let preserves_older = protected.iter().all(|older| {
+                // Every older future reservation remains protected, even if
+                // it is not runnable now. Compatible active jobs need not
+                // exit before that older job; reserve their capacities too.
+                let remain = active.iter().copied().filter(|a| a.compatible(older));
+                current.compatible(older) && self.fits(remain.chain([current, *older]), &future)
+            });
+            let ready = fits_now && preserves_older;
+            if *ticket == number {
+                return ready;
+            }
+            if ready {
+                eligible.push(current);
+            }
+            protected.push(current);
         }
-        for (_, older) in self.entries.range(..number).filter(|(_, e)| !e.active) {
-            // Never leapfrog a runnable earlier job. A blocked job may be
-            // passed only by a job which can coexist with it after release;
-            // later admissions cannot consume its CPU or mutable resources.
-            if active.iter().all(|a| a.compatible(&older.claim))
-                && self.fits(active.iter().copied().chain([&older.claim]), available)
-            {
-                return false;
-            }
-            let future = Available {
-                cpus: self.budget.cpus.clone(),
-                memory: self.budget.memory,
-                disk: self.budget.disk,
-            };
-            if !current.compatible(&older.claim)
-                || !self.fits([current, &older.claim].into_iter(), &future)
-            {
-                return false;
-            }
-            // Include already active jobs which are compatible with the older
-            // request; these need not end for the older to become runnable.
-            let remain = active
-                .iter()
-                .copied()
-                .filter(|a| a.compatible(&older.claim));
-            if !self.fits(remain.chain([current, &older.claim]), &future) {
-                return false;
-            }
-        }
-        true
+        false
     }
 }
 
@@ -957,22 +957,26 @@ impl Pool {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             fs::rename(&temp, self.root.join("ledger"))?;
-            let (pinned, meta) = checked_pin(&self.root, Some(self.identity))?;
-            check(meta.is_dir(), "admission root not a directory")?;
-            // Reopen only the already-pinned directory, never a pathname
-            // which could have been replaced by a FIFO/device.
-            let directory = File::open(descriptor(&pinned))?;
-            check(
-                same_meta(&directory.metadata()?, &meta),
-                "admission directory changed opening for sync",
-            )?;
-            directory.sync_all()?;
+            self.sync_root()?;
             Ok(())
         })();
         if result.is_err() {
             let _ = fs::remove_file(temp);
         }
         result
+    }
+    fn sync_root(&self) -> Result<()> {
+        let (pinned, meta) = checked_pin(&self.root, Some(self.identity))?;
+        check(meta.is_dir(), "admission root not a directory")?;
+        // Reopen only the already-pinned directory, never a pathname
+        // which could have been replaced by a FIFO/device.
+        let directory = File::open(descriptor(&pinned))?;
+        check(
+            same_meta(&directory.metadata()?, &meta),
+            "admission directory changed opening for sync",
+        )?;
+        directory.sync_all()?;
+        Ok(())
     }
     fn transaction<T>(&self, action: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
         let _gate = self.lock(false)?;
@@ -1045,6 +1049,7 @@ impl Pool {
         Ok(granted.then(|| Lease {
             pool: self.clone(),
             ticket,
+            released: false,
         }))
     }
     /// Cancel only a not-yet-started job. A running job must first be reaped.
@@ -1066,20 +1071,33 @@ impl Pool {
 pub struct Lease {
     pool: Pool,
     ticket: Ticket,
+    released: bool,
 }
 impl Lease {
     /// Call only after the actual owned process tree has been stopped/reaped
     /// and all writes and private profile flushes have ended.
-    pub fn release(self) -> Result<()> {
+    pub fn release(&mut self) -> Result<()> {
+        if self.released {
+            return Ok(());
+        }
         let n = self.pool.ticket(self.ticket)?;
         self.pool.transaction(|l| {
-            check(
-                l.entries.get(&n).is_some_and(|e| e.active),
-                "unknown active reservation",
-            )?;
-            l.entries.remove(&n);
-            Ok(())
-        })
+            match l.entries.get(&n) {
+                Some(e) if e.active => {
+                    l.entries.remove(&n);
+                    Ok(())
+                }
+                // A failed post-rename sync may leave retirement committed.
+                // An exact Lease was issued only for a started ticket in this
+                // epoch, and ticket numbers are never reused in that epoch.
+                None if n < l.next => self.pool.sync_root(),
+                _ => Err(invalid("unknown active reservation")),
+            }
+        })?;
+        // No error, including WouldBlock, consumes or marks the lease. The
+        // owner can retry after contention with the same exact token.
+        self.released = true;
+        Ok(())
     }
 }
 

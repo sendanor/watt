@@ -96,9 +96,9 @@ fn independent_short_test_starts_while_heavy_lease_is_still_active() {
     let cache = f.dir("build-cache");
     let artifact = f.artifact("sealed");
     let heavy = a.submit(f.heavy("heavy", &cache, &[0, 1], 60, 50)).unwrap();
-    let lease = a.try_start(heavy, &free()).unwrap().unwrap();
+    let mut lease = a.try_start(heavy, &free()).unwrap().unwrap();
     let short = b.submit(f.light("short", &artifact, &[2], 5, 5)).unwrap();
-    let short_lease = b
+    let mut short_lease = b
         .try_start(short, &free())
         .unwrap()
         .expect("compatible short job must not wait for heavy");
@@ -114,7 +114,7 @@ fn mutable_cpu_memory_and_disk_conflicts_are_independent() {
     let cache = f.dir("cache");
     let artifact = f.artifact("sealed");
     let h = p.submit(f.heavy("heavy", &cache, &[0], 60, 60)).unwrap();
-    let active = p.try_start(h, &free()).unwrap().unwrap();
+    let mut active = p.try_start(h, &free()).unwrap().unwrap();
     for (name, claim) in [
         ("same-cache", f.heavy("writer", &cache, &[1], 5, 5)),
         ("same-cpu", f.light("cpu", &artifact, &[0], 5, 5)),
@@ -152,16 +152,16 @@ fn blocked_older_request_keeps_its_resources_without_blocking_a_disjoint_light_j
     let cache = f.dir("cache");
     let artifact = f.artifact("sealed");
     let h = p.submit(f.heavy("active", &cache, &[0], 40, 40)).unwrap();
-    let active = p.try_start(h, &free()).unwrap().unwrap();
+    let mut active = p.try_start(h, &free()).unwrap().unwrap();
     let older = p.submit(f.heavy("older", &cache, &[1], 60, 60)).unwrap();
     assert!(p.try_start(older, &free()).unwrap().is_none());
     let light = p.submit(f.light("short", &artifact, &[2], 5, 5)).unwrap();
-    let short = p.try_start(light, &free()).unwrap().unwrap();
+    let mut short = p.try_start(light, &free()).unwrap().unwrap();
     let competing = p.submit(f.light("unfair", &artifact, &[1], 5, 5)).unwrap();
     assert!(p.try_start(competing, &free()).unwrap().is_none());
     active.release().unwrap();
     assert!(p.try_start(competing, &free()).unwrap().is_none()); // older now runnable
-    let old = p.try_start(older, &free()).unwrap().unwrap();
+    let mut old = p.try_start(older, &free()).unwrap().unwrap();
     assert!(p.cancel(older).is_err());
     old.release().unwrap();
     p.try_start(competing, &free())
@@ -266,7 +266,7 @@ fn separate_worker_process_shares_the_host_ledger() {
     let ticket = p
         .submit(f.heavy("parent", &cache, &[0, 1], 60, 60))
         .unwrap();
-    let active = p.try_start(ticket, &free()).unwrap().unwrap();
+    let mut active = p.try_start(ticket, &free()).unwrap().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     let name = format!(
         "{}::cross_process_worker",
@@ -431,7 +431,7 @@ fn removing_both_controls_does_not_reset_epoch_or_reauthorize_old_ticket() {
     let p = f.pool();
     let cache = f.dir("cache");
     let old = p.submit(f.heavy("old", &cache, &[0], 5, 5)).unwrap();
-    drop(p.try_start(old, &free()).unwrap().unwrap());
+    let mut stale_lease = p.try_start(old, &free()).unwrap().unwrap();
     let root = f.0.join("ledger");
     fs::remove_file(root.join("ledger")).unwrap();
     fs::remove_file(root.join("gate")).unwrap();
@@ -447,11 +447,11 @@ fn removing_both_controls_does_not_reset_epoch_or_reauthorize_old_ticket() {
     assert_ne!(old.epoch, new.epoch);
     assert!(q.try_start(old, &free()).is_err());
     assert!(q.cancel(old).is_err());
-    q.try_start(new, &free())
-        .unwrap()
-        .unwrap()
-        .release()
-        .unwrap();
+    let mut new_lease = q.try_start(new, &free()).unwrap().unwrap();
+    assert!(stale_lease.release().is_err());
+    assert!(!stale_lease.released);
+    assert!(q.try_start(new, &free()).is_err());
+    new_lease.release().unwrap();
 }
 
 #[test]
@@ -460,7 +460,7 @@ fn moved_active_root_blocks_new_admission_until_explicit_reap_release() {
     let p = f.pool();
     let cache = f.dir("cache");
     let old = p.submit(f.heavy("old", &cache, &[0], 5, 5)).unwrap();
-    let active = p.try_start(old, &free()).unwrap().unwrap();
+    let mut active = p.try_start(old, &free()).unwrap().unwrap();
     let moved = f.0.join("moved");
     fs::rename(&cache, &moved).unwrap();
     let nested = moved.join("nested");
@@ -628,4 +628,101 @@ fn pinned_fifo_and_symlink_probe_is_bounded_without_io() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+}
+
+#[test]
+fn release_busy_keeps_the_same_token_and_is_idempotent_after_commit() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let ticket = p.submit(f.heavy("active", &cache, &[0], 5, 5)).unwrap();
+    let mut lease = p.try_start(ticket, &free()).unwrap().unwrap();
+    let gate = File::open(f.0.join("ledger/gate")).unwrap();
+    gate.lock().unwrap();
+    let error = lease.release().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(!lease.released);
+    drop(gate);
+    assert!(p.try_start(ticket, &free()).is_err());
+    lease.release().unwrap();
+    assert!(lease.released);
+    lease.release().unwrap();
+    assert!(p.try_start(ticket, &free()).is_err());
+    let next = p.submit(f.heavy("next", &cache, &[0], 5, 5)).unwrap();
+    p.try_start(next, &free())
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn blocked_middle_ticket_cannot_globally_block_disjoint_light_job() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let running = p.submit(f.heavy("running", &cache, &[0], 30, 30)).unwrap();
+    let mut active = p.try_start(running, &free()).unwrap().unwrap();
+    let a = p.submit(f.heavy("older-a", &cache, &[1], 40, 40)).unwrap();
+    let b = p
+        .submit(f.light("middle-b", &artifact, &[1], 10, 10))
+        .unwrap();
+    let c = p.submit(f.light("light-c", &artifact, &[2], 5, 5)).unwrap();
+    assert!(p.try_start(a, &free()).unwrap().is_none());
+    assert!(p.try_start(b, &free()).unwrap().is_none());
+    let mut light = p
+        .try_start(c, &free())
+        .unwrap()
+        .expect("disjoint light job must not wait behind nominally ready but blocked B");
+    assert!(p.try_start(running, &free()).is_err());
+    active.release().unwrap();
+    assert!(p.try_start(b, &free()).unwrap().is_none());
+    let mut older = p.try_start(a, &free()).unwrap().unwrap();
+    assert!(p.try_start(b, &free()).unwrap().is_none());
+    older.release().unwrap();
+    p.try_start(b, &free()).unwrap().unwrap().release().unwrap();
+    light.release().unwrap();
+}
+
+#[test]
+fn eligible_older_jobs_reserve_aggregate_observed_capacity_not_just_pairs() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let artifact = f.artifact("sealed");
+    let a = p.submit(f.light("a", &artifact, &[0], 40, 40)).unwrap();
+    let b = p.submit(f.light("b", &artifact, &[1], 40, 40)).unwrap();
+    let c = p.submit(f.light("c", &artifact, &[2], 40, 40)).unwrap();
+    assert!(p.try_start(c, &free()).unwrap().is_none());
+    // B may start first since A still fits alongside it. Both older tickets
+    // have capacity protected, so C cannot consume their aggregate reservation.
+    let mut second = p.try_start(b, &free()).unwrap().unwrap();
+    let mut first = p.try_start(a, &free()).unwrap().unwrap();
+    assert!(p.try_start(c, &free()).unwrap().is_none());
+    first.release().unwrap();
+    p.try_start(c, &free()).unwrap().unwrap().release().unwrap();
+    second.release().unwrap();
+}
+
+#[test]
+fn exact_release_retry_after_committed_retirement_does_not_remove_later_ticket() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let ticket = p.submit(f.heavy("retired", &cache, &[0], 5, 5)).unwrap();
+    let mut lease = p.try_start(ticket, &free()).unwrap().unwrap();
+    // Simulate the durable ledger result of an interrupted release after
+    // rename but before the controller receives a successful result.
+    p.transaction(|ledger| {
+        assert!(ledger.entries.remove(&ticket.number).unwrap().active);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!lease.released);
+    let later = p.submit(f.heavy("later", &cache, &[0], 5, 5)).unwrap();
+    let mut active = p.try_start(later, &free()).unwrap().unwrap();
+    lease.release().unwrap();
+    assert!(lease.released);
+    assert!(p.try_start(later, &free()).is_err());
+    active.release().unwrap();
 }

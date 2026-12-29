@@ -244,14 +244,19 @@ lexical alias exception. The short ledger lock serializes only state transaction
 contention retries are bounded at 250 ms, then the caller may reschedule. A compatible light
 job may start while an earlier heavy job holds independent resources. A blocked
 older request may be passed only when the newcomer will not consume the older
-request's future capacity or resources; a runnable older request is first.
+request's future capacity or resources. The scheduler ranks older requests
+against earlier reservations, then reserves aggregate currently eligible older
+capacity. A nominally runnable middle ticket blocked by an older reservation
+cannot become a global barrier for a disjoint light job.
 There is no fixed two-job cap in the component.
 
 The controller must enforce actual CPU affinity, resource ceilings, verified
 immutable snapshots and recipe restrictions, feed current host capacity after
 safety floors, and retain every output/profile/test result. It must release a
 reservation explicitly after its complete process tree is reaped and output
-flushes finish. Cancel a pending reservation without launching it. Lost active
+flushes finish. A transient busy lock returns an error without consuming the
+lease; retry the same exact token. A completed exact-token release is idempotent.
+Cancel a pending reservation without launching it. Lost active
 reservations are durable and fail closed; this candidate does not automatically
 reclaim them, and recovery requires an independently verified process-tree
 reconciler before operational use. The coordinator is cooperative, not a
