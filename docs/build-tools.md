@@ -276,3 +276,43 @@ RAM and disk admission, queue fairness, cancellation/release, private resource
 identity changes, active-root drift, epoch replacement, bounded contention,
 and fail-closed orphan/corruption handling. The full native
 acceptance and coverage gates still apply when integrated.
+
+#### Coordinated local worker lifecycle pilot (candidate)
+
+The host-only `Project::open_reserved` requires an owner-reviewed SHA-256
+identity for an executable read-only compiler artifact. `reserved::Policy`
+binds one host ledger, explicit CPU IDs and RAM/disk reservation estimates,
+and an owner-private profile parent. `Broker::submit_reserved` accepts this
+policy only from the trusted in-process operator, binds the broker to one
+ledger epoch and checks every registered project's paths against the profile
+parent. Public wire/CLI/MCP submission still uses the original conservative
+local-worker gate; it cannot select this route or mix with unsettled reserved
+jobs. Older noncooperating jobs still require the existing global exclusion.
+
+The pilot makes an independent private scratch and profile directory, captures
+an immutable source snapshot, checks compiler seal/digest, and acquires the
+physical-host ledger lease before spawning the fixed build/test recipe. The
+Project retains the lease instead of moving it into the worker closure. The
+actual fixed child must be reaped, scoped output readers joined, and worker
+operations complete before this proof permits release. A failed wait or panic
+leaves a durable reservation and preserves scratch evidence; a transient
+release error retains the same token for the next status/result attempt.
+Terminal receipts, artifact reads and publication remain blocked until the
+lease is durably retired. Profiles are kept separately for the trusted operator;
+this pilot does not yet turn them into authenticated coverage receipts. A denied
+one-shot submission cancels its pending ticket and reports retryable contention;
+failed cancellation or uncertain ledger commit retains evidence and fails closed.
+A persistent pending queue with recovery and authenticated identity is still an
+integration requirement, not a cached or fabricated test verdict.
+
+Source-only regressions exercise an actual sealed test fixture subprocess held
+at a FIFO rendezvous, a separate short fixture worker admitted while the long
+worker remains live, a conflicting request denied before launch, wrong compiler
+identity and ledger epoch denial, terminal read blocked on a held ledger gate,
+exact release retry and absent-reap proof. These fixture profiles are synthetic
+and not counted as production coverage. The owning service must still implement
+and verify actual CPU affinity, physical-host/VM capacity accounting, native
+memory/disk enforcement, verified process-tree containment/recovery, queue
+persistence and real profile collection. Do not expose the pilot as a public
+operation or bypass current run locks until those gates and all cooperating
+controllers are migrated.

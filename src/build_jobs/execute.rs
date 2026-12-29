@@ -119,6 +119,8 @@ pub(super) fn run(
     identity: &Identity,
     deadline: Instant,
     cancelled: &AtomicBool,
+    profiles: Option<&Path>,
+    child_safe: &mut bool,
 ) -> Result<Execution> {
     let recipe = identity.recipe;
     let limits = Limits {
@@ -144,7 +146,12 @@ pub(super) fn run(
         .env("TMPDIR", &work)
         // Even an instrumented CLI must keep its private profile outside
         // the sealed sources and separate from any parent acceptance run.
-        .env("LLVM_PROFILE_FILE", "../worker-%p.profraw")
+        .env(
+            "LLVM_PROFILE_FILE",
+            profiles
+                .map(|root| root.join("worker-%p.profraw"))
+                .unwrap_or_else(|| "../worker-%p.profraw".into()),
+        )
         .stdin(Stdio::null())
         .arg(match recipe {
             Recipe::Build => "build",
@@ -162,7 +169,8 @@ pub(super) fn run(
         command.args(["-o", "../result.wasm"]);
     }
 
-    let (status, stdout, stderr) = thread::scope(|scope| -> Result<_> {
+    let mut reaped = false;
+    let completed = thread::scope(|scope| -> Result<_> {
         // Set up both readers before spawning the child. Failure to create
         // either thread then closes the pipes without leaving a live job.
         let (out, to_out) = io::pipe()?;
@@ -170,11 +178,14 @@ pub(super) fn run(
         let stdout = thread::Builder::new().spawn_scoped(scope, || limits.collect(out))?;
         let stderr = thread::Builder::new().spawn_scoped(scope, || limits.collect(err))?;
         limits.check()?;
-        let mut child = command
-            .stdout(to_out)
-            .stderr(to_err)
-            .spawn()
-            .context("start WATT job")?;
+        *child_safe = false;
+        let mut child = match command.stdout(to_out).stderr(to_err).spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                *child_safe = true;
+                return Err(error).context("start WATT job");
+            }
+        };
         drop(command); // Release the parent's write ends before waiting for EOF.
 
         // These two fixed recipes run entirely inside the WATT child.
@@ -186,6 +197,7 @@ pub(super) fn run(
             let _ = child.kill();
         }
         let status = child.wait().context("reap WATT job")?;
+        reaped = true;
         watched?;
         let stdout = stdout
             .join()
@@ -199,7 +211,13 @@ pub(super) fn run(
             .code()
             .context("WATT job terminated without an exit code")?;
         Ok((code, stdout, stderr))
-    })?;
+    });
+    // thread::scope has stopped all output readers, including on an error.
+    // A panic or failed wait leaves proof false; no reservation can retire.
+    if reaped {
+        *child_safe = true;
+    }
+    let (status, stdout, stderr) = completed?;
     // Report a failed wait before checking for late cancellation or timeout.
     limits.check()?;
     let wasm = if status == 0 && matches!(recipe, Recipe::Build) {

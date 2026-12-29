@@ -9,6 +9,7 @@ pub mod admission;
 pub mod broker;
 pub mod client;
 mod execute;
+pub mod reserved;
 mod snapshot;
 pub mod wire;
 
@@ -401,10 +402,12 @@ pub struct Project {
     output_id: (u64, u64),
     compiler: PathBuf,
     pin: String,
+    reserved_compiler: bool,
     limits: Limits,
     host_limits: HostLimits,
     current: Option<Arc<Generation>>,
     jobs: BTreeMap<String, Job>,
+    reservations: BTreeMap<String, reserved::Reservation>,
 }
 
 fn directory(path: &Path) -> Result<(u64, u64)> {
@@ -427,6 +430,27 @@ impl Project {
         limits: Limits,
     ) -> Result<Self> {
         Self::with_compiler(id, root, storage, output, limits, std::env::current_exe()?)
+    }
+
+    /// Host-only constructor for an explicitly reviewed, sealed native CLI.
+    /// A reserved submission separately verifies the immutable artifact claim.
+    pub fn open_reserved(
+        id: String,
+        root: PathBuf,
+        storage: PathBuf,
+        output: PathBuf,
+        limits: Limits,
+        compiler: PathBuf,
+        expected_sha256: &str,
+    ) -> Result<Self> {
+        admission::checked_sealed_artifact(&compiler, expected_sha256)?;
+        let mut project = Self::with_compiler(id, root, storage, output, limits, compiler)?;
+        ensure!(
+            project.pin == expected_sha256,
+            "compiler does not match reviewed artifact digest"
+        );
+        project.reserved_compiler = true;
+        Ok(project)
     }
 
     fn with_compiler(
@@ -468,10 +492,12 @@ impl Project {
             output_id,
             compiler,
             pin,
+            reserved_compiler: false,
             limits,
             host_limits: HostLimits::read()?,
             current: None,
             jobs: BTreeMap::new(),
+            reservations: BTreeMap::new(),
         })
     }
 
@@ -539,6 +565,54 @@ impl Project {
         entry: &Path,
         expected: Option<&str>,
     ) -> Result<Identity> {
+        self.submit_inner(recipe, entry, expected, None)
+    }
+
+    /// Coordinated host-only pilot. The caller owns actual CPU/resource
+    /// enforcement and the shared legacy exclusion policy. This is not a wire
+    /// command or a production-admission enable switch.
+    pub fn submit_reserved(
+        &mut self,
+        recipe: Recipe,
+        entry: &Path,
+        policy: &reserved::Policy,
+        available: &admission::Available,
+    ) -> Result<Identity> {
+        self.submit_inner(recipe, entry, None, Some((policy, available)))
+    }
+
+    fn settle_reservation(&mut self, id: &str) -> Result<()> {
+        if let Some(reservation) = self.reservations.get_mut(id) {
+            reservation.settle()?;
+            self.reservations.remove(id);
+        }
+        Ok(())
+    }
+    fn retry_settled_reservations(&mut self) -> Result<()> {
+        let pending: Vec<_> = self
+            .reservations
+            .keys()
+            .filter(|id| self.jobs.get(*id).is_none_or(|job| job.worker.is_none()))
+            .cloned()
+            .collect();
+        for id in pending {
+            self.settle_reservation(&id)?;
+        }
+        Ok(())
+    }
+
+    fn submit_inner(
+        &mut self,
+        recipe: Recipe,
+        entry: &Path,
+        expected: Option<&str>,
+        admit: Option<(&reserved::Policy, &admission::Available)>,
+    ) -> Result<Identity> {
+        self.retry_settled_reservations()?;
+        ensure!(
+            self.reservations.is_empty(),
+            "project has an unsettled reserved job"
+        );
         ensure!(
             self.jobs.len() < self.limits.jobs,
             "project job budget exhausted"
@@ -562,9 +636,12 @@ impl Project {
                 && fs::metadata(&self.storage)?.mode() & 0o777 == 0o700,
             "private storage changed"
         );
+        if let Some((policy, _)) = admit {
+            policy.check(self)?;
+        }
         let dir = self.storage.join(&name);
         DirBuilder::new().mode(0o700).create(&dir)?;
-        let mut scratch = Scratch(dir);
+        let mut scratch = Some(Scratch(dir.clone()));
         let identity = Identity {
             version: 1,
             project: self.id.clone(),
@@ -587,24 +664,87 @@ impl Project {
         let deadline = start
             .checked_add(self.limits.time)
             .context("invalid job deadline")?;
+        let (profiles, proof) = if let Some((policy, available)) = admit {
+            let reservation =
+                policy.prepare(self, &name, scratch.take().context("missing job scratch")?)?;
+            self.reservations.insert(name.clone(), reservation);
+            let start_result = self.reservations.get_mut(&name).unwrap().start(available);
+            match start_result {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.settle_reservation(&name)?;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "host admission busy; retry submission",
+                    )
+                    .into());
+                }
+                Err(error) => {
+                    self.settle_reservation(&name)
+                        .context("retain unsettled host admission")?;
+                    return Err(error);
+                }
+            }
+            let reservation = self.reservations.get_mut(&name).unwrap();
+            reservation.before_spawn();
+            (
+                Some(reservation.profiles.clone()),
+                Some(reservation.safe.clone()),
+            )
+        } else {
+            (None, None)
+        };
         let request = identity.clone();
         let worker = thread::Builder::new().spawn(move || {
+            let mut child_safe = true;
             let outcome = (|| {
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
-                materialize(&scratch.0, &snapshot)?;
-                let execution = execute::run(&compiler, &scratch.0, &request, deadline, &flag)?;
+                materialize(&dir, &snapshot)?;
+                let execution = execute::run(
+                    &compiler,
+                    &dir,
+                    &request,
+                    deadline,
+                    &flag,
+                    profiles.as_deref(),
+                    &mut child_safe,
+                )?;
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
                 ensure!(Instant::now() < deadline, "WATT job timed out");
                 Ok(execution)
             })();
-            let cleaned = fs::remove_dir_all(&scratch.0).context("remove private job inputs");
-            // Keep the drop guard for panic and failed cleanup paths.
-            if cleaned.is_ok() {
-                scratch.0.clear();
+            let cleaned = if let Some(mut legacy) = scratch.take() {
+                let cleaned = fs::remove_dir_all(&legacy.0).context("remove private job inputs");
+                if cleaned.is_ok() {
+                    legacy.0.clear();
+                }
+                cleaned
+            } else {
+                Ok(())
+            };
+            // Publish only after all worker operations; panic or failed wait
+            // cannot make the owner release a potentially live reservation.
+            if let Some(proof) = proof {
+                proof.store(child_safe, Ordering::Release);
             }
-            drop(scratch);
             (start.elapsed(), cleaned.and(outcome))
-        })?;
+        });
+        let worker = match worker {
+            Ok(worker) => {
+                if let Some(r) = self.reservations.get_mut(&name) {
+                    r.spawned();
+                }
+                worker
+            }
+            Err(error) => {
+                if let Some(r) = self.reservations.get_mut(&name) {
+                    r.spawn_failed();
+                    self.settle_reservation(&name)
+                        .context("retain unsettled host admission after spawn failure")?;
+                }
+                return Err(error.into());
+            }
+        };
         let job = Job {
             receipt: Receipt {
                 identity: identity.clone(),
@@ -627,24 +767,35 @@ impl Project {
         if job.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             job.finish(false);
         }
-        Ok(job.receipt.status)
+        let status = job.receipt.status;
+        if job.worker.is_none() {
+            self.settle_reservation(id)?;
+        }
+        Ok(status)
     }
 
     pub fn cancel(&mut self, id: &str) -> Result<Status> {
         let job = self.jobs.get_mut(id).context("unknown build job")?;
         job.finish(true);
-        Ok(job.receipt.status)
+        let status = job.receipt.status;
+        self.settle_reservation(id)?;
+        Ok(status)
     }
 
     pub fn result(&mut self, id: &str) -> Result<&Receipt> {
         let job = self.jobs.get_mut(id).context("unknown build job")?;
         job.finish(false);
+        self.settle_reservation(id)?;
         Ok(&self.completed(id)?.receipt)
     }
 
     fn completed(&self, id: &str) -> Result<&Job> {
         let job = self.jobs.get(id).context("unknown build job")?;
         ensure!(job.worker.is_none(), "read the completed job result first");
+        ensure!(
+            !self.reservations.contains_key(id),
+            "host admission not confirmed released"
+        );
         // Apply the same manifest contract as the worker client before a
         // local reader sees a receipt, list or product. Only copy metadata.
         let manifest: Vec<_> = job.products.iter().map(|p| p.info.clone()).collect();
@@ -671,6 +822,18 @@ impl Project {
 
     pub fn get(&self, id: &str, name: &str) -> Result<&[u8]> {
         self.product(id, name)?.verified()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        for job in self.jobs.values_mut() {
+            job.finish(true);
+        }
+        let ids = self.reservations.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            let _ = self.settle_reservation(&id);
+        }
     }
 }
 
