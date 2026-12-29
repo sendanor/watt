@@ -663,7 +663,7 @@ fn policy_sections_require_a_known_role_before_decoding() {
         r#"(module (memory (export "test_mem") 1))"#,
         r#"(module (import "other" "f" (func)) (func (export "test_f") (result i32) i32.const 1))"#,
     ] {
-        let module = Module::new(&engine, &with_section(source, b"\xff")).unwrap();
+        let module = Module::new(&engine, with_section(source, b"\xff")).unwrap();
         let err = policy(&module, PolicyRole::Suite)
             .err()
             .unwrap()
@@ -675,7 +675,7 @@ fn policy_sections_require_a_known_role_before_decoding() {
         br#"{"effects":{},"traps":{},"samples":{},"minimum":null}"#,
         br#"{"effects":{},"traps":{"test_f":"unreachable"},"samples":{},"minimum":0}"#,
     ] {
-        let module = Module::new(&engine, &with_section(tests, data)).unwrap();
+        let module = Module::new(&engine, with_section(tests, data)).unwrap();
         assert!(policy(&module, PolicyRole::CompilerTarget).is_err());
     }
 }
