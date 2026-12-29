@@ -6198,12 +6198,12 @@ test("paired source tests keep user policy sections opaque and bind both outputs
   const files = {
     "lookalike.watt": source(policy),
     "unknown.watt": source(opaque + opaque),
-    "strict.watt": source(opaque + " ;; @coverage lines >= 100%"),
+    "strict.watt": source(opaque + "\n  ;; @coverage lines >= 100%"),
   };
   await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
   const before = await snapshot(env.DB, owner);
   for (const path of Object.keys(files)) {
-    const expected = path === "strict.watt" ? "FAIL coverage 1/2 lines, missing [7]\nPASS test_main" : "PASS test_main";
+    const expected = path === "strict.watt" ? "FAIL coverage 1/2 lines, missing [8]\nPASS test_main" : "PASS test_main";
     for (const coverage of [false, true]) {
       const raw = "test " + path + (coverage ? " --coverage" : "");
       const shell = await post({ action: "shell", raw, revision: 1 }, owner);

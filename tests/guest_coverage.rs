@@ -78,6 +78,77 @@ enum Host {
     WriteError,
 }
 
+fn compiler_annotation_lines(
+    output: &std::path::Path,
+    run: &mut impl FnMut(&str, &[&str], i32, Host) -> Result<()>,
+) -> Result<()> {
+    let build = ["build", "input.watt", "-o", "output.wasm"];
+    let plain = r#"(module
+      (@custom "name" "\00\02\01N")
+      (func $private (export "main") (result i32)
+        i32.const 1 (@metadata.code.branch_hint "\01")
+        if (result i32) i32.const 42 else i32.const 7 end))"#;
+    run(plain, &build, 0, Host::Normal)?;
+    let reference = fs::read(output)?;
+    // Unknown annotations may contain directives, reserved forms and
+    // unbalanced string contents. None can alter the surrounding module.
+    let note = r#"(@"λ\0a" (import-source "absent.watt") (@nested "x)" "\ff")
+        (@custom "hidden") (@metadata.code.branch_hint "\02") (; (; ) ;) ;)
+        ;; @coverage lines >= 999%
+      )"#
+    .replace('\n', "\r\n");
+    let annotated = plain
+        .replace("@custom", r#"@"cus\74om" (@name "secret")"#)
+        .replace(
+            "@metadata.code.branch_hint",
+            r#"@"metadata.code.branch_\68int""#,
+        )
+        .replace("if (result", &format!("{note}if (result"));
+    run(&annotated, &build, 0, Host::Normal)?;
+    assert_eq!(fs::read(output)?, reference);
+
+    // Before the if, locals occupy one byte, the block and its end three,
+    // and the two calls, br_if and return_call two each. Coverage inserts
+    // probes, so the hint at offset 12 must follow the actual opcode.
+    let cover = ["cover", "input.watt", "-o", "output.wasm"];
+    let inline = r#"(module
+      (func $predicate (result i32) i32.const 1)
+      (func (result i32)
+        block
+          call $predicate
+          br_if 0
+          return_call $predicate
+        end
+        call $predicate
+        (@metadata.code.branch_hint "\01") if (result i32)
+          i32.const 42 else i32.const 0 end))"#;
+    let raw = inline
+        .replace(r#"(@metadata.code.branch_hint "\01")"#, "")
+        .replacen(
+            "(module",
+            r#"(module (@custom "metadata.code.branch_hint" (before code) "\01\01\01\0c\01\01")"#,
+            1,
+        );
+    run(inline, &cover, 0, Host::Normal)?;
+    let expected = fs::read(output)?;
+    run(&raw, &cover, 0, Host::Normal)?;
+    assert_eq!(fs::read(output)?, expected);
+    run(&raw.replace(r"\0c", r"\0b"), &cover, 2, Host::Normal)?;
+
+    for bad in [
+        "(module ( @note))",
+        "(module (@))",
+        "(module) (@unfinished",
+        r#"(module (@note"adjacent"))"#,
+        r#"(module (@"\ff"))"#,
+        r#"(module (@note "bad\zz"))"#,
+        r#"(module (@"cus\74om"))"#,
+    ] {
+        run(bad, &build, 2, Host::Normal)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn compiler_source_lines() -> Result<()> {
     let (bytes, base, lines) = instrument(SOURCE)?;
@@ -176,6 +247,7 @@ fn compiler_source_lines() -> Result<()> {
         missing.retain(|line| memory.data(&store)[base + line] == 0);
         Ok(())
     };
+    compiler_annotation_lines(&output, &mut run)?;
     let build = ["build", "input.watt", "-o", "output.wasm"];
     // Exercise byte diagnostics with raw control characters and with
     // decoded control bytes that occur in a missing identifier.
@@ -1142,7 +1214,168 @@ fn compiler_source_lines() -> Result<()> {
         2,
         Host::Normal,
     )?;
+    compiler_section_lines(&dir, &mut run)?;
     report("compiler.watt", SOURCE, &missing, lines.len());
+    Ok(())
+}
+
+fn compiler_section_lines(
+    dir: &Scratch,
+    run: &mut impl FnMut(&str, &[&str], i32, Host) -> Result<()>,
+) -> Result<()> {
+    // Follow the same section order, payload and relocation oracles as
+    // branch-hints.mjs on the instrumented compiler's actual Wasm output.
+    type Section<'a> = (u8, &'a str, &'a [u8]);
+    fn sections(bytes: &[u8]) -> Result<Vec<Section<'_>>> {
+        let mut rows: Vec<Section<'_>> = Vec::new();
+        for item in wasmparser::Parser::new(0).parse_all(bytes) {
+            let item = item?;
+            if let wasmparser::Payload::CustomSection(custom) = item {
+                rows.push((0, custom.name(), custom.data()));
+            } else if let Some((id, _)) = item.as_section() {
+                rows.push((id, "", &[]));
+            }
+        }
+        Ok(rows)
+    }
+
+    const HINT: &str = "metadata.code.branch_hint";
+    let build = ["build", "input.watt", "-o", "output.wasm"];
+    let output = dir.0.join("output.wasm");
+    run(
+        include_str!("custom-sections.wat.txt"),
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    let expected: &[Section<'_>] = &[
+        (0, "edge", b"start"),
+        (0, "type-note", b"T"),
+        (1, "", b""),
+        (3, "", b""),
+        (7, "", b""),
+        (0, "item", b"A"),
+        (0, "item", b"\xff\0\x80"),
+        (0, "item", b""),
+        (10, "", b""),
+        (0, "metadata.code.vendor", b"\x80"),
+        (0, "edge", b"\0\xfe"),
+        (0, "mλ", b"end"),
+        (0, "name", b"\0\x02\x01N"),
+    ];
+    assert_eq!(sections(&fs::read(&output)?)?, expected);
+
+    let annotated = include_str!("branch-hints.wat.txt");
+    run(annotated, &build, 0, Host::Normal)?;
+    let direct = fs::read(&output)?;
+    let expected: &[Section<'_>] = &[
+        (1, "", b""),
+        (3, "", b""),
+        (7, "", b""),
+        (0, HINT, &[1, 0, 2, 11, 1, 0, 20, 1, 1]),
+        (10, "", b""),
+    ];
+    assert_eq!(sections(&direct)?, expected);
+
+    // The row count uses all five u32 bytes. A padded site length spans
+    // two strings, and neither empty chunk may consume a payload byte.
+    let raw = annotated
+        .replace(r#"(@metadata.code.branch_hint "\00")"#, "")
+        .replace(r#"(@metadata.code.branch_hint "\01")"#, "")
+        .replacen(
+            "(module",
+            r#"(module (@custom "metadata.code.branch_hint" (before code)
+            "\81\80\80\80\00\00" "" "\02\0b\81" "\00\00\14\01\01" "")"#,
+            1,
+        );
+    run(&raw, &build, 0, Host::Normal)?;
+    assert_eq!(fs::read(&output)?, direct);
+
+    // Data-count anchors follow binary order. The empty first row must
+    // not consume the next function's first hint.
+    run(
+        r#"(module (memory 1) (data "x") (func data.drop 0) (func i32.const 1 if end)
+        (@custom "a" (before code)) (@custom "b" (after datacount))
+        (@custom "c" (before datacount))
+        (@custom "metadata.code.branch_hint" (before code) "\02\00\00\01\01\03\01\01"))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    let counted = fs::read(&output)?;
+    let expected: &[Section<'_>] = &[
+        (1, "", b""),
+        (3, "", b""),
+        (5, "", b""),
+        (0, "c", b""),
+        (12, "", b""),
+        (0, "b", b""),
+        (0, "a", b""),
+        (0, HINT, &[2, 0, 0, 1, 1, 3, 1, 1]),
+        (10, "", b""),
+        (11, "", b""),
+    ];
+    assert_eq!(sections(&counted)?, expected);
+
+    // Linking widens ref.func and the signed block type by a byte each.
+    // The branch originally at 11 in function 1 moves to 13 in function 129.
+    fs::write(
+        dir.0.join("hint-leaf.wat"),
+        format!(
+            r#"(module {} (func (export "f")) (@custom "lib" (after export) "x"))"#,
+            "(func)".repeat(128)
+        ),
+    )?;
+    run(
+        r#"(module (import-source "hint-leaf.wat" "f" (func $f))
+        (export "f" (func $f))
+        (@custom "metadata.code.branch_hint" (before code) "\01\01\01\0b\01\01")
+        (func (export "main") ref.func $f drop
+          block (result i32 i32) i32.const 0 i32.const 1 end if end drop))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    let linked = fs::read(&output)?;
+    let expected: &[Section<'_>] = &[
+        (1, "", b""),
+        (3, "", b""),
+        (7, "", b""),
+        (0, "lib", b"x"),
+        (0, HINT, &[1, 0x81, 1, 1, 13, 1, 1]),
+        (10, "", b""),
+    ];
+    assert_eq!(sections(&linked)?, expected);
+
+    // The harness clears output.wasm on every call. Keep an independently
+    // named real module to detect even a truncated write on rejection.
+    let previous = dir.0.join("previous-hints.wasm");
+    fs::write(&previous, &direct)?;
+    for (command, bad) in [
+        ("build", r#"(module (@custom "x" (before unknown)))"#),
+        ("build", r#"(module (@custom "x" (after memory)))"#),
+        (
+            "target",
+            r#"(module (@custom "watt.tests.v1" "{}") (func (export "main")))"#,
+        ),
+        (
+            "build",
+            r#"(module (@custom "metadata.code.branch_hint" (before code) "\80\80\80\80\10") (func))"#,
+        ),
+        // Offset 2 is the immediate byte of i32.const, not the if at 3.
+        (
+            "build",
+            r#"(module (@custom "metadata.code.branch_hint" (before code) "\01\00\01\02\01\00") (func i32.const 4 if end))"#,
+        ),
+    ] {
+        run(
+            bad,
+            &[command, "input.watt", "-o", "previous-hints.wasm"],
+            2,
+            Host::Normal,
+        )?;
+        assert_eq!(fs::read(&previous)?, direct, "{bad}");
+    }
     Ok(())
 }
 
