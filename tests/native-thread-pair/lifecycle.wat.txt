@@ -1,0 +1,17 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (import "watt" "memory" (memory 1 1 shared))
+  (func (export "size") (result i32) (memory.grow (i32.const 0)))
+
+  ;; Only the busy worker writes the first word of the fresh page.
+  ;; The peer cannot return before two iterations, regardless of scheduling.
+  (func (export "busy") (result i32)
+    (loop $again
+      (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+      (br $again))
+    unreachable)
+  (func (export "observe") (result i32)
+    (loop $again
+      (br_if $again (i32.lt_u (i32.atomic.load (i32.const 0)) (i32.const 2))))
+    (i32.const 42)))

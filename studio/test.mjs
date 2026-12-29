@@ -7064,7 +7064,7 @@ import { memory64Tests } from "./test-memory64.mjs";
 memory64Tests({ test, env, post, rpc, tool, commit, storedDisk, encode });
 
 // WATT-064. These modules return the same value independently of the host.
-// A shared memory needs a fixed maximum. Atomic instructions are valid on
+// A shared memory needs an explicit maximum. Atomic instructions are valid on
 // private memory too, so checking only the shared memory flag is insufficient.
 test("ordinary Studio declines both shared pages and atomic instructions", async () => {
   const owner = "thread-boundary";
