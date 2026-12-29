@@ -15,6 +15,25 @@ fn parse(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
 }
 
+fn lint_simd_batch(p: &Project, files: &[&str]) -> Vec<Value> {
+    let mut args = vec![
+        "lint",
+        "--batch",
+        "--simd-hints",
+        "--json",
+        "--strict",
+        "--",
+    ];
+    args.extend_from_slice(files);
+    // The highest exit status can be zero only if every file succeeds.
+    let reports: Vec<_> = p.cli(&args, 0).lines().map(parse).collect();
+    assert_eq!(reports.len(), files.len());
+    for (report, file) in reports.iter().zip(files) {
+        assert_eq!(report["file"], *file);
+    }
+    reports
+}
+
 #[test]
 fn opt_in_simd_hints_preserve_lint_verdicts_and_original_spans() {
     let p = Project::new("simd-lint");
@@ -159,7 +178,6 @@ fn arithmetic_hints_keep_wider_lane_results_separate_and_in_order() {
             .collect::<Vec<_>>()
             .join(" ");
         p.put(file, &fixture(&results, &body, &flat));
-        assert_eq!(parse(&p.cli(&args, 0))["hints"], hints);
 
         let mut reversed = lanes.clone();
         reversed.swap(0, 1);
@@ -167,36 +185,52 @@ fn arithmetic_hints_keep_wider_lane_results_separate_and_in_order() {
             .iter()
             .fold(lanes[0].clone(), |sum, lane| format!("({op} {sum} {lane})"));
         let dependent = body.replace("(local.get $input1)", "(local.get $lane0)");
-        for changed in [
-            fixture(&results, &body, &reversed.join(" ")),
-            fixture(&[ty], &body, &reduction),
-            fixture(&results, &dependent, &ordered),
-            fixture(
-                &results,
-                &body.replacen(&op, &format!("{ty}.sub"), 1),
-                &ordered,
+        let mut negatives = vec![
+            (
+                "reversed.wat",
+                fixture(&results, &body, &reversed.join(" ")),
             ),
-            fixture(&results, &format!("nop {body}"), &ordered),
-        ] {
-            p.put(file, &changed);
-            assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]), "{changed}");
-        }
-        let wrong_type = source.replace(&format!("(param $input1 {ty})"), "(param $input1 i32)");
-        p.put(file, &wrong_type);
-        let invalid = parse(&p.cli(&args, 1));
-        assert_eq!(invalid["hints"], json!([]));
-        assert_eq!(invalid["diagnostics"][0]["code"], "INVALID_SOURCE");
+            ("reduction.wat", fixture(&[ty], &body, &reduction)),
+            ("dependent.wat", fixture(&results, &dependent, &ordered)),
+            (
+                "mixed.wat",
+                fixture(
+                    &results,
+                    &body.replacen(&op, &format!("{ty}.sub"), 1),
+                    &ordered,
+                ),
+            ),
+            (
+                "prefixed.wat",
+                fixture(&results, &format!("nop {body}"), &ordered),
+            ),
+        ];
         if let Some(bit_type) = bit_type {
             let mut observed = lanes.clone();
             observed[0] = format!("({bit_type}.reinterpret_{ty} {})", observed[0]);
             let mut observed_results = results.clone();
             observed_results[0] = bit_type;
-            p.put(
-                file,
-                &fixture(&observed_results, &body, &observed.join(" ")),
-            );
-            assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
+            negatives.push((
+                "observed.wat",
+                fixture(&observed_results, &body, &observed.join(" ")),
+            ));
         }
+        let mut files = vec![file];
+        for (negative, changed) in &negatives {
+            p.put(negative, changed);
+            files.push(*negative);
+        }
+        let reports = lint_simd_batch(&p, &files);
+        assert_eq!(reports[0]["hints"], hints);
+        for (report, (negative, changed)) in reports[1..].iter().zip(&negatives) {
+            assert_eq!(report["hints"], json!([]), "{negative}: {changed}");
+        }
+
+        let wrong_type = source.replace(&format!("(param $input1 {ty})"), "(param $input1 i32)");
+        p.put(file, &wrong_type);
+        let invalid = parse(&p.cli(&args, 1));
+        assert_eq!(invalid["hints"], json!([]));
+        assert_eq!(invalid["diagnostics"][0]["code"], "INVALID_SOURCE");
     }
 }
 
@@ -223,9 +257,10 @@ fn contiguous_load_hints_require_the_exact_address_sequence() {
         })
     );
     assert_eq!(p.read(file), source.as_bytes());
-    for changed in ["offset=4", "offset=9"] {
-        p.put(file, &source.replace("offset=8", changed));
-        assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
+    p.put("overlap.wat", &source.replace("offset=8", "offset=4"));
+    p.put("gap.wat", &source.replace("offset=8", "offset=9"));
+    for report in lint_simd_batch(&p, &["overlap.wat", "gap.wat"]) {
+        assert_eq!(report["hints"], json!([]));
     }
 }
 
@@ -248,14 +283,15 @@ fn store_advice_requires_every_byte_to_fit_on_the_first_call() {
         source.find("(i32.store").unwrap()
     );
     assert_eq!(hints[0]["span"]["end"], source.trim_end().len() - 2);
-    for changed in [
-        source.replace("65520", "65521"),
-        source.replace("offset=12", "offset=10"),
-    ] {
-        p.put(file, &changed);
-        assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
-        assert_eq!(p.read(file), changed.as_bytes());
+    let partial = source.replace("65520", "65521");
+    let overlap = source.replace("offset=12", "offset=10");
+    p.put("partial.wat", &partial);
+    p.put("overlap.wat", &overlap);
+    for report in lint_simd_batch(&p, &["partial.wat", "overlap.wat"]) {
+        assert_eq!(report["hints"], json!([]));
     }
+    assert_eq!(p.read("partial.wat"), partial.as_bytes());
+    assert_eq!(p.read("overlap.wat"), overlap.as_bytes());
 }
 
 fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
