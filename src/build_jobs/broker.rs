@@ -2,8 +2,10 @@
 //! The operator, not a wire request, registers native projects and authorizes
 //! authenticated sessions. CLI and MCP adapters must retain the same Broker
 //! instead of recreating a Project for each request.
-use super::{Artifact, Identity, Project, Receipt, Recipe, Status};
+use super::{directory, Artifact, Identity, Project, Receipt, Recipe, Status};
+mod mounts;
 use anyhow::{ensure, Context, Result};
+use mounts::Mounts;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -107,6 +109,8 @@ pub struct Broker {
     next: u64,
     max_projects: usize,
     max_sessions: usize,
+    mounts: Mounts,
+    mount: Option<u64>,
 }
 
 impl Broker {
@@ -122,6 +126,8 @@ impl Broker {
             next: 1,
             max_projects,
             max_sessions,
+            mounts: Mounts::read()?,
+            mount: None,
         })
     }
 
@@ -137,19 +143,59 @@ impl Broker {
             !self.projects.contains_key(&project.id),
             "project already registered"
         );
-        let paths = [&project.root, &project.storage, &project.output];
+        // An imported Project must not already own an unsettled worker.
+        // Otherwise registration could bypass the broker admission check.
+        ensure!(
+            project.jobs.values().all(|job| job.worker.is_none()),
+            "project owns an unsettled worker"
+        );
+        let paths = project_directories(&project);
+        self.check_mounts(paths.iter().map(|directory| directory.0))?;
+        for (index, a) in paths.iter().enumerate() {
+            ensure!(directory(a.0)? == a.1, "project directory identity changed");
+            for b in &paths[..index] {
+                disjoint(*a, *b)?;
+            }
+        }
+        // An inode check alone misses a distinct directory nested below a
+        // bind alias. Until a reviewed multi-mount adapter can prove that
+        // mapping, this private broker admits only one covering mount and
+        // rejects nested mount points under any registered directory.
+        let mut mount = self.mount;
+        for (path, _) in paths {
+            let covering = self.mounts.covering(path)?;
+            ensure!(
+                mount.is_none_or(|id| id == covering),
+                "unproved cross-mount project isolation"
+            );
+            mount = Some(covering);
+        }
         for other in self.projects.values() {
-            for a in paths {
-                for b in [&other.root, &other.storage, &other.output] {
-                    ensure!(
-                        !a.starts_with(b) && !b.starts_with(a),
-                        "registered project paths overlap"
-                    );
+            let registered = project_directories(other);
+            for b in registered {
+                ensure!(
+                    directory(b.0)? == b.1,
+                    "registered directory identity changed"
+                );
+                for a in paths {
+                    disjoint(a, b)?;
                 }
             }
         }
+        self.check_mounts(paths.iter().map(|directory| directory.0))?;
         self.projects.insert(project.id.clone(), project);
+        self.mount = mount;
         Ok(())
+    }
+
+    fn check_mounts<'a>(&'a self, extra: impl Iterator<Item = &'a Path>) -> Result<()> {
+        self.mounts.check_current(
+            self.projects
+                .values()
+                .flat_map(project_directories)
+                .map(|directory| directory.0)
+                .chain(extra),
+        )
     }
 
     /// Only the trusted transport calls this after authenticating the
@@ -193,6 +239,7 @@ impl Broker {
         let auth = self.authorization(session)?;
         let project_id = auth.project.clone();
         let grants = auth.grants;
+        self.check_mounts(std::iter::empty())?;
 
         // A broker does not create multiple concurrent local native jobs.
         // Host-wide admission across cooperating processes remains external.
@@ -282,6 +329,24 @@ impl Broker {
             }
         })
     }
+}
+
+type Directory<'a> = (&'a Path, (u64, u64));
+
+fn project_directories(p: &Project) -> [Directory<'_>; 3] {
+    [
+        (&p.root, p.root_id),
+        (&p.storage, p.storage_id),
+        (&p.output, p.output_id),
+    ]
+}
+
+fn disjoint(a: Directory<'_>, b: Directory<'_>) -> Result<()> {
+    ensure!(
+        a.1 != b.1 && !a.0.starts_with(b.0) && !b.0.starts_with(a.0),
+        "registered project directories overlap"
+    );
+    Ok(())
 }
 
 /// Project::result joins running jobs; never invoke it from a status or read

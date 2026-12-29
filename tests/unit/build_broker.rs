@@ -219,8 +219,12 @@ fn broker_limits_registration_and_keeps_project_authorization_across_clients() -
 
 #[test]
 fn broker_polls_without_joining_running_job() -> Result<()> {
-    let (_cleanup, mut p) = fixture("project")?;
+    let (_cleanup, p) = fixture("project")?;
     let id = "running";
+    let mut broker = Broker::new(1, 2)?;
+    broker.register(p)?;
+    // Inject only after clean registration, modeling a broker-owned worker.
+    // The sender is declared after the broker to unblock a worker on unwind.
     let (release, wait) = mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
         let result = wait
@@ -234,7 +238,8 @@ fn broker_polls_without_joining_running_job() -> Result<()> {
             });
         (Duration::ZERO, result)
     });
-    let running = receipt(&p, id, Status::Running);
+    let p = broker.projects.get_mut("project").unwrap();
+    let running = receipt(p, id, Status::Running);
     p.jobs.insert(
         id.into(),
         Job {
@@ -244,10 +249,6 @@ fn broker_polls_without_joining_running_job() -> Result<()> {
             products: vec![],
         },
     );
-    let mut broker = Broker::new(1, 2)?;
-    broker.register(p)?;
-    // Declare after broker so unwind closes the channel before joining.
-    let release = release;
     let cli = broker.authorize("project", READER)?;
     let mcp = broker.authorize(
         "project",
@@ -295,5 +296,72 @@ fn broker_polls_without_joining_running_job() -> Result<()> {
         matches!(broker.dispatch(&mcp, Request::Result { job: id.into() })?,
         Response::Result { receipt } if receipt.status == Status::Succeeded)
     );
+    Ok(())
+}
+
+#[test]
+fn broker_rejects_directory_identity_aliases_and_nested_paths() -> Result<()> {
+    let (_cleanup, p) = fixture("project")?;
+    let child = p.root.join("nested");
+    fs::create_dir(&child)?;
+    let parent_id = directory(&p.root)?;
+    let child_id = directory(&child)?;
+    assert_ne!(parent_id, child_id);
+    // Same directory, distinct lexical alias with the same stored identity,
+    // and nested directories with different inode IDs must all be denied.
+    // The alias is a synthetic identity check; no bind mount is performed.
+    assert!(disjoint((&p.root, parent_id), (&p.root, parent_id)).is_err());
+    assert!(disjoint((&p.root, parent_id), (&p.output, parent_id)).is_err());
+    assert!(disjoint((&p.root, parent_id), (&child, child_id)).is_err());
+    assert!(disjoint((&child, child_id), (&p.root, parent_id)).is_err());
+    assert!(disjoint((&p.root, parent_id), (&p.output, p.output_id)).is_ok());
+    let mut invalid = p;
+    invalid.storage_id = invalid.root_id;
+    let mut broker = Broker::new(1, 1)?;
+    assert!(matches!(broker.register(invalid), Err(err)
+        if err.to_string() == "project directory identity changed"));
+    assert!(broker.projects.is_empty());
+    Ok(())
+}
+
+#[test]
+fn broker_rejects_and_reaps_preexisting_active_worker() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let (_cleanup, mut p) = fixture("active")?;
+    let (_clean, clean) = fixture("clean")?;
+    let id = "held";
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let worker = std::thread::spawn(move || {
+        // Hold the worker until Project's own drop cancels and reaps it.
+        // A bounded deadline prevents a regression from hanging the suite.
+        let start = std::time::Instant::now();
+        while !flag.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let result = if flag.load(Ordering::Acquire) {
+            Err(anyhow::Error::new(execute::Cancelled))
+        } else {
+            Err(anyhow::anyhow!("synthetic worker timed out"))
+        };
+        (start.elapsed(), result)
+    });
+    let saved = receipt(&p, id, Status::Running);
+    p.jobs.insert(
+        id.into(),
+        Job {
+            receipt: saved,
+            cancel: cancel.clone(),
+            worker: Some(worker),
+            products: vec![],
+        },
+    );
+    let mut broker = Broker::new(2, 1)?;
+    broker.register(clean)?;
+    assert!(matches!(broker.register(p), Err(err)
+        if err.to_string() == "project owns an unsettled worker"));
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(broker.projects.len(), 1);
+    assert!(!broker.projects.contains_key("active"));
     Ok(())
 }
