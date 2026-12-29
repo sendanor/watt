@@ -28,15 +28,15 @@ allocation without granting permission to share it. Neither the
 [measurement decoder](../bootstrap/measure.watt#L433) handles atomic instructions.
 
 **Native execution.** [Cargo.toml](../Cargo.toml#L19) pins Wasmtime and
-wasmtime-wasi 25.0.3. Wasmtime defaults are off and its direct features
-are `runtime`, `cranelift`, `std` and `gc`. The current dependencies do not
-request `threads`. [Wasmtime configuration](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L755-L776)
-gates `wasm_threads` at build time and [defaults it to the compiled feature](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L1821).
-Recheck Cargo feature unification before any change. A build enabling the
-feature must explicitly disable threads for ordinary [cached engines](../src/host/cache.rs#L40)
-and [profiling](../src/measure/profile.rs#L36).
-[Pure run](../src/host.rs#L181) supplies no imports. The
-[authorization of workers and shared memory](../src/host.rs#L93) remains open.
+`wasmtime-wasi` to 48.0.12 LTS with default features disabled. WATT requests
+`runtime`, `cranelift`, `std`, `gc-drc`, `anyhow` and `backtrace` for Wasmtime
+and `p1` for WASI. Neither requests `threads`. The [execution profile](../src/host.rs#L62)
+explicitly excludes threads for [cached engines](../src/host/cache.rs#L49)
+and [profiling](../src/measure/profile.rs#L12). Recheck Cargo feature
+unification before any change. [Pure run](../src/host.rs#L198) supplies
+no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L109).
+In 25.0.3 the [build feature](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L755-L776)
+set the [default](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L1821).
 
 **Studio execution.** The [server Worker](../studio/site/worker/index.ts#L19)
 dispatches requests. [Program invocation](../studio/site/worker/wasm.mjs#L224)
@@ -55,15 +55,15 @@ arithmetic and leave the grant unchanged on failure. Preserve module maxima
 and address checks. A separate per-memory ceiling requires an explicit
 operator setting and evidence of need.
 
-* The [native host](../src/host.rs#L74) applies one optional `WATT_MEMORY_BYTES`
+* The [native host](../src/host.rs#L91) applies one optional `WATT_MEMORY_BYTES`
   grant to the program and any submitted test harness. If unset, the host
-  adds no byte cap. The [bundled measurement driver](../src/host.rs#L117) has a
+  adds no byte cap. The [bundled measurement driver](../src/host.rs#L133) has a
   separate scratch allowance.
 * Studio applies [one 8 MiB grant](../studio/runtime/src/lib.rs#L317) to
   the program and its submitted suite. The [private tool store](../studio/runtime/src/candidate.rs#L491)
   keeps its own 16 MiB limit. Guests cannot increase these grants.
 
-The [native limiter](../src/host/aggregate.rs#L27) and
+The [native limiter](../src/host/aggregate.rs#L26) and
 [Studio limiter](../studio/runtime/src/program.rs#L30) each track synchronous
 growth within a store. The [alias and growth checks](../tests/multi-memory/accounting/README.md)
 exercise unshared allocations. They do not prove accounting across workers.
@@ -79,7 +79,7 @@ unauthorized launches and growth before granting access to shared storage.
 
 Run the pair in a disposable process with one store per native thread and
 one host-created shared memory. An independent supervisor owns the deadline
-and reaps the process. Wasmtime's
+and reaps the process. The Wasmtime 25.0.3
 [wait implementation](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/runtime/vm/threads/parking_spot.rs#L104-L187)
 can park indefinitely. Fuel and epoch checks alone cannot bound that wait.
 The supervisor must still work when a guest immediately waits again.
@@ -115,7 +115,7 @@ Growing shared memory needs a separate accounting decision.
 Any approved experiment must apply the same rule across the whole job.
 Reserve shared bytes once before creation. Count each private allocation
 separately, even in identical instances. Keep the trusted driver on its own
-grant. Wasmtime's [shared allocation](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/runtime/vm/threads/shared_memory.rs#L31-L38)
+grant. In Wasmtime 25.0.3, [shared allocation](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/runtime/vm/threads/shared_memory.rs#L31-L38)
 and [host grow](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/runtime/memory.rs#L899-L905)
 pass no store. A per-store limiter cannot enforce this policy alone.
 Before admitting growable sharing, prove checked concurrent reservations,

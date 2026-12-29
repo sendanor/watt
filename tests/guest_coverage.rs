@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use wasmparser::Validator;
 use wasmtime::{Engine, Linker, Module, Store};
-use wasmtime_wasi::{preview1, DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+use wasmtime_wasi::{p1, FsPerms, I32Exit, WasiCtxBuilder};
 use wast::core::{FuncKind, Instruction, MemArg, MemoryKind, ModuleField, ModuleKind};
 use wast::parser::{parse, ParseBuffer};
 use wast::token::Index;
@@ -165,7 +166,7 @@ fn compiler_source_lines() -> Result<()> {
         }
         let layout = args.first() == Some(&"record-layout");
         let plan = args.first() == Some(&"assert-plan");
-        let stdout = wasmtime_wasi::pipe::MemoryOutputPipe::new(65536);
+        let stdout = MemoryOutputPipe::new(65536);
         let mut builder = WasiCtxBuilder::new();
         if layout || plan {
             builder.stdout(stdout.clone());
@@ -173,13 +174,12 @@ fn compiler_source_lines() -> Result<()> {
         builder.arg("compiler.wasm").args(args).preopened_dir(
             &dir.0,
             "/home",
-            DirPerms::all(),
-            FilePerms::all(),
+            FsPerms::ReadWrite,
         )?;
         let mut store = Store::new(&engine, builder.build_p1());
         store.set_fuel(1_000_000_000)?;
         let mut linker = Linker::new(&engine);
-        preview1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
+        p1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
         if host == Host::ReturningExit {
             // A nonconforming host returning from proc_exit must still trap.
             linker.allow_shadowing(true).func_wrap(
@@ -204,7 +204,8 @@ fn compiler_source_lines() -> Result<()> {
         }
         let result = instance
             .get_typed_func::<(), ()>(&mut store, "_start")?
-            .call(&mut store, ());
+            .call(&mut store, ())
+            .map_err(anyhow::Error::from);
         if host == Host::ReturningExit {
             let err = result.unwrap_err();
             assert_eq!(
@@ -2544,7 +2545,6 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
 
 #[test]
 fn shell_and_tools_source_lines() -> Result<()> {
-    use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
     let engine = Engine::new(wasmtime::Config::new().consume_fuel(true))?;
     let dir = Scratch::new("tools");
     fs::write(dir.0.join("src"), "data")?;
@@ -2579,18 +2579,18 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 .args(args)
                 .stdin(MemoryInputPipe::new(input.as_bytes().to_vec()))
                 .stdout(out.clone())
-                .preopened_dir(&dir.0, "/home", DirPerms::all(), FilePerms::all())?;
+                .preopened_dir(&dir.0, "/home", FsPerms::ReadWrite)?;
             let mut store = Store::new(&engine, builder.build_p1());
             store.set_fuel(10_000_000)?;
             let mut linker = Linker::new(&engine);
-            preview1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
+            p1::add_to_linker_sync(&mut linker, |ctx| ctx)?;
             let lint_batch = args.first() == Some(&"--lint-batch");
             // Capture borrowed argv while the command line is still live.
             let record = input.starts_with("profile ").then(|| profiles.clone());
             linker.func_wrap(
                 "watt_host_v1",
                 "launch",
-                move |mut caller: wasmtime::Caller<'_, preview1::WasiP1Ctx>,
+                move |mut caller: wasmtime::Caller<'_, p1::WasiP1Ctx>,
                       mode: i32,
                       argc: u32,
                       argv: u32| {
@@ -2626,7 +2626,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
             linker.func_wrap(
                 "watt_host_v1",
                 "name",
-                move |mut caller: wasmtime::Caller<'_, preview1::WasiP1Ctx>, i: u32, p: u32| {
+                move |mut caller: wasmtime::Caller<'_, p1::WasiP1Ctx>, i: u32, p: u32| {
                     let bytes: &[u8] = match (i, paths) {
                         (0, _) if transfer => &[b'a'; 64],
                         (1..=2, _) if transfer => b"4",
@@ -2646,7 +2646,8 @@ fn shell_and_tools_source_lines() -> Result<()> {
             let instance = linker.instantiate(&mut store, &module)?;
             let result = instance
                 .get_typed_func::<(), ()>(&mut store, "_start")?
-                .call(&mut store, ());
+                .call(&mut store, ())
+                .map_err(anyhow::Error::from);
             let actual = match result {
                 Ok(()) => 0,
                 Err(err) => err.downcast::<I32Exit>()?.0,

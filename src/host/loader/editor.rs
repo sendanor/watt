@@ -10,6 +10,16 @@ fn fault(message: &'static str) -> anyhow::Error {
     anyhow::Error::msg(message)
 }
 
+// Shared editor operations return the host's error type. Convert errors
+// crossing out of the Wasmtime store only at this boundary.
+fn guest_result<T>(result: wasmtime::Result<T>) -> Result<T> {
+    result.map_err(anyhow::Error::from)
+}
+
+fn host_error(error: anyhow::Error) -> wasmtime::Error {
+    wasmtime::Error::from_anyhow(error)
+}
+
 fn new_store(engine: &Engine) -> Result<Store<StoreLimits>> {
     let mut store = crate::host::store(engine)?;
     store.set_fuel(200_000_000)?;
@@ -36,7 +46,9 @@ fn instantiate_driver<T>(
         Some(module) => module,
         None => compiled.insert(Module::from_binary(store.engine(), bytes)?),
     };
-    linker.instantiate(store, module)
+    linker
+        .instantiate(store, module)
+        .map_err(anyhow::Error::from)
 }
 
 /// Only the host can supply this immutable single-file query scope.

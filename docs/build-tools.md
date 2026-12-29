@@ -237,6 +237,34 @@ and function and WATT line coverage. Keep the diagnostic JIT experiment
 limited to its own eligible cases. A reused development result supplies
 no fresh coverage.
 
+## Opt-in grouped coverage sharding
+
+Default coverage remains serial. With an explicit physical-host admission
+lease and observed CPU/RAM/disk headroom, select `WATT_COVERAGE_SHARDS=N`
+(up to the assigned CPU affinity) and `CARGO_BUILD_JOBS=M` (same bound).
+Retain `RUST_TEST_THREADS=1` and `RAYON_NUM_THREADS=1`. Cargo builds once,
+selects the unfiltered native suite and provides its normal runtime environment.
+Only `ai`, `cli`, `environment`, `measure`, `qa_regressions`, and
+`source_tools` use deterministic disjoint groups of exact names, preserving per-process immutable setup reuse; all other targets run
+once as before. Python 3.11+ and Linux flock support are required.
+
+Require `WATT_COVERAGE_EVIDENCE_DIR`, an independently reviewed JSON inventory
+at absolute `WATT_COVERAGE_INVENTORY`, and its independently fixed SHA-256
+in `WATT_COVERAGE_INVENTORY_SHA256`. The JSON has exact `tree`, `total`, and
+`targets` (target name to sorted unique test names). A runtime listing is
+checked against this inventory, never used to define expected coverage.
+Every target, case, raw-profile identity and executable hash is verified
+before merging; discovery profiles stay outside the merge. The run-owned
+lease is inherited by children and cleanup refuses active descendants.
+The ordinary Rust and WATT coverage requirements are unchanged. No cached
+verdict supplies coverage. A failed or incomplete receipt cannot pass.
+
+Before adoption, compare exact serial and grouped inventories and coverage
+counts, actual cancellation, peak RSS/disk/CPU and elapsed time. Select worker
+counts from measured resource headroom (e.g. 2, 4, then 8 on a dedicated host),
+not a fixed implementation cap. This pilot does not provide physical-host
+admission by itself; that service must reserve resources first.
+
 ## Staged definition of done
 
 1. **Generic local submission.** A typed shared service core accepts the

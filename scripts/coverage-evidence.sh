@@ -1,6 +1,32 @@
 # Optional, private evidence for one complete instrumented coverage run.
 # Source this helper from coverage.sh. Never use retained evidence as a
 # substitute for running tests on different source, objects or settings.
+# Discover the mandatory optional source scope from the manifest and module
+# declaration, not just the presence of the file that must be measured.
+# A missing, symlinked or inconsistent source fails before any compiler work.
+coverage_jit_mode() {
+    guard=src/host/test_jit_cache.rs
+    [ -f Cargo.toml ] && [ -f src/host/cache.rs ] || {
+        echo 'Missing coverage feature declarations.' >&2; return 2;
+    }
+    feature=0
+    module=0
+    tracked=0
+    if grep -Eq '^[[:space:]]*(test-jit-cache|"test-jit-cache")[[:space:]]*=' Cargo.toml; then feature=1; fi
+    if grep -Eq '^[[:space:]]*mod[[:space:]]+test_jit_cache[[:space:]]*;' src/host/cache.rs; then module=1; fi
+    if command -v git >/dev/null 2>&1 && git ls-files --error-unmatch -- "$guard" >/dev/null 2>&1; then tracked=1; fi
+    if [ "$feature" = 0 ] && [ "$module" = 0 ] && [ "$tracked" = 0 ] &&
+        [ ! -e "$guard" ] && [ ! -L "$guard" ]; then
+        printf '%s\n' 0
+        return 0
+    fi
+    if [ "$feature" != 1 ] || [ "$module" != 1 ] || [ ! -f "$guard" ] || [ -L "$guard" ]; then
+        echo 'Incomplete private JIT coverage scope: expected Cargo feature, host module and regular guard source.' >&2
+        return 2
+    fi
+    printf '%s\n' 1
+}
+
 coverage_evidence_begin() {
     coverage_evidence=
     requested=${WATT_COVERAGE_EVIDENCE_DIR:-}
@@ -94,10 +120,29 @@ coverage_evidence_finish() {
     fi
     (
         umask 077
-        cd "$coverage_evidence" &&
-        printf 'coverage_gate_exit=%s\n' "$1" > outcome.txt &&
+        cd "$coverage_evidence" || exit 1
+        joint_status=$1
+        printf 'coverage_gate_exit=%s\n' "$joint_status" > outcome.txt || exit 1
+        set --
+        if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
+            set -- reviewed-inventory.json shard-receipts.json build-profile-receipts.json
+            for profile in build-profiles/*.profraw; do
+                [ -f "$profile" ] || continue
+                [ ! -L "$profile" ] || exit 1
+                set -- "$@" "$profile"
+            done
+        fi
+        if [ "${jit_gate:-0}" = 1 ]; then
+            set -- "$@" ordinary.status jit.status
+            if [ "$joint_status" = 0 ]; then
+                [ "$(cat ordinary.status)" = 0 ] && [ "$(cat jit.status)" = 0 ] &&
+                    [ "$(cat jit.measured)" = src/host/test_jit_cache.rs ] &&
+                    (cd jit && sha256sum --quiet -c SHA256SUMS) || exit 1
+                set -- "$@" jit.measured jit/SHA256SUMS
+            fi
+        fi
         sha256sum identity.txt source-files.nul source.sha256 watt.instrumented unit.instrumented \
-            summary.profdata rust.lcov rust.txt tests.log outcome.txt > SHA256SUMS &&
+            summary.profdata rust.lcov rust.txt tests.log outcome.txt "$@" > SHA256SUMS &&
         sha256sum --quiet -c SHA256SUMS &&
         printf '%s\n' watt-coverage-evidence-v1 > COMPLETE
     )

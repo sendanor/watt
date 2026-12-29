@@ -6,6 +6,10 @@ license = "MIT"
 description = "WATT seed compiler and WebAssembly test runner"
 publish = false
 
+[features]
+# Explicit development experiment; ordinary builds never enable native disk caching.
+test-jit-cache = ["wasmtime/cache"]
+
 [dependencies]
 anyhow = "=1.0.105"
 serde = { version = "=1.0.230", features = ["derive"] }
@@ -14,10 +18,10 @@ serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 sha2 = "=0.10.9"
 wasm-encoder = { version = "=0.217.1", features = ["wasmparser"] }
 wasmparser = "=0.217.1"
-# The gc crate feature supplies externref storage. Keep the Wasm GC proposal
+# The gc-drc crate feature supplies collecting externref storage. Keep the Wasm GC proposal
 # disabled in both the host and the profiling engine.
-wasmtime = { version = "=25.0.3", default-features = false, features = ["runtime", "cranelift", "std", "gc"] }
-wasmtime-wasi = "=25.0.3"
+wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "cranelift", "std", "gc-drc", "anyhow", "backtrace"] }
+wasmtime-wasi = { version = "=48.0.12", default-features = false, features = ["p1"] }
 wast = "=217.0.1"
 wat = "=1.217.1"
 

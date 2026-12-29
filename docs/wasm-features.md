@@ -74,19 +74,22 @@ SIMD revision below do not implement the other profiles.
 At `87ef23e` the [compiler comparison](../bootstrap/compatibility.md#exception-handling)
 covers four modules, seven invalid inputs and the distinction between an
 unavailable launch and a trap. The [36 probes](wat-conformance.md) record
-the compiler and host results separately. The dependency pins remain
-Wasmtime and WASI 25.0.3 for native execution and Wasmi 0.46.0 for Studio.
+the compiler and host results separately. That comparison used Wasmtime
+and `wasmtime-wasi` 25.0.3 for native execution and Wasmi 0.46.0 for Studio.
 
-For a separate native compatibility experiment, evaluate matching Wasmtime
-and WASI crates from the [48 LTS line](https://docs.wasmtime.dev/stability-release.html#version-support).
+The WATT-142 candidate [pins both native crates](../Cargo.toml#L19) to
 [48.0.12](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.12)
-is a concrete comparison point. Check the supported patch level again
-before adopting a pin. The [engine configuration](https://github.com/bytecodealliance/wasmtime/blob/v48.0.12/crates/wasmtime/src/config.rs#L3056-L3068)
-requires GC infrastructure for exception references. Keep the WebAssembly
-GC and typed function reference proposals separately gated. Inventory
-the enabled features of both the [command engines](../src/host/cache.rs)
-and the [sampling engine](../src/measure/profile.rs). Check WASI preview 1
-imports, resource limit callbacks, deadlines and fuel on the same fixtures.
+on the [48 LTS line](https://docs.wasmtime.dev/stability-release.html#version-support).
+The [native execution profile](../src/host.rs#L62) enables `WASM2` plus
+tail calls, extended constants and multiple memories. It disables branch
+hinting and keeps fuel accounting enabled. The [raw module checks](../tests/unit/engine_profile.rs)
+cover the command and profiling engines, including rejection of typed
+function references, Wasm GC, relaxed SIMD, memory64, threads and exceptions.
+[Build validation](../src/compiler.rs#L68) can still accept standard exceptions.
+The [engine configuration](https://github.com/bytecodealliance/wasmtime/blob/v48.0.12/crates/wasmtime/src/config.rs#L2642-L2644)
+requires GC infrastructure for exception references. Its presence does
+not enable exception execution. Verify WASI Preview 1 imports, resource
+limit callbacks, deadlines and fuel before accepting the migration.
 
 The [Wasmi support table](https://github.com/wasmi-labs/wasmi#webassembly-features)
 and [tracking issue](https://github.com/wasmi-labs/wasmi/issues/1137)
@@ -240,9 +243,9 @@ checks those records and the exact candidate before integration. Keep the
 ## Reference types and tables
 
 WATT-060 covers nullable function and external references in ordinary WAT.
-WATT-061 depends on that baseline and adds typed calls separately. The
-`gc` feature of Wasmtime 25.0.3 supplies storage for `externref`. Both
-the [host](../src/host/cache.rs) and the [profiler](../src/measure/profile.rs)
+WATT-061 stays on hold pending its [separate execution checks](../tests/typed-references/README.md#native-experiment).
+The `gc-drc` feature of Wasmtime 48.0.12 supplies storage for `externref`.
+Both the [host](../src/host.rs#L62) and the [profiler](../src/measure/profile.rs#L12)
 enable ordinary reference types and disable typed function references,
 Wasm GC and relaxed SIMD. Keep the [disabled proposals](../tests/references/disabled.txt)
 out of source builds and precompiled runs, including the profiler. Keep
