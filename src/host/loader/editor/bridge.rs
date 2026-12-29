@@ -107,7 +107,7 @@ fn find(mut caller: Caller<'_, Session>, ptr: u32, n: u32) -> Result<u32> {
     let find = s
         .instance
         .get_typed_func::<u32, u32>(&mut s.store, "find")?;
-    Ok(find.call(&mut s.store, n)?)
+    super::guest_result(find.call(&mut s.store, n))
 }
 
 fn read(mut caller: Caller<'_, Session>, handle: u32, ptr: u32, capacity: u32) -> Result<u32> {
@@ -132,7 +132,7 @@ fn replace(mut caller: Caller<'_, Session>, handle: u32, ptr: u32, n: u32) -> Re
     let replace = s
         .instance
         .get_typed_func::<(u32, u32), ()>(&mut s.store, "replace")?;
-    Ok(replace.call(&mut s.store, (handle, n))?)
+    super::guest_result(replace.call(&mut s.store, (handle, n)))
 }
 
 fn release(mut caller: Caller<'_, Session>, handle: u32) -> Result<()> {
@@ -140,7 +140,7 @@ fn release(mut caller: Caller<'_, Session>, handle: u32) -> Result<()> {
     let release = s
         .instance
         .get_typed_func::<u32, ()>(&mut s.store, "release")?;
-    Ok(release.call(&mut s.store, handle)?)
+    super::guest_result(release.call(&mut s.store, handle))
 }
 
 // Only the bundled WATT session writes this table. Check every range

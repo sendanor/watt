@@ -10,6 +10,12 @@ fn fault(message: &'static str) -> anyhow::Error {
     anyhow::Error::msg(message)
 }
 
+// Shared editor operations return the host's error type. Convert errors
+// crossing out of the Wasmtime store only at this boundary.
+fn guest_result<T>(result: wasmtime::Result<T>) -> Result<T> {
+    result.map_err(anyhow::Error::from)
+}
+
 fn host_error(error: anyhow::Error) -> wasmtime::Error {
     wasmtime::Error::from_anyhow(error)
 }
