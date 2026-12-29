@@ -2,6 +2,10 @@
 //! host-only adapter, not an isolation boundary against native code sharing
 //! the manager's UID. It cannot grant a wire request a command selector or
 //! retire an admission lease by itself. Unknown starts/retirement fail closed.
+#[path = "generation_supervisor/build.rs"]
+mod build;
+pub use build::{serve_build, BuildCapture, Captured};
+
 use super::admission::{checked_private_root, descriptor, fd_mount_id, pin_path};
 use super::journal::JobBinding;
 use sha2::{Digest, Sha256};
@@ -65,7 +69,16 @@ impl Tool {
         t.check()?;
         Ok(t)
     }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
     fn check(&self) -> Result<()> {
+        self.check_with(|| Ok(()))
+    }
+    fn check_with(&self, mut check: impl FnMut() -> Result<()>) -> Result<()> {
         let meta = self.pin.metadata()?;
         require(
             meta.is_file()
@@ -83,6 +96,7 @@ impl Tool {
         let mut hash = Sha256::new();
         let mut buffer = [0; 16 * 1024];
         loop {
+            check()?;
             let count = bytes.read(&mut buffer)?;
             if count == 0 {
                 break;

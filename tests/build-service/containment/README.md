@@ -162,3 +162,32 @@ service continues to refuse active journaled work. A production operator
 must check aggregate quota, resource grants, cancellation and ownership in
 the authorization hooks, keep the grant stable through dispatch, and
 validate all output, retained products and exact lease evidence separately.
+
+### Optional gated source build
+
+Compile a separate copy of the Rust probe with `WATT_BUILD_CLI` set to
+the canonical absolute path of the approved ordinary, uninstrumented WATT
+CLI and `WATT_BUILD_CLI_SHA256` set to its reviewed digest **at compile
+time**. This selects only the two source builds. The controller and gate
+use the same pinned binary. Run it with the same manager pins, fresh
+`HOME`, explicit opt-in and its own new `WATT_UNIT_SHA256`. Python and its
+fixture pins are unused in this variant.
+
+Reserve two sequential jobs on the approved CPUs, each with a 50% CPU
+quota, 512 MiB of memory, zero swap, 12 tasks, a 60 s runtime limit and
+a 1.5 s stop limit. The two tiny inputs and results use a 64 KiB aggregate
+output grant per job. A successful scalar build must return the module and
+the exact cache-bypass diagnostic. An invalid result type must exit 2 with
+a diagnostic and leave no module. Check the accepted module independently
+with the same CLI under the existing lease. The exported `main` returns 42.
+
+The [internal capture protocol](../../../src/build_jobs/generation_supervisor/build.rs)
+allows one host-approved build per gate. The supplied entry is a relative
+source path under the materialized input directory. Both ends verify the
+compiler independently. The executable path and argument vector never
+cross the socket. The receipt binds the request, process ID, exit code,
+stream lengths, hashes and exact bytes. The gate waits for both output
+pipes and reaps its child before issuing a receipt. It stays alive until
+the controller retires the original generation. An error, cancellation,
+timeout, unexpected profile or incomplete receipt cannot certify output.
+This test uses no public service route or reusable job grant.
