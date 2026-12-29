@@ -148,7 +148,7 @@ runner = ["other", "arg"]
 
     def test_config_cannot_force_a_different_test_environment(self):
         path = self.home / "config.toml"
-        for key in ("RUST_TEST_THREADS", "RAYON_NUM_THREADS", "WATT_TEST_CACHE_DIR",
+        for key in ("HOME", "RUST_TEST_THREADS", "RAYON_NUM_THREADS", "WATT_TEST_CACHE_DIR",
                     "WATT_BUILD_CACHE_DIR", "OUT_DIR", "LLVM_PROFILE_FILE"):
             with self.subTest(key=key):
                 path.write_text('[env]\n' + key + ' = {value="other", force=true}\n')
@@ -165,6 +165,20 @@ runner = ["other", "arg"]
     def test_inherited_dispatch_override(self):
         for name in ("CARGO_BUILD_TARGET", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"):
             self.assertEqual(self.preflight(**{name: "other"}).returncode, 2)
+
+    def test_only_the_expected_host_callback_is_authorized(self):
+        check = self.module["preflight_cargo"]
+        key = self.module["host_runner_key"]()
+        value = str(RUNNER) + " --register"
+        with patch.dict(os.environ, {key: value}):
+            check(callback=True)
+            with self.assertRaises(ValueError):
+                check()
+        wrong = "CARGO_TARGET_UNAPPROVED_RUNNER"
+        for runners in ({}, {wrong: value}, {key: ""}, {key: value + " bad"}, {key: value, wrong: value}):
+            with self.subTest(runners=runners), patch.dict(os.environ, runners):
+                with self.assertRaisesRegex(ValueError, "target runner"):
+                    check(callback=True)
 
     def test_every_runtime_component_is_pinned_before_dispatch(self):
         digest = self.module["runtime_sha256"]
@@ -335,6 +349,7 @@ class ShardTests(unittest.TestCase):
                 binary.chmod(0o700)
             command, env = self.command(mode, binary=binary)
             command.insert(-2, "--register")
+            env.update(self.callback_env())
             log = self.work / "runner.log"
             with log.open("w") as out:
                 result = subprocess.run(command, env=env, pass_fds=(9,), stdout=out, stderr=subprocess.PIPE,
@@ -348,8 +363,13 @@ class ShardTests(unittest.TestCase):
             if tamper and kind == TARGETS[0]:
                 binary.write_bytes(binary.read_bytes() + b"\n")
 
+    def callback_env(self):
+        key = runpy.run_path(str(RUNNER))["host_runner_key"]()
+        return {key: str(RUNNER) + " --register"}
+
     def check_interrupted_registration(self, lose_parent):
         _, env = self.command(slots=1)
+        env.update(self.callback_env())
         register = runpy.run_path(str(RUNNER))["test_target"]
         scope = register.__globals__
         write = scope["write_json"]

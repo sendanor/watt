@@ -299,7 +299,7 @@ def preflight_cargo(*, callback=False):
             # Cargo applies [env] to callbacks and can force a different
             # cache, thread count or loader even with a clean parent.
             injected = config.get("env", {})
-            protected = {"PATH", "LD_LIBRARY_PATH", "OUT_DIR", "LLVM_PROFILE_FILE",
+            protected = {"HOME", "PATH", "LD_LIBRARY_PATH", "OUT_DIR", "LLVM_PROFILE_FILE",
                          "CARGO_HOME", "CARGO_MANIFEST_DIR", "CARGO_TARGET_DIR",
                          "RUST_TEST_THREADS", "RAYON_NUM_THREADS", "RUSTFLAGS",
                          "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"}
@@ -320,10 +320,17 @@ def preflight_cargo(*, callback=False):
                                                         for item in targets.values()),
                     f"unapproved Cargo target, runner or include: {path}")
     require("CARGO_BUILD_TARGET" not in os.environ, "unapproved Cargo build target")
-    runners = [value for name, value in os.environ.items()
-               if name.startswith("CARGO_TARGET_") and name.endswith("_RUNNER")]
-    require(not runners or (callback and runners == [str(Path(__file__).resolve()) + " --register"]),
-            "unapproved Cargo target runner")
+    runners = {name: value for name, value in os.environ.items()
+               if name.startswith("CARGO_TARGET_") and name.endswith("_RUNNER")}
+    approved = {host_runner_key(): str(Path(__file__).resolve()) + " --register"} if callback else {}
+    require(runners == approved, "missing or unapproved Cargo target runner")
+
+
+def host_runner_key():
+    info = subprocess.check_output(["rustc", "-vV"], text=True, timeout=10)
+    hosts = re.findall(r"^host: ([a-zA-Z0-9_-]+)$", info, re.MULTILINE)
+    require(len(hosts) == 1, "expected one native Rust host")
+    return "CARGO_TARGET_" + hosts[0].upper().replace("-", "_") + "_RUNNER"
 
 
 def runtime_sha256(env):
