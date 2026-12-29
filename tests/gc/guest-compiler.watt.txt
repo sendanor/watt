@@ -1,0 +1,1077 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+;; Only the private test harness reads these exact WATT substitutions.
+;; Each match and replacement includes the surrounding source context.
+;; @match
+    (i32.eqz (call $bare-id-byte (local.get $c))))
+
+  ;; The cursor points at an adjacent "(@" opener. Recognized IDs must
+  ;; reach the form parser even with a quoted, escaped spelling. Normalize
+  ;; those two names in the private source arena without shifting a byte.
+  (func $annotation-id (result i32) (local $p i32) (local $n i32) (local $known i32)
+    (local.set $p (i32.add (global.get $cursor) (i32.const 2)))
+    (global.set $cursor (local.get $p))
+;; @with
+    (i32.eqz (call $bare-id-byte (local.get $c))))
+
+  ;; The test harness assembles a separate compiler with this immutable
+  ;; constant set to one. No source token, CLI option or export can grant it.
+  (global $private-gc-build i32 (i32.const 0))
+  ;; An aggregate entry cannot preserve even a skipped opaque annotation.
+  ;; Keep that fact through the final skip, including annotations after ')'.
+  (global $gc-annotation (mut i32) (i32.const 0))
+
+  ;; The cursor points at an adjacent "(@" opener. Recognized IDs must
+  ;; reach the form parser even with a quoted, escaped spelling. Normalize
+  ;; those two names in the private source arena without shifting a byte.
+  (func $annotation-id (result i32) (local $p i32) (local $n i32) (local $known i32)
+    (if (global.get $private-gc-build) (then (global.set $gc-annotation (i32.const 1))))
+    (local.set $p (i32.add (global.get $cursor) (i32.const 2)))
+    (global.set $cursor (local.get $p))
+;; @match
+    (i32.store offset=4 (call $descriptor (local.get $id))
+      (i32.add (call $count (local.get $id)) (i32.const 1))))
+  ;; Read the next write address in the selected section.
+  (func $pos (result i32)
+;; @with
+    (i32.store offset=4 (call $descriptor (local.get $id))
+      (i32.add (call $count (local.get $id)) (i32.const 1))))
+  ;; The type-section vector counts recursion groups, while a binary type
+  ;; index counts every member. Keep these coordinates separate even when
+  ;; every ordinary type is an implicit singleton. An explicit group caller
+  ;; reserves all its raw indices before emitting any member's references.
+  ;; This private helper does not grant source or execution GC authority.
+  (global $emitted-type-members (mut i32) (i32.const 0))
+  ;; Reserve raw indices for a complete group before writing any member.
+  (func $type-group-item (param $members i32) (param $explicit i32) (result i32)
+    (local $base i32) (local $end i32)
+    (if (i32.or (i32.eqz (local.get $members)) (i32.gt_u (local.get $explicit) (i32.const 1))) (then unreachable))
+    (if (i32.and (i32.eqz (local.get $explicit)) (i32.ne (local.get $members) (i32.const 1))) (then unreachable))
+    (local.set $base (global.get $emitted-type-members))
+    (local.set $end (i32.add (local.get $base) (local.get $members)))
+    (if (i32.lt_u (local.get $end) (local.get $base)) (then unreachable))
+    ;; Each member needs at least one byte in the existing type arena.
+    ;; Refuse an impossible explicit reservation before publishing its count.
+    (if (local.get $explicit)
+      (then
+        (if (i32.gt_u (local.get $members)
+            (i32.sub (i32.add (call $base (i32.const 1)) (i32.const 262144))
+              (i32.load (call $descriptor (i32.const 1))))) (then unreachable))))
+    (call $item (i32.const 1))
+    (if (local.get $explicit)
+      (then (call $byte (i32.const 78)) (call $uleb (local.get $members))))
+    (global.set $emitted-type-members (local.get $end))
+    local.get $base)
+
+  ;; A normalized aggregate member owns three little-endian u32 cells:
+  ;; its binary kind (struct/array), a field-record pointer, and field count.
+  ;; A field owns storage tag, relative member index (zero for primitive
+  ;; storage), and mutability. Internal group references never use canonical
+  ;; IDs or a previous module's raw indices. External references, subtyping
+  ;; and function members need the later canonical group representation.
+  (func $gc-layout-range (param $p i32) (param $n i32) (local $end i32)
+    (if (i32.eqz (local.get $n)) (then (return)))
+    (local.set $end (i32.add (local.get $p) (local.get $n)))
+    (if (i32.lt_u (local.get $end) (local.get $p)) (then unreachable))
+    (if (i64.gt_u (i64.extend_i32_u (local.get $end))
+        (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16))) (then unreachable))
+    ;; Emission changes the type arena and section descriptors. A validated
+    ;; record must not alias either writable range between checking and use.
+    (if (i32.and (i32.lt_u (local.get $p) (i32.add (call $base (i32.const 1)) (i32.const 262144)))
+        (i32.gt_u (local.get $end) (call $base (i32.const 1)))) (then unreachable))
+    (if (i32.and (i32.lt_u (local.get $p) (i32.const 16496))
+        (i32.gt_u (local.get $end) (i32.const 16384))) (then unreachable)))
+
+  ;; Validate a single storage descriptor before inspecting its reference index.
+  (func $gc-layout-field (param $p i32) (param $members i32) (local $tag i32)
+    (local.set $tag (i32.load (local.get $p)))
+    (if (i32.gt_u (i32.load offset=8 (local.get $p)) (i32.const 1)) (then unreachable))
+    (if (i32.or (i32.eq (local.get $tag) (i32.const 99)) (i32.eq (local.get $tag) (i32.const 100)))
+      (then
+        (if (i32.ge_u (i32.load offset=4 (local.get $p)) (local.get $members)) (then unreachable)))
+      (else
+        (if (i32.eqz (i32.or (call $range (local.get $tag) (i32.const 123) (i32.const 127))
+              (call $range (local.get $tag) (i32.const 119) (i32.const 120)))) (then unreachable))
+        (if (i32.load offset=4 (local.get $p)) (then unreachable)))))
+
+  ;; Validate every aggregate descriptor before publishing a group. The
+  ;; helper is private and not connected to the public source parser.
+  ;; The existing type-section arena bounds each record count: every
+  ;; member/field needs at least one emitted byte. No additional policy cap.
+  (func $validate-gc-aggregate-layout (param $records i32) (param $members i32) (result i32)
+    (local $i i32) (local $j i32) (local $p i32) (local $fields i32)
+    (local $count i32) (local $kind i32) (local $size i64)
+    ;; Size of the immutable normalized group, header + ordered cells.
+    (local.set $size (i64.const 16))
+    (if (i32.or (i32.eqz (local.get $members)) (i32.gt_u (local.get $members) (i32.const 262144))) (then unreachable))
+    (call $gc-layout-range (local.get $records) (i32.mul (local.get $members) (i32.const 12)))
+    (loop $validate-members
+      (local.set $p (i32.add (local.get $records) (i32.mul (local.get $i) (i32.const 12))))
+      (local.set $kind (i32.load (local.get $p)))
+      (local.set $fields (i32.load offset=4 (local.get $p)))
+      (local.set $count (i32.load offset=8 (local.get $p)))
+      (if (i32.eqz (i32.or (i32.eq (local.get $kind) (i32.const 95)) (i32.eq (local.get $kind) (i32.const 94)))) (then unreachable))
+      (if (i32.gt_u (local.get $count) (i32.const 262144)) (then unreachable))
+      (if (i32.and (i32.eq (local.get $kind) (i32.const 94)) (i32.ne (local.get $count) (i32.const 1))) (then unreachable))
+      (call $gc-layout-range (local.get $fields) (i32.mul (local.get $count) (i32.const 12)))
+      (local.set $size (i64.add (local.get $size) (i64.add (i64.const 8)
+            (i64.mul (i64.extend_i32_u (local.get $count)) (i64.const 12)))))
+      (local.set $j (i32.const 0))
+      (loop $validate-fields
+        (if (i32.lt_u (local.get $j) (local.get $count))
+          (then
+            (call $gc-layout-field (i32.add (local.get $fields) (i32.mul (local.get $j) (i32.const 12))) (local.get $members))
+            (local.set $j (i32.add (local.get $j) (i32.const 1))) (br $validate-fields))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $validate-members (i32.lt_u (local.get $i) (local.get $members))))
+    (if (i64.gt_u (local.get $size) (i64.const 4294967295)) (then unreachable))
+    (i32.wrap_i64 (local.get $size)))
+
+  ;; Emit relative member references using the raw base reserved for this group.
+  (func $emit-gc-aggregate-group (param $records i32) (param $members i32) (result i32)
+    (local $i i32) (local $j i32) (local $p i32) (local $fields i32)
+    (local $count i32) (local $kind i32) (local $f i32) (local $tag i32) (local $base i32)
+    (drop (call $validate-gc-aggregate-layout (local.get $records) (local.get $members)))
+    (local.set $base (call $type-group-item (local.get $members) (i32.const 1)))
+    (local.set $i (i32.const 0))
+    (loop $emit-members
+      (local.set $p (i32.add (local.get $records) (i32.mul (local.get $i) (i32.const 12))))
+      (local.set $kind (i32.load (local.get $p)))
+      (local.set $fields (i32.load offset=4 (local.get $p)))
+      (local.set $count (i32.load offset=8 (local.get $p)))
+      (call $byte (local.get $kind))
+      (if (i32.eq (local.get $kind) (i32.const 95)) (then (call $uleb (local.get $count))))
+      (local.set $j (i32.const 0))
+      (loop $emit-fields
+        (if (i32.lt_u (local.get $j) (local.get $count))
+          (then
+            (local.set $f (i32.add (local.get $fields) (i32.mul (local.get $j) (i32.const 12))))
+            (local.set $tag (i32.load (local.get $f)))
+            (call $byte (local.get $tag))
+            (if (i32.or (i32.eq (local.get $tag) (i32.const 99)) (i32.eq (local.get $tag) (i32.const 100)))
+              (then (call $sleb (i64.extend_i32_u (i32.add (local.get $base) (i32.load offset=4 (local.get $f)))))))
+            (call $byte (i32.load offset=8 (local.get $f)))
+            (local.set $j (i32.add (local.get $j) (i32.const 1))) (br $emit-fields))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $emit-members (i32.lt_u (local.get $i) (local.get $members))))
+    local.get $base)
+
+  ;; Immutable aggregate group identities are a separate namespace from
+  ;; function canonical IDs and per-output raw member indices. Each record
+  ;; owns next pointer, member count, group ID, first canonical member ID;
+  ;; then ordered kind/count and all storage/relative-ref/mutability cells.
+  ;; No source names, token pointers, output indices or mutable input arena
+  ;; addresses are retained. External identities and supertypes remain out
+  ;; of this restricted aggregate group model.
+  (global $gc-canonical-head (mut i32) (i32.const 0))
+  (global $gc-canonical-groups (mut i32) (i32.const 0))
+  (global $gc-canonical-members (mut i32) (i32.const 0))
+  (global $gc-canonical-next (mut i32) (i32.const 0))
+  (global $gc-canonical-limit (mut i32) (i32.const 0))
+
+  ;; Pack immutable records in owned chunks. If another arena has grown,
+  ;; start a new chunk rather than claiming its pages. All prior record
+  ;; pointers remain stable. Only memory32 addressability bounds the arena.
+  (func $gc-owned-record (param $size i32) (result i32)
+    (local $record i32) (local $end i64) (local $memory-end i64) (local $limit i64) (local $pages i32)
+    (local.set $record (global.get $gc-canonical-next))
+    (local.set $end (i64.add (i64.extend_i32_u (local.get $record)) (i64.extend_i32_u (local.get $size))))
+    (if (i32.or (i32.eqz (local.get $record)) (i64.gt_u (local.get $end) (i64.extend_i32_u (global.get $gc-canonical-limit))))
+      (then
+        (local.set $memory-end (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
+        (if (i32.or (i32.eqz (local.get $record)) (i64.ne (local.get $memory-end) (i64.extend_i32_u (global.get $gc-canonical-limit))))
+          (then
+            (if (i64.gt_u (local.get $memory-end) (i64.const 4294967295)) (then unreachable))
+            (local.set $record (i32.wrap_i64 (local.get $memory-end)))
+            (local.set $end (i64.add (local.get $memory-end) (i64.extend_i32_u (local.get $size))))))
+        (local.set $pages (i32.wrap_i64 (i64.shr_u (i64.add (i64.sub (local.get $end) (local.get $memory-end)) (i64.const 65535)) (i64.const 16))))
+        (local.set $limit (i64.add (local.get $memory-end) (i64.shl (i64.extend_i32_u (local.get $pages)) (i64.const 16))))
+        (if (i64.gt_u (local.get $limit) (i64.const 4294967295)) (then unreachable))
+        (if (i32.eq (memory.grow (local.get $pages)) (i32.const -1)) (then (call $fail (i32.const 4544))))
+        (global.set $gc-canonical-limit (i32.wrap_i64 (local.get $limit)))))
+    (global.set $gc-canonical-next (i32.wrap_i64 (local.get $end)))
+    local.get $record)
+
+  ;; Canonical equality compares every normalized cell, not a hash or a
+  ;; source spelling. Relative internal targets retain group/member order.
+  (func $gc-group-equal (param $record i32) (param $records i32) (param $members i32) (result i32)
+    (local $i i32) (local $p i32) (local $q i32) (local $count i32) (local $bytes i32)
+    (if (i32.ne (i32.load offset=4 (local.get $record)) (local.get $members)) (then (return (i32.const 0))))
+    (local.set $q (i32.add (local.get $record) (i32.const 16)))
+    (loop $members-loop
+      (local.set $p (i32.add (local.get $records) (i32.mul (local.get $i) (i32.const 12))))
+      (local.set $count (i32.load offset=8 (local.get $p)))
+      (if (i32.or (i32.ne (i32.load (local.get $p)) (i32.load (local.get $q)))
+          (i32.ne (local.get $count) (i32.load offset=4 (local.get $q)))) (then (return (i32.const 0))))
+      (local.set $q (i32.add (local.get $q) (i32.const 8)))
+      (local.set $bytes (i32.mul (local.get $count) (i32.const 12)))
+      (if (i32.eqz (call $equal (i32.load offset=4 (local.get $p)) (local.get $q) (local.get $bytes))) (then (return (i32.const 0))))
+      (local.set $q (i32.add (local.get $q) (local.get $bytes)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $members-loop (i32.lt_u (local.get $i) (local.get $members))))
+    i32.const 1)
+
+  ;; Intern the entire normalized group, retaining no source pointers.
+  (func $intern-gc-aggregate-group (param $records i32) (param $members i32) (result i32)
+    (local $size i32) (local $record i32) (local $i i32) (local $p i32) (local $q i32)
+    (local $count i32) (local $bytes i32) (local $end-members i32)
+    (local.set $size (call $validate-gc-aggregate-layout (local.get $records) (local.get $members)))
+    (local.set $record (global.get $gc-canonical-head))
+    (loop $find-group
+      (if (local.get $record)
+        (then
+          (if (call $gc-group-equal (local.get $record) (local.get $records) (local.get $members)) (then (return (local.get $record))))
+          (local.set $record (i32.load (local.get $record))) (br $find-group))))
+    (local.set $end-members (i32.add (global.get $gc-canonical-members) (local.get $members)))
+    (if (i32.or (i32.lt_u (local.get $end-members) (global.get $gc-canonical-members))
+        (i32.eq (global.get $gc-canonical-groups) (i32.const -1))) (then unreachable))
+    ;; Two flag bits are reserved in each canonical reference value.
+    (call $limit (local.get $end-members) (i32.const 0x40000000))
+    (local.set $record (call $gc-owned-record (local.get $size)))
+    (i32.store (local.get $record) (global.get $gc-canonical-head))
+    (i32.store offset=4 (local.get $record) (local.get $members))
+    (i32.store offset=8 (local.get $record) (global.get $gc-canonical-groups))
+    (i32.store offset=12 (local.get $record) (global.get $gc-canonical-members))
+    (local.set $q (i32.add (local.get $record) (i32.const 16)))
+    (loop $copy-members
+      (local.set $p (i32.add (local.get $records) (i32.mul (local.get $i) (i32.const 12))))
+      (local.set $count (i32.load offset=8 (local.get $p)))
+      (i32.store (local.get $q) (i32.load (local.get $p)))
+      (i32.store offset=4 (local.get $q) (local.get $count))
+      (local.set $q (i32.add (local.get $q) (i32.const 8)))
+      (local.set $bytes (i32.mul (local.get $count) (i32.const 12)))
+      ;; Empty structs own no field bytes; their unused input pointer
+      ;; cannot become observable through a zero-length memory.copy.
+      (if (local.get $bytes)
+        (then (memory.copy (local.get $q) (i32.load offset=4 (local.get $p)) (local.get $bytes))))
+      (local.set $q (i32.add (local.get $q) (local.get $bytes)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $copy-members (i32.lt_u (local.get $i) (local.get $members))))
+    (if (i32.ne (local.get $q) (i32.add (local.get $record) (local.get $size))) (then unreachable))
+    ;; Publish only a fully copied and validated immutable group.
+    (global.set $gc-canonical-head (local.get $record))
+    (global.set $gc-canonical-members (local.get $end-members))
+    (global.set $gc-canonical-groups (i32.add (global.get $gc-canonical-groups) (i32.const 1)))
+    local.get $record)
+
+  ;; Private recursive source slice: recognize aggregate keywords without
+  ;; reserving new addresses in the fixed compiler vocabulary arena.
+  (func $gc-atom-code (param $t i32) (param $n i32) (param $low i32) (param $tail i32) (result i32) (local $p i32)
+    (if (i32.or (i32.ne (call $kind (local.get $t)) (i32.const 1)) (i32.ne (call $size (local.get $t)) (local.get $n)))
+      (then (return (i32.const 0))))
+    (local.set $p (i32.load (local.get $t)))
+    (if (i32.eq (local.get $n) (i32.const 2)) (then (return (i32.eq (i32.load16_u (local.get $p)) (local.get $low)))))
+    (if (i32.eq (local.get $n) (i32.const 3))
+      (then (return (i32.and (i32.eq (i32.load16_u (local.get $p)) (local.get $low))
+            (i32.eq (i32.load8_u offset=2 (local.get $p)) (local.get $tail))))))
+    (if (i32.eq (local.get $n) (i32.const 5))
+      (then (return (i32.and (i32.eq (i32.load (local.get $p)) (local.get $low))
+            (i32.eq (i32.load8_u offset=4 (local.get $p)) (local.get $tail))))))
+    (if (i32.eq (local.get $n) (i32.const 6))
+      (then (return (i32.and (i32.eq (i32.load (local.get $p)) (local.get $low))
+            (i32.eq (i32.load16_u offset=4 (local.get $p)) (local.get $tail))))))
+    i32.const 0)
+
+  ;; Map an aggregate constructor to its binary type tag.
+  (func $gc-aggregate-kind (param $t i32) (result i32)
+    (call $require (call $list (local.get $t)) (local.get $t))
+    ;; struct / array, little-endian ASCII fragments.
+    (if (call $gc-atom-code (call $head (local.get $t)) (i32.const 6) (i32.const 0x75727473) (i32.const 0x7463))
+      (then (return (i32.const 95))))
+    (if (call $gc-atom-code (call $head (local.get $t)) (i32.const 5) (i32.const 0x61727261) (i32.const 0x79))
+      (then (return (i32.const 94))))
+    (call $bad (local.get $t)) unreachable)
+
+  ;; Require one named aggregate definition and return its body.
+  (func $gc-type-body (param $t i32) (result i32) (local $name i32) (local $body i32)
+    (call $require (call $form (local.get $t) (i32.const 5420)) (local.get $t))
+    (local.set $name (call $first (local.get $t)))
+    (call $require (call $id (local.get $name)) (local.get $t))
+    (local.set $body (call $next (local.get $name)))
+    (drop (call $gc-aggregate-kind (local.get $body)))
+    (call $finish (call $next (local.get $body)))
+    local.get $body)
+
+  ;; Decode scalar or packed field storage, excluding abstract references.
+  (func $gc-primitive-storage (param $t i32) (result i32)
+    (if (call $is (local.get $t) (i32.const 5220)) (then (return (i32.const 127))))
+    (if (call $is (local.get $t) (i32.const 5240)) (then (return (i32.const 126))))
+    (if (call $is (local.get $t) (i32.const 5580)) (then (return (i32.const 125))))
+    (if (call $is (local.get $t) (i32.const 5600)) (then (return (i32.const 124))))
+    (if (call $is (local.get $t) (i32.const 48000)) (then (return (i32.const 123))))
+    (if (call $gc-atom-code (local.get $t) (i32.const 2) (i32.const 0x3869) (i32.const 0))
+      (then (return (i32.const 120))))
+    (if (call $gc-atom-code (local.get $t) (i32.const 3) (i32.const 0x3169) (i32.const 0x36))
+      (then (return (i32.const 119))))
+    (call $bad (local.get $t)) unreachable)
+
+  ;; This slice accepts one unnamed storage type per field, scalar/packed
+  ;; storage and named references within this group. Resolve every name
+  ;; from the complete group namespace so forward/mutual refs are valid.
+  ;; External/numeric refs, named fields and subtype/function declarations
+  ;; remain rejected until their own canonical and source rules are ready.
+  (func $parse-gc-field (param $t i32) (param $out i32) (param $names i32) (param $members i32)
+    (local $mutable i32) (local $tag i32) (local $target i32) (local $name i32) (local $nullable i32)
+    (local.set $mutable (call $form (local.get $t) (i32.const 5140)))
+    (if (local.get $mutable) (then (local.set $t (call $one (local.get $t)))))
+    (if (call $form (local.get $t) (i32.const 54112))
+      (then
+        (local.set $name (call $first (local.get $t)))
+        (local.set $nullable (call $is (local.get $name) (i32.const 54116)))
+        (if (local.get $nullable) (then (local.set $name (call $next (local.get $name)))))
+        (call $require (call $id (local.get $name)) (local.get $t))
+        (call $finish (call $next (local.get $name)))
+        (local.set $target (call $find (local.get $names) (local.get $members) (local.get $name)))
+        (call $require (i32.lt_u (local.get $target) (local.get $members)) (local.get $name))
+        (local.set $tag (select (i32.const 99) (i32.const 100) (local.get $nullable))))
+      (else (local.set $tag (call $gc-primitive-storage (local.get $t)))))
+    (i32.store (local.get $out) (local.get $tag))
+    (i32.store offset=4 (local.get $out) (local.get $target))
+    (i32.store offset=8 (local.get $out) (local.get $mutable)))
+
+  ;; Parse the entire restricted aggregate group into a caller-owned dynamic
+  ;; arena before emission. No public parser calls this helper. The arena
+  ;; must be outside the compiler's existing 210-page fixed arenas. Token
+  ;; counts are already bounded by the scanner; bytes use checked capacity.
+  (func $parse-gc-aggregate-layout (param $group i32) (param $arena i32) (param $capacity i32) (result i32)
+    (local $members i32) (local $fields i32) (local $t i32) (local $body i32) (local $f i32)
+    (local $kind i32) (local $i i32) (local $count i32) (local $name i32)
+    (local $names i32) (local $field-out i32) (local $p i32) (local $need i64)
+    (call $require (i32.and (call $list (local.get $group))
+        (call $gc-atom-code (call $head (local.get $group)) (i32.const 3) (i32.const 0x6572) (i32.const 0x63))) (local.get $group))
+    (local.set $t (call $first (local.get $group)))
+    (loop $count-members
+      (if (call $kind (local.get $t))
+        (then
+          (local.set $body (call $gc-type-body (local.get $t)))
+          (local.set $kind (call $gc-aggregate-kind (local.get $body)))
+          (if (i32.eq (local.get $kind) (i32.const 95))
+            (then
+              (local.set $f (call $first (local.get $body)))
+              (loop $count-fields
+                (if (call $kind (local.get $f))
+                  (then
+                    (call $require (call $form (local.get $f) (i32.const 6060)) (local.get $f))
+                    (drop (call $one (local.get $f)))
+                    (local.set $fields (i32.add (local.get $fields) (i32.const 1)))
+                    (local.set $f (call $next (local.get $f))) (br $count-fields)))))
+            (else
+              (drop (call $one (local.get $body)))
+              (local.set $fields (i32.add (local.get $fields) (i32.const 1)))))
+          (local.set $members (i32.add (local.get $members) (i32.const 1)))
+          (local.set $t (call $next (local.get $t))) (br $count-members))))
+    (call $require (local.get $members) (local.get $group))
+    (local.set $need (i64.add (i64.mul (i64.extend_i32_u (local.get $members)) (i64.const 20))
+        (i64.mul (i64.extend_i32_u (local.get $fields)) (i64.const 12))))
+    (if (i64.gt_u (local.get $need) (i64.extend_i32_u (local.get $capacity)))
+      (then (call $fail (i32.const 4544))))
+    (if (i32.lt_u (local.get $arena) (i32.const 13762560)) (then unreachable))
+    (call $gc-layout-range (local.get $arena) (i32.wrap_i64 (local.get $need)))
+    (local.set $names (i32.add (local.get $arena) (i32.mul (local.get $members) (i32.const 12))))
+    (local.set $field-out (i32.add (local.get $names) (i32.mul (local.get $members) (i32.const 8))))
+    ;; Reserve the whole local namespace first; no canonical global ID or
+    ;; raw output index is published while source names are checked.
+    (local.set $t (call $first (local.get $group)))
+    (loop $names-loop
+      (local.set $name (call $first (local.get $t)))
+      (call $require (i32.eq (call $find (local.get $names) (local.get $i) (local.get $name)) (i32.const -1)) (local.get $name))
+      (i32.store (call $slot (local.get $names) (local.get $i)) (local.get $name))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (local.set $t (call $next (local.get $t)))
+      (br_if $names-loop (i32.lt_u (local.get $i) (local.get $members))))
+    (local.set $i (i32.const 0)) (local.set $t (call $first (local.get $group)))
+    (loop $records
+      (local.set $body (call $gc-type-body (local.get $t)))
+      (local.set $kind (call $gc-aggregate-kind (local.get $body)))
+      (local.set $p (i32.add (local.get $arena) (i32.mul (local.get $i) (i32.const 12))))
+      (i32.store (local.get $p) (local.get $kind))
+      (i32.store offset=4 (local.get $p) (local.get $field-out))
+      (local.set $count (i32.const 0))
+      (if (i32.eq (local.get $kind) (i32.const 95))
+        (then
+          (local.set $f (call $first (local.get $body)))
+          (loop $record-fields
+            (if (call $kind (local.get $f))
+              (then
+                (call $parse-gc-field (call $one (local.get $f)) (local.get $field-out) (local.get $names) (local.get $members))
+                (local.set $field-out (i32.add (local.get $field-out) (i32.const 12)))
+                (local.set $count (i32.add (local.get $count) (i32.const 1)))
+                (local.set $f (call $next (local.get $f))) (br $record-fields)))))
+        (else
+          (call $parse-gc-field (call $one (local.get $body)) (local.get $field-out) (local.get $names) (local.get $members))
+          (local.set $field-out (i32.add (local.get $field-out) (i32.const 12)))
+          (local.set $count (i32.const 1))))
+      (i32.store offset=8 (local.get $p) (local.get $count))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (local.set $t (call $next (local.get $t)))
+      (br_if $records (i32.lt_u (local.get $i) (local.get $members))))
+    (if (i32.ne (local.get $field-out) (i32.add (local.get $arena) (i32.wrap_i64 (local.get $need)))) (then unreachable))
+    local.get $members)
+
+  ;; Let the standalone layout probe emit a parsed group without a function.
+  (func $parse-gc-aggregate-group (param $group i32) (param $arena i32) (param $capacity i32) (result i32)
+    (call $emit-gc-aggregate-group (local.get $arena)
+      (call $parse-gc-aggregate-layout (local.get $group) (local.get $arena) (local.get $capacity))))
+
+  ;; The one private group in this entry borrows an immutable intern record
+  ;; through both body passes. Reset drops the binding, never the record.
+  ;; The high two bits encode nullability and the low thirty the canonical
+  ;; member ID, independent of both local ordinals and raw type indices.
+  ;; These values must not enter the ordinary 15-bit operand stack.
+  (global $gc-group (mut i32) (i32.const 0))
+
+  ;; Bind only after validating the complete group, before any signature.
+  (func $gc-bind-group (param $records i32) (param $members i32)
+    (if (global.get $gc-group) (then unreachable))
+    (global.set $gc-group (call $intern-gc-aggregate-group (local.get $records) (local.get $members))))
+
+  ;; Convert an already resolved ordinal into a canonical semantic type.
+  (func $gc-local-ref (param $member i32) (param $nullable i32) (result i32)
+    (if (i32.eqz (global.get $gc-group)) (then unreachable))
+    (if (i32.ge_u (local.get $member) (i32.load offset=4 (global.get $gc-group))) (then unreachable))
+    (i32.or (i32.add (local.get $member) (i32.load offset=12 (global.get $gc-group)))
+      (select (i32.const 0x80000000) (i32.const 0x40000000) (local.get $nullable))))
+
+  ;; A foreign or malformed reference gets a sentinel outside every group.
+  ;; Unsigned subtraction also rejects members of earlier interned groups.
+  (func $gc-ref-member (param $ty i32) (result i32) (local $member i32)
+    (if (i32.eqz (global.get $gc-group)) (then (return (i32.const -1))))
+    (if (i32.eqz (call $range (i32.shr_u (local.get $ty) (i32.const 30)) (i32.const 1) (i32.const 2)))
+      (then (return (i32.const -1))))
+    (local.set $member (i32.sub (i32.and (local.get $ty) (i32.const 0x3fffffff))
+        (i32.load offset=12 (global.get $gc-group))))
+    (select (local.get $member) (i32.const -1)
+      (i32.lt_u (local.get $member) (i32.load offset=4 (global.get $gc-group)))))
+
+  ;; Only valid references in this group can participate in widening.
+  (func $gc-value-match (param $expected i32) (param $actual i32) (result i32)
+    (if (i32.eqz (i32.and (local.get $expected) (i32.const 0xc0000000)))
+      (then (return (i32.eq (local.get $expected) (local.get $actual)))))
+    (if (i32.eq (call $gc-ref-member (local.get $expected)) (i32.const -1))
+      (then (return (i32.const 0))))
+    (i32.or (i32.eq (local.get $expected) (local.get $actual))
+      (i32.and (i32.eq (i32.and (local.get $expected) (i32.const 0xc0000000)) (i32.const 0x80000000))
+        (i32.eq (local.get $actual) (i32.xor (local.get $expected) (i32.const 0xc0000000))))))
+
+  ;; Only local ordinals participate in the translation to binary indices.
+  (func $gc-output-index (param $ty i32) (param $base i32) (result i32) (local $member i32)
+    (local.set $member (call $gc-ref-member (local.get $ty)))
+    (if (i32.eq (local.get $member) (i32.const -1)) (then unreachable))
+    (i32.add (local.get $base) (local.get $member)))
+
+  ;; Convert packed storage to its operand type and decode internal references.
+  (func $gc-storage-value (param $field i32) (result i32) (local $tag i32)
+    (local.set $tag (i32.load (local.get $field)))
+    (if (i32.or (i32.eq (local.get $tag) (i32.const 99)) (i32.eq (local.get $tag) (i32.const 100)))
+      (then (return (call $gc-local-ref (i32.load offset=4 (local.get $field)) (i32.eq (local.get $tag) (i32.const 99))))))
+    (if (call $range (local.get $tag) (i32.const 119) (i32.const 120)) (then (return (i32.const 127))))
+    local.get $tag)
+  ;; Resolve a named member in the namespace immediately after the records.
+  (func $gc-member-name (param $name i32) (param $records i32) (param $members i32) (result i32) (local $index i32)
+    (call $require (call $id (local.get $name)) (local.get $name))
+    (local.set $index (call $find (i32.add (local.get $records) (i32.mul (local.get $members) (i32.const 12))) (local.get $members) (local.get $name)))
+    (call $require (i32.lt_u (local.get $index) (local.get $members)) (local.get $name))
+    local.get $index)
+  ;; Address a previously checked twelve-byte member record.
+  (func $gc-member-record (param $records i32) (param $member i32) (result i32)
+    (i32.add (local.get $records) (i32.mul (local.get $member) (i32.const 12))))
+
+  ;; Match only the selected standard GC opcodes. Do not edit the public
+  ;; ordinary opcode vocabulary or give the private fixture an ambient flag.
+  (func $gc-instruction-code (param $t i32) (result i32) (local $n i32) (local $p i32) (local $head i64) (local $tail i32)
+    (if (i32.ne (call $kind (local.get $t)) (i32.const 1)) (then (return (i32.const -1))))
+    (local.set $n (call $size (local.get $t)))
+    (if (i32.lt_u (local.get $n) (i32.const 9)) (then (return (i32.const -1))))
+    (local.set $p (i32.load (local.get $t))) (local.set $head (i64.load (local.get $p)))
+    (if (i32.eq (local.get $n) (i32.const 10))
+      (then
+        (local.set $tail (i32.load16_u offset=8 (local.get $p)))
+        (if (i32.and (i64.eq (local.get $head) (i64.const 0x6e2e746375727473)) (i32.eq (local.get $tail) (i32.const 0x7765))) (then (return (i32.const 0))))
+        (if (i32.and (i64.eq (local.get $head) (i64.const 0x672e746375727473)) (i32.eq (local.get $tail) (i32.const 0x7465))) (then (return (i32.const 2))))
+        (if (i32.and (i64.eq (local.get $head) (i64.const 0x732e746375727473)) (i32.eq (local.get $tail) (i32.const 0x7465))) (then (return (i32.const 5))))))
+    (if (i32.and (i32.eq (local.get $n) (i32.const 12)) (i64.eq (local.get $head) (i64.const 0x672e746375727473)))
+      (then
+        (local.set $tail (i32.load offset=8 (local.get $p)))
+        (if (i32.eq (local.get $tail) (i32.const 0x735f7465)) (then (return (i32.const 3))))
+        (if (i32.eq (local.get $tail) (i32.const 0x755f7465)) (then (return (i32.const 4))))))
+    (if (i32.and (i32.eq (local.get $n) (i32.const 15)) (i64.eq (local.get $head) (i64.const 0x656e2e7961727261)))
+      (then
+        (if (i32.and (i32.eq (i32.load offset=8 (local.get $p)) (i32.const 0x69665f77))
+            (i32.and (i32.eq (i32.load16_u offset=12 (local.get $p)) (i32.const 0x6578))
+              (i32.eq (i32.load8_u offset=14 (local.get $p)) (i32.const 0x64)))) (then (return (i32.const 8))))))
+    (if (i32.eq (local.get $n) (i32.const 9))
+      (then
+        (local.set $tail (i32.load8_u offset=8 (local.get $p)))
+        (if (i32.and (i64.eq (local.get $head) (i64.const 0x65672e7961727261)) (i32.eq (local.get $tail) (i32.const 0x74))) (then (return (i32.const 11))))
+        (if (i32.and (i64.eq (local.get $head) (i64.const 0x65732e7961727261)) (i32.eq (local.get $tail) (i32.const 0x74))) (then (return (i32.const 14))))
+        (if (i32.and (i64.eq (local.get $head) (i64.const 0x656c2e7961727261)) (i32.eq (local.get $tail) (i32.const 0x6e))) (then (return (i32.const 15))))))
+    (if (i32.and (i32.eq (local.get $n) (i32.const 11)) (i64.eq (local.get $head) (i64.const 0x65672e7961727261)))
+      (then
+        (if (i32.eq (i32.load16_u offset=8 (local.get $p)) (i32.const 0x5f74))
+          (then
+            (local.set $tail (i32.load8_u offset=10 (local.get $p)))
+            (if (i32.eq (local.get $tail) (i32.const 0x73)) (then (return (i32.const 12))))
+            (if (i32.eq (local.get $tail) (i32.const 0x75)) (then (return (i32.const 13))))))))
+    i32.const -1)
+
+  ;; Check every nested folded operand before any module section is emitted;
+  ;; the second pass emits the same checked operations in postfix order.
+  ;; This private slice permits one local, scalar i32/i64 values, group-local
+  ;; aggregate refs and standard dynamic Wasm null/bounds traps.
+  ;; Private function records: name, param count, combined local count,
+  ;; zero-or-one result, body, export token, 32 checked param/local types.
+  ;; The bounded records are distinct from public signature identity.
+  (func $gc-function-record (param $functions i32) (param $i i32) (result i32)
+    (i32.add (local.get $functions) (i32.mul (local.get $i) (i32.const 152))))
+  ;; Find an exact source name, ignoring anonymous functions.
+  (func $gc-function-find (param $name i32) (param $functions i32) (param $count i32) (result i32) (local $i i32) (local $token i32)
+    (loop $find
+      (if (i32.lt_u (local.get $i) (local.get $count))
+        (then
+          (local.set $token (i32.load (call $gc-function-record (local.get $functions) (local.get $i))))
+          (if (local.get $token)
+            (then
+              (if (i32.eq (call $size (local.get $name)) (call $size (local.get $token)))
+                (then (if (call $equal (i32.load (local.get $name)) (i32.load (local.get $token)) (call $size (local.get $name))) (then (return (local.get $i))))))))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $find))))
+    i32.const -1)
+  ;; Reject missing and non-symbolic callees before reading their signatures.
+  (func $gc-function-index (param $name i32) (param $functions i32) (param $count i32) (result i32) (local $i i32)
+    (call $require (call $id (local.get $name)) (local.get $name))
+    (local.set $i (call $gc-function-find (local.get $name) (local.get $functions) (local.get $count)))
+    (call $require (i32.lt_u (local.get $i) (local.get $count)) (local.get $name))
+    local.get $i)
+  ;; Parse one scalar or group-local value from a source signature.
+  (func $gc-signature-value (param $t i32) (param $records i32) (param $members i32) (result i32)
+    (local $p i32) (local $nullable i32)
+    (if (call $is (local.get $t) (i32.const 5220)) (then (return (i32.const 127))))
+    (if (call $is (local.get $t) (i32.const 5240)) (then (return (i32.const 126))))
+    (call $require (call $form (local.get $t) (i32.const 54112)) (local.get $t))
+    (local.set $p (call $first (local.get $t)))
+    (if (call $is (local.get $p) (i32.const 54116)) (then (local.set $nullable (i32.const 1)) (local.set $p (call $next (local.get $p)))))
+    (call $finish (call $next (local.get $p)))
+    (call $gc-local-ref (call $gc-member-name (local.get $p) (local.get $records) (local.get $members)) (local.get $nullable)))
+  ;; Translate a signature's relative member ordinal only at emission.
+  (func $gc-emit-signature-value (param $ty i32) (param $raw-base i32)
+    (if (i32.and (local.get $ty) (i32.const 0xc0000000))
+      (then
+        (call $byte (select (i32.const 99) (i32.const 100) (i32.and (local.get $ty) (i32.const 0x80000000))))
+        (call $sleb (i64.extend_i32_u (call $gc-output-index (local.get $ty) (local.get $raw-base)))))
+      (else (call $byte (local.get $ty)))))
+  ;; Validate a folded operand or emit its checked children in evaluation order.
+  (func $gc-expression (param $t i32) (param $records i32) (param $members i32) (param $raw-base i32)
+    (param $local-type i32) (param $functions i32) (param $nfunc i32) (param $current i32) (param $emit i32) (param $depth i32) (result i32)
+    (local $p i32) (local $op i32) (local $actual i32) (local $member i32)
+    (local $record i32) (local $fields i32) (local $count i32) (local $index i32) (local $i i32)
+    (local $field i32) (local $result i32) (local $v i64)
+    (call $limit (local.get $depth) (i32.const 128))
+    (call $require (call $list (local.get $t)) (local.get $t))
+    (local.set $p (call $first (local.get $t)))
+    (local.set $op (call $gc-instruction-code (call $head (local.get $t))))
+    (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+    (if (i32.eq (local.get $op) (i32.const -1))
+      (then
+        (local.set $op (call $opcode (call $head (local.get $t)) (i32.const 1)))
+        (if (i32.or (i32.eq (local.get $op) (i32.const 65)) (i32.eq (local.get $op) (i32.const 66)))
+          (then
+            (local.set $v (call $integer (call $one (local.get $t)) (i32.eq (local.get $op) (i32.const 66)) (i32.const 0)))
+            (if (local.get $emit)
+              (then (call $byte (local.get $op))
+                (if (i32.eq (local.get $op) (i32.const 65)) (then (local.set $v (i64.extend_i32_s (i32.wrap_i64 (local.get $v))))))
+                (call $sleb (local.get $v))))
+            (return (select (i32.const 127) (i32.const 126) (i32.eq (local.get $op) (i32.const 65))))))
+        (if (i32.eq (local.get $op) (i32.const 226))
+          (then
+            (local.set $member (call $gc-member-name (call $one (local.get $t)) (local.get $records) (local.get $members)))
+            (if (local.get $emit) (then (call $byte (i32.const 208)) (call $sleb (i64.extend_i32_u (i32.add (local.get $raw-base) (local.get $member))))))
+            (return (call $gc-local-ref (local.get $member) (i32.const 1)))))
+        (if (i32.or (i32.eq (local.get $op) (i32.const 32)) (i32.eq (local.get $op) (i32.const 33)))
+          (then
+            (local.set $index (call $nat (local.get $p)))
+            (if (local.get $functions)
+              (then
+                (call $require (i32.lt_u (local.get $index) (i32.load offset=8 (local.get $current))) (local.get $p))
+                (local.set $local-type (i32.load offset=24 (i32.add (local.get $current) (i32.mul (local.get $index) (i32.const 4))))))
+              (else
+                (call $require (local.get $local-type) (local.get $t))
+                (call $require (i32.eqz (local.get $index)) (local.get $p))))
+            (local.set $p (call $next (local.get $p)))
+            (if (i32.eq (local.get $op) (i32.const 33))
+              (then
+                (local.set $actual (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)))
+                (call $require (call $gc-value-match (local.get $local-type) (local.get $actual)) (local.get $p))
+                (local.set $p (call $next (local.get $p)))))
+            (call $finish (local.get $p))
+            (if (local.get $emit) (then (call $byte (local.get $op)) (call $uleb (local.get $index))))
+            (return (select (local.get $local-type) (i32.const 0) (i32.eq (local.get $op) (i32.const 32))))))
+        (if (i32.and (i32.ne (local.get $functions) (i32.const 0)) (i32.eq (local.get $op) (i32.const 16)))
+          (then
+            (local.set $index (call $gc-function-index (local.get $p) (local.get $functions) (local.get $nfunc)))
+            (local.set $record (call $gc-function-record (local.get $functions) (local.get $index)))
+            (local.set $count (i32.load offset=4 (local.get $record)))
+            (local.set $p (call $next (local.get $p)))
+            (loop $call-args
+              (if (i32.lt_u (local.get $i) (local.get $count))
+                (then
+                  (local.set $actual (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)))
+                  (call $require (call $gc-value-match (i32.load offset=24 (i32.add (local.get $record) (i32.mul (local.get $i) (i32.const 4)))) (local.get $actual)) (local.get $p))
+                  (local.set $p (call $next (local.get $p)))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $call-args))))
+            (call $finish (local.get $p))
+            (if (local.get $emit) (then (call $byte (i32.const 16)) (call $uleb (local.get $index))))
+            (return (i32.load offset=12 (local.get $record)))))
+        (if (i32.eq (local.get $op) (i32.const 26))
+          (then
+            (call $require (call $gc-expression (call $one (local.get $t)) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)) (local.get $t))
+            (if (local.get $emit) (then (call $byte (i32.const 26)))) (return (i32.const 0))))
+        (if (i32.eq (local.get $op) (i32.const 106))
+          (then
+            (call $require (i32.eq (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)) (i32.const 127)) (local.get $p))
+            (local.set $p (call $next (local.get $p)))
+            (call $require (i32.eq (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)) (i32.const 127)) (local.get $p))
+            (call $finish (call $next (local.get $p)))
+            (if (local.get $emit) (then (call $byte (i32.const 106)))) (return (i32.const 127))))
+        (call $bad (local.get $t)) unreachable))
+    ;; array.len takes only its array reference, without a type immediate.
+    (if (i32.eq (local.get $op) (i32.const 15))
+      (then
+        (local.set $actual (call $gc-expression (call $one (local.get $t)) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)))
+        (local.set $member (call $gc-ref-member (local.get $actual)))
+        (call $require (i32.lt_u (local.get $member) (local.get $members)) (local.get $t))
+        (call $effect (i32.const 0xfb) (local.get $op) (local.get $t)
+          (call $gc-member-record (local.get $records) (local.get $member)) (i32.const 0))
+        (if (local.get $emit) (then (call $byte (i32.const 251)) (call $uleb (local.get $op))))
+        (return (i32.const 127))))
+    (local.set $member (call $gc-member-name (local.get $p) (local.get $records) (local.get $members)))
+    (local.set $record (call $gc-member-record (local.get $records) (local.get $member)))
+    (local.set $fields (i32.load offset=4 (local.get $record))) (local.set $count (i32.load offset=8 (local.get $record)))
+    (local.set $p (call $next (local.get $p)))
+    ;; Only a struct access has a field immediate. Its range and storage
+    ;; permissions are checked before calculating any field address.
+    (if (call $range (local.get $op) (i32.const 2) (i32.const 5))
+      (then
+        (local.set $index (call $nat (local.get $p)))
+        (local.set $p (call $next (local.get $p)))))
+    (call $effect (i32.const 0xfb) (local.get $op) (local.get $t) (local.get $record) (local.get $index))
+    (if (i32.or (i32.eq (local.get $op) (i32.const 0)) (i32.eq (local.get $op) (i32.const 8)))
+      (then
+        (if (i32.eq (local.get $op) (i32.const 8))
+          (then (local.set $count (call $nat (local.get $p))) (local.set $p (call $next (local.get $p)))))
+        (loop $new-fields
+          (if (i32.lt_u (local.get $i) (local.get $count))
+            (then
+              (local.set $field (i32.add (local.get $fields) (i32.mul (select (local.get $i) (i32.const 0) (i32.eqz (local.get $op))) (i32.const 12))))
+              (local.set $actual (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)))
+              (call $require (call $gc-value-match (call $gc-storage-value (local.get $field)) (local.get $actual)) (local.get $p))
+              (local.set $p (call $next (local.get $p))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $new-fields))))
+        (call $finish (local.get $p))
+        (if (local.get $emit)
+          (then (call $byte (i32.const 251)) (call $uleb (local.get $op)) (call $uleb (i32.add (local.get $raw-base) (local.get $member)))
+            (if (i32.eq (local.get $op) (i32.const 8)) (then (call $uleb (local.get $count))))))
+        (return (call $gc-local-ref (local.get $member) (i32.const 0)))))
+    (local.set $field (i32.add (local.get $fields) (i32.mul (local.get $index) (i32.const 12))))
+    (local.set $actual (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)))
+    (call $require (call $gc-value-match (call $gc-local-ref (local.get $member) (i32.const 1)) (local.get $actual)) (local.get $p))
+    (local.set $p (call $next (local.get $p)))
+    (if (i32.ge_u (local.get $op) (i32.const 11))
+      (then
+        (call $require (i32.eq (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)) (i32.const 127)) (local.get $p))
+        (local.set $p (call $next (local.get $p)))))
+    (if (i32.or (i32.eq (local.get $op) (i32.const 5)) (i32.eq (local.get $op) (i32.const 14)))
+      (then
+        (local.set $actual (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (local.get $depth)))
+        (call $require (call $gc-value-match (call $gc-storage-value (local.get $field)) (local.get $actual)) (local.get $p))
+        (local.set $p (call $next (local.get $p)))
+        (local.set $result (i32.const 0)))
+      (else (local.set $result (call $gc-storage-value (local.get $field)))))
+    (call $finish (local.get $p))
+    (if (local.get $emit)
+      (then (call $byte (i32.const 251)) (call $uleb (local.get $op)) (call $uleb (i32.add (local.get $raw-base) (local.get $member)))
+        (if (i32.le_u (local.get $op) (i32.const 5)) (then (call $uleb (local.get $index))))))
+    local.get $result)
+
+  ;; Require every expression except the last to leave no value on the stack.
+  (func $gc-expression-body (param $p i32) (param $records i32) (param $members i32) (param $raw-base i32)
+    (param $local-type i32) (param $functions i32) (param $nfunc i32) (param $current i32) (param $emit i32) (local $ty i32) (local $next i32) (local $expected i32)
+    (local.set $expected (i32.const 127))
+    (if (local.get $functions) (then (local.set $expected (i32.load offset=12 (local.get $current)))))
+    (if (i32.eqz (call $kind (local.get $p)))
+      (then (call $require (i32.eqz (local.get $expected)) (local.get $p)) (return)))
+    (loop $more
+      (local.set $ty (call $gc-expression (local.get $p) (local.get $records) (local.get $members) (local.get $raw-base) (local.get $local-type) (local.get $functions) (local.get $nfunc) (local.get $current) (local.get $emit) (i32.const 0)))
+      (local.set $next (call $next (local.get $p)))
+      (if (i32.eqz (call $kind (local.get $next)))
+        (then (call $require (call $gc-value-match (local.get $expected) (local.get $ty)) (local.get $p)) (return)))
+      (call $require (i32.eqz (local.get $ty)) (local.get $p))
+      (local.set $p (local.get $next)) (br $more)))
+
+  ;; Private, import-free fixture compiler. Validate the entire source
+  ;; module and its single scalar function before publishing any type or
+  ;; instruction bytes. Public compile/link paths do not call this helper.
+  (func $compile-gc-aggregate-fixture (param $root i32) (param $arena i32) (param $capacity i32) (result i32)
+    (local $group i32) (local $members i32) (local $func i32) (local $p i32) (local $name i32)
+    (local $local-type i32) (local $body i32) (local $raw-base i32) (local $signature i32) (local $mark i32)
+    (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
+    (local.set $group (call $first (local.get $root))) (local.set $func (call $next (local.get $group)))
+    (call $require (call $form (local.get $func) (i32.const 5020)) (local.get $func))
+    (call $finish (call $next (local.get $func)))
+    (local.set $members (call $parse-gc-aggregate-layout (local.get $group) (local.get $arena) (local.get $capacity)))
+    (call $gc-bind-group (local.get $arena) (local.get $members))
+    (local.set $p (call $first (local.get $func)))
+    (call $require (call $form (local.get $p) (i32.const 5060)) (local.get $p))
+    (local.set $name (call $one (local.get $p)))
+    (call $require (i32.and (i32.eq (call $kind (local.get $name)) (i32.const 3)) (i32.eq (call $size (local.get $name)) (i32.const 4))) (local.get $name))
+    (call $require (i32.eq (i32.load (i32.load (local.get $name))) (i32.const 0x6e69616d)) (local.get $name))
+    (local.set $p (call $next (local.get $p)))
+    (call $require (call $form (local.get $p) (i32.const 5180)) (local.get $p))
+    (call $require (call $is (call $one (local.get $p)) (i32.const 5220)) (local.get $p))
+    (local.set $p (call $next (local.get $p)))
+    (if (call $form (local.get $p) (i32.const 5200))
+      (then
+        (local.set $body (call $one (local.get $p)))
+        (call $require (call $form (local.get $body) (i32.const 54112)) (local.get $body))
+        (local.set $body (call $first (local.get $body)))
+        (call $require (call $is (local.get $body) (i32.const 54116)) (local.get $body))
+        (local.set $body (call $next (local.get $body)))
+        (local.set $local-type (call $gc-local-ref (call $gc-member-name (local.get $body) (local.get $arena) (local.get $members)) (i32.const 1)))
+        (call $finish (call $next (local.get $body)))
+        (local.set $p (call $next (local.get $p)))))
+    (call $gc-expression-body (local.get $p) (local.get $arena) (local.get $members) (i32.const 0) (local.get $local-type) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+    (local.set $raw-base (call $emit-gc-aggregate-group (local.get $arena) (local.get $members)))
+    (local.set $signature (call $type-group-item (i32.const 1) (i32.const 0)))
+    (call $byte (i32.const 96)) (call $byte (i32.const 0)) (call $byte (i32.const 1)) (call $byte (i32.const 127))
+    (call $item (i32.const 3)) (call $uleb (local.get $signature))
+    (call $item (i32.const 7)) (call $string (local.get $name)) (call $byte (i32.const 0)) (call $uleb (i32.const 0))
+    (call $item (i32.const 10)) (local.set $mark (call $reserve (i32.const 5)))
+    (if (local.get $local-type)
+      (then (call $byte (i32.const 1)) (call $byte (i32.const 1)) (call $byte (i32.const 99))
+        (call $sleb (i64.extend_i32_u (call $gc-output-index (local.get $local-type) (local.get $raw-base)))))
+      (else (call $byte (i32.const 0))))
+    (call $gc-expression-body (local.get $p) (local.get $arena) (local.get $members) (local.get $raw-base) (local.get $local-type) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1))
+    (call $byte (i32.const 11)) (call $patch (local.get $mark))
+    (call $assemble) (i32.sub (call $pos) (global.get $binary)))
+
+  ;; Validate all signatures and bodies before publishing section entries.
+  ;; Only the caller assembles the module. Neither a source dependency nor
+  ;; an import can see this group's private member namespace.
+  (func $gc-definitions (param $root i32) (param $arena i32) (param $capacity i32)
+    (param $functions i32) (param $fcap i32)
+    (local $group i32) (local $members i32) (local $f i32) (local $p i32) (local $name i32)
+    (local $n i32) (local $r i32) (local $ty i32) (local $k i32) (local $i i32) (local $j i32)
+    (local $main i32) (local $raw-base i32) (local $mark i32) (local $export i32)
+    (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
+    (local.set $group (call $first (local.get $root)))
+    (if (i32.or (i32.lt_u (local.get $functions) (i32.const 13762560)) (i32.lt_u (local.get $fcap) (i32.const 152))) (then unreachable))
+    (call $gc-layout-range (local.get $functions) (local.get $fcap))
+    (call $gc-layout-range (local.get $arena) (local.get $capacity))
+    (if (i32.and (i32.lt_u (local.get $functions) (i32.add (local.get $arena) (local.get $capacity))) (i32.lt_u (local.get $arena) (i32.add (local.get $functions) (local.get $fcap)))) (then unreachable))
+    (local.set $members (call $parse-gc-aggregate-layout (local.get $group) (local.get $arena) (local.get $capacity)))
+    (call $gc-bind-group (local.get $arena) (local.get $members))
+    (local.set $f (call $next (local.get $group))) (local.set $main (i32.const -1))
+    (loop $signatures
+      (if (call $kind (local.get $f))
+        (then
+          (call $require (call $form (local.get $f) (i32.const 5020)) (local.get $f))
+          (call $limit (i32.add (local.get $n) (i32.const 1)) (i32.div_u (local.get $fcap) (i32.const 152)))
+          (local.set $r (call $gc-function-record (local.get $functions) (local.get $n)))
+          (memory.fill (local.get $r) (i32.const 0) (i32.const 152))
+          (local.set $p (call $first (local.get $f)))
+          (if (call $id (local.get $p))
+            (then
+              (call $require (i32.eq (call $gc-function-find (local.get $p) (local.get $functions) (local.get $n)) (i32.const -1)) (local.get $p))
+              (i32.store (local.get $r) (local.get $p)) (local.set $p (call $next (local.get $p)))))
+          (if (call $form (local.get $p) (i32.const 5060))
+            (then
+              (local.set $name (call $one (local.get $p)))
+              (call $require (i32.and (i32.eq (call $kind (local.get $name)) (i32.const 3)) (i32.eq (call $size (local.get $name)) (i32.const 4))) (local.get $name))
+              (call $require (i32.eq (i32.load (i32.load (local.get $name))) (i32.const 0x6e69616d)) (local.get $name))
+              (call $require (i32.eq (local.get $main) (i32.const -1)) (local.get $name))
+              (local.set $main (local.get $n)) (local.set $export (local.get $name))
+              (i32.store offset=20 (local.get $r) (local.get $name))
+              (local.set $p (call $next (local.get $p)))))
+          (call $require (i32.or (i32.load (local.get $r)) (i32.load offset=20 (local.get $r))) (local.get $f))
+          (local.set $k (i32.const 0))
+          (loop $params
+            (if (call $form (local.get $p) (i32.const 5160))
+              (then
+                (call $require (i32.lt_u (local.get $k) (i32.const 32)) (local.get $p))
+                (i32.store offset=24 (i32.add (local.get $r) (i32.mul (local.get $k) (i32.const 4))) (call $gc-signature-value (call $one (local.get $p)) (local.get $arena) (local.get $members)))
+                (local.set $k (i32.add (local.get $k) (i32.const 1))) (local.set $p (call $next (local.get $p))) (br $params))))
+          (i32.store offset=4 (local.get $r) (local.get $k))
+          (if (call $form (local.get $p) (i32.const 5180))
+            (then
+              (i32.store offset=12 (local.get $r) (call $gc-signature-value (call $one (local.get $p)) (local.get $arena) (local.get $members)))
+              (local.set $p (call $next (local.get $p)))))
+          (if (i32.load offset=20 (local.get $r))
+            (then (call $require (i32.and (i32.eqz (local.get $k)) (i32.eq (i32.load offset=12 (local.get $r)) (i32.const 127))) (local.get $f))))
+          (loop $locals
+            (if (call $form (local.get $p) (i32.const 5200))
+              (then
+                (call $require (i32.lt_u (local.get $k) (i32.const 32)) (local.get $p))
+                (local.set $ty (call $gc-signature-value (call $one (local.get $p)) (local.get $arena) (local.get $members)))
+                (call $require (i32.eqz (i32.and (local.get $ty) (i32.const 0x40000000))) (local.get $p))
+                (i32.store offset=24 (i32.add (local.get $r) (i32.mul (local.get $k) (i32.const 4))) (local.get $ty))
+                (local.set $k (i32.add (local.get $k) (i32.const 1))) (local.set $p (call $next (local.get $p))) (br $locals))))
+          (i32.store offset=8 (local.get $r) (local.get $k)) (i32.store offset=16 (local.get $r) (local.get $p))
+          (local.set $n (i32.add (local.get $n) (i32.const 1))) (local.set $f (call $next (local.get $f))) (br $signatures))))
+    (call $require (i32.lt_u (local.get $main) (local.get $n)) (local.get $root))
+    (loop $validate
+      (local.set $r (call $gc-function-record (local.get $functions) (local.get $i)))
+      (call $gc-expression-body (i32.load offset=16 (local.get $r)) (local.get $arena) (local.get $members) (i32.const 0) (i32.const 0) (local.get $functions) (local.get $n) (local.get $r) (i32.const 0))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $validate (i32.lt_u (local.get $i) (local.get $n))))
+    (local.set $raw-base (call $emit-gc-aggregate-group (local.get $arena) (local.get $members)))
+    (local.set $i (i32.const 0))
+    (loop $types
+      (local.set $r (call $gc-function-record (local.get $functions) (local.get $i)))
+      (drop (call $type-group-item (i32.const 1) (i32.const 0)))
+      (call $byte (i32.const 96)) (call $uleb (i32.load offset=4 (local.get $r))) (local.set $j (i32.const 0))
+      (loop $par
+        (if (i32.lt_u (local.get $j) (i32.load offset=4 (local.get $r)))
+          (then (call $gc-emit-signature-value (i32.load offset=24 (i32.add (local.get $r) (i32.mul (local.get $j) (i32.const 4)))) (local.get $raw-base))
+            (local.set $j (i32.add (local.get $j) (i32.const 1))) (br $par))))
+      (local.set $ty (i32.load offset=12 (local.get $r)))
+      (call $byte (i32.ne (local.get $ty) (i32.const 0)))
+      (if (local.get $ty) (then (call $gc-emit-signature-value (local.get $ty) (local.get $raw-base))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $types (i32.lt_u (local.get $i) (local.get $n))))
+    (local.set $i (i32.const 0))
+    (loop $funcs
+      (call $item (i32.const 3)) (call $uleb (i32.add (i32.add (local.get $raw-base) (local.get $members)) (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $funcs (i32.lt_u (local.get $i) (local.get $n))))
+    (call $item (i32.const 7)) (call $string (local.get $export)) (call $byte (i32.const 0)) (call $uleb (local.get $main))
+    (local.set $i (i32.const 0))
+    (loop $code
+      (local.set $r (call $gc-function-record (local.get $functions) (local.get $i)))
+      (call $item (i32.const 10)) (local.set $mark (call $reserve (i32.const 5)))
+      (local.set $j (i32.load offset=4 (local.get $r)))
+      (call $uleb (i32.sub (i32.load offset=8 (local.get $r)) (local.get $j)))
+      (loop $local-emit
+        (if (i32.lt_u (local.get $j) (i32.load offset=8 (local.get $r)))
+          (then (call $byte (i32.const 1))
+            (call $gc-emit-signature-value (i32.load offset=24 (i32.add (local.get $r) (i32.mul (local.get $j) (i32.const 4)))) (local.get $raw-base))
+            (local.set $j (i32.add (local.get $j) (i32.const 1))) (br $local-emit))))
+      (call $gc-expression-body (i32.load offset=16 (local.get $r)) (local.get $arena) (local.get $members) (local.get $raw-base) (i32.const 0) (local.get $functions) (local.get $n) (local.get $r) (i32.const 1))
+      (call $byte (i32.const 11)) (call $patch (local.get $mark))
+      (local.set $i (i32.add (local.get $i) (i32.const 1))) (br_if $code (i32.lt_u (local.get $i) (local.get $n)))))
+
+  ;; Only an explicit recursion group at the very start of a private build
+  ;; selects this path. Reject unsupported modes before allocating anything.
+  ;; Normal typed signatures, source linking and their arenas stay separate.
+  (func $gc-entry (param $root i32) (param $via i32) (result i32)
+    (local $group i32) (local $page i32) (local $arena i32)
+    (local.set $group (call $first (local.get $root)))
+    (if (i32.eqz (call $list (local.get $group))) (then (return (i32.const 0))))
+    (if (i32.eqz (call $gc-atom-code (call $head (local.get $group)) (i32.const 3) (i32.const 0x6572) (i32.const 0x63)))
+      (then (return (i32.const 0))))
+    (call $require (i32.eqz (local.get $via)) (local.get $group))
+    (call $require (call $same (i32.load (i32.const 260)) (i32.const 4096)) (local.get $group))
+    (call $require (i32.eqz (i32.or (global.get $gc-annotation) (global.get $minimum))) (local.get $group))
+    ;; Two fresh pages belong to the single entry until assembly. The first
+    ;; holds names, members and fields. The second holds 152-byte function
+    ;; records. Canonical groups own subsequent storage independently.
+    (local.set $page (memory.grow (i32.const 2)))
+    (call $limit (local.get $page) (i32.const 65533))
+    (local.set $arena (i32.shl (local.get $page) (i32.const 16)))
+    (call $gc-definitions (local.get $root) (local.get $arena) (i32.const 65536)
+      (i32.add (local.get $arena) (i32.const 65536)) (i32.const 65536))
+    i32.const 1)
+
+  ;; Read the next write address in the selected section.
+  (func $pos (result i32)
+;; @match
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more)))))
+
+  ;; A normalized record can refer only to an earlier canonical identity.
+  ;; Find its first not-yet-emitted dependency; return ID + 1.
+;; @with
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $more)))))
+
+  ;; Rollback is output state, not canonical identity. The independent
+  ;; immutable GC group arena remains untouched as well.
+  (func $rollback-type-members (param $keep i32)
+    (global.set $emitted-type-members (local.get $keep))
+    (call $canonical-rollback-map (local.get $keep)))
+
+  ;; A normalized record can refer only to an earlier canonical identity.
+  ;; Find its first not-yet-emitted dependency; return ID + 1.
+;; @match
+          (local.set $n (i32.add (local.get $n) (i32.const 1)))
+          (br $more)))
+      (call $item (i32.const 1)) (call $byte (i32.const 96))
+      (call $canonical-output-vector (local.get $params))
+      (call $canonical-output-vector (call $canonical-vector-end (local.get $params)))
+      (i32.store (call $canonical-map-slot (local.get $next)) (call $count (i32.const 1)))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br_if $more (local.get $n)))
+;; @with
+          (local.set $n (i32.add (local.get $n) (i32.const 1)))
+          (br $more)))
+      (drop (call $type-group-item (i32.const 1) (i32.const 0))) (call $byte (i32.const 96))
+      (call $canonical-output-vector (local.get $params))
+      (call $canonical-output-vector (call $canonical-vector-end (local.get $params)))
+      (i32.store (call $canonical-map-slot (local.get $next)) (global.get $emitted-type-members))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br_if $more (local.get $n)))
+;; @match
+              (local.set $label (call $next (local.get $label)))
+              (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1))) (br $check-labels))))))
+    (call $effect (i32.const 12) (local.get $i) (local.get $t))
+    (if (global.get $mapped) (then (call $map-site (local.get $t))))
+    (call $probe (local.get $t))
+;; @with
+              (local.set $label (call $next (local.get $label)))
+              (local.set $remaining (i32.sub (local.get $remaining) (i32.const 1))) (br $check-labels))))))
+    (call $effect (i32.const 12) (local.get $i) (local.get $t) (i32.const 0) (i32.const 0))
+    (if (global.get $mapped) (then (call $map-site (local.get $t))))
+    (call $probe (local.get $t))
+;; @match
+    (global.set $sp (global.get $floor)))
+
+  ;; Apply the instruction's operand and result types to the stack.
+  (func $effect (param $op i32) (param $i i32) (param $t i32)
+    (local $sig i32) (local $b i32) (local $a i32) (local $direct i32)
+    (if (call $range (local.get $op) (i32.const 16) (i32.const 19))
+      (then
+;; @with
+    (global.set $sp (global.get $floor)))
+
+  ;; Folded GC operands carry full canonical values outside the ordinary
+  ;; stack. Check the descriptor before reading any field. Subcodes 0 and
+  ;; 8 construct aggregates, and 15 reads length without a field access.
+  (func $gc-effect (param $sub i32) (param $t i32) (param $record i32) (param $index i32)
+    (local $field i32) (local $packed i32)
+    (call $require (global.get $gc-group) (local.get $t))
+    (call $require (local.get $record) (local.get $t))
+    (if (i32.le_u (local.get $sub) (i32.const 5))
+      (then
+        (call $require (i32.eq (i32.load (local.get $record)) (i32.const 95)) (local.get $t))
+        (if (i32.eqz (local.get $sub)) (then (return)))
+        (call $require (i32.ge_u (local.get $sub) (i32.const 2)) (local.get $t)))
+      (else
+        (call $require (i32.eq (i32.load (local.get $record)) (i32.const 94)) (local.get $t))
+        (if (i32.or (i32.eq (local.get $sub) (i32.const 8)) (i32.eq (local.get $sub) (i32.const 15)))
+          (then (return)))
+        (call $require (call $range (local.get $sub) (i32.const 11) (i32.const 14)) (local.get $t))))
+    (call $require (i32.lt_u (local.get $index) (i32.load offset=8 (local.get $record))) (local.get $t))
+    (local.set $field (i32.add (i32.load offset=4 (local.get $record)) (i32.mul (local.get $index) (i32.const 12))))
+    (if (i32.or (i32.eq (local.get $sub) (i32.const 5)) (i32.eq (local.get $sub) (i32.const 14)))
+      (then (call $require (i32.load offset=8 (local.get $field)) (local.get $t)) (return)))
+    (local.set $packed (call $range (i32.load (local.get $field)) (i32.const 119) (i32.const 120)))
+    (call $require (i32.eq (local.get $packed)
+        (i32.or (call $range (local.get $sub) (i32.const 3) (i32.const 4))
+          (call $range (local.get $sub) (i32.const 12) (i32.const 13)))) (local.get $t)))
+
+  ;; For 0xfb only, i is a subcode and the descriptor belongs to the active
+  ;; group. Dispatch before the bulk-memory and numeric stack tables.
+  (func $effect (param $op i32) (param $i i32) (param $t i32) (param $record i32) (param $index i32)
+    (local $sig i32) (local $b i32) (local $a i32) (local $direct i32)
+    (if (i32.eq (local.get $op) (i32.const 0xfb))
+      (then
+        (call $gc-effect (local.get $i) (local.get $t) (local.get $record) (local.get $index))
+        (return)))
+    (if (call $range (local.get $op) (i32.const 16) (i32.const 19))
+      (then
+;; @match
+        (i32.or (i32.eq (local.get $op) (i32.const 205)) (call $range (local.get $op) (i32.const 207) (i32.const 208))))
+      (then (call $memory-effect (local.get $op) (local.get $dst) (local.get $src) (local.get $t)))
+      (else (call $effect (local.get $op) (local.get $i) (local.get $t))))
+    (if (global.get $mapped) (then (call $map-site (local.get $t))))
+    (call $probe (local.get $t))
+;; @with
+        (i32.or (i32.eq (local.get $op) (i32.const 205)) (call $range (local.get $op) (i32.const 207) (i32.const 208))))
+      (then (call $memory-effect (local.get $op) (local.get $dst) (local.get $src) (local.get $t)))
+      (else (call $effect (local.get $op) (local.get $i) (local.get $t) (i32.const 0) (i32.const 0))))
+    (if (global.get $mapped) (then (call $map-site (local.get $t))))
+    (call $probe (local.get $t))
+;; @match
+  ;; actual binary index. Callers must never infer that index from a
+  ;; function ordinal or the ambient section cursor.
+  (func $types (param $sig i32) (result i32)
+    (if (global.get $signature-wide-base)
+      (then
+        (call $ensure-vector-types (local.get $sig))
+        (call $ensure-vector-types (call $results (local.get $sig)))))
+    (call $item (i32.const 1)) (call $byte (i32.const 96))
+    (call $emit-vector (local.get $sig)) (call $emit-vector (call $results (local.get $sig)))
+    (if (global.get $shadow-site) (then (call $shadow-append)))
+    (i32.sub (call $count (i32.const 1)) (i32.const 1)))
+
+  ;; A leading declared type starts an unnamed group, as in
+;; @with
+  ;; actual binary index. Callers must never infer that index from a
+  ;; function ordinal or the ambient section cursor.
+  (func $types (param $sig i32) (result i32) (local $index i32)
+    (if (global.get $signature-wide-base)
+      (then
+        (call $ensure-vector-types (local.get $sig))
+        (call $ensure-vector-types (call $results (local.get $sig)))))
+    (local.set $index (call $type-group-item (i32.const 1) (i32.const 0))) (call $byte (i32.const 96))
+    (call $emit-vector (local.get $sig)) (call $emit-vector (call $results (local.get $sig)))
+    (if (global.get $shadow-site) (then (call $shadow-append)))
+    local.get $index)
+
+  ;; A leading declared type starts an unnamed group, as in
+;; @match
+  (func $reset (local $id i32)
+    (call $canonical-reset-map)
+    (global.set $needs-count (i32.const 0))
+    (global.set $hint-rows (i32.const 0))
+;; @with
+  (func $reset (local $id i32)
+    (call $canonical-reset-map)
+    (global.set $emitted-type-members (i32.const 0))
+    (global.set $gc-group (i32.const 0))
+    (global.set $gc-annotation (i32.const 0))
+    (global.set $needs-count (i32.const 0))
+    (global.set $hint-rows (i32.const 0))
+;; @match
+            (call $text (i32.const 31300))))))
+    ;; Type zero is the test ABI, () -> i32.
+    (call $item (i32.const 1))
+    (call $byte (i32.const 96)) (call $byte (i32.const 0))
+    (call $byte (i32.const 1)) (call $byte (i32.const 127))
+;; @with
+            (call $text (i32.const 31300))))))
+    ;; Type zero is the test ABI, () -> i32.
+    (drop (call $type-group-item (i32.const 1) (i32.const 0)))
+    (call $byte (i32.const 96)) (call $byte (i32.const 0))
+    (call $byte (i32.const 1)) (call $byte (i32.const 127))
+;; @match
+    (local $base i32) (local $count i32) (local $top i32) (local $source-file i32) (local $saved-types i32)
+    (local $saved-sites i32) (local $cache i32) (local $n i32) (local $f i32) (local $e i32) (local $only i32)
+    (local.set $base (global.get $type-base))
+    (local.set $count (global.get $type-count))
+;; @with
+    (local $base i32) (local $count i32) (local $top i32) (local $source-file i32) (local $saved-types i32)
+    (local $saved-sites i32) (local $cache i32) (local $n i32) (local $f i32) (local $e i32) (local $only i32)
+    (local $saved-emitted-members i32)
+    (local.set $saved-emitted-members (global.get $emitted-type-members))
+    (local.set $base (global.get $type-base))
+    (local.set $count (global.get $type-count))
+;; @match
+        (call $reference (local.get $t))
+        (memory.copy (i32.const 16384) (local.get $cache) (i32.const 96))
+        (call $canonical-rollback-map (call $count (i32.const 1)))
+        (global.set $semantic (local.get $saved-types))
+        (global.set $type-top (local.get $top))
+;; @with
+        (call $reference (local.get $t))
+        (memory.copy (i32.const 16384) (local.get $cache) (i32.const 96))
+        (call $rollback-type-members (local.get $saved-emitted-members))
+        (global.set $semantic (local.get $saved-types))
+        (global.set $type-top (local.get $top))
+;; @match
+    (call $require (i32.eqz (global.get $merging)) (local.get $root))
+    (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
+    (if (global.get $layout-name)
+      (then
+;; @with
+    (call $require (i32.eqz (global.get $merging)) (local.get $root))
+    (call $require (call $form (local.get $root) (i32.const 5000)) (local.get $root))
+    (if (global.get $private-gc-build)
+      (then
+        (if (call $gc-entry (local.get $root) (local.get $via))
+          (then
+            (i32.store (local.get $m) (i32.const 1))
+            (return (local.get $m))))))
+    (if (global.get $layout-name)
+      (then
