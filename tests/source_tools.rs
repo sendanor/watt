@@ -15,6 +15,25 @@ fn parse(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}"))
 }
 
+fn lint_simd_batch(p: &Project, files: &[&str]) -> Vec<Value> {
+    let mut args = vec![
+        "lint",
+        "--batch",
+        "--simd-hints",
+        "--json",
+        "--strict",
+        "--",
+    ];
+    args.extend_from_slice(files);
+    // The highest exit status can be zero only if every file succeeds.
+    let reports: Vec<_> = p.cli(&args, 0).lines().map(parse).collect();
+    assert_eq!(reports.len(), files.len());
+    for (report, file) in reports.iter().zip(files) {
+        assert_eq!(report["file"], *file);
+    }
+    reports
+}
+
 #[test]
 fn opt_in_simd_hints_preserve_lint_verdicts_and_original_spans() {
     let p = Project::new("simd-lint");
@@ -83,6 +102,139 @@ fn opt_in_simd_hints_preserve_lint_verdicts_and_original_spans() {
 }
 
 #[test]
+fn arithmetic_hints_keep_wider_lane_results_separate_and_in_order() {
+    let p = Project::new("simd-lane-types");
+    let file = "lanes.wat";
+    let args = ["lint", file, "--simd-hints", "--json", "--strict"];
+    for (ty, count, code, vector, bit_type) in [
+        ("i64", 2, "SIMD_I64_PAIR", "i64x2.add", None),
+        ("f32", 4, "SIMD_F32_QUAD", "f32x4.add", Some("i32")),
+        ("f64", 2, "SIMD_F64_PAIR", "f64x2.add", Some("i64")),
+    ] {
+        let params = (0..count)
+            .map(|i| format!("(param $input{i} {ty})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let locals = (0..count)
+            .map(|i| format!("(local $lane{i} {ty})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let op = format!("{ty}.add");
+        let body = (0..count)
+            .map(|i| format!("(local.set $lane{i} ({op} (local.get $input{i}) (local.get $base)))"))
+            .collect::<Vec<_>>()
+            .join("\r\n    ");
+        let lanes = (0..count)
+            .map(|i| format!("(local.get $lane{i})"))
+            .collect::<Vec<_>>();
+        let results = vec![ty; count];
+        let fixture = |results: &[&str], body: &str, tail: &str| {
+            let results = results.join(" ");
+            format!(
+                "(module (func $quad (param $base {ty}) {params} (result {results})\r\n    {locals}\r\n    (; λ ;) {body}\r\n    {tail}))"
+            )
+        };
+        let ordered = lanes.join(" ");
+        let source = fixture(&results, &body, &ordered);
+        p.put(file, &source);
+        let plain = parse(&p.cli(&["lint", file, "--json", "--strict"], 0));
+        let mut report = parse(&p.cli(&args, 0));
+        let hints = report.as_object_mut().unwrap().remove("hints").unwrap();
+        assert_eq!(report, plain);
+        assert!(plain.get("hints").is_none());
+        assert_eq!(hints.as_array().unwrap().len(), 1);
+        let hint = &hints[0];
+        assert_eq!(hint["code"], code);
+        assert_eq!(hint["file"], file);
+        assert_eq!(hint["op"], op);
+        assert_eq!(hint["lanes"], count);
+        let start = source.find(&body).unwrap();
+        assert_eq!(
+            hint["span"],
+            json!({"line":3,"column":13,"start":start,"end":start+body.len()})
+        );
+        let message = hint["message"].as_str().unwrap();
+        assert!(message.contains(vector) && message.contains("lane mapping"));
+        if bit_type.is_some() {
+            for term in [
+                "NaN payload bits",
+                "operand order",
+                "signed zero",
+                "reassociate",
+            ] {
+                assert!(message.contains(term), "{message}");
+            }
+        } else {
+            assert!(message.contains("modular arithmetic"));
+        }
+        assert_eq!(
+            p.cli(&["lint", file, "--simd-hints", "--strict"], 0),
+            format!("{file}:3:13 {code} {message}\n")
+        );
+        assert_eq!(p.read(file), source.as_bytes());
+
+        let flat = (0..count)
+            .map(|i| format!("local.get $lane{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        p.put(file, &fixture(&results, &body, &flat));
+
+        let mut reversed = lanes.clone();
+        reversed.swap(0, 1);
+        let reduction = lanes[1..]
+            .iter()
+            .fold(lanes[0].clone(), |sum, lane| format!("({op} {sum} {lane})"));
+        let dependent = body.replace("(local.get $input1)", "(local.get $lane0)");
+        let mut negatives = vec![
+            (
+                "reversed.wat",
+                fixture(&results, &body, &reversed.join(" ")),
+            ),
+            ("reduction.wat", fixture(&[ty], &body, &reduction)),
+            ("dependent.wat", fixture(&results, &dependent, &ordered)),
+            (
+                "mixed.wat",
+                fixture(
+                    &results,
+                    &body.replacen(&op, &format!("{ty}.sub"), 1),
+                    &ordered,
+                ),
+            ),
+            (
+                "prefixed.wat",
+                fixture(&results, &format!("nop {body}"), &ordered),
+            ),
+        ];
+        if let Some(bit_type) = bit_type {
+            let mut observed = lanes.clone();
+            observed[0] = format!("({bit_type}.reinterpret_{ty} {})", observed[0]);
+            let mut observed_results = results.clone();
+            observed_results[0] = bit_type;
+            negatives.push((
+                "observed.wat",
+                fixture(&observed_results, &body, &observed.join(" ")),
+            ));
+        }
+        let mut files = vec![file];
+        for (negative, changed) in &negatives {
+            p.put(negative, changed);
+            files.push(*negative);
+        }
+        let reports = lint_simd_batch(&p, &files);
+        assert_eq!(reports[0]["hints"], hints);
+        for (report, (negative, changed)) in reports[1..].iter().zip(&negatives) {
+            assert_eq!(report["hints"], json!([]), "{negative}: {changed}");
+        }
+
+        let wrong_type = source.replace(&format!("(param $input1 {ty})"), "(param $input1 i32)");
+        p.put(file, &wrong_type);
+        let invalid = parse(&p.cli(&args, 1));
+        assert_eq!(invalid["hints"], json!([]));
+        assert_eq!(invalid["diagnostics"][0]["code"], "INVALID_SOURCE");
+    }
+}
+
+#[test]
 fn contiguous_load_hints_require_the_exact_address_sequence() {
     let p = Project::new("simd-loads");
     let file = "reads.wat";
@@ -105,9 +257,10 @@ fn contiguous_load_hints_require_the_exact_address_sequence() {
         })
     );
     assert_eq!(p.read(file), source.as_bytes());
-    for changed in ["offset=4", "offset=9"] {
-        p.put(file, &source.replace("offset=8", changed));
-        assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
+    p.put("overlap.wat", &source.replace("offset=8", "offset=4"));
+    p.put("gap.wat", &source.replace("offset=8", "offset=9"));
+    for report in lint_simd_batch(&p, &["overlap.wat", "gap.wat"]) {
+        assert_eq!(report["hints"], json!([]));
     }
 }
 
@@ -130,14 +283,15 @@ fn store_advice_requires_every_byte_to_fit_on_the_first_call() {
         source.find("(i32.store").unwrap()
     );
     assert_eq!(hints[0]["span"]["end"], source.trim_end().len() - 2);
-    for changed in [
-        source.replace("65520", "65521"),
-        source.replace("offset=12", "offset=10"),
-    ] {
-        p.put(file, &changed);
-        assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
-        assert_eq!(p.read(file), changed.as_bytes());
+    let partial = source.replace("65520", "65521");
+    let overlap = source.replace("offset=12", "offset=10");
+    p.put("partial.wat", &partial);
+    p.put("overlap.wat", &overlap);
+    for report in lint_simd_batch(&p, &["partial.wat", "overlap.wat"]) {
+        assert_eq!(report["hints"], json!([]));
     }
+    assert_eq!(p.read("partial.wat"), partial.as_bytes());
+    assert_eq!(p.read("overlap.wat"), overlap.as_bytes());
 }
 
 fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {

@@ -2967,6 +2967,34 @@ test("SIMD write advice excludes even a single byte outside the initial memory",
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
+test("SIMD lane advice keeps types and resets between Studio shell commands", async () => {
+  const owner = "simd-lane-advice";
+  const path = "lane-groups.wat";
+  const dependent = "dependent-lanes.wat";
+  const source = read("tests/simd-lanes.wat.txt", "utf8");
+  const entries = [[path, source], [dependent, source.replaceAll("(local.get $two)", "(local.get $first)")]];
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const before = await snapshot(env.DB, owner);
+  const lint = async (file, flags) => {
+    const raw = `lint ${file} --strict ${flags}`;
+    const reply = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.ok(reply.output, reply.error);
+    return reply.output;
+  };
+
+  const { hints, ...ordinary } = JSON.parse(await lint(path, "--simd-hints --json"));
+  assert.deepEqual(hints.map(hint => [hint.code, hint.op, hint.lanes]), [
+    ["SIMD_I64_PAIR", "i64.add", 2],
+    ["SIMD_F32_QUAD", "f32.add", 4],
+    ["SIMD_F64_PAIR", "f64.add", 2],
+  ]);
+  assert.deepEqual(JSON.parse(await lint(path, "--json")), ordinary);
+  assert.deepEqual(JSON.parse(await lint(dependent, "--simd-hints --json")).hints, []);
+  const lines = hints.map(({ span, code, message }) => `${path}:${span.line}:${span.column} ${code} ${message}`);
+  assert.equal((await lint(path, "--simd-hints")).trimEnd(), lines.join("\n"));
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("source-only review needs no implementation or publication", async () => {
   const user = "unlinked";
   const source = '(module\n  ;; TODO Finish integration\n  (func (export "probe") (result i32) call $missing))\n';

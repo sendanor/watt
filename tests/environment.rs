@@ -6867,6 +6867,13 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
     put(&p, "fits.wat", source);
     put(&p, "tail.wat", &source.replace("65520", "65521"));
     p.put("fits.wat", source);
+    let lanes = include_str!("simd-lanes.wat.txt");
+    put(&p, "lane-groups.wat", lanes);
+    put(
+        &p,
+        "dependent-lanes.wat",
+        &lanes.replace("(local.get $two)", "(local.get $first)"),
+    );
     let before = p.read("dev");
     let native: serde_json::Value = serde_json::from_str(&p.cli(
         &["lint", "fits.wat", "--simd-hints", "--json", "--strict"],
@@ -6877,20 +6884,49 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
         &p,
         "lint fits.wat --strict --simd-hints --json\n\
          lint fits.wat --strict --json\n\
-         lint tail.wat --strict --simd-hints --json\n",
+         lint tail.wat --strict --simd-hints --json\n\
+         lint lane-groups.wat --strict --simd-hints --json\n\
+         lint lane-groups.wat --strict --json\n\
+         lint dependent-lanes.wat --strict --simd-hints --json\n\
+         lint lane-groups.wat --strict --simd-hints\n",
         0,
     );
-    let reports: Vec<serde_json::Value> = log
-        .lines()
+    let mut lines = log.lines();
+    let reports: Vec<serde_json::Value> = lines
+        .by_ref()
+        .take(6)
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(reports.len(), 3);
+    assert_eq!(reports.len(), 6);
     assert_eq!(reports[0], native);
     let mut plain = native;
     let hints = plain.as_object_mut().unwrap().remove("hints").unwrap();
     assert_eq!(hints[0]["code"], "SIMD_I32_STORE_QUAD");
     assert_eq!(reports[1], plain);
     assert_eq!(reports[2]["hints"], serde_json::json!([]));
+    let mut ordinary = reports[3].clone();
+    let hints = ordinary.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(reports[4], ordinary);
+    assert_eq!(reports[5]["hints"], serde_json::json!([]));
+    assert_eq!(hints.as_array().unwrap().len(), 3);
+    for (hint, (code, lanes)) in hints.as_array().unwrap().iter().zip([
+        ("SIMD_I64_PAIR", 2),
+        ("SIMD_F32_QUAD", 4),
+        ("SIMD_F64_PAIR", 2),
+    ]) {
+        assert_eq!(hint["code"], code);
+        assert_eq!(hint["lanes"], lanes);
+        assert_eq!(
+            lines.next().unwrap(),
+            format!(
+                "lane-groups.wat:{}:{} {code} {}",
+                hint["span"]["line"],
+                hint["span"]["column"],
+                hint["message"].as_str().unwrap()
+            )
+        );
+    }
+    assert_eq!(lines.next(), None);
     assert_eq!(p.read("dev"), before);
 }
 

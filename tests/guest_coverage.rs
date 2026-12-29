@@ -2053,6 +2053,49 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     let implicit_maximum: Value =
         serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
     assert_eq!(implicit_maximum[0]["code"], "SIMD_I32_LOAD_QUAD");
+    for (ty, count, code, folded) in [
+        ("i64", 2, "SIMD_I64_PAIR", false),
+        ("f32", 4, "SIMD_F32_QUAD", true),
+        ("f64", 2, "SIMD_F64_PAIR", true),
+    ] {
+        let result = format!("(result {})", vec![ty; count].join(" "));
+        let locals = (0..count)
+            .map(|i| format!("(local $out{i} {ty})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lanes = (0..count)
+            .map(|i| format!("(local.set $out{i} ({ty}.add (local.get $a) (local.get $b)))"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let outputs = (0..count)
+            .map(|i| {
+                if folded {
+                    format!("(local.get $out{i})")
+                } else {
+                    format!("local.get $out{i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = format!(
+            "(module (func (param $a {ty}) (param $b {ty}) {result} {locals} {lanes} {outputs}))"
+        );
+        fs::write(&file, &source)?;
+        let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+        assert_eq!(hints.as_array().unwrap().len(), 1);
+        assert_eq!(hints[0]["code"], code);
+        let text = run(
+            &["lint", "simd-probe.wat", "--simd-hints", "--strict"],
+            "",
+            0,
+        )?;
+        assert!(std::str::from_utf8(&text)?.contains(code));
+
+        let reversed = outputs.replacen("$out0", "$out1", 1);
+        fs::write(&file, source.replace(&outputs, &reversed))?;
+        let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+        assert_eq!(hints, json!([]));
+    }
     assert!(run(
         &["lint", "simd-probe.wat", "--simd-hints", "--style"],
         "",
