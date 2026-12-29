@@ -2145,20 +2145,24 @@ fn benchmark_source_checks_each_operand_before_extracting_or_timing() {
 #[test]
 fn benchmark_signed_and_hexadecimal_operands_keep_the_same_v1_harness() {
     let p = Project::new("bench-i32-bits");
-    let emit = ["bench", "id.watt", "--emit-wasm", "-o", "id.wasm"];
+    let emit = |output: &str| {
+        assert!(!p.0.join(output).exists());
+        p.cli(&["bench", "id.watt", "--emit-wasm", "-o", output], 0);
+        let bytes = p.read(output);
+        assert!(bytes.starts_with(b"\0asm\x01\0\0\0"));
+        bytes
+    };
     p.put(
         "id.watt",
         r#"(module (func (export "id") (param i32) (result i32)
         (benchmark "identity" (args -1) (expect 0xffff_ffff)) local.get 0))"#,
     );
-    p.cli(&emit, 0);
-    let bytes = p.read("id.wasm");
+    let bytes = emit("inline.wasm");
     p.put(
         "id.watt",
         r#"(interface $Api (func $id (param i32) (result i32)))
         (benchmark-suite $B (target $Api)
           (benchmark $id "identity" (args 0xffff_ffff) (expect -1)))"#,
     );
-    p.cli(&emit, 0);
-    assert_eq!(bytes, p.read("id.wasm"));
+    assert_eq!(bytes, emit("standalone.wasm"));
 }
