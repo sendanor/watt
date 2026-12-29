@@ -85,6 +85,7 @@ pub(super) fn restore(
         evidence: Some(evidence),
         products: directory,
         files: Some(files),
+        retained_bytes: Some(charge),
         child_pid,
         status,
         envelope: bytes,
@@ -126,8 +127,10 @@ pub(super) fn restore(
         "retained product file replaced"
     );
     ensure!(
-        root_identity(&root)? == *directory,
-        "retained product directory changed"
+        root_identity(&root)? == *directory
+            && verified.retained_bytes(&root)? == *charge
+            && *charge <= policy.disk_bytes(),
+        "retained product directory or charge changed"
     );
     Ok(Job {
         receipt,
@@ -211,6 +214,10 @@ impl Approval<'_, '_> {
         );
         (self.owner.check_grant_and_quota)(self.identity)?;
         self.watch.observe()?;
+        self.check_control()
+    }
+
+    fn check_control(&self) -> Result<()> {
         ensure!(
             !self.owner.cancelled.load(Ordering::Acquire) && Instant::now() < self.deadline,
             "supervised build cancelled or expired"
@@ -587,12 +594,21 @@ impl Project {
         queue.journal()?.stopped_worker(id, &retired)?;
         approval.check()?;
         let mut journal = queue.journal()?;
+        let charge = sealed.retained_bytes(&root)?;
+        let store = approval.owner.policy.retained_root()?.to_owned();
+        let retention = admission::Retention {
+            root: &store,
+            owner: journal.binding(),
+            previous: journal.retained_bytes()?,
+            additional: charge,
+        };
         let publication = journal.prepare_retired(
             id,
             &retired,
             journal::ProductSeal {
                 directory,
                 files: sealed.files().to_vec(),
+                bytes: charge,
             },
             captured.child_pid,
             status,
@@ -604,11 +620,13 @@ impl Project {
         self.reservations
             .get(id)
             .context("missing generation lease")?
-            .publish_worker(&retired, || {
+            .publish_worker(&retired, retention, || {
                 approval.check_authority().map_err(io::Error::other)?;
                 journal.publish_retired(publication, || {
-                    sealed.recheck_files(&root).map_err(io::Error::other)?;
-                    approval.check_authority().map_err(io::Error::other)
+                    sealed
+                        .verify_after_grant(&root, &receipt, charge, || approval.check_authority())
+                        .map_err(io::Error::other)?;
+                    approval.check_control().map_err(io::Error::other)
                 })
             })?;
         self.reservations

@@ -247,9 +247,21 @@ impl Policy {
             "retained store changed"
         );
         file.try_lock().context("claim retained build products")?;
+        self.pool.protect_store(&root)?;
         self.retained = Some((root, file));
         self.retained_root()?;
         Ok(self)
+    }
+
+    pub(super) fn bind_store(&self, journal: &super::journal::Journal) -> Result<()> {
+        if self.retained.is_some() {
+            self.pool.bind_store(
+                self.retained_root()?,
+                journal.binding(),
+                journal.retained_bytes()?,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn retained_root(&self) -> Result<&Path> {
@@ -733,13 +745,15 @@ impl Reservation {
     pub(super) fn publish_worker(
         &self,
         retired: &super::generation_supervisor::Retired,
+        retention: admission::Retention<'_>,
         publish: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<()> {
         let ticket = retired.identity().binding.ticket;
-        self.active_worker()?.with_worker(ticket, &self.claim, || {
-            publish()?;
-            Ok(true)
-        })?;
+        self.active_worker()?
+            .with_retention(ticket, &self.claim, Some(retention), || {
+                publish()?;
+                Ok(true)
+            })?;
         Ok(())
     }
 

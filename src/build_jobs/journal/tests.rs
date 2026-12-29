@@ -538,7 +538,8 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
             &retired,
             ProductSeal {
                 directory: (1, 2, 3),
-                files: Vec::new()
+                files: Vec::new(),
+                bytes: 0,
             },
             5,
             TerminalStatus::Succeeded,
@@ -644,6 +645,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
     );
     assert!(configured.bind_activation([1; 32]).is_err());
     let mut journal = Journal::initialize(&journal_root, epoch, LIMIT)?;
+    policy.bind_store(&journal)?;
     let identity = JobIdentity {
         version: 1,
         project: project.id.clone(),
@@ -658,18 +660,17 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
         limits: project.limits,
         host_limits: project.host_limits.clone(),
     };
-    let charged = pool.submit(
-        admission::Claim::isolated(
-            [cpu].into_iter().collect(),
-            50,
-            1 << 20,
-            &[(&compiler, &pin)],
-            &make("work")?,
-            &make("raw")?,
-        )?
-        .with_tasks(4)?,
-    )?;
-    let mut lease = pool
+    let claim = admission::Claim::isolated(
+        [cpu].into_iter().collect(),
+        50,
+        1 << 20,
+        &[(&compiler, &pin)],
+        &make("work")?,
+        &make("raw")?,
+    )?
+    .with_tasks(4)?;
+    let charged = pool.submit(claim.clone())?;
+    let lease = pool
         .try_start(
             charged,
             &admission::Available {
@@ -732,6 +733,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
             leaf: Box::new(leaf),
             products: (dev, ino, mount),
             files: Some(sealed.files().to_vec()),
+            retained_bytes: Some(sealed.retained_bytes(&root)?),
             child_pid: 5,
             status: TerminalStatus::Succeeded,
             envelope,
@@ -763,7 +765,17 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
         .to_string()
         .contains("remains in ledger"));
     pool.inject_sync_failure(true);
-    assert!(admission::may_be_published(&lease.release().unwrap_err()));
+    let update = admission::Retention {
+        root: &products,
+        owner: epoch,
+        previous: 0,
+        additional: sealed.retained_bytes(&root)?,
+    };
+    assert!(admission::may_be_published(
+        &lease
+            .with_retention(ticket.ticket, &claim, Some(update), || Ok(true))
+            .unwrap_err()
+    ));
     let reopen = || Journal::open(&journal_root, epoch, LIMIT);
     assert!(blocked
         .attach_durable_queue(&policy, reopen()?)

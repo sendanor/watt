@@ -103,18 +103,55 @@ def configuration(root, pins, cpu, unit, floor):
 
 
 def ledger(root, plan, ticket):
-    # No outstanding records. Validate the entire header including both
-    # identities in the controller namespace and the original budget.
+    # No pending or active jobs. Enrollment replaces the v3 header and
+    # leaves exactly the authenticated store and its retained charge.
     path = root / "ledger"
     data = (path / "ledger").read_bytes()
     save(root / f"ledger-{ticket}.tsv", data)
-    fields = data.decode().split("\t")
+    fields = data.decode().splitlines()[0].split("\t")
     require(len(fields) == 13 and re.fullmatch("[0-9a-f]{32}", fields[3]), "invalid ledger")
     budget = plan["admission"]["budget"]
-    expected = ["watt-admission-v3", *identity(path / "gate"), fields[3],
+    version = 3 if ticket == 1 else 4
+    expected = [f"watt-admission-v{version}", *identity(path / "gate"), fields[3],
                 *identity(Path("/proc/self/ns/mnt")), mount(root), *budget["cpus"],
                 budget["memory_bytes"], budget["disk_bytes"], budget["tasks"], budget["jobs"], ticket]
-    require(data == ("\t".join(map(str, expected)) + "\n").encode(), "unexpected ledger state")
+    rows = [expected]
+    if version == 4:
+        raw = (root / "journal" / "journal").read_bytes()
+        header, payload = raw.split(b"\n", 1)
+        require(header == b"WATT build journal v2" and payload[:32] == hashlib.sha256(payload[32:]).digest(),
+                "invalid retained journal")
+        journal = json.loads(payload[32:])
+        store = root / "products"
+        names = set()
+        total = 0
+        for record in journal["records"]:
+            state = record["state"]
+            if state["state"] == "Terminal":
+                continue
+            require(state["state"] == "WorkerTerminal", "uncertain retirement")
+            directory = store / ("receipt-" + record["job"])
+            names.add(directory.name)
+            require([*identity(directory), mount(directory)] == state["products"],
+                    "different retained directory")
+            amount = directory.stat().st_blocks * 512
+            manifest = json.loads(bytes(state["envelope"]))[1]
+            require(set(d.name for d in directory.iterdir()) == {item["name"] for item in manifest},
+                    "different retained product inventory")
+            for item, pin in zip(manifest, state["files"], strict=True):
+                artifact = directory / item["name"]
+                metadata = artifact.lstat()
+                require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+                        and [*identity(artifact), mount(artifact)] == pin,
+                        "different retained file identity")
+                amount += max(metadata.st_size, metadata.st_blocks * 512)
+            require(amount == state["retained_bytes"], "different retained charge")
+            total += amount
+        require(names == {d.name for d in store.iterdir()}, "unaccounted retained directory")
+        rows.append(["store", os.fsencode(store).hex(), *identity(store),
+                     bytes(journal["binding"]).hex(), total])
+    require(data == "".join("\t".join(map(str, row)) + "\n" for row in rows).encode(),
+            "unexpected ledger state")
     return fields[3]
 
 
