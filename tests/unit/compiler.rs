@@ -533,11 +533,10 @@ fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() ->
         let raw = format!("{prefix}{body}))");
         let bytes = wat::parse_str(&raw)?;
         let error = validate_for_build(&bytes).unwrap_err();
-        let validator = &error
+        let validator = error
             .downcast_ref::<ValidationError>()
-            .context("expected validator error")?
-            .0;
-        let at = validator.offset();
+            .context("expected validator error")?;
+        let at = validator.offset;
         assert_eq!(
             source::binary_location(&raw, &bytes, at),
             raw.find(bad),
@@ -550,7 +549,7 @@ fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() ->
             assert_eq!(source::binary_location(&stale, &bytes, at), None);
         }
         if bad == "4 drop" {
-            assert_eq!(validator.message(), "invalid lane index");
+            assert_eq!(validator.message, "invalid lane index");
             // A decoding failure can only identify its own invalid immediate.
             assert_eq!(source::binary_location(&raw, &bytes, at - 1), None);
         }
