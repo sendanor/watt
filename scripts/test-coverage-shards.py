@@ -263,12 +263,32 @@ class ShardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cancelled during Cargo registration"):
                 register(self.work)
         self.assertFalse(list(self.work.glob("receipt-*.json")))
+        self.assertFalse(list(self.work.glob("registered-*.json")))
+        self.assertFalse(list(self.work.glob("inventory-*")))
 
     def test_registration_cannot_acknowledge_interruption(self):
         self.check_interrupted_registration(False)
 
     def test_registration_cannot_acknowledge_parent_loss(self):
         self.check_interrupted_registration(True)
+
+    def test_interrupt_after_link_removes_only_the_new_claim(self):
+        scope = runpy.run_path(str(RUNNER))
+        registered = self.work / "registered-watt.json"
+        registered.write_text("prior")
+        link = os.link
+
+        def interrupted(source, dest):
+            link(source, dest)
+            if dest.name == "registered-ai.json":
+                scope["stop"](signal.SIGHUP, None)
+
+        with patch.object(os, "link", interrupted):
+            with self.assertRaisesRegex(ValueError, "cancelled during Cargo registration"):
+                scope["register_target"](self.work, "ai", {"ai": NAMES, "watt": NAMES}, {})
+        self.assertEqual(registered.read_text(), "prior")
+        self.assertFalse((self.work / "registered-ai.json").exists())
+        self.assertFalse((self.work / "inventory-ai").exists())
 
     def test_registration_rechecks_the_original_object(self):
         result = self.register_all("ok", tamper=True)

@@ -344,6 +344,38 @@ def verify(work):
           f"{sum(map(len, targets.values()))} cases, {len(profiles)} profiles")
 
 
+def register_target(work, kind, targets, registration):
+    # Stage both markers privately. Link complete files exclusively and
+    # roll back only our own links if this callback is interrupted.
+    require(not STOP.is_set() and os.getppid() == PARENT, "cancelled before Cargo registration")
+    with tempfile.TemporaryDirectory(dir=work) as temporary:
+        claim = Path(temporary) / f"inventory-{kind}"
+        claim.write_text("\n".join(targets[kind]) + "\n")
+        markers = [claim]
+        if registration is not None:
+            record = Path(temporary) / f"registered-{kind}.json"
+            write_json(record, registration)
+            markers.append(record)
+        linked = []
+        try:
+            for marker in markers:
+                require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
+                os.link(marker, work / marker.name)
+                linked.append(marker)
+            paths = {p.stem.removeprefix("registered-"): p for p in work.glob("registered-*.json")}
+            require(paths.keys() <= targets.keys(), "unexpected Cargo registration")
+            if registration is not None and paths.keys() != targets.keys():
+                print(f"Registered coverage target: {kind}", flush=True)
+            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
+            return paths
+        except BaseException:
+            for marker in reversed(linked):
+                published = work / marker.name
+                if os.path.samestat(marker.stat(), published.lstat()):
+                    published.unlink()
+            raise
+
+
 def test_target(work):
     collect = sys.argv[1:2] == ["--register"]
     args = sys.argv[2:] if collect else sys.argv[1:]
@@ -356,10 +388,7 @@ def test_target(work):
     require(binary.parent == target / "debug" / "deps" and binary.is_file(), "unexpected Cargo test executable")
     kind = binary.name.rsplit("-", 1)[0]
     targets = inventory((work / "reviewed-inventory.json").read_bytes())
-    names = targets[kind]
-    # Exclusive claim before even listing the executable.
-    with (work / f"inventory-{kind}").open("x") as claim:
-        claim.write("\n".join(names) + "\n")
+    require(kind in targets, "unexpected Cargo target")
     cli = target / "debug" / "watt"
     cli_identity = digest(cli)
     # Cargo calls its runner serially. Pin each selected object, then run
@@ -370,14 +399,9 @@ def test_target(work):
     context = {"cli_sha256": cli_identity, "slots": slots,
                "runtime_sha256": hashlib.sha256(json.dumps(runtime).encode()).hexdigest()}
     registration = {"binary": str(binary), "binary_sha256": digest(binary), "context": context}
+    paths = register_target(work, kind, targets, registration if collect else None)
     if collect:
-        require(not STOP.is_set() and os.getppid() == PARENT, "cancelled before Cargo registration")
-        write_json(work / f"registered-{kind}.json", registration)
-        paths = {p.stem.removeprefix("registered-"): p for p in work.glob("registered-*.json")}
-        require(paths.keys() <= targets.keys(), "unexpected Cargo registration")
         if paths.keys() != targets.keys():
-            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
-            print(f"Registered coverage target: {kind}", flush=True)
             require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
             return
         selected = {k: json.loads(p.read_bytes(), object_pairs_hook=unique_pairs) for k, p in paths.items()}
