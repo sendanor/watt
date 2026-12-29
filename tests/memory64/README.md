@@ -43,8 +43,9 @@ validation error. No host configuration or WATT grant changes.
 
 ## Source inventory before activation
 
-These observations refer to crate source paths at the versions in the
-[native lockfile](../../Cargo.lock) and [Studio lockfile](../../studio/runtime/Cargo.lock).
+These observations refer to the native and Studio lockfiles at `9a0afd4`.
+The [48.0.12 candidate](../../src/host.rs#L79) explicitly excludes memory64
+from ordinary and profiling engines.
 
 - Native `wat` 1.217.1 uses `wast` 217.0.1. Its `src/core/types.rs` limits
   parser recognizes i64, and `src/core/binary.rs` encodes wide limits and
@@ -53,8 +54,8 @@ These observations refer to crate source paths at the versions in the
   [C0](../../src/compiler.rs) selects an explicit profile without it.
   Keep the table profile separate when testing a memory-only change.
 - Wasmtime 25.0.3 exposes `Config::wasm_memory64` in `src/config.rs`,
-  disabled by default. Both the [ordinary](../../src/host/cache.rs) and
-  [profiling](../../src/measure/profile.rs) engines leave that default.
+  disabled by default. Both the ordinary and profiling engines at that
+  revision kept the default.
   The [guest compiler](../../bootstrap/compiler.watt) stores memory32
   page counts and offsets as i32. The [native probes](../../src/measure/probes.rs)
   and [guest driver](../../bootstrap/measure.watt) both insert

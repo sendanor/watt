@@ -1,6 +1,6 @@
 //! Reuse validated code within a host thread. Stores, instances, WASI handles,
 //! capabilities, budgets and mutable guest state always belong to one run.
-use super::{validate, Config, Engine, Module, Result};
+use super::{validate, Engine, Module, Result};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use wasmtime::OptLevel;
@@ -46,17 +46,8 @@ fn engine_for(
         if let Some(engine) = saved {
             return Ok(engine.clone());
         }
-        let mut config = Config::new();
-        config
-            .wasm_multi_memory(true)
-            .wasm_reference_types(true)
-            .wasm_function_references(false)
-            .wasm_gc(false)
-            .wasm_simd(true)
-            .wasm_relaxed_simd(false)
-            .consume_fuel(true)
-            .epoch_interruption(timed)
-            .cranelift_opt_level(opt);
+        let mut config = super::runtime_config();
+        config.epoch_interruption(timed).cranelift_opt_level(opt);
         let engine = Engine::new(&config)?;
         *saved = Some(engine.clone());
         Ok(engine)

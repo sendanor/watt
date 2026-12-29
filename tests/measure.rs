@@ -614,6 +614,11 @@ fn compare_only_matching_results_and_environments() {
         "10",
     ];
     let mut old = json_run(&p, &args);
+    let runtime = old["environment"]["runtime"].as_str().unwrap();
+    let version = runtime.strip_prefix("wasmtime-").unwrap();
+    let mut lock = include_str!("../Cargo.lock").lines();
+    assert!(lock.any(|line| line == r#"name = "wasmtime""#));
+    assert_eq!(lock.next().unwrap(), format!(r#"version = "{version}""#));
     let compare = |v: &Value| {
         p.put("old", &v.to_string());
         let mut cli = args.to_vec();
@@ -632,8 +637,12 @@ fn compare_only_matching_results_and_environments() {
         assert_eq!(result["cases"][0]["status"], "inconclusive");
         assert_eq!(result["cases"][1]["status"], "result_changed");
     }
-    old["environment"]["runtime"] = json!("other");
-    assert_eq!(compare(&old)["reason"], "ENVIRONMENT_CHANGED_OR_UNKNOWN");
+    // A prior engine's observations remain readable but cannot be timed
+    // against this engine as if the two had the same runtime.
+    old["environment"]["runtime"] = json!("wasmtime-25.0.3");
+    let older = compare(&old);
+    assert_eq!(older["status"], "incomparable");
+    assert_eq!(older["reason"], "ENVIRONMENT_CHANGED_OR_UNKNOWN");
     p.cli(
         &["bench", "square.watt", "--samples", "1", "--report", "one"],
         0,
@@ -2291,15 +2300,68 @@ fn benchmark_v2_roundtrips_typed_inputs_and_observations() {
         "0",
     ];
     let prior = p.read("run.json");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("run.json", p.0.join("report-alias")).unwrap();
+        std::os::unix::fs::symlink("missing-target.json", p.0.join("dangling-alias")).unwrap();
+    }
+    let reports = [
+        "run.json",
+        "absent.json",
+        #[cfg(unix)]
+        "report-alias",
+        #[cfg(unix)]
+        "dangling-alias",
+    ];
     for request in [&live[..], &limit[..]] {
-        let args = [request, &["--json", "--report", "run.json"]].concat();
-        let failed: Value = serde_json::from_str(&p.cli(&args, 1)).unwrap();
-        assert_eq!(failed["passed"], false);
-        assert_eq!(
-            failed["runtime"][0]["results"],
-            saved["runtime"][0]["results"]
-        );
-        assert_eq!(p.read("run.json"), prior);
+        for name in reports {
+            let args = [request, &["--json", "--report", name]].concat();
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+                .current_dir(&p.0)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+            let failed: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(failed["passed"], false);
+            assert_eq!(
+                failed["runtime"][0]["result"],
+                saved["runtime"][0]["result"]
+            );
+            assert_eq!(
+                failed["runtime"][0]["results"],
+                saved["runtime"][0]["results"]
+            );
+            assert_eq!(p.read("run.json"), prior);
+            assert_eq!(
+                p.0.join("absent.json")
+                    .symlink_metadata()
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+            #[cfg(unix)]
+            {
+                for (alias, target) in [
+                    ("report-alias", "run.json"),
+                    ("dangling-alias", "missing-target.json"),
+                ] {
+                    assert_eq!(
+                        p.0.join(alias).read_link().unwrap(),
+                        std::path::Path::new(target)
+                    );
+                }
+                assert_eq!(p.read("report-alias"), prior);
+                assert_eq!(
+                    p.0.join("missing-target.json")
+                        .symlink_metadata()
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
+        }
     }
     let text = p.cli(&[&limit[..], &["--report", "new.json"]].concat(), 1);
     assert!(text.contains("FAIL"), "{text}");

@@ -10,7 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use wasmtime::{Config, Engine, ExternType, FuncType, Instance, Module, Store, StoreLimitsBuilder};
-use wasmtime_wasi::preview1;
+use wasmtime_wasi::p1;
 
 mod aggregate;
 #[cfg(test)]
@@ -40,7 +40,7 @@ enum Role {
 
 pub struct Command {
     ai: Option<ai::Grant>,
-    wasi: preview1::WasiP1Ctx,
+    wasi: p1::WasiP1Ctx,
     limits: StoreLimits,
     launches: Option<loader::LaunchBudget>,
     pub mount: Option<Mount>,
@@ -54,7 +54,24 @@ pub enum Workspace<'a> {
     // Resolve the executable outside the disposable child disk.
     Scoped(Disk, &'a [u8], Option<&'a str>),
 }
+
 // TODO WATT-142 Verify the locked LTS runtime, host capabilities and resource accounting.
+// Pin the execution feature set independently of Wasmtime defaults and keep
+// raw binary loads under the same proposal gates as the source validator.
+// Typed references and standard exceptions require their own accepted gates.
+pub(crate) fn runtime_config() -> Config {
+    use wasmtime::WasmFeatures as Features;
+    let allowed =
+        Features::WASM2 | Features::TAIL_CALL | Features::EXTENDED_CONST | Features::MULTI_MEMORY;
+    let mut config = Config::new();
+    config
+        .wasm_features(Features::all() - allowed, false)
+        .wasm_features(allowed, true)
+        .wasm_branch_hinting(false)
+        .consume_fuel(true);
+    config
+}
+
 pub(crate) fn engine() -> Result<Engine> {
     cache::engine(false)
 }
@@ -85,10 +102,9 @@ pub(crate) fn execution_limits(instances: usize) -> Result<StoreLimits> {
         None
     };
     if let Some(elements) = optional_allowance("WATT_TABLE_ELEMENTS")? {
-        limits = limits.table_elements(
-            u32::try_from(elements)
-                .context("WATT_TABLE_ELEMENTS exceeds the Wasm32 index space")?,
-        );
+        let elements = u32::try_from(elements)
+            .context("WATT_TABLE_ELEMENTS exceeds the Wasm32 index space")?;
+        limits = limits.table_elements(elements as usize);
     }
     // TODO WATT-064 Authorize shared memories and worker lifetimes explicitly before enabling atomic execution.
     // Module validation already bounds the number of memories. Keep
@@ -124,7 +140,7 @@ impl MeasurementDriver {
         let program = std::mem::replace(store.data_mut(), scratch);
         let result = Instance::new(&mut *store, &self.0, &[]);
         *store.data_mut() = program;
-        result
+        result.map_err(anyhow::Error::from)
     }
 }
 
@@ -170,6 +186,7 @@ pub(crate) fn entry_point(
             ))
         })?
         .typed::<(), i32>(&*store)
+        .map_err(anyhow::Error::from)
         .with_context(|| {
             Rejection(format!(
                 "failed to convert function `{}` to given type",
@@ -186,6 +203,7 @@ pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
     let function = entry_point(&instance, &mut store, name)?;
     function
         .call(&mut store, ())
+        .map_err(anyhow::Error::from)
         .context("execution failed")
         .map_err(fuel.on_error())
 }
@@ -220,6 +238,7 @@ fn replay_failure(
 ) -> Result<serde_json::Value> {
     let (mut store, fuel) = pure_store(engine, TEST_FUEL_SETTING)?;
     Instance::new(&mut store, target, &[])
+        .map_err(anyhow::Error::from)
         .and_then(|instance| case.failure(&mut store, instance))
         .map_err(|error| fuel.diagnose(error, Some(&case.export)))
 }
@@ -335,6 +354,7 @@ fn execute_cases(
         let (mut store, fuel) = pure_store(engine, TEST_FUEL_SETTING)?;
         let fuel_error = |error| fuel.diagnose(error, Some(name));
         let instance = Instance::new(&mut store, target, &[])
+            .map_err(anyhow::Error::from)
             .context("target instantiation failed")
             .map_err(fuel_error)?;
         let bindings = suite
@@ -346,10 +366,11 @@ fn execute_cases(
             })
             .collect::<Result<Vec<_>>>()?;
         let tests = Instance::new(&mut store, suite, &bindings)
+            .map_err(anyhow::Error::from)
             .context("suite instantiation failed")
             .map_err(fuel_error)?;
         let case = entry_point(&tests, &mut store, name)?;
-        let actual = case.call(&mut store, ());
+        let actual = case.call(&mut store, ()).map_err(anyhow::Error::from);
         let result = if let Some(expected) = meta.traps.get(name) {
             let kind = suite::expected_trap(expected)?;
             match actual {
@@ -723,7 +744,8 @@ impl FuelBudget {
         })
     }
 
-    fn diagnose(self, error: anyhow::Error, test: Option<&str>) -> anyhow::Error {
+    fn diagnose(self, error: impl Into<anyhow::Error>, test: Option<&str>) -> anyhow::Error {
+        let error = error.into();
         // Only a typed signal from a nested store can override this grant.
         if let Some(inner) = error.downcast_ref::<FuelExhausted>() {
             anyhow::Error::new(inner.clone())
@@ -737,7 +759,7 @@ impl FuelBudget {
         }
     }
 
-    pub(crate) fn on_error(self) -> impl Fn(anyhow::Error) -> anyhow::Error + Copy {
+    pub(crate) fn on_error<E: Into<anyhow::Error>>(self) -> impl Fn(E) -> anyhow::Error + Copy {
         move |error| self.diagnose(error, None)
     }
 }
@@ -781,7 +803,7 @@ fn execute_command(
     grant: Option<ai::Grant>,
     git: bool,
 ) -> Result<(u8, Option<Mount>)> {
-    use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
+    use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
     // The WATTLE loader resolves its built-in compiler at the disk root.
     // A standalone WASI file with the same name is still a plain command.
     let compiler =
@@ -809,7 +831,7 @@ fn execute_command(
         Workspace::Isolated(bytes) => (load(&cache::engine(true)?, bytes)?, None),
         Workspace::Host(root) => {
             if let Some(dir) = root {
-                builder.preopened_dir(dir, "/home", DirPerms::all(), FilePerms::all())?;
+                builder.preopened_dir(dir, "/home", FsPerms::ReadWrite)?;
             }
             (load(&cache::engine(true)?, &crate::read(path)?)?, None)
         }
@@ -949,9 +971,14 @@ fn execute_command(
     store.set_fuel(fuel.limit)?;
     let mut linker = wasmtime::Linker::new(engine);
     if allow_ai {
-        linker.func_wrap(ai::ABI, "generate", ai::generate)?;
+        let generate_host =
+            |caller: wasmtime::Caller<'_, Command>, input, length, output, capacity| {
+                ai::generate(caller, input, length, output, capacity)
+                    .map_err(wasmtime::Error::from_anyhow)
+            };
+        linker.func_wrap(ai::ABI, "generate", generate_host)?;
     }
-    preview1::add_to_linker_sync(&mut linker, |state: &mut Command| &mut state.wasi)?;
+    p1::add_to_linker_sync(&mut linker, |state: &mut Command| &mut state.wasi)?;
     if store.data().mount.is_some() {
         crate::disk_wasi::install(&mut linker)?;
         loader::install(&mut linker, role)?;

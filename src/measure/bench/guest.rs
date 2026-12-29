@@ -122,6 +122,7 @@ impl Policy {
         self.meter
             .get_typed_func::<(), ()>(&mut self.store, name)?
             .call(&mut self.store, ())
+            .map_err(anyhow::Error::from)
     }
 
     fn evaluate(&mut self, report: &mut Report) -> Result<()> {
@@ -163,6 +164,7 @@ impl Policy {
         self.meter
             .get_typed_func::<(u32, u32, u32), u32>(&mut self.store, "comparison")?
             .call(&mut self.store, flags)
+            .map_err(anyhow::Error::from)
     }
 
     fn pair(&mut self, a: &Report, b: &Report) -> Result<Value> {

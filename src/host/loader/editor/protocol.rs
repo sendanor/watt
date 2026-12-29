@@ -589,7 +589,7 @@ pub(super) fn serve(
         };
     while let Some(size) = read_frame(&mut input, limits, |line| {
         memory.write(&mut store, WINDOW, line)?;
-        header.call(&mut store, line.len() as u32)
+        super::guest_result(header.call(&mut store, line.len() as u32))
     })? {
         let bytes = input_memory
             .data_mut(&mut parser)

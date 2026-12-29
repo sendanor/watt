@@ -154,3 +154,13 @@ fn reports_both_failures_when_a_new_output_cannot_be_rolled_back() -> Result<()>
     assert_eq!(fs::read(json)?, b"old json");
     Ok(())
 }
+
+include!("engine_profile.rs");
+
+#[test]
+fn profile_engines_enforce_the_raw_module_profile() -> Result<()> {
+    check_engine_profile(&[
+        ("profile", &super::super::profile_engine(false)?),
+        ("sampling", &super::super::profile_engine(true)?),
+    ])
+}
