@@ -15,12 +15,27 @@ pub(crate) enum OperatorProfile {
 }
 
 pub(crate) enum OperatorOperation<'a> {
-    Pure { name: &'a str },
-    Wasi { name: &'a Path, args: &'a [String] },
+    Pure {
+        name: &'a str,
+        profile: OperatorProfile,
+    },
+    // Only the explicit exception profile has a direct WASI operation.
+    ExceptionWasi {
+        name: &'a Path,
+        args: &'a [String],
+    },
+    // Only the explicit memory64 profile has a measurement operation.
+    Memory64Profile {
+        name: &'a str,
+        args: Vec<String>,
+        iterations: u32,
+        sample: bool,
+    },
 }
 pub(crate) enum OperatorResult {
     Scalar(i32),
     Command(u8),
+    Profile(crate::measure::GuestProfile),
 }
 
 // No constructor outside this module, serialization, clone or ambient
@@ -28,16 +43,142 @@ pub(crate) enum OperatorResult {
 pub(crate) struct OperatorRun<'a> {
     bytes: &'a [u8],
     operation: OperatorOperation<'a>,
-    profile: OperatorProfile,
 }
 
 impl<'a> OperatorRun<'a> {
-    pub(crate) fn into_parts(self) -> (&'a [u8], OperatorOperation<'a>, OperatorProfile) {
-        (self.bytes, self.operation, self.profile)
+    pub(crate) fn into_parts(self) -> (&'a [u8], OperatorOperation<'a>) {
+        (self.bytes, self.operation)
     }
 }
 
-const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile memory64 [--invoke NAME]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. No build, test, proof, benchmark or profiling transport.";
+const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile memory64 [--invoke NAME]\n       watt-native-profile profile FILE.wasm --wasm-profile memory64 [--invoke NAME] [--arg VALUE] [--iterations N] [--no-sampling]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. Only the memory64 profile admits raw measured execution with a JSON report on stdout. No build, test, proof, benchmark or output file transport.";
+
+// This is a separate operation grant, not permission to measure arbitrary
+// selected profiles. Reject every option outside the raw profile grammar
+// before any file read or engine construction.
+fn profile_operation(rest: &[String]) -> Result<OperatorOperation<'_>> {
+    let mut name = None;
+    let mut iterations = None;
+    let mut arguments = Vec::new();
+    let mut sample = true;
+    let mut rest = rest.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--invoke" => {
+                ensure!(name.is_none(), "duplicate argument --invoke");
+                name = Some(rest.next().context("missing value for --invoke")?.as_str());
+            }
+            "--arg" => {
+                let value = rest
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with("--") && *value != "-o")
+                    .context("missing value for --arg")?;
+                arguments.push(value.to_owned());
+            }
+            "--iterations" => {
+                ensure!(iterations.is_none(), "duplicate argument --iterations");
+                let n = rest
+                    .next()
+                    .context("missing value for --iterations")?
+                    .parse::<u32>()?;
+                ensure!((1..=100).contains(&n), "expected 1..100 profile iterations");
+                iterations = Some(n);
+            }
+            "--no-sampling" => {
+                ensure!(sample, "duplicate argument --no-sampling");
+                sample = false;
+            }
+            "--wasm-profile" => bail!("duplicate argument --wasm-profile"),
+            _ => bail!("unsupported memory64 operator profile argument"),
+        }
+    }
+    Ok(OperatorOperation::Memory64Profile {
+        name: name.unwrap_or("main"),
+        args: arguments,
+        iterations: iterations.unwrap_or(1),
+        sample,
+    })
+}
+
+// The operator passes one exact immutable bounded raw input to the
+// profiler. Do not read an unbounded file or follow a second pathname.
+// Linux O_PATH pins the selected inode without opening a device or waiting
+// for a FIFO writer. A descriptor-backed regular-file open cannot race a
+// replacement at the original name into a different file.
+#[cfg(target_os = "linux")]
+fn pin_profile_input(path: &Path) -> Result<std::fs::File> {
+    use rustix::fs::{open, Mode, OFlags};
+    let descriptor = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(descriptor.into())
+}
+
+#[cfg(target_os = "linux")]
+fn read_profile_bytes_from_pin(path: &Path, pin: std::fs::File) -> Result<Vec<u8>> {
+    use std::{
+        fs,
+        io::Read,
+        os::{fd::AsRawFd, unix::fs::MetadataExt},
+    };
+
+    fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+        a.is_file()
+            && b.is_file()
+            && a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.len() == b.len()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    }
+
+    let expected = pin.metadata()?;
+    ensure!(expected.is_file(), "expected a regular profile input");
+    ensure!(
+        expected.len() > 0 && expected.len() <= crate::measure::RAW_PROFILE_MAX_BYTES as u64,
+        "invalid profile size or iterations"
+    );
+    let still_named = || -> Result<bool> {
+        Ok(same(
+            &expected,
+            &fs::metadata(path).context("profile input changed")?,
+        ))
+    };
+    ensure!(still_named()?, "profile input changed");
+    let mut file = fs::File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+        .context("open pinned profile input")?;
+    ensure!(
+        same(&expected, &file.metadata()?) && still_named()?,
+        "profile input changed"
+    );
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(crate::measure::RAW_PROFILE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == expected.len()
+            && bytes.len() <= crate::measure::RAW_PROFILE_MAX_BYTES,
+        "invalid profile size or iterations"
+    );
+    ensure!(
+        same(&expected, &file.metadata()?) && still_named()?,
+        "profile input changed"
+    );
+    Ok(bytes)
+}
+
+fn read_profile_bytes(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        read_profile_bytes_from_pin(path, pin_profile_input(path)?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        bail!("native operator memory64 measurement requires a supported nonblocking regular-file input platform (currently Linux with procfs)")
+    }
+}
 
 fn execute(args: &[String]) -> Result<u8> {
     // This identity is fixed by Cargo at compilation, never by argv[0], a
@@ -54,8 +195,10 @@ fn execute(args: &[String]) -> Result<u8> {
         bail!("expected a native run with an explicit operator profile");
     };
     ensure!(
-        command == "run" && !file.starts_with('-') && option == "--wasm-profile",
-        "expected a native run with an explicit operator profile"
+        matches!(command.as_str(), "run" | "profile")
+            && !file.starts_with('-')
+            && option == "--wasm-profile",
+        "expected a native run or profile with an explicit operator profile"
     );
     let path = Path::new(file);
     // Duplicate request selection is always a conflict, not a fallback.
@@ -86,23 +229,33 @@ fn execute(args: &[String]) -> Result<u8> {
             bail!("use ordinary watt for the deterministic profile")
         }
     };
-    let operation = match rest {
-        [] => OperatorOperation::Pure { name: "main" },
-        [flag, name] if flag == "--invoke" => OperatorOperation::Pure { name },
+    let operation = if command == "profile" {
+        ensure!(
+            matches!(profile, OperatorProfile::Memory64),
+            "only memory64 authorizes the selected native profile operation"
+        );
+        profile_operation(rest)?
+    } else {
+        match rest {
+        [] => OperatorOperation::Pure { name: "main", profile },
+        [flag, name] if flag == "--invoke" => OperatorOperation::Pure { name, profile },
         [flag] if flag == "--wasi" && matches!(profile, OperatorProfile::Exceptions) && crate::binary(path) => {
-            OperatorOperation::Wasi { name: path, args: &[] }
+            OperatorOperation::ExceptionWasi { name: path, args: &[] }
         }
         [flag, delimiter, guest @ ..] if flag == "--wasi" && delimiter == "--"
             && matches!(profile, OperatorProfile::Exceptions) && crate::binary(path) => {
-            OperatorOperation::Wasi { name: path, args: guest }
+            OperatorOperation::ExceptionWasi { name: path, args: guest }
         }
         _ => bail!("operator profile requires a pure native run or approved direct WASI command without host or disk grants"),
+    }
     };
     // Parse the entire closed operation before reading bytes, creating an
     // engine, loading a workspace or entering any ordinary cache. The
     // existing source compiler stays deterministic and receives no operator
     // execution capability; only its exact result is authorized for this run.
-    let bytes = if crate::binary(path) {
+    let bytes = if command == "profile" {
+        read_profile_bytes(path)?
+    } else if crate::binary(path) {
         crate::read(path)?
     } else {
         crate::load(path, Path::new("."))?
@@ -110,7 +263,6 @@ fn execute(args: &[String]) -> Result<u8> {
     let grant = OperatorRun {
         bytes: &bytes,
         operation,
-        profile,
     };
     match crate::host::run_operator(grant)? {
         OperatorResult::Scalar(value) => {
@@ -118,6 +270,10 @@ fn execute(args: &[String]) -> Result<u8> {
             Ok(0)
         }
         OperatorResult::Command(status) => Ok(status),
+        OperatorResult::Profile(report) => {
+            report.print();
+            Ok(0)
+        }
     }
 }
 
@@ -133,5 +289,90 @@ pub(crate) fn main() -> ExitCode {
     match crate::output::finish(args.and_then(|args| execute(&args))) {
         Ok(status) => ExitCode::from(status),
         Err(error) => ExitCode::from(crate::output::command_error(&error, None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn profile_input_rejects_fifo_and_replaced_path_without_reading_replacement(
+    ) -> anyhow::Result<()> {
+        use rustix::fs::{mkfifoat, Mode, CWD};
+        use std::{
+            fs,
+            os::unix::fs::{symlink, DirBuilderExt},
+            sync::mpsc,
+            time::Duration,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "watt-profile-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(root);
+        let path = scratch.0.join("regular.wasm");
+        fs::write(&path, b"captured")?;
+        assert_eq!(super::read_profile_bytes(&path)?, b"captured");
+        for size in [0, crate::measure::RAW_PROFILE_MAX_BYTES as u64 + 1] {
+            let input = scratch.0.join(format!("size-{size}.wasm"));
+            fs::File::create(&input)?.set_len(size)?;
+            assert_eq!(
+                super::read_profile_bytes(&input).unwrap_err().to_string(),
+                "invalid profile size or iterations"
+            );
+        }
+        let alias = scratch.0.join("alias.wasm");
+        symlink(&path, &alias)?;
+        assert_eq!(super::read_profile_bytes(&alias)?, b"captured");
+        let fifo = scratch.0.join("fifo.wasm");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR)?;
+        let fifo_alias = scratch.0.join("fifo-link.wasm");
+        symlink(&fifo, &fifo_alias)?;
+        // A regression must fail quickly instead of hanging the suite on
+        // a FIFO with no writer. No external process or writer is needed.
+        for input in [fifo, fifo_alias] {
+            let (send, receive) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = send.send(super::read_profile_bytes(&input));
+            });
+            let result = receive
+                .recv_timeout(Duration::from_secs(2))
+                .expect("profile input blocked on a FIFO");
+            worker.join().expect("profile input worker panicked");
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "expected a regular profile input"
+            );
+        }
+        let pinned = super::pin_profile_input(&path)?;
+        let old = scratch.0.join("old.wasm");
+        fs::rename(&path, &old)?;
+        fs::write(&path, b"replacement")?;
+        let error = super::read_profile_bytes_from_pin(&path, pinned).unwrap_err();
+        assert_eq!(error.to_string(), "profile input changed");
+        assert_eq!(fs::read(&old)?, b"captured");
+        assert_eq!(fs::read(&path)?, b"replacement");
+        Ok(())
+    }
+    #[test]
+    fn feature_on_ordinary_identity_cannot_construct_operator_authority() {
+        // Cargo's unit target is the ordinary watt binary even with the
+        // companion feature enabled. Call the exact production parser.
+        let error = super::execute(&["--help".into()]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "operator profile authority requires the dedicated local executable"
+        );
     }
 }
