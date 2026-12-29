@@ -850,3 +850,30 @@ only then permit explicit durable lease retirement. An uncertain or
 unavailable controller keeps the reservation; it does not clean or overwrite
 a potentially live scratch directory. The current service shutdown still
 joins outstanding workers and needs this bounded external reaper.
+
+### Check a remote build over an existing SSH transport
+
+An operator may attach [the acceptance client](../tests/build-service/confirm-remote.mjs)
+to an already authorized binary stdio connection. Pin the SSH host key,
+remote executable, project and server configuration outside the tool
+request. The remote operator runs one private `build serve` instance
+with its own control pipe. The remote `build mcp` process connects to
+that socket. Its caller receives neither a remote command selector nor
+a way to change the project or grant. Keep SSH forwarding disabled.
+
+The check at `43b89d6` used the [two-file project](../tests/build-service/project/main.watt)
+and a pre-staged, read-only snapshot. An independent local build provided
+the expected module. The client checked the complete source manifest,
+submitted once, followed the job to completion, and read the module
+and diagnostics in two chunks each. The 50-byte module matched the
+reference that returned 42. The first client disconnect left the
+operator's service running. Closing its separate control pipe drained
+the service, removed the socket and left the ledger empty.
+
+The ledger pins its mount namespace. Provision and run in the same
+operator-managed namespace. Two independent logins can see different
+mount identities even at the same path. A launched job retains its own
+profile directory even when the ordinary binary emitted no profiles.
+These checks cover the remote MCP route. The version 1 worker stream
+has separate loopback tests for framing, authorization and retrieval.
+Durable recovery, remote enrollment and enforced disk quotas remain open.

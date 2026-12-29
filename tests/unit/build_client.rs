@@ -336,13 +336,104 @@ fn denial_is_recoverable_but_disconnect_bad_binding_and_oversize_end_the_session
 }
 
 #[test]
+fn v1_frames_require_named_unique_fields_before_dispatch() -> Result<()> {
+    let f = Fixture::new()?;
+    // A valid but ungranted request gets an ordinary denial. No child is
+    // needed to distinguish dispatch from a malformed frame ending the stream.
+    let submit = r#"{"recipe":"Test","op":"submit"}"#;
+    let frame = format!(
+        r#"{{"sequence":1,"request":{submit},"permit":"{}","protocol":1}}"#,
+        f.pin
+    );
+    let mut reply = Vec::new();
+    wire::serve(&f._scratch.0, format!(" {frame} \n").as_bytes(), &mut reply)?;
+    assert_eq!(
+        reply,
+        f.input(&[json!({"ok":false,"error":"recipe not authorized"})])
+    );
+
+    // Keep the duplicate keys in the raw text. Even a valid following
+    // request must not run after any of these invalid envelopes.
+    for bad in [
+        format!(r#"[1,"{}",1,{submit}]"#, f.pin),
+        frame.replace(submit, r#"["submit",{"recipe":"Test"}]"#),
+        frame.replace(r#""sequence":1"#, r#""sequence":1,"sequence":1"#),
+        frame.replace(r#""sequence":1"#, r#""sequence":1,"extra":0"#),
+        frame.replace(submit, r#"{"op":"submit","recipe":"Test","extra":0}"#),
+        frame.replace(submit, r#"{"op":"submit","op":"submit","recipe":"Test"}"#),
+        frame.replace(submit, r#"{"op":"submit","recipe":"Test","recipe":"Test"}"#),
+        format!("{frame} {{}}"),
+    ] {
+        let mut reply = Vec::new();
+        let input = format!("{bad}\n{frame}\n");
+        let error = wire::serve(&f._scratch.0, input.as_bytes(), &mut reply).unwrap_err();
+        assert_eq!(error.to_string(), "invalid worker request", "{bad}");
+        assert_eq!(reply, f.hello, "{bad}");
+    }
+    assert_eq!(fs::read_dir(&f.project.storage)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn loopback_worker_builds_the_saved_closure_and_pull_rechecks_the_dependency() -> Result<()> {
-    loopback_build(false)
+    loopback_build(Loopback::Legacy)
 }
 
 #[test]
 fn reserved_worker_retries_the_authorized_snapshot_and_retires_its_lease() -> Result<()> {
-    loopback_build(true)
+    loopback_build(Loopback::Reserved)
+}
+
+#[test]
+fn reserved_worker_confirms_cancellation_of_an_active_ticket() -> Result<()> {
+    loopback_build(Loopback::Cancel)
+}
+
+#[test]
+fn reserved_worker_reaps_an_active_ticket_on_eof() -> Result<()> {
+    loopback_build(Loopback::Eof)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loopback {
+    Legacy,
+    Reserved,
+    Cancel,
+    Eof,
+}
+
+// Register before the action. The child opens the FIFO and the supervisor
+// removes its private job directory only after reaping and releasing the lease.
+fn worker_event(
+    path: &Path,
+    expected: rustix::fs::inotify::WatchFlags,
+) -> Result<impl FnOnce() -> Result<()>> {
+    use rustix::fs::inotify;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let monitor = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+    let id = inotify::add_watch(&monitor, path, expected)?;
+    Ok(move || {
+        std::thread::scope(|scope| {
+            let (done, stop) = channel::<()>();
+            let fd = &monitor;
+            scope.spawn(move || {
+                // Removing a live watch sends IGNORED and wakes a stuck reader.
+                if let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_secs(10)) {
+                    let _ = inotify::remove_watch(fd, id);
+                }
+            });
+            let mut buf = [std::mem::MaybeUninit::uninit(); 512];
+            let mut reader = inotify::Reader::new(&monitor, &mut buf);
+            let event = reader.next()?;
+            drop(done);
+            ensure!(
+                event.wd() == id && event.events().bits() & expected.bits() != 0,
+                "missing worker event {expected:?}: {event:?}"
+            );
+            Ok(())
+        })
+    })
 }
 
 fn reserved_loopback(
@@ -394,7 +485,8 @@ fn reserved_loopback(
     })
 }
 
-fn loopback_build(reserved: bool) -> Result<()> {
+fn loopback_build(case: Loopback) -> Result<()> {
+    use rustix::fs::inotify::WatchFlags;
     use std::io::BufReader;
     use std::os::unix::{
         fs::{symlink, PermissionsExt},
@@ -403,6 +495,8 @@ fn loopback_build(reserved: bool) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
+    let reserved = case != Loopback::Legacy;
+    let blocked = matches!(case, Loopback::Cancel | Loopback::Eof);
     let parent = if reserved {
         // The admission ledger needs the same trusted private HOME as the broker.
         std::path::PathBuf::from(std::env::var_os("HOME").context("private HOME")?)
@@ -423,34 +517,75 @@ fn loopback_build(reserved: bool) -> Result<()> {
     }
     // Separate saved workspace and worker files. Only the operator provisions
     // the two authorized inputs and the same CLI used by the local job tests.
+    // A real C0 build crosses the broker's chunk boundary. Check the
+    // complete payload and its distinctive tail after V1 reassembly.
+    let payload = if case == Loopback::Reserved {
+        format!("{}:second-chunk", "p".repeat(64 * 1024))
+    } else {
+        String::new()
+    };
+    let extra = payload.len() as u64;
+    let section = if payload.is_empty() {
+        String::new()
+    } else {
+        format!(r#" (@custom "payload" (after last) "{payload}")"#)
+    };
     for dir in [base.join("app"), base.join("input")] {
         fs::write(
             dir.join(ENTRY),
-            r#"(module
+            format!(
+                r#"(module{section}
           (import-source "a.watt" "f" (func $f (result i32)))
-          (func (export "main") (result i32) call $f))"#,
+          (func (export "main") (result i32) call $f))"#
+            ),
         )?;
         fs::write(
             dir.join("a.watt"),
             r#"(module (func (export "f") (result i32) i32.const 42))"#,
         )?;
     }
-    let cli = std::env::current_exe()?
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("watt");
+    let cli = if blocked {
+        // Only these two tests use a sealed stand-in. The single child
+        // opens both ends of a private Linux FIFO and cannot finish on its own.
+        ensure!(
+            std::process::Command::new("mkfifo")
+                .arg(base.join("gate"))
+                .status()?
+                .success(),
+            "create worker barrier"
+        );
+        let fixture = base.join("watt");
+        fs::write(
+            &fixture,
+            r#"#!/bin/sh
+set -eu
+[ "$*" = "build ./main.watt --root . --no-cache -o ../result.wasm" ]
+exec 3<>../../../gate
+IFS= read -r line <&3
+exit 1
+"#,
+        )?;
+        fixture
+    } else {
+        std::env::current_exe()?
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("watt")
+    };
     if reserved {
-        fs::copy(&cli, base.join("watt"))?;
+        if !blocked {
+            fs::copy(&cli, base.join("watt"))?;
+        }
         fs::set_permissions(base.join("watt"), fs::Permissions::from_mode(0o500))?;
     } else {
         symlink(&cli, base.join("watt"))?;
     }
     let limits = Limits {
         files: 2,
-        input_bytes: 4096,
-        output_bytes: 8192,
+        input_bytes: 4096 + extra,
+        output_bytes: 8192 + extra,
         time: Duration::from_secs(30),
         jobs: 1,
     };
@@ -514,6 +649,41 @@ fn loopback_build(reserved: bool) -> Result<()> {
             entry,
             pins,
         )?;
+        if blocked {
+            let started = worker_event(&worker.join("gate"), WatchFlags::OPEN)?;
+            let identity = client.submit(&mut submission)?;
+            let job = &identity.job;
+            started()?;
+            assert_eq!(client.status(job)?, Status::Running);
+            let path = worker.join("ledger/ledger");
+            let active = fs::read_to_string(&path)?;
+            let (header, row) = active.split_once('\n').unwrap();
+            assert!(header.ends_with("\t2"));
+            assert!(row.starts_with("1\t1\t") && row.lines().count() == 1);
+            let scratch = worker.join("work").join(job);
+            let retired = worker_event(&scratch, WatchFlags::DELETE_SELF)?;
+            if case == Loopback::Cancel {
+                let err = client.cancel(job).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    r#"worker rejected request: "worker cancellation unconfirmed; check status""#
+                );
+                retired()?;
+                assert_eq!(client.status(job)?, Status::Cancelled);
+                let receipt = client.result(job)?;
+                assert_eq!(receipt.status, Status::Cancelled);
+                assert_eq!(receipt.identity.job, *job);
+                assert!(client.list(job)?.is_empty());
+                drop(client);
+            } else {
+                drop(client);
+                retired()?;
+            }
+            handle.join().unwrap()?;
+            assert_eq!(fs::read_to_string(path)?, format!("{header}\n"));
+            assert!(worker.join("profiles").join(job).is_dir());
+            return Ok(None);
+        }
         if reserved {
             let ledger = worker.join("ledger/ledger");
             let before = fs::read(&ledger)?;
@@ -585,6 +755,10 @@ fn loopback_build(reserved: bool) -> Result<()> {
         let returned = client.get(&job, MODULE)?;
         assert_eq!(returned.info(), &item);
         assert_eq!(item.length, returned.bytes().len() as u64);
+        if reserved {
+            assert!(item.length > 64 * 1024);
+            assert!(returned.bytes().ends_with(payload.as_bytes()));
+        }
         assert_eq!(
             item.sha256,
             format!("{:x}", Sha256::digest(returned.bytes()))
@@ -593,11 +767,15 @@ fn loopback_build(reserved: bool) -> Result<()> {
         assert_eq!(client.cancel(&job)?, Status::Succeeded);
         drop(client);
         handle.join().unwrap()?;
-        Ok(returned)
+        Ok(Some(returned))
     })?;
     for dir in ["jobs", "exports", "work", "output"] {
         assert_eq!(fs::read_dir(base.join(dir))?.count(), 0, "{dir}");
     }
+    let Some(returned) = returned else {
+        assert!(blocked);
+        return Ok(());
+    };
     if reserved {
         assert_eq!(
             fs::read_to_string(base.join("ledger/ledger"))?
