@@ -125,3 +125,134 @@ fn durable_eof_never_confirms_an_unsettled_worker() -> Result<()> {
     assert!(continue_serving(true, true, &cancelled, contended())?);
     Ok(())
 }
+
+#[test]
+fn runtime_must_fit_the_single_dispatch_frame() -> Result<()> {
+    let (root, mut input) = fixture()?;
+    input["durable"] = settings_json(&root.0);
+    input["immutable_source"] = json!(true);
+    input["grants"]["cancel"] = json!(true);
+    let mut config: Config = serde_json::from_slice(&serde_json::to_vec(&input)?)?;
+    let settings = config.durable.as_ref().unwrap();
+    config.limits.time_ms = u64::MAX / 1_000_000;
+    settings.limits(&config)?;
+    config.limits.time_ms += 1;
+    assert!(settings.limits(&config).is_err());
+    Ok(())
+}
+
+#[test]
+fn read_only_restart_never_reserves_new_build_capacity() -> Result<()> {
+    let (root, mut input) = fixture()?;
+    input["durable"] = settings_json(&root.0);
+    input["durable"]["action"] = json!("open");
+    input["immutable_source"] = json!(true);
+    input["grants"]["build"] = json!(false);
+    input["admission"]["host"]["service_unit"] = json!({
+        "path": "/sys/fs/cgroup/worker", "cpu_quota_us": 50, "cpu_period_us": 100,
+        "memory_bytes": 100, "swap_bytes": 0, "tasks": 16,
+        "storage": "trusted-cooperative", "free_floor_bytes": u64::MAX - 100
+    });
+    let mut config: Config = serde_json::from_slice(&serde_json::to_vec(&input)?)?;
+    let budget = Budget {
+        cpus: [0].into(),
+        tasks: 16,
+        memory: 100,
+        disk: 100,
+        jobs: 1,
+    };
+    let settings = config.durable.as_ref().unwrap();
+    settings.limits(&config)?;
+    assert!(dispatch_capacity(&config, &budget)?.is_none());
+    config.grants.build = true;
+    config.grants.cancel = true;
+    settings.limits(&config)?;
+    assert!(dispatch_capacity(&config, &budget)
+        .unwrap_err()
+        .to_string()
+        .contains("free floor exhausted"));
+    Ok(())
+}
+
+#[test]
+fn rejected_product_root_leaves_ledger_and_other_projects_usable() -> Result<()> {
+    use crate::build_jobs::{admission::Claim, digest};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let (root, input) = fixture()?;
+    let config: Config = serde_json::from_slice(&serde_json::to_vec(&input)?)?;
+    let mut settings: Settings =
+        serde_json::from_slice(&serde_json::to_vec(&settings_json(&root.0))?)?;
+    let private = |name: &str| -> Result<PathBuf> {
+        let path = root.0.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(path)
+    };
+    let products = private("products")?;
+    private("journal")?;
+    let compiler = root.0.join("compiler");
+    fs::write(&compiler, b"sealed")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let hash = digest(&compiler)?;
+    let ledger = &config.admission.ledger;
+    let budget = Budget {
+        cpus: [0].into(),
+        tasks: 16,
+        memory: 100,
+        disk: 100,
+        jobs: 1,
+    };
+    let pool = Pool::initialize_new(ledger, budget.clone())?;
+    let policy = || Policy::new(pool.clone(), [0].into(), 40, 40, config.profiles.clone());
+    let attach = |settings: &Settings| -> Result<()> {
+        let policy = settings.products_policy(policy()?)?;
+        let mut project = Project::open_reserved(
+            config.project.clone(),
+            config.source.clone(),
+            config.scratch.clone(),
+            config.output.clone(),
+            config.limits()?,
+            compiler.clone(),
+            &hash,
+        )?;
+        settings.attach(&mut project, &policy)
+    };
+    attach(&settings)?;
+    let original = fs::read(ledger.join("ledger"))?;
+    settings.action = "open".into();
+    settings.products = private("wrong")?;
+    assert!(attach(&settings).is_err());
+    fs::remove_dir(&settings.products)?;
+    assert_eq!(fs::read(ledger.join("ledger"))?, original);
+    settings.products = products;
+    attach(&settings)?;
+    assert_eq!(fs::read(ledger.join("ledger"))?, original);
+
+    let other = Pool::open(ledger, budget)?;
+    let ticket = other.submit(Claim::isolated(
+        [0].into(),
+        40,
+        40,
+        &[(&compiler, &hash)],
+        &private("work")?,
+        &private("raw")?,
+    )?)?;
+    let available = Available {
+        cpus: [0].into(),
+        tasks: 16,
+        memory: 100,
+        disk: 100,
+    };
+    let mut lease = other
+        .try_start(ticket, &available)?
+        .expect("other project admitted");
+    lease.release()?;
+
+    // A previous, interrupted enrollment is not a valid open either.
+    settings.products = private("unbound")?;
+    pool.protect_store(&settings.products)?;
+    let before = fs::read(ledger.join("ledger"))?;
+    assert!(settings.products_policy(policy()?).is_err());
+    assert_eq!(fs::read(ledger.join("ledger"))?, before);
+    Ok(())
+}

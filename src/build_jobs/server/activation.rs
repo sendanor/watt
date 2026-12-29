@@ -78,6 +78,12 @@ impl Settings {
             "expected explicit supervised source-build or read-only restart authority"
         );
         let time = config.limits.time_ms;
+        // The single GO frame carries the remaining runtime in nanoseconds.
+        let runtime = Duration::from_millis(time);
+        ensure!(
+            u64::try_from(runtime.as_nanos()).is_ok(),
+            "supervised runtime exceeds the dispatch clock"
+        );
         let worker = &config.admission.worker;
         let cpus = cpus(&worker.cpus)?;
         ensure!(
@@ -94,7 +100,7 @@ impl Settings {
             cpu_percent: self.cpu_percent,
             memory_bytes: worker.memory_bytes,
             tasks: config.admission.host.tasks,
-            runtime: Duration::from_millis(time),
+            runtime,
             stop: Duration::from_millis(self.stop_ms),
         })
     }
@@ -143,6 +149,15 @@ impl Settings {
             }
         }
         Ok(())
+    }
+
+    fn products_policy(&self, policy: Policy) -> Result<Policy> {
+        let policy = match self.action.as_str() {
+            "initialize" => policy.retained_products(self.products.clone())?,
+            "open" => policy.open_retained_products(self.products.clone())?,
+            _ => anyhow::bail!("unknown durable action"),
+        };
+        policy.bind_activation(self.binding()?)
     }
 
     fn attach(&self, project: &mut Project, policy: &Policy) -> Result<()> {
@@ -237,12 +252,19 @@ struct Controller<'a> {
     socket: Connection,
 }
 
+// A read-only restart has no job to dispatch. It may inspect retained
+// evidence even when a fresh execution would consume protected headroom.
+fn dispatch_capacity(config: &Config, budget: &Budget) -> Result<Option<Available>> {
+    config
+        .grants
+        .build
+        .then(|| config.admission.host.available(budget, &config.scratch))
+        .transpose()
+}
+
 impl Controller<'_> {
     fn observe(&self) -> Result<Available> {
-        self.config
-            .admission
-            .host
-            .available(&self.budget, &self.config.scratch)
+        dispatch_capacity(self.config, &self.budget)?.context("read-only service cannot admit work")
     }
 
     fn authorize(&self, flight: &Flight, identity: &Identity, pipe: &mut File) -> Result<()> {
@@ -411,20 +433,21 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         .service_unit
         .as_ref()
         .context("durable service requires a capped controller")?;
-    let policy = policy
-        .service_unit(unit.capture(
-            host,
-            &config.admission.worker,
-            &config.scratch,
-            &config.profiles,
-            &budget,
-        )?)?
-        .enforce()?
-        .retained_products(settings.products.clone())?
-        .bind_activation(settings.binding()?)?;
+    // Reading retired products still requires the exact original cgroup,
+    // grant and mount. Only a dispatcher needs headroom for another build.
+    let unit = unit.capture_for_stop(
+        host,
+        &config.admission.worker,
+        &config.scratch,
+        &config.profiles,
+        &budget,
+    )?;
+    if dispatch_capacity(&config, &budget)?.is_some() {
+        unit.verify(&pin_path(&config.scratch)?, &pin_path(&config.profiles)?)?;
+    }
+    let policy = policy.service_unit(unit)?.enforce()?;
     let scratch = claim_scratch(&config.scratch)?;
     let profiles = claim_scratch(&config.profiles)?;
-    host.available(&budget, &config.scratch)?;
     let ctl = settings.systemctl.open()?;
     let launcher = settings.systemd_run.open()?;
     let manager = if config.grants.build {
@@ -443,6 +466,7 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         connected(&mut pipe)?,
         "build supervisor disconnected before activation"
     );
+    let policy = settings.products_policy(policy)?;
     settings.attach(&mut project, &policy)?;
     let mut broker = Broker::new(1, 1)?;
     let session = session(&mut broker, &config, project)?;

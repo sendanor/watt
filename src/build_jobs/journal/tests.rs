@@ -797,6 +797,29 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
         assert!(!output.join("wrong.wasm").exists());
         assert!(fs::read_dir(&products)?.next().is_none());
         drop(project);
+        let original = reopen()?.contents.clone();
+        // A cancellation can race a complete command. Reopening its
+        // evidence must apply the same PID and exit checks as the wire.
+        for (pid, code, valid) in [
+            (0, 0, false),
+            (leaf.main_pid, 0, false),
+            (5, -1, false),
+            (5, 256, false),
+            (5, 0, true),
+            (5, 255, true),
+        ] {
+            let mut changed = original.clone();
+            let State::WorkerCancelled { evidence, .. } = &mut changed.records[0].state else {
+                unreachable!()
+            };
+            evidence.captured = Some((pid, code));
+            let json = serde_json::to_vec(&changed)?;
+            fs::write(
+                journal_root.join(STATE),
+                [MAGIC, &Sha256::digest(&json)[..], &json].concat(),
+            )?;
+            assert_eq!(reopen().is_ok(), valid, "pid {pid}, exit {code}");
+        }
         let mut journal = reopen()?;
         let mut changed = journal.contents.clone();
         let State::WorkerCancelled { evidence, .. } = &mut changed.records[0].state else {

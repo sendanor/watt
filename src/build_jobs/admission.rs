@@ -1192,6 +1192,23 @@ impl Pool {
         })
     }
 
+    /// Reopen is a lookup only. In particular, a rejected path must never
+    /// turn into a live ledger dependency for the other projects.
+    pub(super) fn bound_store(&self, root: &Path) -> Result<([u8; 32], u64)> {
+        self.transaction(|ledger| {
+            let store = ledger
+                .stores
+                .get(root)
+                .ok_or_else(|| invalid("unregistered retained store"))?;
+            let owner = store
+                .owner
+                .ok_or_else(|| invalid("unbound retained store"))?;
+            // load() has revalidated every recorded inode under this gate.
+            self.sync_root()?;
+            Ok((owner, store.bytes))
+        })
+    }
+
     pub(super) fn bind_store(&self, root: &Path, owner: [u8; 32], bytes: u64) -> Result<()> {
         self.transaction(|ledger| {
             let store = ledger

@@ -183,6 +183,12 @@ impl ServiceUnit {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StoreAccess {
+    Enroll,
+    Reopen,
+}
+
 /// The trusted operator chooses conservative resource reservations, captures
 /// current physical-host availability separately, and retains profile files.
 /// None of these parameters are deserialized from a project or MCP request.
@@ -195,7 +201,7 @@ pub struct Policy {
     disk: u64,
     profile_root: PathBuf,
     profile_identity: (u64, u64),
-    retained: Option<(PathBuf, File)>,
+    retained: Option<(PathBuf, File, StoreAccess)>,
     service_unit: Option<Arc<ServiceUnit>>,
     activation: Option<[u8; 32]>,
 }
@@ -236,7 +242,17 @@ impl Policy {
 
     /// One owner-provisioned store per supervised project. Keep its lock
     /// separate from scratch, which must be empty at every clean restart.
-    pub fn retained_products(mut self, root: PathBuf) -> Result<Self> {
+    pub fn retained_products(self, root: PathBuf) -> Result<Self> {
+        self.pin_products(root, StoreAccess::Enroll)
+    }
+
+    /// Reconstruct an existing store without enrolling any new path or
+    /// adopting an incomplete initialization, even for an empty journal.
+    pub fn open_retained_products(self, root: PathBuf) -> Result<Self> {
+        self.pin_products(root, StoreAccess::Reopen)
+    }
+
+    fn pin_products(mut self, root: PathBuf, access: StoreAccess) -> Result<Self> {
         ensure!(self.retained.is_none(), "product store already assigned");
         self.journal_separate(&root)?;
         let expected = self.pool.retention_identity(&root)?;
@@ -247,25 +263,35 @@ impl Policy {
             "retained store changed"
         );
         file.try_lock().context("claim retained build products")?;
-        self.pool.protect_store(&root)?;
-        self.retained = Some((root, file));
+        match access {
+            StoreAccess::Enroll => self.pool.protect_store(&root)?,
+            StoreAccess::Reopen => {
+                self.pool.bound_store(&root)?;
+            }
+        }
+        self.retained = Some((root, file, access));
         self.retained_root()?;
         Ok(self)
     }
 
     pub(super) fn bind_store(&self, journal: &super::journal::Journal) -> Result<()> {
-        if self.retained.is_some() {
-            self.pool.bind_store(
-                self.retained_root()?,
-                journal.binding(),
-                journal.retained_bytes()?,
-            )?;
+        if let Some((_, _, access)) = &self.retained {
+            let root = self.retained_root()?;
+            let owner = journal.binding();
+            let bytes = journal.retained_bytes()?;
+            match access {
+                StoreAccess::Enroll => self.pool.bind_store(root, owner, bytes)?,
+                StoreAccess::Reopen => ensure!(
+                    self.pool.bound_store(root)? == (owner, bytes),
+                    "retained store owner or charge differs from journal"
+                ),
+            }
         }
         Ok(())
     }
 
     pub(super) fn retained_root(&self) -> Result<&Path> {
-        let (root, pin) = self
+        let (root, pin, _) = self
             .retained
             .as_ref()
             .context("missing separate retained product store")?;
@@ -447,7 +473,7 @@ impl Policy {
         };
         // Keep queue-only journals compatible. Product-capable journals
         // also require this exact retained root, even before the first job.
-        let Some((path, pin)) = &self.retained else {
+        let Some((path, pin, _)) = &self.retained else {
             return Ok(binding.into());
         };
         let metadata = pin.metadata()?;
@@ -556,7 +582,7 @@ impl Policy {
         ensure!(
             [self.profile_root.as_path(), self.pool.journal_root()]
                 .into_iter()
-                .chain(self.retained.as_ref().map(|(root, _)| root.as_path()))
+                .chain(self.retained.as_ref().map(|(root, _, _)| root.as_path()))
                 .all(|other| !root.starts_with(other) && !other.starts_with(root)),
             "journal overlaps reservation roots"
         );
