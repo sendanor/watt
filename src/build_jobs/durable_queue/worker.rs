@@ -84,6 +84,7 @@ pub(super) fn restore(
         leaf,
         evidence: Some(evidence),
         products: directory,
+        files: Some(files),
         child_pid,
         status,
         envelope: bytes,
@@ -120,6 +121,10 @@ pub(super) fn restore(
     manager::VolumeWatch::verify_products(&root, policy.disk_bytes())?;
     let verified =
         retained_products::verify(&root, &receipt, &manifest, project.limits.output_bytes)?;
+    ensure!(
+        verified.files() == files.as_slice(),
+        "retained product file replaced"
+    );
     ensure!(
         root_identity(&root)? == *directory,
         "retained product directory changed"
@@ -585,7 +590,10 @@ impl Project {
         let publication = journal.prepare_retired(
             id,
             &retired,
-            directory,
+            journal::ProductSeal {
+                directory,
+                files: sealed.files().to_vec(),
+            },
             captured.child_pid,
             status,
             encoded,
@@ -599,6 +607,7 @@ impl Project {
             .publish_worker(&retired, || {
                 approval.check_authority().map_err(io::Error::other)?;
                 journal.publish_retired(publication, || {
+                    sealed.recheck_files(&root).map_err(io::Error::other)?;
                     approval.check_authority().map_err(io::Error::other)
                 })
             })?;

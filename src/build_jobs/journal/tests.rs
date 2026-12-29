@@ -536,7 +536,10 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
         .prepare_retired(
             "generation",
             &retired,
-            (1, 2, 3),
+            ProductSeal {
+                directory: (1, 2, 3),
+                files: Vec::new()
+            },
             5,
             TerminalStatus::Succeeded,
             vec![1]
@@ -709,7 +712,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
     let module = Product::new("module.wasm", "application/wasm", bytes.to_vec());
     let root = make("products/receipt-saved")?;
     let manifest = [module.info().clone()];
-    retained_products::seal(&root, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
+    let sealed = retained_products::seal(&root, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
     let (dev, ino) = admission::checked_private_root(&root)?;
     let mount = admission::fd_mount_id(&admission::pin_path(&root)?)?;
     let envelope = serde_json::to_vec(&(&receipt, &manifest, "supervised-build-v1", &leaf, 5u32))?;
@@ -728,6 +731,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
             })),
             leaf: Box::new(leaf),
             products: (dev, ino, mount),
+            files: Some(sealed.files().to_vec()),
             child_pid: 5,
             status: TerminalStatus::Succeeded,
             envelope,
@@ -830,6 +834,29 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
     drop(swapped);
     fs::rename(&replacement, products.join("replacement"))?;
     fs::rename(saved_root, &root)?;
+
+    // Keep the entire receipt, directory inode, mode and bytes unchanged.
+    // The replacement file by itself must prevent importing any history.
+    let original = products.join("original-file");
+    let path = root.join("module.wasm");
+    fs::rename(&path, &original)?;
+    fs::copy(&original, &path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+    assert_eq!(fs::read(&path)?, bytes);
+    assert_ne!(fs::metadata(&path)?.ino(), fs::metadata(&original)?.ino());
+    assert!(sealed.recheck_files(&root).is_err());
+    let mut swapped = new_project()?;
+    swapped.attach_durable_queue(&policy, reopen()?)?;
+    assert!(swapped
+        .restore_durable_history(&policy)
+        .unwrap_err()
+        .to_string()
+        .contains("retained product file replaced"));
+    assert!(swapped.jobs.is_empty());
+    drop(swapped);
+    fs::remove_file(&path)?;
+    fs::rename(original, &path)?;
+    sealed.recheck_files(&root)?;
 
     let mut recovered = new_project()?;
     recovered.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
