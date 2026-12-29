@@ -254,8 +254,11 @@ timeout -k 2s 25s node tests/studio-io/compiler-arena-capacity.mjs \
 ```
 
 Select `signature`, `frames`, `modules`, `linked-bytes`,
-`linked-tokens` or `stack`. Use a separate empty directory for each
-scope. The probe checks the actual status, source/previous output
+`linked-tokens`, `stack`, `type-only`, `encoded-data`, `escaped-label` or
+`specialization`. Use a separate empty directory for each scope.
+The pin is a label. Compare the compiler digest and any native CLI
+digest in the header with the approved inputs before accepting a result.
+The probe checks the actual status, source/previous output
 identity, independent V8 validation and a fresh successful recovery.
 The small accepted fixtures also execute their exported function;
 the giant operand-stack fixture is validated without unnecessarily
@@ -265,10 +268,17 @@ count separately reach their respective aggregate guards. The stack
 probe uses 126-result calls to reach 65,536 values without first
 exhausting tokens or encoded section size.
 
+The [additional measurements](../../docs/guest-capacity-audit.md#additional-staged-compiler-measurements)
+use four independent scopes. `type-only` checks sequential dependencies
+and a later runtime link. `encoded-data` decodes the emitted section
+and checks the initialized memory. `escaped-label` checks all three
+outputs across rejection and recovery. `specialization` varies the
+number of private template copies at a fixed source size and token count.
+
 For the optional native raw-WAT control, pass a separately verified
-native CLI path as the fifth argument with `signature`, or select the
-one-case `stack-native` scope. This distinguishes the guest's fixed
-arena from the host's supported Wasm representation. Retain all
+native CLI path as the fifth argument with `signature` or `encoded-data`.
+The one-case `stack-native` scope requires this path. This distinguishes
+the guest's fixed arena from the host's supported Wasm representation. Retain all
 JSON lines and raw stderr. The measured staged seed compiler is not
 an implicit proof for the latest self-hosted C1/C3 generation.
 
@@ -291,6 +301,32 @@ See the [guest compiler measurements](../../docs/guest-capacity-audit.md#indepen
 for the distinct probe revisions and compiler pins. These historical
 measurements leave the current toolchain, physical allocation and
 deployment checks open.
+
+## Historical native Wasmi allocator observations
+
+The separate native report at `65d7214` used Rust 1.98.1 and a debug
+Wasmi 0.46.0 dependency. It compared aggregate byte accounting enabled
+and disabled in an isolated process. The [copy](../multi-memory/pair.wat.txt)
+and [append](../multi-memory/accounting/append.wat.txt) workloads each
+made 100 calls per process. Four alternating pairs per workload in each
+diagnostic produced matching results and remaining fuel of 1,999,400
+for copy and 1,692,000 for append.
+
+The jemalloc 5.4.0 observations used native probe `91cf003c…` and library
+`cad50d17f…` with one arena and the thread cache disabled. They reported
+179 allocation requests per process for copy and 118 for append in both
+modes. A separate observer recorded requests
+to Rust's system allocator by phase. Enabling accounting added 32 requested
+bytes during instantiation in both workloads. The 100 calls requested
+1,568 new bytes in three allocations in either mode. Copy had no
+reallocations. Append had seven on calls 1, 2, 4, 8, 16, 32 and 64,
+with 8,323,072 bytes of previous layouts and 16,646,144 bytes of new
+layouts in total.
+
+The [historical receipts](../../docs/resource-boundaries.md#historical-capacity-receipts)
+cover different allocators and scopes. They do not measure physical copies,
+peak RSS, timing or the behavior of the staged wasm32 interpreter.
+The original native observers are outside this checkout.
 
 ## Offline Worker allocator observations
 

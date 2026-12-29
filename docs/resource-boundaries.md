@@ -225,3 +225,37 @@ removed write. It cannot establish a consistent time saving. The revised
 CLI again denied the last growth one byte below the boundary, then accepted
 all 100 growths at the boundary, one byte above it and with no grant.
 The public Studio configuration and broader copy audit remain separate.
+
+## Historical capacity receipts
+
+The [additional compiler measurements](guest-capacity-audit.md#additional-staged-compiler-measurements)
+use the staged seed compiler from the original audit. Each row identifies
+the probe revision used for that scope. The combined
+[driver](../tests/studio-io/compiler-arena-capacity.mjs) matches `a4feec8`
+byte for byte. Review of the four JSONL records checked the compiler and
+native control digests against the retained binaries, the 20 outcomes,
+the previous output hashes at every rejection and the final files.
+
+The [native Wasmi observations](../tests/studio-io/README.md#historical-native-wasmi-allocator-observations)
+use separate measurements of process totals and individual calls. Review
+checked 16 allocator exit records and 16 phase records against their raw
+statistics and individual logs. All 3,200 results and the remaining fuel
+matched expectations. The 1,600 sets of per-call counters summed to the
+recorded phase totals.
+
+| Historical source and scope | SHA-256 of retained JSONL |
+| --- | --- |
+| `e5c08bc`, sequential type-only imports | `2ecb0a21287b2ecb2913a4e16e892c13c0c41b966da06870944cd5f46a015847` |
+| `69d01c9`, encoded active data section | `18bbe6bea2fd6c0aa500adc7ba5d1f514a851bec02d2489c6c772fe0933f52b2` |
+| `7820ec5`, escaped UTF-8 test labels | `07ff8c0380874f1fd000956804e9956495767d2d0ffb62b8873612faece788ee` |
+| `a4feec8`, specialization copy expansion | `a4d4566bc7695638796606bc0e81e54fafc0282029b489729db105d4cb5f55d9` |
+| `65d7214`, native Wasmi jemalloc exit counts | `57453b4d549f3acf69841bbab436eae3cecd70566dc9ec21ddc7a42b01e264ec` |
+| `65d7214`, native Wasmi System API phase counts | `055e9f678e07ee39aa1d3103114ee122ceb2eb4e0794455193ee3da43617325b` |
+
+WATT-070 remains open. The [Worker measurements](../tests/studio-io/README.md#offline-worker-allocator-observations)
+cover a separate wasm32 runtime. Its runtime and Worker source trees
+matched `5c88722` at `a9ca74e`. The compiler changed, including its
+memory64 encoding and effect checks. Verify the affected compiler limits
+on the accepted C1/C3 pair. Keep the remaining tool limits, recovery
+checks and physical copy costs in the audit. These records establish
+no change to public grants or deployment policy.
