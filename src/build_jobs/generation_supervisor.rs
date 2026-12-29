@@ -652,11 +652,12 @@ fn dispatch(
     Ok(active)
 }
 
-// Inspection rehashes the inputs and asks the manager twice. Authority
-// can expire during that work or while the final approval is pending.
+// Inspect the same pinned leaf on both sides of the final authorization.
+// Neither a slow external grant nor a manager query can extend the deadline.
 fn recovery_pin(
     mut approve: impl FnMut() -> Result<()>,
     inspect: impl FnOnce() -> Result<File>,
+    confirm: impl FnOnce(&File) -> Result<()>,
     check: impl Fn() -> Result<()>,
 ) -> Result<File> {
     check()?;
@@ -665,6 +666,8 @@ fn recovery_pin(
     let pin = inspect()?;
     check()?;
     approve()?;
+    check()?;
+    confirm(&pin)?;
     check()?;
     Ok(pin)
 }
@@ -1305,24 +1308,6 @@ impl Supervisor {
         seal.check_binding(bound)?;
         let until = deadline(self.control_timeout)?;
         let check = || require(Instant::now() < until, "recovery preflight timed out");
-        let pin = recovery_pin(
-            || approve(seal, bound),
-            || self.inspect_recovered(seal, bound, gate, build, &check),
-            check,
-        )?;
-        let mut retired = self.stop_verified(bound, &pin, seal.limits)?;
-        retired.recovery = Some(Arc::new(seal.clone()));
-        Ok(retired)
-    }
-
-    fn inspect_recovered(
-        &self,
-        seal: &PreparedSeal,
-        bound: &LeafIdentity,
-        gate: &Tool,
-        build: &BuildCapture<'_>,
-        check: &impl Fn() -> Result<()>,
-    ) -> Result<File> {
         // Local verification context only. Do not generate a nonce, create
         // a service, mint an Active channel, or issue another dispatch.
         let prepared = Prepared {
@@ -1334,26 +1319,39 @@ impl Supervisor {
             plan: Some(seal.plan),
             seal: None,
         };
-        require(
-            self.seal_build(&prepared, gate, build)? == *seal,
-            "recovery manager or toolchain changed",
+        let confirm = |pin: &File| {
+            seal.check_binding(bound)?;
+            let process = PathBuf::from(format!("/proc/{}", bound.main_pid));
+            require(
+                id(&fs::metadata(process.join("exe"))?) == seal.gate.inode
+                    && id(&fs::metadata(process.join("cwd"))?) == seal.directory
+                    && self.seal_build(&prepared, gate, build)? == *seal,
+                "recovered gate or root differs",
+            )?;
+            self.verify_leaf(&prepared, bound, pin)
+        };
+        let pin = recovery_pin(
+            || approve(seal, bound),
+            || {
+                require(
+                    self.seal_build(&prepared, gate, build)? == *seal,
+                    "recovery manager or toolchain changed",
+                )?;
+                build.verify_recovery(seal.plan, &check)?;
+                gate.check_with(check)?;
+                let pin = pin_path(&bound.cgroup)?;
+                self.verify_leaf(&prepared, bound, &pin)?;
+                confirm(&pin)?;
+                Ok(pin)
+            },
+            // The grant may block. Repeat the exact live observation
+            // against the same pinned cgroup after the callback returns.
+            confirm,
+            check,
         )?;
-        build.verify_recovery(seal.plan, check)?;
-        gate.check_with(check)?;
-        let pin = pin_path(&bound.cgroup)?;
-        self.verify_leaf(&prepared, bound, &pin)?;
-        // A replaced worker must not be stopped through a stale unit name.
-        // Confirm the live MainPID's actual gate and root between two
-        // independent manager observations of the pinned original cgroup.
-        let process = PathBuf::from(format!("/proc/{}", bound.main_pid));
-        require(
-            id(&fs::metadata(process.join("exe"))?) == seal.gate.inode
-                && id(&fs::metadata(process.join("cwd"))?) == seal.directory
-                && self.seal_build(&prepared, gate, build)? == *seal,
-            "recovered gate or root differs",
-        )?;
-        self.verify_leaf(&prepared, bound, &pin)?;
-        Ok(pin)
+        let mut retired = self.stop_verified(bound, &pin, seal.limits)?;
+        retired.recovery = Some(Arc::new(seal.clone()));
+        Ok(retired)
     }
 
     /// Exact bounded manager stop and positive retirement observation. A

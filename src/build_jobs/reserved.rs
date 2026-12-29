@@ -593,6 +593,16 @@ impl Policy {
         Ok(())
     }
 
+    // Loss reconciliation pins this exact private CLI. A read-only
+    // shared executable accepted by the legacy project constructor must
+    // never become a supervised reservation we cannot later settle.
+    pub(super) fn dispatch_compiler(&self, project: &Project) -> Result<()> {
+        if self.retained.is_some() {
+            admission::sealed_input(&project.compiler, &project.pin, true)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare(
         &self,
         project: &Project,
@@ -602,6 +612,7 @@ impl Policy {
         rust: Option<&super::compiler_features::BoundRust>,
     ) -> Result<Reservation> {
         self.check(project)?;
+        self.dispatch_compiler(project)?;
         if let Some(unit) = &self.service_unit {
             unit.verify_paths(&project.storage, &self.profile_root)?;
         }

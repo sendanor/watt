@@ -390,8 +390,15 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
     let planned = journal.contents.clone();
     journal.bind_worker("generation", &leaf)?;
     let bound = fs::metadata(scratch.0.join(STATE))?.len();
-    let extra = journal.record("generation", ticket)?.state.stop_reserve()? as u64;
-    assert!(extra > 0);
+    let extra = journal
+        .record("generation", ticket)?
+        .state
+        .stop_reserve(true)? as u64;
+    let stop = journal
+        .record("generation", ticket)?
+        .state
+        .stop_reserve(false)? as u64;
+    assert!(extra > stop && stop > 0);
     journal.commit(planned)?;
     let prior = fs::read(scratch.0.join(STATE))?;
     journal.budget.bytes = bound + extra - 1;
@@ -424,7 +431,16 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
         &reduced.check_stop_capacity().unwrap_err()
     ));
     drop(reduced);
-    let mut journal = Journal::open(&scratch.0, B, exact)?;
+    // Only the original stop reserve remains. Authorization to settle
+    // cannot be inferred, but the live gate must still be stoppable.
+    let mut journal = Journal::open(
+        &scratch.0,
+        B,
+        Budget {
+            bytes: bound + stop,
+            ..exact
+        },
+    )?;
     journal.check_stop_capacity()?;
     let retired = Retired::fixture(leaf, std::time::Duration::MAX);
     journal.mark_retired("generation", &retired, None)?;
@@ -577,8 +593,14 @@ fn lost_worker_keeps_charge_when_archive_or_authority_changes_at_commit() -> any
     restore_worker_case(WorkerCase::Drift)
 }
 
+#[test]
+fn supervised_dispatch_requires_the_recoverable_private_compiler() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::CompilerMode)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum WorkerCase {
+    CompilerMode,
     Complete,
     Cancelled,
     Lost,
@@ -662,6 +684,27 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     assert!(make_policy()?.retained_products(profiles.clone()).is_err());
     assert!(policy.journal_separate(&products).is_err());
     let project = new_project()?;
+    if case == WorkerCase::CompilerMode {
+        let ledger = scratch.0.join("ledger/ledger");
+        let before = fs::read(&ledger)?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o555))?;
+        let shared = new_project()?;
+        let error = policy
+            .prepare(
+                &shared,
+                "refused",
+                crate::build_jobs::Scratch(make("refused")?),
+                false,
+                None,
+            )
+            .err()
+            .expect("shared CLI cannot be recovered");
+        assert!(error.to_string().contains("sealed input"));
+        assert_eq!(fs::read(&ledger)?, before);
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+        policy.dispatch_compiler(&shared)?;
+        return Ok(());
+    }
     // Receipt verification is possible offline. A fresh worker launch
     // still requires a positively configured controller and disk policy.
     assert!(policy.storage_watch(&storage, &profiles).is_err());
@@ -758,7 +801,47 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         journal.queue("saved", ticket)?;
         journal.admitting("saved", ticket, input.clone())?;
         journal.plan_worker("saved", &seal, input)?;
+        let planned = journal.contents.clone();
         journal.bind_worker("saved", &leaf)?;
+        // Independently size the actual typed receipt at both maximum
+        // variable widths. A one-byte-short grant cannot authorize GO.
+        let mut worst = journal.contents.clone();
+        let State::Bound {
+            worker: Some(plan), ..
+        } = &worst.records[0].state
+        else {
+            unreachable!()
+        };
+        let mut failure = receipt.clone();
+        failure.status = Status::Failed;
+        failure.exit_code = None;
+        failure.elapsed = Duration::MAX;
+        failure.queued_for = None;
+        failure.error = Some(NO_CAPTURE.into());
+        let archive = [u8::MAX; 32];
+        worst.records[0].state = State::WorkerLost {
+            leaf: Box::new(leaf.clone()),
+            evidence: Box::new(StopEvidence {
+                worker: *plan.clone(),
+                elapsed: Duration::MAX,
+                captured: None,
+                cancelled: false,
+            }),
+            archive,
+            envelope: serde_json::to_vec(&(&failure, LOSS_VERSION, &leaf, archive))?,
+        };
+        let minimum = (MAGIC.len() + 32 + serde_json::to_vec(&worst)?.len()) as u64;
+        journal.commit(planned.clone())?;
+        journal.budget.bytes = minimum - 1;
+        assert!(rejected_before_write(
+            &journal.bind_worker("saved", &leaf).unwrap_err()
+        ));
+        for budget in [minimum + 1, minimum] {
+            journal.budget.bytes = budget;
+            journal.commit(planned.clone())?;
+            journal.bind_worker("saved", &leaf)?;
+            journal.encode(&worst)?;
+        }
         drop(lease);
         let work = storage.join("saved");
         let raw = profiles.join("saved");

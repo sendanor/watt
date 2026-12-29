@@ -639,6 +639,9 @@ fn archive(job: &Job<'_>, binding: JobBinding) -> io::Result<[u8; 32]> {
     for name in ["input", "result.wasm"] {
         fs::rename(work.join(name), archive.join(name))?;
     }
+    // The CLI's provisional output was closed but not necessarily synced.
+    // Persist the original file itself before its new directory entry.
+    File::open(archive.join("result.wasm"))?.sync_all()?;
     for path in [work, &archive, job.root] {
         File::open(path)?.sync_all()?;
     }

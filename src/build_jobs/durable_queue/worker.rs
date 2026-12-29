@@ -7,7 +7,7 @@ use crate::build_jobs::{
     Recipe, Status,
 };
 use anyhow::{ensure, Context, Result};
-use journal::{JobBinding, TerminalStatus};
+use journal::{JobBinding, TerminalStatus, NO_CAPTURE};
 use manager::{LeafIdentity, Prepared};
 use serde::de::IgnoredAny;
 use std::fs::{self, DirBuilder};
@@ -76,8 +76,6 @@ pub(super) fn cancelled_envelope(
     ))?)
 }
 
-const NO_CAPTURE: &str = "worker retired without a verified command receipt";
-
 fn lost_receipt(
     project: &Project,
     record: &journal::Record,
@@ -119,7 +117,7 @@ pub(super) fn lost_envelope(
     );
     Ok(serde_json::to_vec(&(
         receipt,
-        "supervised-loss-v1",
+        journal::LOSS_VERSION,
         leaf,
         archive,
     ))?)
@@ -341,6 +339,7 @@ impl Approval<'_, '_> {
             "supervised build input changed"
         );
         (self.owner.check_grant_and_quota)(self.identity)?;
+        self.owner.policy.dispatch_compiler(self.project)?;
         self.watch.observe()?;
         self.check_control()
     }
@@ -516,7 +515,7 @@ impl Project {
             owner.gate,
             &capture,
             |candidate, observed| {
-                let mut recheck = || -> Result<()> {
+                let recheck = || -> Result<()> {
                     ensure!(
                         candidate == seal
                             && observed == leaf
@@ -533,8 +532,10 @@ impl Project {
                             && journal.bound_worker(job, expected)? == (worker, leaf),
                         "recovery authority changed"
                     );
-                    approve(&identity)
+                    Ok(())
                 };
+                recheck().map_err(io::Error::other)?;
+                approve(&identity).map_err(io::Error::other)?;
                 recheck().map_err(io::Error::other)
             },
         )?;
@@ -673,6 +674,7 @@ impl Project {
         queue.check_policy(self, owner.policy)?;
         owner.policy.require_enforced()?;
         owner.policy.retained_root()?;
+        owner.policy.dispatch_compiler(self)?;
         let pending = self
             .pending
             .as_ref()

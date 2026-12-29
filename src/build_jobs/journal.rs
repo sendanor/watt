@@ -196,11 +196,15 @@ pub(super) struct ProductSeal {
     pub(super) bytes: u64,
 }
 
+pub(super) const NO_CAPTURE: &str = "worker retired without a verified command receipt";
+pub(super) const LOSS_VERSION: &str = "supervised-loss-v1";
+
 impl State {
-    // Every live worker must have room for the largest possible stop
-    // record, even when another job writes to the journal first. Measure
-    // the actual codec so changes to the evidence stay within the grant.
-    fn stop_reserve(&self) -> Result<usize> {
+    // All sizes include the journal's outer JSON encoding of byte vectors.
+    // The operator probe uses an opaque, shorter envelope. Production embeds
+    // the canonical submission verbatim. Account for it without parsing or
+    // normalizing the project identity at this lower layer.
+    fn stop_reserve(&self, include_loss: bool) -> Result<usize> {
         let Self::Bound {
             leaf,
             worker: Some(worker),
@@ -208,17 +212,47 @@ impl State {
         else {
             return Ok(0);
         };
-        let maximum = Self::Stopped {
-            leaf: leaf.clone(),
-            evidence: Box::new(StopEvidence {
-                worker: worker.as_ref().clone(),
-                elapsed: std::time::Duration::MAX,
-                captured: Some((u32::MAX, i32::MIN)),
-                cancelled: false,
-            }),
+        let mut evidence = Box::new(StopEvidence {
+            worker: worker.as_ref().clone(),
+            elapsed: std::time::Duration::MAX,
+            captured: Some((u32::MAX, 255)),
+            cancelled: false,
+        });
+        let size = |state: &Self| {
+            serde_json::to_vec(state)
+                .map(|v| v.len())
+                .map_err(io::Error::other)
         };
-        let bytes = |state: &Self| serde_json::to_vec(state).map_err(io::Error::other);
-        Ok(bytes(&maximum)?.len().saturating_sub(bytes(self)?.len()))
+        let mut maximum = size(&Self::Stopped {
+            leaf: leaf.clone(),
+            evidence: evidence.clone(),
+        })?;
+        if include_loss {
+            evidence.captured = None;
+            let archive = [u8::MAX; 32];
+            // Ordering the keys differently cannot change the size of the
+            // encoded byte array. Replace the null identity with the original
+            // bytes. Duration and SHA digits use their maximum widths.
+            let failed = serde_json::json!({
+                "identity": null, "status": "Failed", "exit_code": null,
+                "elapsed": evidence.elapsed, "error": NO_CAPTURE,
+            });
+            let mut envelope = serde_json::to_vec(&(failed, LOSS_VERSION, leaf, archive))?;
+            let marker = br#""identity":null"#;
+            let position = envelope
+                .windows(marker.len())
+                .position(|s| s == marker)
+                .ok_or_else(|| invalid("missing loss receipt placeholder"))?;
+            let end = position + marker.len();
+            envelope.splice(end - 4..end, worker.identity.iter().copied());
+            maximum = maximum.max(size(&Self::WorkerLost {
+                leaf: leaf.clone(),
+                evidence,
+                archive,
+                envelope,
+            })?);
+        }
+        Ok(maximum.saturating_sub(size(self)?))
     }
 }
 
@@ -567,6 +601,20 @@ impl Journal {
     }
 
     fn encode(&self, next: &Contents) -> Result<Vec<u8>> {
+        // A reduced restart grant must not block an emergency stop just
+        // because a later, separately approved loss settlement may not fit.
+        let stopping = next
+            .records
+            .iter()
+            .zip(&self.contents.records)
+            .any(|(new, old)| {
+                matches!(new.state, State::Stopped { .. })
+                    && matches!(old.state, State::Bound { .. })
+            });
+        self.encode_with_reserve(next, !stopping)
+    }
+
+    fn encode_with_reserve(&self, next: &Contents, include_loss: bool) -> Result<Vec<u8>> {
         // A budget refusal is deterministic. Other inconsistencies (for
         // example a repeated ticket) must keep the original evidence.
         if next.records.len() > self.budget.jobs {
@@ -582,7 +630,7 @@ impl Journal {
         let mut charged = length;
         for record in &next.records {
             charged = charged
-                .checked_add(record.state.stop_reserve()?)
+                .checked_add(record.state.stop_reserve(include_loss)?)
                 .ok_or_else(|| invalid("journal stop evidence size overflow"))?;
         }
         if charged as u64 > self.budget.bytes {
@@ -598,7 +646,7 @@ impl Journal {
     // to persist its retirement.
     pub(super) fn check_stop_capacity(&self) -> Result<()> {
         self.usable()?;
-        self.encode(&self.contents).map(|_| ())
+        self.encode_with_reserve(&self.contents, false).map(|_| ())
     }
 
     fn commit(&mut self, next: Contents) -> Result<()> {
