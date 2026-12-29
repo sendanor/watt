@@ -42,6 +42,8 @@ Run `target/debug/watt --help` to find a command. Try `target/debug/watt help te
 
 The local toolchain accepts [fixed-width SIMD](bootstrap/compatibility.md) in standard WAT syntax. The [vector example](tests/simd.watt.txt) keeps its test interface scalar. Run it with `target/debug/watt test tests/simd.watt.txt --suite tests/simd-suite.watt.txt`.
 
+Native builds preserve instruction order by default. For deep, independent SIMD chains, try [instruction interleaving](docs/interleave.md) with `watt build program.wat --interleave=auto -o program.wasm`. Compare compilation and execution against `--interleave=off` on your target engine. Verified builds keep the original order.
+
 Use [extended constant expressions](bootstrap/compatibility.md#extended-constant-expressions) in integer globals and segment offsets. Run `target/debug/watt run tests/extended-const-closed.wat.txt` to check wrapping arithmetic and initialization. It prints `42`. A separately deployed Studio or pinned compiler can have a different feature profile.
 
 Use `return_call` for direct tail recursion and `return_call_indirect` for dispatch through a function table. The [tail-call example](tests/tail-calls.watt.txt) runs both forms for 20,000 steps. Try `target/debug/watt test tests/tail-calls.watt.txt`.
@@ -135,6 +137,8 @@ Use [`review main.watt`](bootstrap/source-tools.md#review-test-changes) to see t
 Run `index` in either shell to list saved sources and their SHA-256 digests. For a [checked index](bootstrap/agent.md#index-saved-sources), name the files and every imported source. Try `index main.watt math.watt --json`. The report includes full source text, symbols and test rules. It stays local to the workspace and needs no model key.
 
 Run `lint --strict` to check parameter and return annotations, unused locals and redundant additions. Run [`lint --style`](bootstrap/source-tools.md#check-documentation-and-inline-tests) separately to find missing function descriptions and inline tests. Add `--json` for source locations and the number of omitted warnings. [Adjust the display limit](bootstrap/source-tools.md#limit-lint-output) to see more than 100 warnings.
+
+Native `watt lint FILE` can suggest [trying SIMD interleaving](docs/interleave.md#review-a-source-window) with the advisory code `SIMD_INTERLEAVE`. The suggestion leaves the strict verdict and the program unchanged.
 
 Run [`watt lint FILE --simd-hints`](bootstrap/source-tools.md#review-simd-opportunities) to review vectorization opportunities. Each suggestion ends with the original UTF-8 byte range `[start,end)`. Add `--json` to read those offsets in `span.start` and `span.end`.
 

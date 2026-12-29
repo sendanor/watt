@@ -494,3 +494,127 @@ fn seed_inline_tests_check_type_only_dependencies_even_with_a_build_cache() {
     expect(run(), 2, "incompatible signature");
     assert!(!store.0.join("watt-build-v1").exists());
 }
+
+#[test]
+fn interleave_applies_after_every_cache_path_without_replacing_the_entry() {
+    let p = Project::new("interleave-cache");
+    let store = Project::new("interleave-store");
+    p.put(
+        "main.watt",
+        r#"(module (distinct $Count i32)
+        (func (export "main") (result i32) (local $x i32) (local $y i32)
+          (local.set $x (i32.const 20))
+          (local.set $x (i32.add (local.get $x) (i32.const 1)))
+          (local.set $y (i32.const 21))
+          (i32.add (local.get $x) (local.get $y))))"#,
+    );
+    let compile = |options: &[&str], status| {
+        expect(
+            build(&p, &store.0, "out.wasm")
+                .args(options)
+                .output()
+                .unwrap(),
+            0,
+            status,
+        );
+        p.read("out.wasm")
+    };
+    let scheduled = compile(&["--interleave=3"], "build cache: miss");
+    let plain = compile(&[], "build cache: hit");
+    assert_ne!(scheduled, plain);
+    assert_eq!(compile(&["--interleave=3"], "build cache: hit"), scheduled);
+    assert_eq!(
+        compile(
+            &["--interleave=3", "--verify-cache"],
+            "build cache: verified"
+        ),
+        scheduled
+    );
+    assert_eq!(
+        compile(&["--interleave=3", "--no-cache"], "build cache: bypass"),
+        scheduled
+    );
+    assert_eq!(compile(&["--interleave=off"], "build cache: hit"), plain);
+    assert_eq!(entries(&store.0).len(), 1);
+}
+
+#[test]
+fn interleave_auto_and_off_share_the_unscheduled_simd_cache_entry() {
+    let p = Project::new("interleave-simd");
+    let automatic = Project::new("interleave-simd-auto");
+    let disabled = Project::new("interleave-simd-off");
+    // The distinct declaration selects the cacheable typed frontend.
+    // Three independent SIMD chains of depth six qualify for auto.
+    let mut body = String::new();
+    for (local, step) in [("$x", 1), ("$y", 2), ("$z", 4)] {
+        let update = format!(
+            "(local.set {local} (i32x4.add (local.get {local}) (v128.const i32x4 {step} 0 0 0)))\n"
+        );
+        body.push_str(&update.repeat(6));
+    }
+    p.put(
+        "main.watt",
+        &format!(
+            r#"(module (distinct $Count i32)
+              (func (export "main") (result i32) (local $x v128) (local $y v128) (local $z v128)
+                {body}
+                (i32x4.extract_lane 0
+                  (i32x4.add (local.get $x) (i32x4.add (local.get $y) (local.get $z))))))"#
+        ),
+    );
+    let compile = |store: &Project, options: &[&str], status: &str| {
+        p.put("out.wasm", "unpublished");
+        let output = build(&p, &store.0, "out.wasm")
+            .args(options)
+            .output()
+            .unwrap();
+        assert_eq!(expect(output, 0, status).trim_end(), status, "{options:?}");
+        p.read("out.wasm")
+    };
+    let scheduled = compile(&automatic, &["--interleave=auto"], "build cache: miss");
+    assert_eq!(p.cli(&["run", "out.wasm"], 0), "42\n");
+    let plain = compile(&disabled, &["--interleave=off"], "build cache: miss");
+    assert_eq!(p.cli(&["run", "out.wasm"], 0), "42\n");
+    assert_ne!(scheduled, plain);
+
+    // Even the cold automatic build must publish the unscheduled module
+    // under the same key as the cold serial build.
+    let record = |store: &Project| {
+        let files = entries(&store.0);
+        assert_eq!(files.len(), 1);
+        fs::read(&files[0]).unwrap()
+    };
+    let canonical = record(&automatic);
+    assert_eq!(canonical, record(&disabled));
+    assert_eq!(&canonical[32..64], &Sha256::digest(&plain)[..]);
+    assert_eq!(&canonical[64..], plain.as_slice());
+
+    let hit = "build cache: hit";
+    assert_eq!(compile(&automatic, &["--interleave=off"], hit), plain);
+    assert_eq!(compile(&automatic, &["--interleave=1"], hit), plain);
+    assert_eq!(compile(&disabled, &[], hit), plain);
+    assert_eq!(compile(&disabled, &["--interleave=auto"], hit), scheduled);
+    assert_eq!(compile(&disabled, &["--interleave=3"], hit), scheduled);
+    assert_eq!(
+        compile(&disabled, &["--verify-cache"], "build cache: verified"),
+        plain
+    );
+    assert_eq!(
+        compile(
+            &disabled,
+            &["--interleave=auto", "--verify-cache"],
+            "build cache: verified"
+        ),
+        scheduled
+    );
+    assert_eq!(
+        compile(
+            &automatic,
+            &["--interleave=auto", "--no-cache"],
+            "build cache: bypass (disabled)"
+        ),
+        scheduled
+    );
+    assert_eq!(record(&automatic), canonical);
+    assert_eq!(record(&disabled), canonical);
+}

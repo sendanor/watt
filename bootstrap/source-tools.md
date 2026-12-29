@@ -116,11 +116,20 @@ The linter checks the program before reporting unused named locals and redundant
 
 ### Review SIMD opportunities
 
+The native CLI includes [`SIMD_INTERLEAVE`](../docs/interleave.md#review-a-source-window)
+in ordinary checked lint. It looks for independent SIMD assignments whose
+order might change with `watt build --interleave=auto`. The build default
+preserves the original order. This native advisory uses the same reporting
+and dismissal format as the following shared rules. It does not run for
+style, external documentation, source-only or tasks reports. WATTLE and
+Studio retain their shared rules and existing command options.
+
 Run `watt lint FILE --simd-hints` on a checked source. Each hint starts
 with the file, line and column and ends with `[start,end)` in zero-based
 UTF-8 bytes of the original file. The end is exclusive. Add `--json` for
-an ordered `hints` array with the same ranges in `span`. Ordinary lint
-omits `hints`. Suggestions leave the source, warning budget and `--strict`
+an ordered `hints` array with the same ranges in `span`. Ordinary native
+lint omits `hints` unless the interleaving review has a suggestion or a
+directive to report. Suggestions leave the source, warning budget and `--strict`
 status unchanged. Compiler rejection gives an empty array. Use this option
 separately from style, external documentation and source-only checks.
 
@@ -235,7 +244,7 @@ comment, not new WATT syntax, and the formatter preserves its binding.
 Nested block comments, quoted strings, and ordinary prose do not enable it.
 It is not counted as source documentation.
 
-The explicit allowlist contains `SIMD_I32_QUAD`, `SIMD_I32_LOAD_QUAD`,
+The shared allowlist contains `SIMD_I32_QUAD`, `SIMD_I32_LOAD_QUAD`,
 `SIMD_I32_STORE_QUAD`, `SIMD_BYTE_EQUAL`, `SIMD_ENDIAN32_BLOCK`,
 `SIMD_I64_PAIR`, `SIMD_F32_QUAD`, `SIMD_F64_PAIR`, `SIMD_I8_STORE_GROUP`,
 `SIMD_I16_STORE_GROUP`, and `SIMD_I32_ARRAY_ADD`. Other
@@ -252,13 +261,15 @@ half-open `target` span. The text report shows the same audit information
 and the target location. This audit is informational, independent of the
 warning budget and strict verdict; there is no audit field when no directive
 was found. An unmatched directive is reported only when its advisory rules
-actually ran. Without `--simd-hints`, or after a compiler rejection, the
-mechanism does not suppress or report advisory findings. Compiler validation,
+actually ran. After compiler rejection the mechanism does not suppress or
+report advisory findings. Without `--simd-hints`, only the native
+`SIMD_INTERLEAVE` rule and its own directives can produce an advisory report. Compiler validation,
 ordinary lint diagnostics, source/test coverage, execution and artifacts are
 unchanged.
 
-The source tool's existing comment scanner and detector implement the
-association once. The native CLI consumes that same tool's private review
+The source tool's comment scanner and detector implement the association
+for the shared rules. The native interleaving review uses the same parsed
+directive records and binds its own matching source windows. The native CLI consumes that same tool's private review
 record; WATTLE and Studio use the same source tool. Extend the allowlist only
 with independently reviewed, implemented advisory findings and their exact
 span calculation. The byte-equality and endian-block rules are included here together with

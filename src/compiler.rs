@@ -13,6 +13,7 @@ use wasm_encoder::{self as enc, reencode::Reencode};
 use wasmparser::{ExternalKind, FuncType, Parser, Payload, TypeRef, Validator, WasmFeatures};
 
 pub(crate) mod hints;
+pub(crate) mod interleave;
 
 pub struct Build {
     pub benchmarks: Vec<crate::measure::Case>,
