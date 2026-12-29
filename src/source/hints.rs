@@ -2,7 +2,7 @@
 use super::{
     blank, custom,
     expand::{Expansion, Located},
-    Form, Token,
+    Form, Token, TokenKind,
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -10,14 +10,76 @@ use wast::core::{BranchHint, FuncKind, ModuleField, ModuleKind};
 
 const HINT: &str = "@metadata.code.branch_hint";
 
+// https://webassembly.github.io/spec/core/text/lexical.html#annotations
+// Compact unknown annotations to single whitespace tokens, keeping the
+// original range for editors. The lexer already checked strings, escapes and
+// comments. Only parentheses in the token stream can affect the depth.
+pub(super) fn trivia(source: &str, tokens: &mut Vec<Token>) -> Result<()> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut kept = 0;
+    for i in 0..tokens.len() {
+        let mut token = tokens[i];
+        if token.kind == TokenKind::LParen {
+            let at = token.offset + 1;
+            if source.as_bytes().get(at) == Some(&b'@') {
+                let invalid = || Located(at, format!("invalid annotation ID at byte {at}"));
+                let id = tokens
+                    .get(i + 1)
+                    .filter(|id| id.kind == TokenKind::Annotation)
+                    .ok_or_else(invalid)?;
+                // wast 217 rejects an empty quoted name. The core grammar
+                // permits that spelling. A bare ID must be nonempty.
+                let known = id.src(source) != "@\"\""
+                    && matches!(
+                        id.annotation(source).map_err(|_| invalid())?.as_ref(),
+                        "custom" | "metadata.code.branch_hint"
+                    );
+                if depth == 0 && !known {
+                    start = token.offset;
+                    depth = 1;
+                    continue;
+                }
+            }
+        }
+        if depth != 0 {
+            match token.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth -= 1,
+                _ => {}
+            }
+            if depth != 0 {
+                continue;
+            }
+            token = Token {
+                kind: TokenKind::Whitespace,
+                offset: start,
+                len: u32::try_from(token.offset + 1 - start)?,
+            };
+        }
+        tokens[kept] = token;
+        kept += 1;
+    }
+    ensure!(
+        depth == 0,
+        Located(start, format!("unclosed annotation at byte {start}"))
+    );
+    tokens.truncate(kept);
+    Ok(())
+}
+
 pub(super) fn annotation(token: Token, source: &str, depth: usize) -> Result<&'static str> {
     let at = token.offset;
-    if source[..at].ends_with('(') {
-        match token.annotation(source)?.as_ref() {
-            "metadata.code.branch_hint" => return Ok(HINT),
-            "custom" if depth == 2 => return Ok("@custom"),
-            _ => {}
-        }
+    if !source[..at].ends_with('(') {
+        bail!(Located(
+            at,
+            format!("annotation ID must immediately follow '(' at byte {at}")
+        ));
+    }
+    match token.annotation(source)?.as_ref() {
+        "metadata.code.branch_hint" => return Ok(HINT),
+        "custom" if depth == 2 => return Ok("@custom"),
+        _ => {}
     }
     bail!("unsupported annotation at byte {at}")
 }

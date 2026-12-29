@@ -413,10 +413,14 @@ fn render_wast_error(error: wast::Error, source: &str, restore_text: bool) -> wa
 // Keep every token in source order. The compiler and source tools share
 // the same form parser. Tools can also inspect the gaps between forms.
 fn lex(source: &str) -> Result<Vec<Token>> {
-    Ok(Lexer::new(source)
+    let mut tokens = Lexer::new(source)
         .iter(0)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| render_wast_error(error, source, false))?)
+        .map_err(|error| render_wast_error(error, source, false))?;
+    if source.contains("(@") {
+        hints::trivia(source, &mut tokens)?;
+    }
+    Ok(tokens)
 }
 
 // Compare the binding without losing the source spelling used for field IDs
@@ -755,14 +759,15 @@ pub(crate) fn parse_with_location(
     input: Input<'_>,
     origin: Option<(&str, &expand::Expansion)>,
 ) -> Result<Source> {
-    input.with_module(|root| parse_module(input.text, root, origin))
+    input.with_module(|root| parse_module(input, root, origin))
 }
 
 fn parse_module(
-    source: &str,
+    input: Input<'_>,
     module: &Form<'_>,
     origin: Option<(&str, &expand::Expansion)>,
 ) -> Result<Source> {
+    let source = input.text;
     let display = |span: &Span| display_span(span, origin);
     if module.children.iter().any(|field| {
         field.semantic_declaration()
@@ -776,6 +781,18 @@ fn parse_module(
         return Err(anyhow::anyhow!(Typed));
     }
     let mut wat = source.as_bytes().to_vec();
+    // Exclude the same trivia from wast's private input. In particular,
+    // wast has its own registered annotations that can emit debug sections.
+    // Keep byte positions and physical line endings for source diagnostics.
+    let mut ignored = false;
+    if source.contains("(@") {
+        for token in input.tokens()?.iter() {
+            if token.kind == TokenKind::Whitespace && token.src(source).starts_with("(@") {
+                blank(&mut wat[token.offset..token.offset + token.len as usize]);
+                ignored = true;
+            }
+        }
+    }
     let assertion_sites = if source.contains("assert") {
         check_assertions(module, &mut wat)?
     } else {
@@ -900,7 +917,11 @@ fn parse_module(
     let wasm = encode(&wat, hints).map_err(|error| {
         wat_error(
             error,
-            normalized || !imports.is_empty() || hint_site.is_some() || !customs.is_empty(),
+            normalized
+                || ignored
+                || !imports.is_empty()
+                || hint_site.is_some()
+                || !customs.is_empty(),
         )
     })?;
     let wasm = if let Some(binary) = module.children.iter().find(|f| f.text == "binary") {

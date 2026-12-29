@@ -492,10 +492,59 @@
         (call $byte (i32.const 125))
         (call $patch (local.get $mark)))))
 
-  ;; Skip whitespace, line comments and balanced nested comments.
-  (func $skip (local $n i32) (local $c i32)
+  (data (i32.const 39008) "compiler: invalid annotation near byte \00")
+
+  ;; In opaque token sequences a comma or square or curly bracket can
+  ;; start a reserved token. An adjacent string would extend this token.
+  (func $annotation-end (result i32) (local $c i32)
+    (if (i32.ge_u (global.get $cursor) (global.get $end)) (then (return (i32.const 1))))
+    (local.set $c (call $peek))
+    (if (call $delimiter (local.get $c)) (then (return (i32.const 1))))
+    (call $policy-check (i32.ne (local.get $c) (i32.const 34)) (i32.const 39008))
+    (i32.eqz (call $bare-id-byte (local.get $c))))
+
+  ;; The cursor points at an adjacent "(@" opener. Recognized IDs must
+  ;; reach the form parser even with a quoted, escaped spelling. Normalize
+  ;; those two names in the private source arena without shifting a byte.
+  (func $annotation-id (result i32) (local $p i32) (local $n i32) (local $known i32)
+    (local.set $p (i32.add (global.get $cursor) (i32.const 2)))
+    (global.set $cursor (local.get $p))
+    (if (i32.eq (call $peek) (i32.const 34))
+      (then
+        (call $advance)
+        (local.set $n (call $read-quoted (local.get $p)))
+        (call $utf8 (local.get $p) (local.get $n) (i32.const 0))
+        (call $policy-check (call $annotation-end) (i32.const 39008)))
+      (else
+        (block $done
+          (loop $id
+            (br_if $done (call $annotation-end))
+            (call $advance)
+            (br $id)))
+        (local.set $n (i32.sub (global.get $cursor) (local.get $p)))
+        (call $policy-check (local.get $n) (i32.const 39008))))
+    (if (i32.eq (local.get $n) (i32.const 6))
+      (then (local.set $known (call $equal (local.get $p) (i32.const 38657) (local.get $n)))))
+    (if (i32.eq (local.get $n) (i32.const 25))
+      (then (local.set $known (call $equal (local.get $p) (i32.const 38721) (local.get $n)))))
+    ;; Never count a decoded \0a or \0d escape as a physical line ending.
+    (if (local.get $known) (then (local.set $p (i32.add (local.get $p) (local.get $n)))))
+    (memory.fill (local.get $p) (i32.const 32) (i32.sub (global.get $cursor) (local.get $p)))
+    local.get $known)
+
+  ;; Consume an opaque string but still validate every escape. Its physical
+  ;; bytes contain no line endings. Preserve the cursor for row mapping.
+  (func $annotation-string (local $p i32)
+    (local.set $p (global.get $cursor))
+    (drop (call $read-quoted (local.get $p)))
+    (memory.fill (local.get $p) (i32.const 32) (i32.sub (global.get $cursor) (local.get $p))))
+
+  ;; Unknown annotations are whitespace. Inside one, count only parentheses
+  ;; outside strings and comments. Never allocate tokens or apply directives.
+  (func $skip (local $n i32) (local $c i32) (local $depth i32) (local $p i32)
     (loop $more
-      (if (i32.ge_u (global.get $cursor) (global.get $end)) (then (return)))
+      (if (i32.ge_u (global.get $cursor) (global.get $end))
+        (then (call $policy-check (i32.eqz (local.get $depth)) (i32.const 39008)) (return)))
       (local.set $c (call $peek))
       (if (i32.le_u (local.get $c) (i32.const 32))
         (then
@@ -507,7 +556,7 @@
       ;; ;; line comments and nested (; block comments ;)
       (if (i32.eq (i32.load16_u (global.get $cursor)) (i32.const 15163))
         (then
-          (call $check-directive)
+          (if (i32.eqz (local.get $depth)) (then (call $check-directive)))
           (loop $line
             (if (i32.lt_u (global.get $cursor) (global.get $end))
               (then (br_if $line (i32.eqz (call $line-end (call $take)))))))
@@ -522,6 +571,21 @@
                   (then (local.set $n (i32.sub (local.get $n) (i32.const 1))) (call $advance)))))
             (drop (call $take))
             (br_if $comment (local.get $n)))
+          (br $more)))
+      (if (i32.eq (i32.load16_u (global.get $cursor)) (i32.const 0x4028))
+        (then
+          (local.set $p (global.get $cursor))
+          (if (i32.and (call $annotation-id) (i32.eqz (local.get $depth)))
+            (then (global.set $cursor (local.get $p)) (return)))
+          (local.set $depth (i32.add (local.get $depth) (i32.const 1)))
+          (br $more)))
+      (if (local.get $depth)
+        (then
+          (call $policy-check (i32.lt_u (local.get $c) (i32.const 127)) (i32.const 39008))
+          (call $advance)
+          (if (i32.eq (local.get $c) (i32.const 34)) (then (call $annotation-string)))
+          (if (i32.eq (local.get $c) (i32.const 40)) (then (local.set $depth (i32.add (local.get $depth) (i32.const 1)))))
+          (if (i32.eq (local.get $c) (i32.const 41)) (then (local.set $depth (i32.sub (local.get $depth) (i32.const 1)))))
           (br $more)))))
 
   ;; Restore the location of a byte consumed before it was rejected.
@@ -842,6 +906,10 @@
           (call $utf8 (local.get $p) (local.get $n) (i32.const 0))
           (br $done)))
       (local.set $k (i32.add (i32.const 1) (i32.eq (local.get $c) (i32.const 36))))
+      (if (i32.eq (local.get $c) (i32.const 64))
+        (then
+          (if (i32.ne (i32.load8_u (i32.sub (local.get $p) (i32.const 1))) (i32.const 40))
+            (then (call $reject-consumed-byte (i32.const 39008))))))
       (block $stop
         (loop $word
           (local.set $c (call $peek))

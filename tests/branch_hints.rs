@@ -119,6 +119,45 @@ fn branch_hints_follow_widened_calls_and_folded_conditions() {
 }
 
 #[test]
+fn unknown_annotations_keep_the_source_and_inline_case_identity() {
+    let p = Project::new("annotation-trivia");
+    p.put("empty.wat", r#"(module (@unsupported "x"))"#);
+    p.cli(&["check", "empty.wat"], 0);
+
+    let note = r#"(@"λ\0a" (test $hidden (args) (expect 0)) (@nested "x)") (; ) ;))"#;
+    let case = "(test $chosen (args) (expect 42))";
+    let source = format!(
+        "(@before)(module\r\n  (func $local (export \"main\") (result i32)\r\n    {note}{case}\r\n    i32.const(@label)42))(@after)"
+    );
+    p.put("notes.wat", &source);
+    assert_eq!(
+        p.cli(&["query", "notes.wat", "--format", "source"], 0),
+        source
+    );
+    let formatted = p.cli(&["fmt", "notes.wat"], 0);
+    assert!(formatted.contains(note), "{formatted}");
+    for text in [&source, &formatted] {
+        p.put("notes.wat", text);
+        assert_eq!(
+            p.cli(&["test", "notes.wat", "--report", "cases.json"], 0),
+            "PASS test_main@chosen (1)\n"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&p.read("cases.json")).unwrap();
+        let span = &report["tests"][0]["span"];
+        assert_eq!(span["start"], text.find(case).unwrap());
+        assert_eq!(span["line"], 3);
+    }
+
+    p.put("out.wasm", "previous");
+    for bad in [r#"(@"\ff")"#, "(@)", "(@outer (@))", "(@unfinished"] {
+        p.put("bad.wat", &format!("{bad}(module)"));
+        let error = p.cli(&["build", "bad.wat", "-o", "out.wasm"], 2);
+        assert!(error.contains("annotation"), "{error}");
+        assert_eq!(p.read("out.wasm"), b"previous");
+    }
+}
+
+#[test]
 fn malformed_branch_hints_never_replace_the_previous_binary() {
     let p = Project::new("rejected-hints");
     p.put("out.wasm", "previous");

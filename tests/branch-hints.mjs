@@ -348,6 +348,38 @@ if (!referenceOnly) {
     const reject = text => compile(guest, "bad.wat", text, 2)
     customCases(stage, build, reject)
     if (guest) guestCustomCases(stage, guest, build, reject)
+    test(stage + " ignores balanced annotation tokens and keeps declared name bytes", () => {
+      const base = String.raw`(module
+        (@custom "name" "\00\02\01N")
+        (func $private (export "main") (result i32)
+          i32.const 1 (@metadata.code.branch_hint "\01")
+          if (result i32) i32.const 42 else i32.const 7 end))`
+      const note = String.raw`(@"λ\0a" (import-source "absent.watt") (@nested "x)" "\ff")
+        (@custom "hidden") (@metadata.code.branch_hint "\02") (; (; ) ;) ;)
+        ;; @coverage lines >= 999%
+      )`.replaceAll("\n", "\r\n")
+      const annotated = note + base
+        .replace("(module", '((@"")module')
+        .replace('@custom "name"', String.raw`@"cus\74om" (@name "secret") "name"`)
+        .replace("func $private", "func (@label $shadow) $private")
+        .replace("i32.const 1", "i32.const(@immediate)1")
+        .replace("@metadata.code.branch_hint", String.raw`@"metadata.code.branch_\68int"`)
+        .replace("if (result", note + "if (result") + "(@tail)"
+      const bytes = build("notes.wat", annotated)
+      assert.deepEqual(bytes, build("notes.wat", base))
+      const exports = instance(bytes)
+      assert.deepEqual(Object.keys(exports), ["main"])
+      assert.equal(exports.main(), 42)
+      const custom = [...sections(bytes)].filter(s => !s.id)
+      assert.deepEqual(custom.map(s => s.name), ["metadata.code.branch_hint", "name"])
+      assert.equal(custom[1].payload.toString("hex"), "0002014e")
+      const bad = annotated.replace('"\\01"', '"\\02"')
+      const diagnostic = reject(bad).replaceAll(work, "")
+      const start = Buffer.byteLength(bad.slice(0, bad.indexOf('(@"metadata.code.')))
+      assert.match(diagnostic, /branch[ _-]hint/i)
+      const byte = Number(diagnostic.match(/byte(?: offset)? (\d+)/)?.[1])
+      assert.equal(byte, start, diagnostic)
+    })
     if (customOnly) continue
     const graph = (transform = text => text) => [
       build("classify.wat", transform(padded)),
@@ -463,7 +495,7 @@ if (!referenceOnly) {
       instance(binary).main()
     })
 
-    if (!guestOnly) test(stage + " balanced unknown annotations act as whitespace", () => {
+    test(stage + " balanced unknown annotations act as whitespace", () => {
       const control = plain(fixture)
       const unknown = String.raw`(@unknown (import-source "absent.watt") (@nested "x)") (; ) ;))`
       assert.deepEqual(build("notes.wat", control.replace("br_if $done", unknown + " br_if $done")),
@@ -475,7 +507,9 @@ if (!referenceOnly) {
       for (const target of [
         hint.replace("01", "02") + " br_if 0", hint.replace("01", "0100") + " br_if 0",
         hint + " " + hint + " br_if 0", hint + " drop", "drop " + hint,
-        "( @unknown) drop", "(@unknown (x) drop",
+        "( @unknown) drop", "(@unknown (x) drop", "(@) drop", "(@x (@)) drop",
+        String.raw`(@"\ff") drop`, String.raw`(@x "\q") drop`, "(@x λ) drop",
+        "(@x (; unfinished) drop", '(@x "unterminated) drop',
       ]) {
         compile(guest, "bad.wat", "(module (func i32.const 1 " + target + "))", 2)
       }
