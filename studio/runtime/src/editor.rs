@@ -45,7 +45,7 @@ fn instantiate_driver<T>(
 ) -> Result<Instance> {
     let module = match compiled {
         Some(module) => module,
-        None => compiled.insert(Module::new(store.engine(), bytes)?),
+        None => compiled.insert(super::interpreted_module(store.engine(), bytes)?),
     };
     Ok(linker
         .instantiate(&mut *store, module)?

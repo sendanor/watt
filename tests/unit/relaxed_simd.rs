@@ -111,11 +111,15 @@ fn private_relaxed_simd_scalar_entry_has_no_ambient_authority_or_module_cache() 
     assert!(run(&bytes, "main").is_err());
     assert_eq!(run(&scalar, "main")?, 42);
     // Opting in to exactly this proposal does not enable others.
-    for source in include_str!("../references/disabled.txt").lines().chain([
-        "(module (memory i64 1))",
-        "(module (memory 1 1 shared))",
-        include_str!("../exceptions.wat.txt"),
-    ]) {
+    for source in include_str!("../references/disabled.txt")
+        .lines()
+        .chain(include_str!("../typed-references/ordinary.txt").lines())
+        .chain([
+            "(module (memory i64 1))",
+            "(module (memory 1 1 shared))",
+            include_str!("../exceptions.wat.txt"),
+        ])
+    {
         if source.contains("relaxed") {
             continue;
         }

@@ -254,8 +254,11 @@ timeout -k 2s 25s node tests/studio-io/compiler-arena-capacity.mjs \
 ```
 
 Select `signature`, `frames`, `modules`, `linked-bytes`,
-`linked-tokens` or `stack`. Use a separate empty directory for each
-scope. The probe checks the actual status, source/previous output
+`linked-tokens`, `stack`, `type-only`, `encoded-data`, `escaped-label` or
+`specialization`. Use a separate empty directory for each scope.
+The pin is a label. Compare the compiler digest and any native CLI
+digest in the header with the approved inputs before accepting a result.
+The probe checks the actual status, source/previous output
 identity, independent V8 validation and a fresh successful recovery.
 The small accepted fixtures also execute their exported function;
 the giant operand-stack fixture is validated without unnecessarily
@@ -265,10 +268,17 @@ count separately reach their respective aggregate guards. The stack
 probe uses 126-result calls to reach 65,536 values without first
 exhausting tokens or encoded section size.
 
+The [additional measurements](../../docs/guest-capacity-audit.md#additional-staged-compiler-measurements)
+use four independent scopes. `type-only` checks sequential dependencies
+and a later runtime link. `encoded-data` decodes the emitted section
+and checks the initialized memory. `escaped-label` checks all three
+outputs across rejection and recovery. `specialization` varies the
+number of private template copies at a fixed source size and token count.
+
 For the optional native raw-WAT control, pass a separately verified
-native CLI path as the fifth argument with `signature`, or select the
-one-case `stack-native` scope. This distinguishes the guest's fixed
-arena from the host's supported Wasm representation. Retain all
+native CLI path as the fifth argument with `signature` or `encoded-data`.
+The one-case `stack-native` scope requires this path. This distinguishes
+the guest's fixed arena from the host's supported Wasm representation. Retain all
 JSON lines and raw stderr. The measured staged seed compiler is not
 an implicit proof for the latest self-hosted C1/C3 generation.
 
@@ -291,6 +301,32 @@ See the [guest compiler measurements](../../docs/guest-capacity-audit.md#indepen
 for the distinct probe revisions and compiler pins. These historical
 measurements leave the current toolchain, physical allocation and
 deployment checks open.
+
+## Historical native Wasmi allocator observations
+
+The separate native report at `65d7214` used Rust 1.98.1 and a debug
+Wasmi 0.46.0 dependency. It compared aggregate byte accounting enabled
+and disabled in an isolated process. The [copy](../multi-memory/pair.wat.txt)
+and [append](../multi-memory/accounting/append.wat.txt) workloads each
+made 100 calls per process. Four alternating pairs per workload in each
+diagnostic produced matching results and remaining fuel of 1,999,400
+for copy and 1,692,000 for append.
+
+The jemalloc 5.4.0 observations used native probe `91cf003c…` and library
+`cad50d17f…` with one arena and the thread cache disabled. They reported
+179 allocation requests per process for copy and 118 for append in both
+modes. A separate observer recorded requests
+to Rust's system allocator by phase. Enabling accounting added 32 requested
+bytes during instantiation in both workloads. The 100 calls requested
+1,568 new bytes in three allocations in either mode. Copy had no
+reallocations. Append had seven on calls 1, 2, 4, 8, 16, 32 and 64,
+with 8,323,072 bytes of previous layouts and 16,646,144 bytes of new
+layouts in total.
+
+The [historical receipts](../../docs/resource-boundaries.md#historical-capacity-receipts)
+cover different allocators and scopes. They do not measure physical copies,
+peak RSS, timing or the behavior of the staged wasm32 interpreter.
+The original native observers are outside this checkout.
 
 ## Offline Worker allocator observations
 
@@ -374,3 +410,106 @@ Reported SHA-256 digests for independent review
 These records leave physical copy volume, allocator overhead, RSS,
 timing comparisons and the cost of disabling accounting open. They do
 not justify changing a grant or deploying the observer.
+
+## Sealed shell and library transport boundaries
+
+Use an owner-approved, read-only stage and its independently verified
+full revision for both probes below. Keep the directory unchanged for
+the entire run. The editor probe imports JavaScript from that directory.
+Never use a request-supplied path, module or manifest. The drivers compare
+the revision and selected files with the local manifest. The caller must
+first authenticate the manifest and verify the stage against it.
+
+For the 29 December 2026 measurements the stage revision was
+`07fa0d143f327d9dcb1e1e48daf7d98e55c8c1e99fdb775e03985bbda0fbbb1d`.
+Review matched the retained `local-stage.json` against SHA-256
+`c15ae3ddcd4d05889f74380b2c6957264786afc66c695c79953f8567c26eff20`
+and checked all 64 input sizes and hashes, including the ten generated
+files. The imported `worker/wasm.mjs` and `worker/policy.mjs` also
+matched the Git sources at that revision. Use Node.js 24 and a fresh
+private output directory. Keep stderr and check exit status and the
+final pass record before using any partial results.
+
+```sh
+for scope in library shell source; do
+  timeout -k 2s 25s node tests/studio-io/tool-boundary-recovery.mjs \
+    "$VERIFIED_STAGE" "$VERIFIED_STAGE_PIN" "$scope" \
+    > "$EMPTY_PRIVATE_DIR/$scope.jsonl" 2> "$EMPTY_PRIVATE_DIR/$scope.stderr" || exit 1
+done
+```
+
+The [transport probe](tool-boundary-recovery.mjs) instantiates the
+actual tool modules with bounded synthetic WASI imports. See the
+[boundary table](../../docs/guest-capacity-audit.md#measured-command-and-source-limits)
+for the accepted and rejected sizes. The 15 library cases covered
+optional LF, a truncated catalog, a UTF-8 path and the 15-byte source
+returned by `show`. Excess argv bytes failed before argument copying
+or reading stdin.
+
+The 15 shell cases checked direct and interactive input, including a
+quoted UTF-8 word and an empty word. Invalid input launched nothing.
+When the callback returned 7, the shell propagated it after reading
+only the first 18 of 33 bytes. The next fresh instance succeeded.
+The callback recorded arguments without running a child. Real rollback
+and catalog authority have separate checks in
+[WATTLE](../environment.rs#L1341) and [Studio](../../studio/test.mjs#L3659).
+
+### Source-tool scratch and transport recovery
+
+The 14 `source` cases ran `query draft.watt --stdin --format source`.
+The probe varied input size, syntax nodes, comment records and nesting
+independently. Each first excess returned status 2 with
+`Source tool capacity exceeded.` and empty stdout. Each successful
+response matched stdin byte for byte. The library and source probes
+also tested a zero-progress write and fresh recovery.
+
+## Staged editor nested query recovery
+
+Run the [editor probe](editor-query-recovery.mjs) with the same trusted
+stage. It checks generated Wasm digests under `files` and both JavaScript
+sizes and digests under `inputs` before importing the adapter and policy.
+
+```sh
+timeout -k 2s 25s node tests/studio-io/editor-query-recovery.mjs \
+  "$VERIFIED_STAGE" "$VERIFIED_STAGE_PIN" \
+  > "$EMPTY_PRIVATE_DIR/editor.jsonl" 2> "$EMPTY_PRIVATE_DIR/editor.stderr"
+```
+
+The [three role 8 sessions](../../docs/studio-capacity-audit.md#staged-nested-editor-query-failure-and-recovery)
+used an open buffer with `value i32` and a saved snapshot with `other i64`.
+The valid result digest matched across both fresh sessions and the
+session with two denials. The two fresh response streams had SHA-256
+`c26ef964b5aa152bd0e1fcbe55e5ca0b92ee107475328ca9788123e8404d1c2b`.
+See also the [WATTLE workspace check](../environment.rs#L4715).
+An earlier preflight looked for a JavaScript digest in `files` and
+stopped before the first session. Its empty log contributes no cases.
+
+### Recorded recovery inputs and results
+
+The library and shell used the earlier `dc73af5` driver. The source
+extension in `187387b` retained their case bodies. The editor used
+`4230b5e`. Independent review checked all four raw records, including
+input, output and launch digests for 44 requests and the three LSP
+transcripts, error codes, result digests and saved snapshot. Elapsed
+times exclude Node startup. The editor entry sums three session times.
+
+| Scope | Cases | Elapsed, ms | SHA-256 of JSONL |
+| --- | ---: | ---: | --- |
+| Library | 15 | 771 | `834014a46ca49f759e6d970b2423decacabcbdd495a126e72cf1364e120811cb` |
+| Shell | 15 | 62 | `e480dadbb01c463d86f19abc3c7c9afbfcead9a6666fa2823059e2e29f6dfde8` |
+| Source | 14 | 558 | `69536e32486b46700c7b73070ea2b0f32430fd2d2cf18de22eabd9162ff8ad04` |
+| Editor | 3 | 729 | `1cc559136d1f2eeb936b0f5b67348bcb4ebaea5d8a80a6ad77ba433d350e4384` |
+
+| Input | SHA-256 |
+| --- | --- |
+| Library and shell driver | `6e77f69e5210011265926b75bb7fadee7c49d3de6f9c73b372d259ae686f5af5` |
+| Source driver | `896d72c9dcfba58f0766f463bd7f53f877f8ce0f9565013ad55852d454001816` |
+| Editor driver | `d3d45e14a967432b5f7b64c389d84c42f1af6160f40cd0eae3a43fc23d94803e` |
+| Library | `21d6e766432188b1ec39015cba29e8c75dbde9d49739048dd2f2f697c62bb6ce` |
+| Shell | `cc575ac07953ef7f8815d3149c2b8c605bd949bc380aace05b58eff25edff9b2` |
+| Source | `6adc35e460408ad3e8216928ca4fc2b25314d9f018b59a8f1974a0513b9ba20f` |
+| Editor | `185a50f5c718cb0575874ecc5bbb36414f1c44faf7c9a7285e233d05c77ac7ac` |
+| Compiler | `2f39fd230f08b1dc12a1040161813b594270d5966377c540138c58d09368b4a6` |
+| Runtime | `843776fae3b6897651ef7a2ac115879611807ebc0a566c32ce49226ab62a3730` |
+| Adapter | `be50d639a98f4ba6d021d9e6f717cc64d79728c65c37a404e8b67eb1517e070a` |
+| Policy | `5092b59bbe6d13eee659e0fa98405f20165a5b85efc85ed5475eee6869a4cf08` |

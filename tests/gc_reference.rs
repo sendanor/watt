@@ -57,10 +57,13 @@ fn gc_tree_and_rejections_match_v8() -> anyhow::Result<()> {
 // stock feature set stays identical to host::runtime_config on this pin.
 fn native_config(gc: bool) -> wasmtime::Config {
     use wasmtime::{Collector, WasmFeatures as Features};
-    let mut allowed =
-        Features::WASM2 | Features::TAIL_CALL | Features::EXTENDED_CONST | Features::MULTI_MEMORY;
+    let mut allowed = Features::WASM2
+        | Features::TAIL_CALL
+        | Features::EXTENDED_CONST
+        | Features::MULTI_MEMORY
+        | Features::FUNCTION_REFERENCES;
     if gc {
-        allowed |= Features::FUNCTION_REFERENCES | Features::GC;
+        allowed |= Features::GC;
     }
     let mut config = wasmtime::Config::new();
     config

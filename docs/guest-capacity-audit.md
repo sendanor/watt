@@ -226,8 +226,53 @@ the earlier token guard. Native raw WAT accepted the guest's
 127-type combined signature and 65,537-word stack control, with
 reference V8 validation. The fixed guest arenas account for both limits.
 
-This evidence does not establish a fresh latest C1/C3 equality run,
-repeated type-only import lifetimes, specialization capacity, encoded
-section/label boundaries, or the remaining allocation and copying
-audit. Review typed-reference representation changes separately
-before carrying these exact signature/stack assumptions forward.
+### Additional staged compiler measurements
+
+Four further probes used the same `c34a1a6` compiler and Node.js 24.24.0.
+Each guest request started a fresh instance in the same private directory
+as its predecessor. All 19 guest requests started and ended at 210 pages.
+The [receipts](resource-boundaries.md#historical-capacity-receipts) also
+include one native raw-WAT control. Each scope rejected one input, retained
+the previous outputs and accepted the next valid request.
+
+| Scope | Observed boundary and control |
+| --- | --- |
+| Sequential type-only imports | 63, 64 and 65 distinct dependencies produced identical Wasm with two local functions, no runtime imports and a single export returning 42. Linking the first function after 65 type-only imports produced three functions and returned 43. The 65th mismatched signature failed at byte 5,273. Recovery reproduced the linked binary. The earlier 64-module boundary counts **live** modules. |
+| Encoded data | An active data segment for memory zero used one flag byte, three initializer bytes and five length bytes. Payloads of 262,134 and 262,135 bytes fit. The latter exactly filled the 262,144-byte arena. Final assembly added a one-byte vector count. A 262,136-byte payload failed with `compiler: capacity exceeded`. The `bcc78c9` CLI accepted the same source with a shorter length encoding. On all accepted data fixtures the probe compared the segment and initialized memory byte for byte, checked the next zero byte and called the export for 42. |
+| Escaped test names | The target contained `#`, `@`, `%` and `é`. Escaping yielded 511, 512 and 513 UTF-8 bytes from combined raw names of 172, 173 and 174 bytes. The first two suites matched the case record and returned 1 for a program result of 42. The third input changed the body and expectation to 43. It failed at byte 45, preserving the previous module, suite and JSON. Recovery reproduced all three. |
+| Specialization | Four distinct scalar arguments copied a 26,015-token generic body four times. An equivalent i32 alias reused the same function. The 27,008-, 27,009- and 27,010-token inputs therefore needed 131,068, 131,069 and 131,070 tokens. The first two passed and executed all four identities. The third failed. Replacing `f64` with a cached `i32` kept the 108,067 source bytes and 27,010 source tokens, required only 105,055 tokens in total and passed. |
+
+At 16 bytes per token, the four template copies account for 1,664,960
+logical bytes and the three copies for 1,248,720. The probe derives
+these counts from the fixture. Physical memory traffic, extra mapping
+work and host allocation remain separate questions. Recheck the affected
+limits with the current C1 and C3 before applying them to a changed
+signature, stack or memory representation.
+
+## Measured command and source limits
+
+The [sealed guest checks](../tests/studio-io/README.md#sealed-shell-and-library-transport-boundaries)
+used fresh instances of the library, shell and source tools from `07fa0d1`.
+The 44 inputs used bounded synthetic WASI reads and writes. The shell
+recorded launch vectors and received scripted return codes. No child
+process ran. The three guest sources still matched at `d4685bf`.
+
+| Guest and resource | Accepted | First rejected |
+| --- | --- | --- |
+| Library catalog input including any terminal LF | 4,194,303 and 4,194,304 bytes | 4,194,305 bytes |
+| Library combined UTF-8 catalog path | 511 and 512 bytes | 513 bytes |
+| Library or shell argument vector including NULs | 3,583 and 3,584 bytes | 3,585 bytes |
+| Shell direct argument count including the program name | 75 and 76 | 77 |
+| Interactive words | 74 and 75 | 76 |
+| Interactive line bytes before LF | 3,582 and 3,583 | 3,584 |
+| Source input | 4,194,303 and 4,194,304 bytes | 4,194,305 bytes |
+| Source syntax nodes | 196,607 and 196,608 | 196,609 |
+| Individual line comments | 65,535 and 65,536 | 65,537 |
+| Nesting depth including module and function | 255 and 256 | 257 |
+
+With 257-byte transfers the exact catalog took 16,322 reads including EOF.
+Export appended LF when the full catalog lacked it. The exact source
+round trip took 16,321 writes. A successful write reporting zero bytes
+caused both guests to stop after one attempt. A fresh request then
+succeeded. These direct limits leave the Studio outer frame, real
+filesystem names, formatter output and decoded symbol storage separate.

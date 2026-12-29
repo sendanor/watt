@@ -103,6 +103,45 @@ fn strip_custom_checks_hints_without_running_the_artifact() {
 }
 
 #[test]
+fn typed_calls_are_a_host_limitation_only_for_valid_input() {
+    let typed = include_str!("../../../tests/typed-references/calls.wat.txt");
+    let error =
+        "Error: WATT Studio's Wasmi 0.46.0 interpreter does not support typed function references";
+    assert_eq!(invoke(typed, "", "main"), error);
+    assert_eq!(invoke("(module)", typed, ""), error);
+    // Keep the interpreter's existing memory widths in both diagnostic
+    // validators. A mismatched address is invalid even with typed calls.
+    let wide = r#"(module (type $t (func (result i32))) (memory i64 1)
+        (func $f (export "f") (type $t) i32.const 42)
+        (func (export "main") (result i32)
+            i64.const 0 i32.load drop ref.func $f call_ref $t))"#;
+    assert_eq!(invoke(wide, "", "main"), error);
+    let invalid = wide.replace("i64.const 0", "i32.const 0");
+    let result = invoke(&invalid, "", "main");
+    assert!(result.starts_with("Error:"), "{result}");
+    assert_ne!(result, error);
+    for source in include_str!("../../../tests/typed-references/ordinary.txt").lines() {
+        assert_eq!(invoke(source, "", "main"), error);
+    }
+    for source in include_str!("../../../tests/typed-references/invalid.txt")
+        .lines()
+        .chain(include_str!("../../../tests/references/disabled.txt").lines())
+    {
+        let result = invoke(source, "", "main");
+        assert!(result.starts_with("Error:"), "{result}");
+        assert_ne!(result, error, "{source}");
+    }
+    assert_eq!(
+        invoke(
+            include_str!("../../../tests/references/dispatch.wat"),
+            "",
+            "main"
+        ),
+        "42"
+    );
+}
+
+#[test]
 fn shell_calls_preserve_each_argument_including_empty_exports() {
     let source = r#"(module
         (func (export "scale") (param i32) (result i32) local.get 0)

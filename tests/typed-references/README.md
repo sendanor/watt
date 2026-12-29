@@ -13,10 +13,9 @@ The validator must reject the module when typed calls are disabled.
 [Four invalid modules](invalid.txt) must fail validation with the feature
 enabled, both in WABT and in V8.
 
-This is an external reference for WATT-061 and WATT-058. The text fixture
-uses the same suffix as other inputs outside the current WATT execution
-profile. The script always assembles and checks the original input. Running
-it does not enable these instructions in WATT or WATT Studio.
+This external reference for WATT-061 and WATT-058 uses the original
+text directly. WABT and V8 run independently of the WATT compilers
+and the Studio interpreter.
 
 ## Native experiment
 
@@ -38,13 +37,6 @@ comes from its source and test results. The advisory lists later releases.
 [WATT-142](../../CHANGELOG.md) pins the [native engine](../../Cargo.toml) to Wasmtime
 48.0.12 LTS. The [WATT-061 acceptance gates](../../PLAN.md) remain open.
 
-The shipping profile still disables typed function references in the
-[validator](../../src/compiler.rs), [execution engines](../../src/host/cache.rs)
-and [profiler](../../src/measure/profile.rs), including for binary input.
-The Studio interpreter Wasmi 0.46.0 also lacks this feature. The Studio
-tests on the experimental tree checked explicit rejection and existing
-operations. No deployed service was tested or changed.
-
 ## Wasmtime 48 candidates
 
 The isolated raw engine probe at `a5c0fcd` passed 28 checks on Wasmtime
@@ -61,8 +53,38 @@ rewriting. Its seven integration tests live in `tests/typed_references.rs`
 at that revision. Keep fuel enabled. The raw engine result above covers
 only that engine probe.
 
-The guest compiler at that revision still rejects the typed forms. Keep
-the three negative controls until C1 and C3 accept the intended sources.
-Verify that Studio reports unsupported typed calls separately from malformed
-input on Wasmi 0.46.0. Shared compiler compatibility, affected coverage
-and independent review remain prerequisites for integration.
+## Combined source candidate
+
+The [native tests](../typed_references.rs) compare source and saved
+binaries, including null traps, 20,000 typed tail calls, a fuel refusal
+and exact diagnostic positions. Removing a required effect must fail
+even if the fixture never calls the imported function. The [guest call check](../../scripts/check-c1-typed-calls.mjs) exercises linked and
+type-only imports with different local numbering. Both paths expect the
+[three former denials](ordinary.txt) to produce 42, 42 and 1.
+
+The [guest subset](../../bootstrap/compatibility.md#typed-function-references)
+has focused checks for [nullable branches](../../scripts/check-c1-typed-branches.mjs),
+[branch order and result types](../../scripts/check-c1-typed-covariance.mjs),
+[abstract references](../../scripts/check-c1-typed-abstract.mjs) and
+[nominal boundaries](../../scripts/check-c1-typed-boundary.mjs). Check
+[local initialization](../../scripts/check-c1-typed-local-init.mjs),
+[globals](../../scripts/check-c1-typed-globals.mjs),
+[table operations](../../scripts/check-c1-typed-tables.mjs) and
+[table initializers](../../scripts/check-c1-typed-table-init.mjs) separately.
+The [raw hint comparison](../../scripts/check-c1-typed-raw-hints.mjs) covers
+offset changes during linking and coverage, malformed offsets and the
+unsupported import order.
+
+For [profile.wat.txt](profile.wat.txt), the native tests compare source
+and binary site counts with sampling off. The [guest rewriter check](../../scripts/check-c1-typed-profile.mjs)
+checks exact offsets and trace events across the 127/128 index boundary.
+The call through a reference suspends its caller. The typed tail transfer
+adds no suspended frame. A trace sequence alone cannot establish sampled
+stack attribution on a running host.
+
+The deterministic native candidate keeps fuel enabled and grants no GC,
+exceptions, memory64, threads or relaxed SIMD at runtime. Separate native
+operator grants stay independent. The [Studio interpreter](../../studio/runtime/src/lib.rs)
+still uses Wasmi 0.46.0 and rejects valid typed calls explicitly without
+running a fallback engine. Test malformed modules separately. Shared
+compatibility, coverage and independent review remain required.

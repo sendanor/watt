@@ -52,15 +52,15 @@ The [C0 validator](seed.md#c0-profile) enables direct and indirect tail calls an
 | [Tail calls](../tests/tail-calls.watt.txt) | Use `return_call` with a function identifier or index and `return_call_indirect` with the same table and signature operands as `call_indirect`. Both accept flat and folded WAT. The callee must supply the caller's full result sequence in order, even in unreachable code. The transfer discards the current frame. |
 | [Numbers](../examples/compat/floats.wat) | Scalar arithmetic, comparisons, conversions, reinterpretation, sign extension and saturating truncation. Decimal and hexadecimal literals, separators, exponents, infinities and NaNs with optional payload. The guest rounds to nearest with ties to even. Limit floating literals to 768 mantissa digits and exponent magnitudes to 4096. |
 | [Fixed-width SIMD](../tests/simd.watt.txt) | Standard `v128` parameters, results, locals, globals and block types. Use the same flat or folded instructions as WAT. All six constant shapes, lane indices, shuffles, memory operations and vector arithmetic use standard immediates. |
-| [State](../tests/extended-const.wat.txt) | Mutable and immutable numeric, vector or reference globals. Initialize with a constant or an immutable imported global of the same type. Integer initializers also accept extended constant expressions. Up to 100 memory declarations across both widths and 100 `funcref` or `externref` tables under the pinned validator, each with a minimum and optional maximum. Execution has separate [host limits](seed.md#c0-profile). Active data offsets use the selected memory's address type. Element offsets use `i32`. |
+| [State](../tests/extended-const.wat.txt) | Mutable and immutable numeric, vector or reference globals. Initialize with a constant or an immutable imported global of a compatible type. Integer initializers also accept extended constant expressions. Up to 100 memory declarations across both widths and 100 `funcref` or `externref` tables under the pinned validator, each with a minimum and optional maximum. Execution has separate [host limits](seed.md#c0-profile). Active data offsets use the selected memory's address type. Element offsets use `i32`. |
 | [Memory](../examples/compat/bulk.wat) | Scalar loads and stores, optional `offset=N` then `align=N`, size, growth, copy, fill, `memory.init` and `data.drop`. Active and passive data segments, optional names and inline `(memory (data ...))`. Select a [memory](../tests/multi-memory/README.md) by name or number. Omitting a selector still means memory zero. In `memory.copy` the destination selector precedes the source. |
-| [Table](../examples/compat/segments.wat) | Active, passive and declarative segments with function indices or reference expressions. Inline `(table funcref (elem ...))`, `table.init`, `table.copy` and `elem.drop`. Indirect calls use a `funcref` table with a type use or inline signature. See the [reference candidate](#reference-types-and-tables). |
+| [Table](../examples/compat/segments.wat) | Active, passive and declarative segments with function indices or reference expressions. Inline `(table funcref (elem ...))`, `table.init`, `table.copy` and `elem.drop`. Indirect calls use a `funcref` table with a type use or inline signature. See [reference types and tables](#reference-types-and-tables). |
 | [Tests](../examples/compat/report.watt) | Place tests after the function's inline exports, type use, parameters and results, before the first instruction. Local declarations may precede or follow a test. Use numeric arguments with one numeric result or an [expected trap](../examples/contracts/numbers.watt). The lexicographically first export names the binding. Both compilers validate library tests. Only entry tests appear in the separate Wasm suite and JSON report. |
 | [Standalone tests](../examples/agent/checks.watt) | Declare an `interface` with named functions followed by one named `test-suite` targeting it. Use `(test $add (args 2 3) (expect 5))`. Every declared function must match a target export, including functions without cases. Both test and benchmark interfaces require numeric parameters and results even for unused members. |
 
 Use a scalar wrapper to pass test inputs and observe vector results. Standalone test interfaces accept scalar types only, even for an unused member. Both C0 and the guest compiler accept vector parameters and results on functions measured by a [fixed v2 benchmark](measure.md#repeat-a-fixed-input-in-the-native-cli). An unknown annotation between vector lanes counts as whitespace in either source compiler. The native profile command and local WATTLE accept [vector arguments](../docs/measurement-values.md). Scalar programs remain usable on hosts without SIMD. A module that uses vectors requires host support.
 
-The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and C3 on recursion, multiple results and malformed calls. An out-of-bounds, uninitialized or incompatible table entry traps at runtime. The usual fuel limits apply. Typed function references and `return_call_ref` remain outside this profile.
+The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and C3 on recursion, multiple results and malformed calls. An out-of-bounds, uninitialized or incompatible table entry traps at runtime. The usual fuel limits apply. See the [typed call candidate](#typed-function-references) for `return_call_ref`.
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
@@ -78,11 +78,61 @@ For a [branch hint](../tests/branch-hints.wat.txt), write `(@metadata.code.branc
 
 ### Reference types and tables
 
-The WATT-060 candidate adds nullable `funcref` and `externref` to ordinary WAT signatures, globals, locals and blocks in C0 and the guest compiler. Use `ref.null func` or `ref.null extern` for null and `ref.is_null` to test it. A body can use `ref.func` for a function declared by an export, a global initializer or an element segment in the same module. Use a plain Wasm signature at the guest's indirect call boundary. Typed function references and `call_ref` remain outside this profile.
+C0 and the guest compiler support nullable `funcref` and `externref` in ordinary WAT signatures, globals, locals and blocks. Use `ref.null func` or `ref.null extern` for null and `ref.is_null` to test it. A body can use `ref.func` for a function declared by an export, a global initializer or an element segment in the same module. Use a plain Wasm signature at the guest's indirect call boundary.
 
-The [dispatch example](../tests/references/dispatch.wat) selects a table by name or number. Omitting the index selects table zero. `table.copy` takes the destination before the source and requires matching element types. In C0, `table.get` and `table.size` require `table.read` in a declared effect bound. `table.set`, `table.grow` and `table.fill` require `table.write`. Indirect calls still account for every possible callee. A declared effect grants no host access.
+The [dispatch example](../tests/references/dispatch.wat) selects a table by name or number. Omitting the index selects table zero. `table.copy` takes the destination before the source. Its destination must accept the source element type. In C0, `table.get` and `table.size` require `table.read` in a declared effect bound. `table.set`, `table.grow` and `table.fill` require `table.write`. Indirect calls still account for every possible callee. A declared effect grants no host access.
 
-Use the [reference fixtures](../docs/wasm-features.md#reference-types-and-tables) to compare the candidate compilers with WABT. The [native engine test](../tests/unit/cache.rs) and independent V8 check pass an opaque object through two tables and a global. Only the test embeddings supply objects. Keep command inputs and test interfaces scalar.
+Use the [reference fixtures](../docs/wasm-features.md#reference-types-and-tables) to compare both compilers with WABT. The [native engine test](../tests/unit/cache.rs) and independent V8 check pass an opaque object through two tables and a global. Only the test embeddings supply objects. Keep command inputs and test interfaces scalar.
+
+### Typed function references
+
+WATT-061 and the typed tail call in WATT-058 are under review. In the
+[shared example](../tests/typed-references/calls.wat.txt), `$Step` names a
+function type. Push the arguments, then the function reference. Both
+`call_ref $Step` and `return_call_ref $Step` accept `(ref $Step)` and
+`(ref null $Step)`. Either traps on null. A plain `funcref` lacks the
+required signature. The tail form replaces the current frame. The callee
+must supply all the caller's results in order. A non-null result can
+satisfy a nullable result of the same type.
+
+Use [`br_on_null` or `br_on_non_null`](../tests/typed-references/branches.wat.txt)
+to handle null explicitly. The first leaves the non-null reference on
+fall-through. The second passes it to the target on the taken branch.
+`ref.as_non_null` traps on null and preserves the reference's heap type.
+
+For [`br_table`](../scripts/check-c1-typed-covariance.mjs), every target
+including the default must accept the same incoming arguments. On an
+unreachable path, C0 accepts a missing operand for targets expecting
+`funcref` and `externref`. C1 and C3 reject that combination unless a
+target, possibly the default, also expects a typed reference such as
+`(ref null $Step)` or `(ref func)` in **that same position**. A typed
+reference in another position does not qualify. The guest requires
+identical scalar types in corresponding positions. All compilers still
+check known operands against every target, even after `unreachable`.
+
+Initialize a non-nullable local before reading it. In a global or element
+initializer, `ref.null $Step` and an immutable imported global of type
+`(ref $Step)` can supply a `funcref`. An untyped `ref.null func` cannot
+supply `(ref null $Step)`. A defined table with non-nullable elements
+needs an initializer, as in the
+[table and global example](../tests/typed-references/profile.wat.txt).
+Keep the command entry scalar.
+
+For C1 and C3, declare a referenced function type before using it inside
+another type declaration. Each module resolves names and numbers locally.
+[Source imports](#local-bindings) compare signatures including nullability,
+even when the two modules assign different indices. A type-only import
+adds no executable binding. Libraries still cannot supply state or native
+imports. Keep WATT records and distinct types behind functions with
+explicit Wasm signatures. A typed call cannot manufacture a nominal value
+from its scalar representation.
+
+For a guest module with concrete references and a raw
+`metadata.code.branch_hint` section, place native imports before
+`import-source` function bindings. The [guest check](../scripts/check-c1-typed-raw-hints.mjs)
+rejects the reverse order when mapping concrete types to unlinked offsets.
+Prefer instruction annotations. See the [host and validation boundaries](../docs/wasm-features.md#typed-function-reference-candidate)
+before selecting an execution environment.
 
 ### Extended constant expressions
 
