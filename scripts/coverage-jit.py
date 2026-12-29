@@ -45,6 +45,23 @@ JOB_SOURCES = {
     "src/build_jobs/wire.rs",
 }
 
+# These modules land together. The three dedicated unit modules are
+# mapped by the ordinary unit binary, never exempted from the joint gate.
+DURABLE_PRODUCTION = {
+    "src/build_jobs/durable_queue.rs",
+    "src/build_jobs/durable_queue/worker.rs",
+    "src/build_jobs/generation_supervisor.rs",
+    "src/build_jobs/generation_supervisor/build.rs",
+    "src/build_jobs/journal.rs",
+    "src/build_jobs/profile_manifest.rs",
+    "src/build_jobs/retained_products.rs",
+}
+DURABLE_UNITS = {
+    "src/build_jobs/generation_supervisor/tests.rs",
+    "src/build_jobs/journal/tests.rs",
+    "src/build_jobs/profile_manifest/tests.rs",
+}
+
 
 def require(condition, message):
     if not condition:
@@ -72,9 +89,18 @@ def ordinary_paths(paths):
     return set(paths) - {GUARD} - OPTIONAL_SOURCES
 
 
-def inventory(expected, stock):
+def inventory(expected, stock, root=Path(".")):
     paths = set(expected)
     additions = paths & (OPTIONAL_SOURCES | ORDINARY_ADDITIONS)
+    durable = DURABLE_PRODUCTION | DURABLE_UNITS
+    if paths & durable or "mod durable_queue;" in (root / "src/build_jobs.rs").read_text():
+        require(durable <= paths, "incomplete durable build source inventory")
+        for name in DURABLE_UNITS:
+            module = Path(name).parent
+            declaration = f'#[cfg(test)]\n#[path = "{module.name}/tests.rs"]\nmod tests;'
+            require(declaration in (root / module.with_suffix(".rs")).read_text(),
+                    f"review changed unit-only declaration: {name}")
+        additions |= durable
     for group in (OPERATOR_SOURCES, THREAD_SOURCES):
         require(not paths & group or group <= paths, "incomplete optional scope source inventory")
     require(len(expected) == len(paths) == 89 + len(additions) and GUARD in paths,

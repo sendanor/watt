@@ -9,10 +9,12 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tomllib
 
+JIT = runpy.run_path(str(Path(__file__).with_name("coverage-jit.py")))
 INCLUDE = "src/native_profile_main.rs"
 INCLUDE_SHA = "68e99b666f8e7c6fdcf1c29d90e2c41a480c3efdac88c56b729028a023fc51f0"
 SPECIAL = {"jit": {"src/host/test_jit_cache.rs"},
@@ -231,6 +233,9 @@ def scope_inventory(root, tracked):
     excluded = {INCLUDE} | set.union(*SPECIAL.values())
     require(excluded <= tracked, "missing expected optional scope source")
     ordinary = tracked - excluded
+    # Admit the exact same baseline before scheduling any compiler work.
+    # Otherwise a source omission could wait until the JIT supplement.
+    JIT["inventory"](tracked, ordinary, root)
     return {mode: {"features": FEATURES[mode],
                    "roles": sorted(ROLES[mode]),
                    "mapped_sources": sorted(ordinary | SPECIAL.get(mode, set()))}
