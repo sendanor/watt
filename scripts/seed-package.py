@@ -304,7 +304,31 @@ def retained_work(target):
                 pass
 
 
+def frozen_commands(features):
+    base = ["cargo", "--config", "scripts/vendor.toml"]
+    commands = {"build": [*base, "build", "--frozen"],
+                "ordinary": [*base, "test", "--frozen"]}
+    for name, feature, suite in (
+        ("operator", "native-operator-profiles", "native-operator-profile"),
+        ("threads", "native-threads", "native-thread-pair"),
+    ):
+        if feature in features:
+            commands[name] = [*base, "test", "--frozen", "--features", feature, "--test", suite]
+    return commands
+
+
+def check_thread_tests(log):
+    # This entire integration target is Linux-only. Cargo can return success
+    # for zero tests on another target, which proves nothing about the pair.
+    counts = re.findall(rb"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; "
+                        rb"0 measured; 0 filtered out;", log, re.MULTILINE)
+    require(len(counts) == 1 and int(counts[0]) >= 3, "missing native thread process tests")
+
+
 def package(repo, revision, selected, info, pins, registry, features, links, includes):
+    commands = frozen_commands(features)
+    require("threads" not in commands or sys.platform == "linux",
+            "verifying the native thread pair requires Linux")
     require(not git(repo, "status", "--porcelain", "--untracked-files=no")
             and all(line.startswith(b"H ") for line in git(repo, "ls-files", "-v").splitlines()),
             "packaging requires a clean tracked checkout")
@@ -356,17 +380,13 @@ def package(repo, revision, selected, info, pins, registry, features, links, inc
         rustc = subprocess.check_output(["rustc", "--version"], cwd=extracted, env=env, text=True)
         require(rustc.split()[:2] == ["rustc", toolchain], "pinned Rust toolchain unavailable")
         cargo_version = subprocess.check_output(["cargo", "--version"], cwd=extracted, env=env, text=True)
-        base = ["cargo", "--config", "scripts/vendor.toml"]
-        commands = {"build": [*base, "build", "--frozen"],
-                    "ordinary": [*base, "test", "--frozen"]}
-        if "native-operator-profiles" in features:
-            commands["operator"] = [*base, "test", "--frozen", "--features",
-                                    "native-operator-profiles", "--test", "native-operator-profile"]
         for name, command in commands.items():
             print(f"Offline seed {name}: {' '.join(command)}", flush=True)
             with (work / f"{name}.log").open("xb") as log:
                 subprocess.run(command, cwd=extracted, env=env, stdout=log,
                                stderr=subprocess.STDOUT, check=True)
+            if name == "threads":
+                check_thread_tests((work / "threads.log").read_bytes())
         require(git(repo, "rev-parse", "HEAD").decode().strip() == revision
                 and not git(repo, "status", "--porcelain", "--untracked-files=no"),
                 "source changed during package verification")
@@ -397,6 +417,7 @@ def main():
     if args.audit is not None:
         print(json.dumps({"commit": revision, "files": len(info), "direct_pins": pins,
                           "locked_registry_packages": len(registry), "features": sorted(features),
+                          "frozen_commands": frozen_commands(features),
                           "checkout_only_links": links, "literal_rust_includes": includes}, sort_keys=True))
     else:
         package(repo, revision, selected, info, pins, registry, features, links, includes)

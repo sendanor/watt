@@ -33,6 +33,32 @@ checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 
 class ManifestTests(unittest.TestCase):
+    def test_optional_profiles_run_in_separate_frozen_invocations(self):
+        base = ["cargo", "--config", "scripts/vendor.toml"]
+        ordinary = {"build": [*base, "build", "--frozen"],
+                    "ordinary": [*base, "test", "--frozen"]}
+        self.assertEqual(seed.frozen_commands(["test-jit-cache"]), ordinary)
+        operator = [*base, "test", "--frozen", "--features", "native-operator-profiles",
+                    "--test", "native-operator-profile"]
+        threads = [*base, "test", "--frozen", "--features", "native-threads",
+                   "--test", "native-thread-pair"]
+        self.assertEqual(seed.frozen_commands(["native-operator-profiles"]),
+                         {**ordinary, "operator": operator})
+        self.assertEqual(seed.frozen_commands(["native-threads"]), {**ordinary, "threads": threads})
+        self.assertEqual(seed.frozen_commands(["test-jit-cache", "native-threads", "native-operator-profiles"]),
+                         {**ordinary, "operator": operator, "threads": threads})
+
+    def test_thread_pair_requires_unfiltered_linux_results(self):
+        result = (b"running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; "
+                  b"0 measured; 0 filtered out; finished in 0.02s\n")
+        seed.check_thread_tests(result)
+        for bad in (b"", result.replace(b"3 passed", b"0 passed"),
+                    result.replace(b"3 passed", b"2 passed"),
+                    result.replace(b"0 ignored", b"1 ignored"),
+                    result.replace(b"0 filtered", b"1 filtered")):
+            with self.assertRaisesRegex(ValueError, "missing native thread process tests"):
+                seed.check_thread_tests(bad)
+
     def test_empty_audit_fails_before_git_or_packaging(self):
         for value in ("", " "):
             with patch.object(sys, "argv", ["seed-package", "--audit", value]), \

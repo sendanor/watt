@@ -151,20 +151,24 @@ The regular Cargo tests require 100% executable line coverage of the compiler, s
 
 The independent check in `scripts/verify.sh` needs WABT (`wat2wasm`, `wasm-validate`) and Node.js. It assembles reference modules, validates C0 output, checks imports and exports and runs the same suite in a second engine. The expected results are `1,1,0`. Set `WATT` to an absolute executable path to check another build. The earlier check used Rust 1.98.1, Wasmtime 25.0.3, WABT 1.0.41 and Node.js 24. Repeat it with the [current engine pins](../Cargo.toml) before accepting the migration.
 
-At the separately authorized packaging gate, use Python 3.11 or newer and run `scripts/seed.sh` from a clean exact Git checkout. Its read-only manifest audit is `scripts/seed.sh --audit HEAD` (no Cargo or registry access); it checks direct pins, committed public inputs, literal Rust includes and inline Markdown destination paths. The actual packaging command vendors locked dependencies into a new private staging directory, builds the archive from committed public blobs only, checks every extracted byte against its manifest, and runs the frozen build and tests once in a separate empty extraction with a fresh Cargo home and registry access disabled. The optional native operator integration test is also required if its feature is present. It replaces `target/watt-c0.tar.gz` only after successful verification and retains logs and archive identity. A failed gate preserves its private scratch and the previous archive.
+Use Git and Python 3.11 or newer to audit a specific commit with `scripts/seed.sh --audit HEAD`. This read-only check lists the exact Git commit and frozen commands, checks direct pins, committed public inputs, literal Rust includes and inline Markdown destination paths, and needs no Cargo or registry access.
+
+At the separately authorized packaging gate, run `scripts/seed.sh` from a clean checkout of that commit. It vendors locked dependencies into a new private staging directory and builds the archive from committed public blobs and those dependencies. It runs the frozen commands once in an empty extraction with a fresh Cargo home and registry access disabled. It checks every extracted file against the manifest before and after the tests and verifies the archive digest again before replacing `target/watt-c0.tar.gz`. A failed gate preserves its private scratch and the previous archive. A successful gate retains logs and the archive digest.
 
 The archive is the public MIT C0 source distribution, not a full Git checkout. `OFFLINE-SCOPE.md` labels each link to excluded Studio, CI, PLAN.md, BACKLOG.md, CHANGELOG.md and CONTRIBUTING.md files; `SEED-MANIFEST.json` records the Git revision, source and payload hashes, exact dependency pins and feature inventory. Studio retains its separate license. The separate full Git coverage gates above are not an extracted-archive check.
 
-Transfer the archive to a machine with the pinned Rust toolchain, a native linker and Node.js 24 for the tests. In a fresh directory, extract it and run these commands without registry access.
+Use Linux with the pinned Rust toolchain, a native linker, Git, Node.js 24 and `mkfifo` for the full check. The tests need `/proc`, local Unix sockets and a short, writable, private home directory. Extract the archive in an empty directory. Check that the `commit` in `SEED-MANIFEST.json` matches the full Git commit from the audit. Run these commands without registry access.
 
 ```sh
 cargo --config scripts/vendor.toml build --frozen
 cargo --config scripts/vendor.toml test --frozen
 # If SEED-MANIFEST.json lists native-operator-profiles:
 cargo --config scripts/vendor.toml test --frozen --features native-operator-profiles --test native-operator-profile
+# If SEED-MANIFEST.json lists native-threads:
+cargo --config scripts/vendor.toml test --frozen --features native-threads --test native-thread-pair
 ```
 
-Use a fresh Cargo home for an independent distribution proof. The operator companion is a separate explicitly selected local executable, not a default CLI grant; the private development JIT cache is not enabled by these commands.
+Use a fresh Cargo home for an independent distribution proof. Run the [operator companion](../docs/relaxed-simd-profile.md) and [Linux thread pair](../docs/threads.md#explicit-native-pair-candidate) tests separately whenever the corresponding features appear in the manifest. The thread check requires all three process tests with no filters or ignored cases. The ordinary CLI keeps its default permissions. These commands leave the private development JIT cache disabled.
 
 For the optional [host AI adapter](ai.md), run `cargo test --locked --test ai` and `scripts/agent.sh`. The latter also checks the provider bridge with synthetic credentials. Use `cargo test --locked --test ux` for help, diagnostics and disk previews.
 
