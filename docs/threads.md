@@ -39,7 +39,7 @@ and [profiling](../src/measure/profile.rs#L36).
 [authorization of workers and shared memory](../src/host.rs#L93) remains open.
 
 **Studio execution.** The [server Worker](../studio/site/worker/index.ts#L19)
-dispatches requests. [Program invocation](../studio/site/worker/wasm.mjs#L198)
+dispatches requests. [Program invocation](../studio/site/worker/wasm.mjs#L224)
 hands bytes to a [fresh interpreter](../studio/site/worker/policy.mjs#L25).
 [Studio pins](../studio/runtime/Cargo.toml#L14) wasmi 0.46.0 with `std` and
 `simd`. Its [feature set](https://github.com/wasmi-labs/wasmi/blob/50ac76771d631f642e8c4c61bf44c99546024461/crates/wasmi/src/engine/config.rs#L64-L84)
@@ -60,7 +60,7 @@ operator setting and evidence of need.
   adds no byte cap. The [bundled measurement driver](../src/host.rs#L117) has a
   separate scratch allowance.
 * Studio applies [one 8 MiB grant](../studio/runtime/src/lib.rs#L317) to
-  the program and its submitted suite. The [private tool store](../studio/runtime/src/candidate.rs#L484)
+  the program and its submitted suite. The [private tool store](../studio/runtime/src/candidate.rs#L491)
   keeps its own 16 MiB limit. Guests cannot increase these grants.
 
 The [native limiter](../src/host/aggregate.rs#L27) and
