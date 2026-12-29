@@ -17,24 +17,26 @@ outside this review.
 
 ## What the current hosts do
 
-**Validation.** [C0 execution](../src/compiler.rs#L43) uses wasmparser 0.217.1 with
+**Validation.** [C0 execution](../src/compiler.rs#L75) uses wasmparser 0.217.1 with
 [WASM2](https://github.com/bytecodealliance/wasm-tools/blob/5d72003c4857150ed8176bcab12c050d8b135b27/crates/wasmparser/src/features.rs#L240-L247),
-tail calls, extended constants and multiple memories. [Build validation](../src/compiler.rs#L68)
-also accepts standard exceptions. Both exclude `THREADS`. The
-[guest compiler](../bootstrap/compiler.watt#L3995) accepts up to 100 memory32
-declarations per module, including imports. A memory index selects an
+tail calls, extended constants and multiple memories. [Build validation](../src/compiler.rs#L199)
+also accepts standard exceptions and validates eligible memory64 modules.
+Both exclude `THREADS`. The
+[guest compiler](../bootstrap/compiler.watt#L4056) accepts up to 100 memory32
+or memory64 declarations per module, including imports. A memory index selects an
 allocation without granting permission to share it. Neither the
-[instruction encoder](../bootstrap/compiler.watt#L3763) nor the
-[measurement decoder](../bootstrap/measure.watt#L433) handles atomic instructions.
+[instruction encoder](../bootstrap/compiler.watt#L3808) nor the
+[measurement decoder](../bootstrap/measure.watt#L459) handles atomic instructions.
 
-**Native execution.** [Cargo.toml](../Cargo.toml#L23) pins Wasmtime and
+**Native execution.** [Cargo.toml](../Cargo.toml#L53) pins Wasmtime and
 `wasmtime-wasi` to 48.0.12 LTS with default features disabled. WATT requests
 `runtime`, `cranelift`, `std`, `gc-drc`, `anyhow` and `backtrace` for Wasmtime
-and `p1` for WASI. Neither requests `threads`. The [execution profile](../src/host.rs#L62)
-explicitly excludes threads for [cached engines](../src/host/cache.rs#L94)
-and [profiling](../src/measure/profile.rs#L12). Recheck Cargo feature
-unification before any change. [Pure run](../src/host.rs#L198) supplies
-no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L109).
+and `p1` for WASI. Only the optional `native-threads` feature requests
+`wasmtime/threads`. Even with Cargo feature unification, the
+[ordinary and operator profiles](../src/host.rs#L66)
+explicitly exclude threads. The ordinary profile also governs [cached engines](../src/host/cache.rs#L94)
+and [profiling](../src/measure/profile.rs#L12). [Pure run](../src/host.rs#L328) supplies
+no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L132).
 In 25.0.3 the [build feature](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L755-L776)
 set the [default](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a33bf2eec429e91c8114660d28c57/crates/wasmtime/src/config.rs#L1821).
 
@@ -55,9 +57,9 @@ arithmetic and leave the grant unchanged on failure. Preserve module maxima
 and address checks. A separate per-memory ceiling requires an explicit
 operator setting and evidence of need.
 
-* The [native host](../src/host.rs#L91) applies one optional `WATT_MEMORY_BYTES`
+* The [native host](../src/host.rs#L122) applies one optional `WATT_MEMORY_BYTES`
   grant to the program and any submitted test harness. If unset, the host
-  adds no byte cap. The [bundled measurement driver](../src/host.rs#L133) has a
+  adds no byte cap. The [bundled measurement driver](../src/host.rs#L156) has a
   separate scratch allowance.
 * Studio shares [one grant](../studio/runtime/src/lib.rs#L330) between the
   program and its submitted suite. The [default](../studio/runtime/src/lib.rs#L47)
@@ -134,6 +136,76 @@ and cancel every peer. A cooperative stop flag and notify can speed teardown.
 Keep an independent deadline for uncooperative guests. Join native workers
 or terminate and reap the child. Discard run references. Never rely on guest cleanup or a
 final message. Reject late replies. Never reuse shared pages for a new job.
+
+## Explicit native pair candidate
+
+The optional Cargo feature [`native-threads`](../Cargo.toml#L16) builds a separate
+[`watt-thread-pair` executable](../src/thread_pair/main.rs#L319). The ordinary `watt` remains the default
+binary with its original execution and build-validation profiles, even
+when this Cargo feature is selected. The Sites and local Studio interpreter
+and existing memoryless native Studio adapter are unchanged.
+
+```sh
+cargo build --locked --features native-threads --bin watt-thread-pair
+wat2wasm --enable-threads tests/native-thread-pair/pair.wat.txt -o pair.wasm
+target/debug/watt-thread-pair run pair.wasm "$(sha256sum pair.wasm | cut -d' ' -f1)" send receive32
+```
+
+The initial native pair path requires Linux. It opens the operator's
+module with an owned no-follow O_PATH descriptor, verifies a regular
+file before reopening that exact descriptor for I/O, and checks device,
+inode, byte length and SHA-256 identity. A FIFO, special file, final
+symlink or changed inode cannot supply the bytes. Other hosts fail closed
+until equivalent identity and process supervision are verified.
+
+The operator supplies the SHA-256 of the entire Wasm input and names both
+`() -> i32` entries. This recipe always launches two workers. It grants no
+guest spawn capability and sets no language-wide worker cap. The [only import](../src/thread_pair/engine.rs#L89) is `watt.memory`,
+one shared memory32 with equal minimum and maximum. The
+fixed page count can vary. The host checks its byte size once
+against the operator's existing `WATT_MEMORY_BYTES` grant and verifies
+the [allocation](../src/thread_pair/engine.rs#L171). Both stores import that handle.
+A memory declaration never launches a worker. Private memory, tables,
+other imports, active data initializers, start functions and growable shared
+memory are denied. Growing by zero pages returns the current size. Positive growth
+fails under the fixed maximum.
+
+The [total fuel budget](../src/thread_pair/engine.rs#L52) is the lowest of
+the run, test and command grants. The two workers split that budget. A disposable child validates and
+pins the binary before creating the shared memory or executing either entry.
+The [parent](../src/thread_pair/main.rs#L203) checks the deadline across
+startup, file read, validation,
+compilation, both workers, atomic waits and the complete response. A
+private control pipe cancels on parent disappearance. With `--cancel-on-eof`,
+any input or EOF on standard input requests cancellation.
+The parent kills and reaps the child on deadline or cancellation and never
+publishes a partial scalar response. The child starts its own
+[watchdog](../src/thread_pair/main.rs#L150) before accepting the launch
+ticket. The guest has no process-launch or WASI ABI.
+Optional `--trace` emits only fixed host progress and the child PID and
+start time on stderr. The termination checks use that exact process identity
+instead of mistaking a reused PID for a surviving child.
+This local tool trusts the operator running under the same user ID.
+It exposes no server endpoint.
+
+The [process regressions](../tests/native-thread-pair/verify.rs#L117) use the
+[atomic rendezvous fixture](../tests/native-thread-pair/pair.wat.txt), including both wait widths, successful notify, contended RMW,
+misalignment, out-of-bounds, fuel, fixed-growth refusal, variable fixed
+page grants (one byte short), unsupported binding checks, and confirmed
+timeout/cancellation after the sender has woken a real waiter. They verify
+ordinary CLI refusal and a fresh page after each teardown.
+
+```sh
+cargo test --locked --features native-threads --test native-thread-pair
+```
+
+Keep the Linux pair checks separate from the ordinary and operator profiles.
+On an admitted worker with the locked Wasmtime 48 toolchain, require all
+three process tests to pass, including the [teardown](../tests/native-thread-pair/verify.rs#L267)
+and [file identity](../tests/native-thread-pair/verify.rs#L310) controls.
+A filtered or empty test run supplies no evidence of thread execution. Growing shared memory,
+multiple host bindings, guest spawning and Studio integration remain
+outside this scope.
 
 ## Acceptance evidence
 

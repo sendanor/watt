@@ -16,7 +16,10 @@ fn interpreter() -> Engine {
     config
         .consume_fuel(true)
         .wasm_simd(true)
-        .wasm_relaxed_simd(false);
+        .wasm_relaxed_simd(false)
+        // Keep the documented raw interpreter capability explicit. Source
+        // compilation and native operator profile selection are separate.
+        .wasm_memory64(true);
     Engine::new(&config)
 }
 

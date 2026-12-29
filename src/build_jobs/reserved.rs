@@ -2,14 +2,119 @@
 //! No wire request constructs this policy. The service narrows the launcher
 //! thread's affinity before it starts readers or the CLI. Keep independent
 //! operator containment and the legacy host lock during migration.
+use super::admission::observations::{unit_seal, UnitLimits, UnitSeal};
+use super::admission::{descriptor, fd_mount_id, pin_path};
 use super::{admission, digest, directory, Project, Scratch};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeSet;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Evidence from a dedicated operator-provisioned service unit and volume.
+/// The operator must keep the backing filesystem capped and deny access to
+/// other writable filesystems. Sampling never changes either kernel policy.
+pub(super) struct ServiceUnit {
+    root: PathBuf,
+    path: PathBuf,
+    limits: UnitLimits,
+    unit: UnitSeal,
+    volume_cap: u64,
+    volume: (u64, u64),
+}
+
+pub(super) struct ServiceMinimum {
+    pub(super) memory: u64,
+    pub(super) tasks: u64,
+    pub(super) disk: u64,
+}
+
+impl ServiceMinimum {
+    pub(super) fn check(&self, memory: u64, tasks: u64, disk: u64) -> Result<()> {
+        ensure!(
+            memory >= self.memory,
+            "service memory cannot fit worker and memory floor"
+        );
+        ensure!(
+            tasks >= self.tasks,
+            "service tasks cannot fit supervisor, worker and PID floor"
+        );
+        ensure!(
+            disk >= self.disk,
+            "service volume cannot fit worker disk reservation"
+        );
+        Ok(())
+    }
+}
+
+fn volume_total(blocks: u64, fragment_bytes: u64, cap: u64) -> Result<u64> {
+    let bytes = blocks
+        .checked_mul(fragment_bytes)
+        .context("service volume capacity overflow")?;
+    ensure!(
+        bytes != 0 && bytes <= cap,
+        "service volume exceeds cap or reports no capacity"
+    );
+    Ok(bytes)
+}
+
+impl ServiceUnit {
+    pub(super) fn capture(
+        root: &Path,
+        path: &Path,
+        limits: UnitLimits,
+        volume_cap: u64,
+        scratch: &Path,
+        profiles: &Path,
+        minimum: &ServiceMinimum,
+    ) -> Result<Self> {
+        let unit = unit_seal(root, path, limits)?;
+        let volume = Self::volume(&pin_path(scratch)?, &pin_path(profiles)?, volume_cap)?;
+        let (memory, tasks) = unit.capacities();
+        minimum.check(memory, tasks, volume.1)?;
+        Ok(Self {
+            root: root.into(),
+            path: path.into(),
+            limits,
+            unit,
+            volume_cap,
+            volume,
+        })
+    }
+
+    fn volume(scratch: &File, profiles: &File, cap: u64) -> Result<(u64, u64)> {
+        let mount = fd_mount_id(scratch)?;
+        ensure!(
+            fd_mount_id(profiles)? == mount,
+            "service scratch and profiles cross mounts"
+        );
+        let bytes = |root: &File| {
+            let volume = rustix::fs::fstatvfs(File::open(descriptor(root))?)?;
+            volume_total(volume.f_blocks, volume.f_frsize, cap)
+        };
+        let total = bytes(scratch)?;
+        ensure!(bytes(profiles)? == total, "service volume capacity differs");
+        Ok((mount, total))
+    }
+
+    pub(super) fn verify(&self, scratch: &File, profiles: &File) -> Result<()> {
+        ensure!(
+            unit_seal(&self.root, &self.path, self.limits)? == self.unit,
+            "service cgroup controls or identity changed"
+        );
+        ensure!(
+            Self::volume(scratch, profiles, self.volume_cap)? == self.volume,
+            "service volume mount or capacity changed"
+        );
+        Ok(())
+    }
+
+    fn verify_paths(&self, scratch: &Path, profiles: &Path) -> Result<()> {
+        self.verify(&pin_path(scratch)?, &pin_path(profiles)?)
+    }
+}
 
 /// The trusted operator chooses conservative resource reservations, captures
 /// current physical-host availability separately, and retains profile files.
@@ -23,6 +128,7 @@ pub struct Policy {
     disk: u64,
     profile_root: PathBuf,
     profile_identity: (u64, u64),
+    service_unit: Option<Arc<ServiceUnit>>,
 }
 impl Policy {
     pub fn new(
@@ -46,7 +152,16 @@ impl Policy {
             disk,
             profile_root,
             profile_identity,
+            service_unit: None,
         })
+    }
+    pub(super) fn service_unit(mut self, unit: ServiceUnit) -> Result<Self> {
+        ensure!(
+            unit.volume.0 == self.pool.mount_id(),
+            "service volume crosses admission mount"
+        );
+        self.service_unit = Some(Arc::new(unit));
+        Ok(self)
     }
     pub(super) fn enforce(mut self) -> Result<Self> {
         ensure!(
@@ -102,6 +217,15 @@ impl Policy {
                     && !self.profile_root.starts_with(root),
                 "profile root overlaps project directory"
             );
+        }
+        if let Some(unit) = &self.service_unit {
+            unit.verify_paths(&project.storage, &self.profile_root)?;
+            for path in [&project.root, &project.output, &project.compiler] {
+                ensure!(
+                    fd_mount_id(&pin_path(path)?)? == unit.volume.0,
+                    "service project resources cross the admission mount"
+                );
+            }
         }
         Ok(())
     }
@@ -179,6 +303,7 @@ impl Policy {
                     disk: self.disk,
                     // Account for the launcher and both pipe reader threads.
                     tasks: self.tasks - 3,
+                    service_unit: self.service_unit.clone(),
                 },
             }),
             profiles,
@@ -198,7 +323,10 @@ impl Placement {
     // Set the affinity of this disposable worker thread only. Linux
     // inherits its mask on thread creation and across exec. Intersect
     // with the current grant again in case the service lost CPUs.
-    pub(super) fn bind(&self) -> Result<()> {
+    pub(super) fn bind(&self, work: &Path, profiles: &Path) -> Result<()> {
+        if let Some(unit) = &self.limit.service_unit {
+            unit.verify_paths(work, profiles)?;
+        }
         use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
         let inherited = sched_getaffinity(None)?;
         let mut mask = CpuSet::new();

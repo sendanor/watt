@@ -1,5 +1,5 @@
 use super::*;
-use crate::output::single_line;
+use crate::{compiler::ExecutionProfile, output::single_line};
 use native::{Bound, Invocation, Results};
 use probes::Site;
 use std::sync::{mpsc, Arc, Mutex};
@@ -10,7 +10,11 @@ pub(super) type Stack = Vec<Option<usize>>;
 const SAMPLE_STACK_FRAMES: usize = 64;
 
 fn profile_engine(sample: bool) -> Result<Engine> {
-    let mut config = host::runtime_config();
+    profile_engine_for(sample, ExecutionProfile::Deterministic)
+}
+
+fn profile_engine_for(sample: bool, profile: ExecutionProfile) -> Result<Engine> {
+    let mut config = host::runtime_config_for(profile);
     // Precompiled inputs run once before the counter pass.
     config.epoch_interruption(sample).generate_address_map(true);
     if sample {
@@ -29,11 +33,17 @@ struct Policy {
     fuel: host::FuelBudget,
     period_us: u64,
     ticks: u64,
+    profile: ExecutionProfile,
 }
 
 impl Policy {
     fn read() -> Result<Self> {
+        Self::read_for(ExecutionProfile::Deterministic)
+    }
+
+    fn read_for(profile: ExecutionProfile) -> Result<Self> {
         Ok(Self {
+            profile,
             fuel: host::FuelBudget::read("WATT_PROFILE_FUEL", 500_000_000)?,
             period_us: host::allowance("WATT_PROFILE_PERIOD_US", 200)?,
             ticks: host::allowance("WATT_PROFILE_TICKS", 4096)?,
@@ -48,10 +58,18 @@ impl Policy {
         sample: bool,
         prefix: &str,
     ) -> Result<(Results, u64, Vec<Stack>)> {
-        let engine = profile_engine(sample)?;
+        // The original, counted copy and sampled original must each pass
+        // the selected profile gate before creating any wider guest engine.
+        // A rewriter cannot authorize a different proposal or table64.
+        let engine = if self.profile == ExecutionProfile::Deterministic {
+            profile_engine(sample)?
+        } else {
+            compiler::validate_with_profile(bytes, self.profile)?;
+            profile_engine_for(sample, self.profile)?
+        };
         let module = Module::from_binary(&engine, bytes)?;
         let buffers = invocation.prepare(&module)?;
-        let mut store = host::store(&engine)?;
+        let mut store = host::store_for_profile(&engine, self.profile)?;
         store.set_fuel(self.fuel.limit)?;
         store.set_epoch_deadline(1);
         // Check portable profile transitions before publishing either report.
@@ -241,6 +259,7 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
             o.pprof.is_some(),
             (!prebuilt).then_some(&sources),
             !o.no_sampling,
+            ExecutionProfile::Deterministic,
         )?;
         reports::save(o, workspace.outputs, &report.pprof, &report.json)?;
         report.print();
@@ -389,7 +408,43 @@ pub(crate) fn profile_guest(
         pprof,
         sources,
         sample,
+        ExecutionProfile::Deterministic,
     )
+}
+
+// The caller consumes the explicit operator capability. Raw binaries do not
+// carry trusted source locations; report original offsets and mark source
+// locations unavailable. JSON on stdout is the only output transport here.
+#[cfg(feature = "native-operator-profiles")]
+pub(crate) fn profile_operator_memory64(
+    bytes: &[u8],
+    name: &str,
+    arguments: &[String],
+    iterations: u32,
+    sample: bool,
+) -> Result<GuestProfile> {
+    ensure!(
+        (1..=100).contains(&iterations),
+        "expected 1..100 profile iterations"
+    );
+    ensure!(
+        bytes.len() <= RAW_PROFILE_MAX_BYTES,
+        "invalid profile size or iterations"
+    );
+    compiler::validate_with_profile(bytes, ExecutionProfile::Memory64)?;
+    let mut report = profile_wasm(
+        bytes,
+        &mut Invocation::new(name, iterations, Some(arguments)),
+        "json",
+        false,
+        None,
+        sample,
+        ExecutionProfile::Memory64,
+    )?;
+    let mut json: Value = serde_json::from_str(&report.json)?;
+    json["wasm_profile"] = json!("memory64");
+    report.json = json.to_string();
+    Ok(report)
 }
 
 fn profile_wasm(
@@ -399,10 +454,16 @@ fn profile_wasm(
     pprof: bool,
     sources: Option<&ProfileSources>,
     sample: bool,
+    profile: ExecutionProfile,
 ) -> Result<GuestProfile> {
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    ensure!(
+        profile == ExecutionProfile::Deterministic || profile == ExecutionProfile::Memory64,
+        "only memory64 authorizes the selected native profile operation"
+    );
     let name = invocation.name;
     let n = invocation.iterations;
-    let policy = Policy::read()?;
+    let policy = Policy::read_for(profile)?;
     // The WATT attribute and pprof ABIs accept at most 4096 stacks.
     ensure!(
         !sample || policy.ticks <= 4096,
@@ -440,12 +501,12 @@ fn profile_wasm(
         }
     }
     ensure!(
-        bytes.len() <= 1048576 && (1..=100).contains(&n),
+        bytes.len() <= RAW_PROFILE_MAX_BYTES && (1..=100).contains(&n),
         "invalid profile size or iterations"
     );
     // Prebuilt profiles bypass the normal module cache. Apply the same
     // execution profile before any target can be instantiated.
-    compiler::validate(bytes)?;
+    compiler::validate_with_profile(bytes, profile)?;
     preflight(bytes)
         .map_err(|error| host::Rejection(single_line(&error.to_string()).into_owned()))?;
     // The WATT driver owns the sequence. Only the local epoch sampler is
@@ -455,7 +516,14 @@ fn profile_wasm(
     const COUNTED: u32 = 2;
     const EPOCH: u32 = 3;
     const READY: u32 = 5;
-    let (mut store, fuel) = driver_store(&engine)?;
+    let (mut store, fuel) = if profile == ExecutionProfile::Deterministic {
+        driver_store(&engine)?
+    } else {
+        let mut store = host::store_for_profile(&engine, profile)?;
+        let fuel = host::FuelBudget::read("WATT_PROFILE_DRIVER_FUEL", 100_000_000)?;
+        store.set_fuel(fuel.limit)?;
+        (store, fuel)
+    };
     let meter = module.instantiate(&mut store)?;
     let begin = meter.get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "profile_begin")?;
     let step =
@@ -506,7 +574,12 @@ fn profile_wasm(
     let copy = &data[2097152..2097152 + size];
     let (observed, counted, _) = policy.execute(copy, invocation, &mut sites, false, &prefix)?;
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
-    let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
+    let growth_bytes = sites
+        .iter()
+        .filter_map(|s| s.growth_pages)
+        .try_fold(0u64, |sum, pages| sum.checked_add(pages))
+        .and_then(|pages| pages.checked_mul(65536))
+        .context("profile growth byte count exceeds u64")?;
     let digest = sha(bytes);
     let instrumented_sha256 = sha(copy);
     let sites_len = sites.len() as u32;
@@ -564,6 +637,10 @@ fn profile_wasm(
     // The WATT writer reuses the attribution arena after the last read.
     let limitations = meter.get_typed_func::<(u32, u32, u32), u32>(&mut store, "limitations")?;
     let mapped = sites.iter().all(|site| site.line != 0);
+    // An empty raw selected module has no trusted source map either; do not
+    // mistake the vacuously true `all` above for mapped source evidence.
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    let mapped = mapped && (profile != ExecutionProfile::Memory64 || sources.is_some());
     let len = limitations
         .call(&mut store, (stacks.len() as u32, u32::from(mapped), 1))
         .map_err(fuel.on_error())? as usize;

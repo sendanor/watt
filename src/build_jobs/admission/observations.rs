@@ -1,7 +1,7 @@
 //! Read-only Linux inputs for the cooperating host controller. Sample on the
 //! launch thread immediately before try_start. This neither sets affinity nor
 //! enforces process-tree limits. A changing host is not an atomic snapshot.
-use super::{check, descriptor, fd_mount_id, invalid, mount_path, pin_path, Available, Budget};
+use super::{check, descriptor, fd_mount_id, id, invalid, mount_path, pin_path, Available, Budget};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Result;
@@ -165,22 +165,198 @@ fn remaining(max: &str, current: &str) -> Result<u64> {
     }
 }
 
+fn read_sample(path: &Path, mount: Option<u64>) -> Result<String> {
+    if let Some(expected) = mount {
+        // Refuse bind-mounted controls, symlinks and special files before
+        // reopening the exact pinned kernel file for reading.
+        let file = pin_path(path)?;
+        check(
+            file.metadata()?.is_file() && fd_mount_id(&file)? == expected,
+            "invalid cgroup control",
+        )?;
+        fs::read_to_string(descriptor(&file))
+    } else {
+        fs::read_to_string(path)
+    }
+}
+
+/// Operator-pinned ceilings on the worker unit as a whole. CPU bandwidth is
+/// the ratio of quota to period rather than a count of individual children.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnitLimits {
+    pub cpu_quota_us: u64,
+    pub cpu_period_us: u64,
+    pub memory_bytes: u64,
+    pub swap_bytes: u64,
+    pub tasks: u64,
+}
+
+const UNIT_LIMITS: [&str; 4] = ["cpu.max", "memory.max", "memory.swap.max", "pids.max"];
+
+/// Recheck the process and dispatch thread in the exact operator-approved
+/// domain on the full host cgroup2 mount. Call from inside the worker unit
+/// immediately before dispatch. The operator owns the mount namespace,
+/// disables delegation and keeps workers under the ordinary CPU scheduler.
+/// This checks a live ceiling, not ownership of later scheduling or migration,
+/// disk quotas, atomic control updates, or process-tree cleanup.
+pub fn verify_unit(cgroup_root: &Path, unit: &Path, limits: UnitLimits) -> Result<()> {
+    unit_seal(cgroup_root, unit, limits).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct UnitSeal {
+    mount: u64,
+    directory: (u64, u64),
+    controls: UnitLimits,
+    memory_capacity: u64,
+    task_capacity: u64,
+}
+
+impl UnitSeal {
+    pub(crate) fn capacities(&self) -> (u64, u64) {
+        (self.memory_capacity, self.task_capacity)
+    }
+}
+
+pub(crate) fn unit_seal(cgroup_root: &Path, unit: &Path, limits: UnitLimits) -> Result<UnitSeal> {
+    check_unit_path(cgroup_root, unit)?;
+    let pinned = pin_path(unit)?;
+    let identity = pinned.metadata()?;
+    check(identity.is_dir(), "expected worker cgroup directory")?;
+    let (mount, controls, (memory_capacity, task_capacity)) =
+        verify_unit_sample(cgroup_root, unit, limits, read_sample)?;
+    let current = pin_path(unit)?;
+    check(
+        fd_mount_id(&pinned)? == mount
+            && fd_mount_id(&current)? == mount
+            && id(&identity) == id(&current.metadata()?),
+        "worker cgroup changed during verification",
+    )?;
+    Ok(UnitSeal {
+        mount,
+        directory: id(&identity),
+        controls,
+        memory_capacity,
+        task_capacity,
+    })
+}
+
+fn check_unit_path(cgroup_root: &Path, unit: &Path) -> Result<()> {
+    check(
+        cgroup_root.is_absolute() && unit.starts_with(cgroup_root) && unit != cgroup_root,
+        "expected an exact worker unit below the host cgroup root",
+    )
+}
+
+fn unit_limits(read: impl Fn(&str) -> Result<String>) -> Result<UnitLimits> {
+    check(
+        read("cgroup.type")?.trim() == "domain",
+        "expected a domain cgroup",
+    )?;
+    let cpu = read("cpu.max")?;
+    let mut fields = cpu.split_ascii_whitespace();
+    let cpu_quota_us = number(fields.next().unwrap_or_default())?;
+    let cpu_period_us = number(fields.next().unwrap_or_default())?;
+    check(
+        fields.next().is_none() && cpu_quota_us > 0 && cpu_period_us > 0,
+        "invalid cgroup CPU ceiling",
+    )?;
+    check(
+        number(read("cpu.max.burst")?.trim())? == 0,
+        "unexpected cgroup CPU burst",
+    )?;
+    Ok(UnitLimits {
+        cpu_quota_us,
+        cpu_period_us,
+        memory_bytes: number(read("memory.max")?.trim())?,
+        swap_bytes: number(read("memory.swap.max")?.trim())?,
+        tasks: number(read("pids.max")?.trim())?,
+    })
+}
+
+fn verify_unit_sample(
+    root: &Path,
+    unit: &Path,
+    limits: UnitLimits,
+    read: impl Fn(&Path, Option<u64>) -> Result<String>,
+) -> Result<(u64, UnitLimits, (u64, u64))> {
+    check_unit_path(root, unit)?;
+    check(
+        limits.cpu_quota_us > 0
+            && limits.cpu_period_us > 0
+            && limits.memory_bytes > 0
+            && limits.tasks > 0,
+        "invalid operator worker ceilings",
+    )?;
+    let proc = |name| read(Path::new(name), None);
+    let scope = || -> Result<u64> {
+        let mounts = proc("/proc/thread-self/mountinfo")?;
+        let (mount, process) = membership(&proc("/proc/self/cgroup")?, &mounts, root)?;
+        let thread = membership(&proc("/proc/thread-self/cgroup")?, &mounts, root)?;
+        check(
+            process == unit && thread == (mount, process),
+            "worker outside the approved cgroup",
+        )?;
+        Ok(mount)
+    };
+    let mount = scope()?;
+    let controllers = read(&root.join("cgroup.controllers"), Some(mount))?;
+    for name in ["cpu", "memory", "pids"] {
+        check(
+            controllers
+                .split_ascii_whitespace()
+                .any(|entry| entry == name),
+            "missing worker cgroup controller",
+        )?;
+    }
+    // A non-root subtree under a private namespace may report mount root "/".
+    // Refuse root controls that exist only on non-root kernel cgroups.
+    for name in UNIT_LIMITS {
+        match read(&root.join(name), Some(mount)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(invalid("cgroup ancestors hidden at mount root")),
+        }
+    }
+    let sample = || unit_limits(|name| read(&unit.join(name), Some(mount)));
+    let observed = sample()?;
+    // u128 can represent the exact product of any two u64 values.
+    check(
+        u128::from(observed.cpu_quota_us) * u128::from(limits.cpu_period_us)
+            <= u128::from(limits.cpu_quota_us) * u128::from(observed.cpu_period_us),
+        "worker cgroup CPU ceiling exceeds the grant",
+    )?;
+    check(
+        observed.memory_bytes <= limits.memory_bytes
+            && observed.swap_bytes <= limits.swap_bytes
+            && observed.tasks <= limits.tasks,
+        "worker cgroup memory, swap or task ceiling exceeds the grant",
+    )?;
+    let ancestor_limits = || -> Result<(u64, u64)> {
+        let mut capacity = (observed.memory_bytes, observed.tasks);
+        for parent in unit.ancestors().skip(1).take_while(|dir| *dir != root) {
+            let ceiling = |name| -> Result<u64> {
+                match read(&parent.join(name), Some(mount))?.trim() {
+                    "max" => Ok(u64::MAX),
+                    value => number(value),
+                }
+            };
+            capacity.0 = capacity.0.min(ceiling("memory.max")?);
+            capacity.1 = capacity.1.min(ceiling("pids.max")?);
+        }
+        Ok(capacity)
+    };
+    let capacity = ancestor_limits()?;
+    check(
+        sample()? == observed && ancestor_limits()? == capacity && scope()? == mount,
+        "worker cgroup changed during verification",
+    )?;
+    Ok((mount, observed, capacity))
+}
+
 impl HostView<'_> {
     pub fn observe(&self) -> Result<Observation> {
-        self.sample(|path, mount| {
-            if let Some(expected) = mount {
-                // Refuse bind-mounted controls, symlinks and special files
-                // before reopening the exact pinned kernel file for reading.
-                let file = pin_path(path)?;
-                check(
-                    file.metadata()?.is_file() && fd_mount_id(&file)? == expected,
-                    "invalid cgroup control",
-                )?;
-                fs::read_to_string(descriptor(&file))
-            } else {
-                fs::read_to_string(path)
-            }
-        })
+        self.sample(read_sample)
     }
 
     fn sample(&self, read: impl Fn(&Path, Option<u64>) -> Result<String>) -> Result<Observation> {

@@ -27,7 +27,15 @@ fn operator(p: &Project, args: &[&str], code: i32, grants: &[(&str, &str)]) -> S
     ] {
         command.env(key, p.0.join("cache"));
     }
-    for key in ["WATT_RUN_FUEL", "WATT_MEMORY_BYTES", "WATT_TABLE_ELEMENTS"] {
+    for key in [
+        "WATT_RUN_FUEL",
+        "WATT_MEMORY_BYTES",
+        "WATT_TABLE_ELEMENTS",
+        "WATT_PROFILE_FUEL",
+        "WATT_PROFILE_DRIVER_FUEL",
+        "WATT_PROFILE_TICKS",
+        "WATT_PROFILE_PERIOD_US",
+    ] {
         command.env_remove(key);
     }
     command.envs(grants.iter().copied());
@@ -93,6 +101,31 @@ fn operator_runs_allowed_sets_without_widening_ordinary_authority_or_caches() {
 #[test]
 fn operator_refuses_bad_requests_invalid_modules_and_other_proposals() {
     let p = Project::new("native-operator-denials");
+    for flag in ["--help", "help"] {
+        let help = operator(&p, &[flag], 0, &[]);
+        assert!(help.contains("watt-native-profile run FILE.wasm"));
+    }
+    let missing = operator(
+        &p,
+        &["run", "missing.wasm", "--wasm-profile", "exceptions"],
+        2,
+        &[],
+    );
+    assert!(missing.contains("read missing.wasm"), "{missing}");
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let output = Command::new(OPERATOR)
+            .current_dir(&p.0)
+            .arg(OsStr::from_bytes(b"\xff"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("expected UTF-8 command arguments")
+        );
+    }
     fs::create_dir(p.0.join("cache")).unwrap();
     for args in [
         vec!["run", "missing.wasm"],
@@ -551,7 +584,14 @@ fn operator_memory64_refuses_combined_proposals_and_ungranted_routes_before_exec
             "--wasm-profile",
             "exceptions",
         ],
-        vec!["profile", "missing.wasm", "--wasm-profile", "memory64"],
+        vec![
+            "profile",
+            "missing.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--report",
+            "missing.json",
+        ],
     ] {
         let err = operator(&p, &args, 2, &[]);
         assert!(!err.contains("read missing"), "{args:?}: {err}");
@@ -624,4 +664,247 @@ fn operator_memory64_refuses_combined_proposals_and_ungranted_routes_before_exec
     assert_eq!(p.cli(&["run", "raw.wasm"], 0), "42\n");
     assert!(!p.0.join("missing.disk").exists());
     assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn operator_memory64_profile_reports_exact_mixed_growth_and_numeric_results() {
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    let p = Project::new("native-operator-memory64-profile");
+    fs::create_dir(p.0.join("cache")).unwrap();
+    p.put("cache/sentinel", "unchanged");
+    p.put("source.wat", include_str!("memory64/profile-grow.wat.txt"));
+    p.cli(&["build", "source.wat", "-o", "raw.wasm", "--no-cache"], 0);
+    let bytes = p.read("raw.wasm");
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    assert!(p
+        .cli(&["profile", "raw.wasm", "--invoke", "grow64"], 2)
+        .contains("memory64 is not supported"));
+    let profile = |name: &str, grant: &str, sample: bool| -> Value {
+        let mut args = vec![
+            "profile",
+            "raw.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--invoke",
+            name,
+            "--iterations",
+            "2",
+        ];
+        if !sample {
+            args.push("--no-sampling");
+        }
+        serde_json::from_str(&operator(
+            &p,
+            &args,
+            0,
+            &[("WATT_MEMORY_BYTES", grant), ("WATT_PROFILE_TICKS", "1")],
+        ))
+        .unwrap()
+    };
+    for (name, results) in [
+        ("grow32", json!([1, -1])),
+        (
+            "grow64",
+            json!([["0x0000000000000001"], ["0xffffffffffffffff"]]),
+        ),
+    ] {
+        let report = profile(name, "196608", false);
+        assert_eq!(report["wasm_profile"], "memory64");
+        assert_eq!(report["wasm_sha256"], sha);
+        let instrumented = report["instrumented_sha256"]
+            .as_str()
+            .expect("missing instrumented module SHA-256");
+        assert!(
+            instrumented.len() == 64
+                && instrumented
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid instrumented module SHA-256: {instrumented}"
+        );
+        assert_ne!(instrumented, sha);
+        assert_eq!(report["results"], results);
+        assert_eq!(report["growth_bytes"], 65536);
+        let growth: Vec<_> = report["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|site| site["growth_pages"].as_u64().unwrap_or_default() != 0)
+            .collect();
+        assert_eq!(growth.len(), 1);
+        assert_eq!(growth[0]["growth_pages"], 1);
+        assert_eq!(growth[0]["hits"], 2);
+        assert_eq!(report["cpu"]["enabled"], false);
+        assert!(report["unavailable"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("source_locations")));
+        assert!(report["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|site| site["line"] == 0 && site["column"] == 0));
+        if name == "grow64" {
+            assert_eq!(report["signature"]["results"], json!(["i64"]));
+        }
+    }
+    let denied_growth = profile("grow64", "131072", false);
+    assert_eq!(denied_growth["growth_bytes"], 0);
+    assert_eq!(
+        denied_growth["results"],
+        json!([["0xffffffffffffffff"], ["0xffffffffffffffff"]])
+    );
+    let sampled = profile("grow64", "196608", true);
+    assert_eq!(sampled["cpu"]["enabled"], true);
+    assert_eq!(
+        sampled["results"],
+        json!([["0x0000000000000001"], ["0xffffffffffffffff"]])
+    );
+    if usize::BITS > 32 {
+        let wide_grant = profile("grow64", "4294967297", false);
+        assert_eq!(wide_grant["growth_bytes"], 65536);
+    }
+    assert_eq!(p.read("raw.wasm"), bytes);
+    assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 1);
+    assert_eq!(p.read("cache/sentinel"), b"unchanged");
+    // A genuinely empty raw invocation still has no source locations.
+    put(&p, "(module (memory i64 1) (func (export \"main\")))");
+    let empty: Value = serde_json::from_str(&operator(
+        &p,
+        &[
+            "profile",
+            "raw.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--iterations",
+            "2",
+            "--no-sampling",
+        ],
+        0,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(empty["results"], json!([[], []]));
+    assert_eq!(empty["instructions"], 0);
+    assert!(empty["unavailable"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("source_locations")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn operator_memory64_profile_refuses_ungranted_routes_and_withholds_reports_on_traps() {
+    let p = Project::new("native-operator-memory64-profile-denials");
+    fs::create_dir(p.0.join("cache")).unwrap();
+    for extra in [
+        vec!["--wasi"],
+        vec!["--root", "missing"],
+        vec!["--disk", "missing.disk"],
+        vec!["--report", "missing.json"],
+        vec!["--pprof", "missing.pb"],
+        vec!["--iterations", "0"],
+        vec!["--iterations", "101"],
+        vec!["--invoke", "main", "--invoke", "other"],
+        vec!["--wasm-profile", "exceptions"],
+        vec!["--no-sampling", "--no-sampling"],
+    ] {
+        let mut args = vec!["profile", "missing.wasm", "--wasm-profile", "memory64"];
+        args.extend(extra);
+        assert!(
+            !operator(&p, &args, 2, &[]).contains("read missing"),
+            "{args:?}"
+        );
+    }
+    fs::write(p.0.join("large.wasm"), vec![0; 1048577]).unwrap();
+    assert!(operator(
+        &p,
+        &["profile", "large.wasm", "--wasm-profile", "memory64"],
+        2,
+        &[]
+    )
+    .contains("invalid profile size or iterations"));
+    for denied in ["exceptions", "relaxed-simd", "deterministic"] {
+        assert!(!operator(
+            &p,
+            &["profile", "missing.wasm", "--wasm-profile", denied],
+            2,
+            &[]
+        )
+        .contains("read missing"));
+    }
+    for source in [
+        "(module (memory i64 1) (table i64 1 funcref))",
+        r#"(module (import "env" "wide" (table i64 1 funcref)) (memory i64 1))"#,
+    ] {
+        let bytes = put(&p, source);
+        assert!(operator(
+            &p,
+            &["profile", "raw.wasm", "--wasm-profile", "memory64"],
+            2,
+            &[]
+        )
+        .contains("table64 remains unsupported"));
+        assert_eq!(p.read("raw.wasm"), bytes);
+    }
+    put(&p, "(module (memory i64 1) (func $start unreachable) (start $start) (func (export \"main\") (result i32) i32.const 42))");
+    assert!(operator(
+        &p,
+        &["profile", "raw.wasm", "--wasm-profile", "memory64"],
+        2,
+        &[]
+    )
+    .contains("profile disallows start functions"));
+    let bytes = put(
+        &p,
+        r#"(module (memory i64 1) (func (export "at") (param i64) (result i32) (i32.load8_u (local.get 0))))"#,
+    );
+    let mut args = vec![
+        "profile",
+        "raw.wasm",
+        "--wasm-profile",
+        "memory64",
+        "--invoke",
+        "at",
+        "--no-sampling",
+        "--arg",
+        "0",
+    ];
+    let report: serde_json::Value = serde_json::from_str(&operator(&p, &args, 0, &[])).unwrap();
+    assert_eq!(report["signature"]["params"], serde_json::json!(["i64"]));
+    assert_eq!(report["results"], serde_json::json!([["0x00000000"]]));
+    *args.last_mut().unwrap() = "4294967296";
+    assert!(operator(&p, &args, 2, &[]).contains("out of bounds"));
+    assert_eq!(p.read("raw.wasm"), bytes);
+    assert!(!p.0.join("missing.json").exists());
+    assert!(!p.0.join("missing.pb").exists());
+    assert!(!p.0.join("missing.disk").exists());
+    assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 0);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn operator_memory64_measurement_fails_closed_without_a_safe_file_input_adapter() {
+    let p = Project::new("memory64-measurement-platform");
+    put(
+        &p,
+        "(module (memory i64 1) (func (export \"main\") (result i32) i32.const 42))",
+    );
+    assert_eq!(
+        operator(
+            &p,
+            &["run", "raw.wasm", "--wasm-profile", "memory64"],
+            0,
+            &[]
+        ),
+        "42\n"
+    );
+    let error = operator(
+        &p,
+        &["profile", "raw.wasm", "--wasm-profile", "memory64"],
+        2,
+        &[],
+    );
+    assert!(error.contains("currently Linux with procfs"), "{error}");
 }

@@ -11,6 +11,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,7 @@ pub(super) struct Resources {
     pub(super) memory: u64,
     pub(super) disk: u64,
     pub(super) tasks: u64,
+    pub(super) service_unit: Option<Arc<super::reserved::ServiceUnit>>,
 }
 
 struct WatchedTree<'a> {
@@ -239,6 +241,13 @@ fn tree_blocks(
 }
 
 impl ResourceMonitor<'_> {
+    fn verify_service_unit(&self) -> Result<()> {
+        if let Some(unit) = &self.budget.service_unit {
+            unit.verify(&self.work.pin, &self.profiles.pin)?;
+        }
+        Ok(())
+    }
+
     fn disk(&self, limits: &Limits<'_>) -> Result<()> {
         let mut used = 0;
         tree_blocks(&self.work, &mut used, self.budget.disk, limits)?;
@@ -679,6 +688,12 @@ fn run_monitored(
                 limits.collect(err)
             }
         })?;
+        if let Some(resources) = resources {
+            if let Err(error) = resources.verify_service_unit() {
+                *child_safe = false;
+                return Err(error);
+            }
+        }
         limits.check()?;
         *child_safe = false;
         let mut child = match command.stdout(to_out).stderr(to_err).spawn() {
@@ -718,15 +733,11 @@ fn run_monitored(
     });
     // thread::scope has stopped all output readers, including on an error.
     // A panic or failed wait leaves proof false; no reservation can retire.
-    if reaped
-        && (!reserved || (stdout_eof.load(Ordering::Acquire) && stderr_eof.load(Ordering::Acquire)))
-    {
-        // This is direct-child/pipe evidence, NOT proof against a process
-        // escaping and closing its pipes. Production requires the separate
-        // trusted supervisor containment contract.
-        *child_safe = true;
-    }
-    let (status, stdout, stderr) = completed?;
+    let verified = resources.map_or(Ok(()), ResourceMonitor::verify_service_unit);
+    let stopped = reaped
+        && (!reserved
+            || (stdout_eof.load(Ordering::Acquire) && stderr_eof.load(Ordering::Acquire)));
+    let (status, stdout, stderr) = complete_monitored(completed, verified, stopped, child_safe)?;
     // Report a failed wait before checking for late cancellation or timeout.
     limits.check()?;
     if let Some(resources) = resources {
@@ -735,10 +746,69 @@ fn run_monitored(
     Ok((status, stdout, stderr))
 }
 
+fn complete_monitored(
+    completed: Result<(i32, Vec<u8>, Vec<u8>)>,
+    verified: Result<()>,
+    stopped: bool,
+    child_safe: &mut bool,
+) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+    if verified.is_err() {
+        // Reaping the known child cannot settle a lease after containment
+        // drift. Leave resolution to the trusted supervisor.
+        *child_safe = false;
+    } else if stopped {
+        *child_safe = true;
+    }
+    let result = completed?;
+    verified?;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn containment_drift_withholds_release_even_after_the_child_was_reaped() -> Result<()> {
+        let status = Command::new("/bin/sh").args(["-c", "exit 0"]).status()?;
+        assert!(status.success());
+        let success = || (status.code().unwrap(), Vec::new(), Vec::new());
+        let drift = || {
+            Err(anyhow::anyhow!(
+                "service cgroup controls or identity changed"
+            ))
+        };
+
+        let mut safe = false;
+        assert_eq!(
+            complete_monitored(Ok(success()), Ok(()), true, &mut safe)?,
+            success()
+        );
+        assert!(safe);
+        let error = complete_monitored(Ok(success()), drift(), true, &mut safe).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "service cgroup controls or identity changed"
+        );
+        assert!(!safe);
+
+        for failed in [
+            anyhow::Error::from(Cancelled),
+            anyhow::anyhow!("WATT job timed out"),
+            anyhow::anyhow!("WATT job terminated without an exit code"),
+        ] {
+            let expected = failed.to_string();
+            safe = true;
+            let error = complete_monitored(Err(failed), drift(), true, &mut safe).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            if expected == Cancelled.to_string() {
+                assert!(error.is::<Cancelled>());
+            }
+            assert!(!safe);
+        }
+        Ok(())
+    }
 
     #[test]
     fn incomplete_process_sample_needs_direct_reap_proof() -> Result<()> {
@@ -870,6 +940,7 @@ mod tests {
             memory: 1,
             disk: expected,
             tasks: 1,
+            service_unit: None,
         };
         let sample = |budget: &Resources| {
             ResourceMonitor {
