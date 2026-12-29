@@ -1,6 +1,6 @@
 # Guest memory and capacity audit
 
-[WATT-070](../PLAN.md) · Source snapshot `390fb86` · WATT bootstrap guests, including the WATTLE shell
+[WATT-070](../CHANGELOG.md) · Source snapshot `390fb86` · WATT bootstrap guests, including the WATTLE shell
 
 A larger host memory grant alone cannot fit a larger source in the compiler. The compiler reserves adjacent regions at fixed addresses. At `390fb86`, only its case table and report could allocate more pages. See the [later measurements](#compiler-additions-after-the-original-inventory) for branch hints and exception tags. Among the other six guests, only the source tool grows memory, and only for an explanation request. A program compiled by these tools has its own memory declaration and its own host checks.
 
@@ -58,7 +58,11 @@ The [memory map](../bootstrap/compiler.watt#L15) is shared by scanning, linking,
 
 [check-capacity](../scripts/check-capacity.mjs#L19) exercises typed CLI and WATTLE builds below, at and above both source and token limits, plus 1,000,000 bytes and 150,012 tokens. It compares valid outputs and preserves previous bytes on failure. [check-name-resolution](../scripts/check-name-resolution.mjs#L110) covers 1,200 helpers, 47 case locations, 1,024 cases, larger 4,096 and 4,608 grants and [sparse large grants](../scripts/check-name-resolution.mjs#L522). See also [CLI fuel](../tests/cli.rs#L1624), [host case settings](../tests/environment.rs#L512), [type IDs](../tests/guest_coverage.rs#L734), [large reports and framed data](../tests/guest_coverage.rs#L870), [library names](../scripts/check-library-bindings.mjs#L174) and [missing imports](../scripts/check-missing-import.mjs#L121).
 
-Still require matched below, exact and above cases for the other rows, especially aggregate linked input, repeated type-only imports, specialization copies, simultaneous stack and signature demand, final escaped labels and exact *encoded* section sizes. A 262,144-byte payload already exceeds the section once framed. Where another check always fires first, prove the bound and exercise the reservation primitive separately.
+The [staged measurements](#independent-sealed-staged-compiler-arena-checks)
+cover aggregate linked input, repeated type-only imports, specialization
+copies and escaped labels. The [C1 and C3 checks](#compiler-capacity-after-the-typed-reference-changes)
+also exercised simultaneous scalar stack and signature demand and the
+encoded data section. Test other section layouts separately. A 262,144-byte payload already exceeds the section once framed. Where another check always fires first, prove the bound and exercise the reservation primitive separately.
 
 ## Command transport, files and library
 
@@ -92,7 +96,7 @@ The [page map](../bootstrap/source.watt#L12) assigns the same pages to different
 | [`$explain_limit`](../bootstrap/source.watt#L4764), [`$keep_fragment`](../bootstrap/source.watt#L4809), [`$grow_excerpt`](../bootstrap/source.watt#L2223) | `watt_explain_bytes` defaults to 8,192 for `WATT_EXPLAIN_BYTES`. Charge the encoded instructions and JSON excluding the outer header. Stream 64 KiB reads with a byte for a final CR. Retain the selection and question from 131,072, leaving 22 bytes for framing. Additional encoded output can grow to a page-rounded end of at most `0xffff0000` subject to actual memory. A failed grow reveals current capacity only. | `98f3396`, `d0071e7`, `b85514d` |
 | [Author request](../bootstrap/source.watt#L4982), [turns](../bootstrap/source.watt#L5030) | The indexed prompt has its own fixed 8,192 encoded bytes. A turn carries 1–8,192 prompt bytes and a 64-byte fingerprint. Attempts are 1–32 including interrupted turns. Retry can drop an oversized quoted reply. An empty next prompt stops the sequence. | `72f440f`, `316eda3` |
 
-[Lint and external declarations](../tests/environment.rs#L5988), [100/101 findings](../tests/guest_coverage.rs#L3269), [duplicate detection](../tests/duplicates-qa.cjs#L349), [pipelines](../tests/guest_coverage.rs#L2424), [patch rollback](../tests/environment.rs#L5344) and [author turns](../tests/guest_coverage.rs#L2914) exercise different lifetimes. [Explanation cases](../tests/environment.rs#L6308) include the exact grant, one less, a maximum grant, more than 4 MiB of input and 2,400,000 tabs denied at 16,777,216 bytes and allowed at 17,039,360. Use scripted replies only. Still isolate exhaustion in each borrowed region, worst-case escaping, the last legal helper, hashes with repeated collisions, and a valid request immediately after a rejected edit or failed growth.
+[Lint and external declarations](../tests/environment.rs#L5988), [100/101 findings](../tests/guest_coverage.rs#L3269), [duplicate detection](../tests/duplicates-qa.cjs#L349), [pipelines](../tests/guest_coverage.rs#L2424), [patch rollback](../tests/environment.rs#L5344) and [author turns](../tests/guest_coverage.rs#L2914) exercise different lifetimes. [Explanation cases](../tests/environment.rs#L6308) include the exact grant, one less, a maximum grant, more than 4 MiB of input and 2,400,000 tabs denied at 16,777,216 bytes and allowed at 17,039,360. Use scripted replies only. The [additional source cases](#formatter-names-and-expansion) exercise formatter output, decoded symbol storage, the last legal macro helper and six-byte JSON escapes. Still isolate the other borrowed regions, mixed pipeline and macro demand, repeated hash collisions, and a valid request immediately after a rejected edit or failed growth in the source tool.
 
 ## Editor
 
@@ -245,9 +249,120 @@ the previous outputs and accepted the next valid request.
 At 16 bytes per token, the four template copies account for 1,664,960
 logical bytes and the three copies for 1,248,720. The probe derives
 these counts from the fixture. Physical memory traffic, extra mapping
-work and host allocation remain separate questions. Recheck the affected
-limits with the current C1 and C3 before applying them to a changed
-signature, stack or memory representation.
+work and host allocation remain separate questions.
+
+## Compiler capacity after the typed reference changes
+
+On 29 December 2026 the [capacity probe](../tests/studio-io/compiler-arena-capacity.mjs)
+from `513e88d` checked C1 and C3 from `8b5018f`. The native seed built C1
+with the build cache disabled. Node.js 24.24.0 ran C1 and then C2 under
+WASI to produce C2 and C3. C2 and C3 matched byte for byte.
+
+| Demand in each generation | Accepted | First rejected | Native raw-WAT control |
+| --- | --- | --- | --- |
+| Parameters, no results | 125, 126 | 127 | — |
+| Inline signature, 64 parameters | 61, 62 results | 63 results | Accepted 64 + 63 |
+| Declared type, 64 parameters | 61, 62 results | 63 results | — |
+| Operand stack words | 65,535 and 65,536 | 65,537 | Accepted 65,537 |
+| Encoded data segment bytes | 262,143 and 262,144 | 262,145 | Accepted the same 262,136-byte payload |
+
+Each row contributed four cases per generation. The third input exited
+with status 2 and `compiler: capacity exceeded`, preserving the second
+input's output. A fresh instance then built a small module at the same
+path and its export returned 123. Those five recoveries count toward
+the 15 successes in each set of 20. Both sets agreed on source and
+output hashes, statuses and diagnostics. Every guest instance started
+and ended at 210 pages.
+
+The three C0 controls used the exact rejected source bytes. V8 validated
+all accepted modules. The signature checks ran the exports and verified
+every result. The data checks compared the encoded segment and initialized
+memory, then called the export for 42. The large stack modules were
+validated without executing their exports. The stack fixture used 520
+calls with 126 results each, staying below the token limit.
+
+At `0a0c7d4` the only change to `bootstrap/compiler.watt` since `8b5018f`
+was indentation. The new native build produced identical C1 bytes, and
+a separate WASI rebuild reproduced C2 and C3. The [recorded inputs and
+outputs](resource-boundaries.md#compiler-capacity-receipts) therefore
+apply to the same guest binaries. The three native controls ran only
+with the earlier CLI.
+
+The compiler now packs a 15-bit type and a 17-bit producer index into
+each operand word. The fixtures use scalar i32 values. They exercise
+the stack depth and the 126-value signature limit but never request
+the 33 additional pages for concrete reference signatures.
+
+### Typed reference allocation
+
+A [separate probe](../tests/studio-io/README.md#typed-compiler-page-limits)
+used C1 and C3 from `0a0c7d4`. Each started at 210 pages. V8 limited
+linear memory in a separate Node.js 24.24.0 process per ceiling. The
+table gives the final page count on success and the last attained count
+before each denial. The scalar control stayed at 210 pages in every run.
+
+| Maximum pages | `call_ref` and `return_call_ref` | `call_ref` with a non-nullable local |
+| ---: | --- | --- |
+| 242 | Denied at 210 | Denied at 210 |
+| 243 or 246 | Denied at 243 | Denied at 243 |
+| 247 | 247 | Denied at 247 |
+| 248 or 249 | 247 | 248 |
+
+The [wide signature IDs](../bootstrap/compiler.watt#L3198) require
+33 pages on first use. The [initial canonical table](../bootstrap/compiler.watt#L3375)
+adds four, and [local initialization tracking](../bootstrap/compiler.watt#L3724)
+adds one. These allocations account for the three observed steps.
+The compiler source and [fixture](../tests/typed-references/ordinary.txt)
+remained byte-identical through `d23aa64`.
+
+C1 and C3 agreed on all 34 request pairs, including output digests.
+All 20 denials returned status 2 and `compiler: capacity exceeded`
+with empty stdout, unchanged input and intact prior output. A fresh
+instance then compiled the scalar control under the same ceiling.
+Those 20 recoveries count toward the 48 successes. Every successful
+module validated and returned 41 for the scalar or 42 for a typed case.
+The counts measure 64 KiB pages. Full memory64 segment encoding, physical copy
+volume and host memory usage are separate from these page counts.
+
+### Canonical record growth
+
+The [separate canonical record probe](../tests/studio-io/typed-compiler-page-ceiling.mjs)
+ran 42 requests (34 successes, eight expected denials) in 0.696 s overall
+on the same C1 and C3 artifacts, including the dynamic record-growth boundary.
+
+| External ceiling (pages) | Scalar | First typed reference | Canonical 186/187-record chain |
+| --- | --- | --- | --- |
+| 242 | 210 | Denied at 210 | — |
+| 243 or 246 | 210 | Denied at 243 | — |
+| 247 | 210 | 247 | 186 fits at 247, 187 denied at 247 |
+| 248 | 210 | 247 | 186 at 247, 187 at 248 |
+
+The lazy signature cells consume 33 pages, followed by four initial
+canonical pages containing a 49,152-byte record area. The constructed
+root record uses 14 bytes and each dependent record 264 bytes.
+The two chains require 49,118 and 49,382 bytes respectively.
+The rejected 187-chain left the valid 186-chain output byte-identical.
+Both chains that fit validated and returned 1 for an explicitly null
+reference. Ordinary and typed compilations recovered in new instances.
+C1 and C3 matched status, initial and final pages, diagnostics and
+output bytes for every case. The sealed run manifest SHA-256 is
+`335c75cc0cb0ab9776951f287e30940992a1f756f7470d1140f0c2f8b8a33c4a`.
+The `cap-247.jsonl` and `cap-248.jsonl` receipts have SHA-256 values
+`75004684e4eb73462fdc109cd8f6a5f7a3a68bcd91b514f4c9ff76b08adf9c65`
+and `1f72511512230fa0345b2b89c496409552ce6f27996748bec1e707e6b971bff0`.
+
+To repeat this measurement, use the exact compiler revision for
+`PIN`, its two compiler paths for `C1` and `C3` and a private empty
+directory for `SCRATCH`.
+
+```sh
+for cap in 242 243 246 247 248; do
+    mkdir -m 700 "$SCRATCH/cap-$cap"
+    timeout -k 1s 5s node --wasm-max-mem-pages="$cap" \
+      tests/studio-io/typed-compiler-page-ceiling.mjs "$PIN" "$C1" "$C3" \
+      "$SCRATCH/cap-$cap" > "$SCRATCH/cap-$cap.jsonl" || exit 1
+done
+```
 
 ## Measured command and source limits
 
@@ -274,5 +389,39 @@ With 257-byte transfers the exact catalog took 16,322 reads including EOF.
 Export appended LF when the full catalog lacked it. The exact source
 round trip took 16,321 writes. A successful write reporting zero bytes
 caused both guests to stop after one attempt. A fresh request then
-succeeded. These direct limits leave the Studio outer frame, real
-filesystem names, formatter output and decoded symbol storage separate.
+succeeded. The Studio outer frame and real filesystem names have
+separate limits.
+
+### Formatter, names and expansion
+
+[Sixteen further calls](../tests/studio-io/README.md#source-tool-buffer-boundaries)
+used the same `07fa0d1` source tool. Each row varied one demand while
+keeping the file under 4 MiB. The input file was virtual. The driver
+checked the complete output bytes and every writable open.
+
+| Resource | Accepted | First rejected |
+| --- | --- | --- |
+| [Formatted file](../bootstrap/source.watt#L3372), bytes | 4,194,303 and 4,194,304 | 4,194,305 |
+| [Decoded names](../bootstrap/source.watt#L2504) including generated suffixes, bytes | 1,048,575 and 1,048,576 | 1,048,577 |
+| [Macro helpers](../bootstrap/source.watt#L6995) | 1,023 and 1,024 | 1,025 |
+| [Escaped expansion report](../bootstrap/source.watt#L7608), bytes | 4,194,303 and 4,194,304 | 4,194,305 |
+
+* `fmt --write` indented a UTF-8 comment by two spaces and preserved
+  CRLF. At the limit it rewrote a 4,194,302-byte input. With one more
+  input byte it refused before opening the destination for writing.
+* `doc` decoded an export containing `λ` and `\41`. The raw token
+  fit even at excess. Adding `#1`, `#2` and `#3` for three anonymous
+  functions isolated the [last suffix](../bootstrap/source.watt#L2533).
+* `expand` erased and appended one function per macro without calls or
+  pipelines. The 1,024 macros used all 2,048 origin records. The
+  445,542-byte result matched the expected text and every span.
+* A second `expand` input used [six-byte escapes](../bootstrap/source.watt#L3649)
+  for tabs. Just 699,054 input bytes filled the complete 4 MiB JSON
+  report including its final LF.
+
+All four excesses returned status 2 and `Source tool capacity exceeded.`
+with empty stdout. The tool never opened a writable file in those cases.
+The input stayed intact and the next small request succeeded in a fresh
+instance each time. These checks cover guest buffers
+and the guest's choice of when to open a file. Real disk transactions
+and recovery inside a live editor require their own checks.

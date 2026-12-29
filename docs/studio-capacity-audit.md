@@ -1,6 +1,6 @@
 # WATT Studio capacity audit
 
-[WATT-070](../PLAN.md) · Source review at `694abc4`. This extends the
+[WATT-070](../CHANGELOG.md) · Source review at `694abc4`. This extends the
 [resource inventory](resource-boundaries.md#initial-inventory) along the
 Worker request path. The revisions below identify the introduction of a
 check or a change to its scope. Git records `nor-agent` as the author of
