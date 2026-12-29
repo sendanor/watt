@@ -76,6 +76,7 @@ fn receipt(project: &Project, job: &str, status: Status) -> Receipt {
         status,
         exit_code: (status == Status::Succeeded).then_some(0),
         elapsed: Duration::ZERO,
+        queued_for: None,
         error: None,
     }
 }
@@ -976,5 +977,55 @@ fn abandoned_install_leaves_a_replacement_file_alone() -> Result<()> {
     fs::write(&path, b"replacement")?;
     drop(staged);
     assert_eq!(fs::read(path)?, b"replacement");
+    Ok(())
+}
+
+#[test]
+fn queued_admission_wait_deadline_retires_only_its_ticket() -> Result<()> {
+    let fixture = MaintenanceFixture::new()?;
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(fixture.project("queued")?)?;
+    let session = broker.authorize(
+        "queued",
+        Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: true,
+        },
+    )?;
+    let policy = fixture.policy(0)?;
+    let identity = broker.submit_checked(
+        &session,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        None,
+        |_| Ok(()),
+    )?;
+    let job = &identity.job;
+    let project = broker.projects.get_mut("queued").unwrap();
+    let scratch = project.storage.join(job);
+    assert!(scratch.is_dir());
+    assert_eq!(project.status(job)?, Status::Queued);
+    // Deterministically age the captured monotonic admission instant. Never
+    // sleep for the configured deadline or run even the sealed fixture.
+    let expired = project.limits.time + Duration::from_secs(1);
+    project.pending.as_mut().unwrap().since = std::time::Instant::now() - expired;
+    broker.advance_pending(&session, &fixture.available())?;
+    let project = broker.projects.get_mut("queued").unwrap();
+    let receipt = project.result(job)?;
+    assert_eq!(receipt.status, Status::Failed);
+    assert_eq!(receipt.identity.job, *job);
+    assert_eq!(receipt.elapsed, Duration::ZERO);
+    assert!(receipt.queued_for.unwrap() >= expired);
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some("host admission wait deadline exceeded")
+    );
+    assert!(!scratch.exists());
+    assert!(!fixture.profiles.join(job).exists());
+    assert!(project.reservations.is_empty());
+    assert!(project.pending.is_none());
     Ok(())
 }

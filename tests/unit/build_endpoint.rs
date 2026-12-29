@@ -168,6 +168,7 @@ fn private_build_socket_waits_for_eof_and_sends_one_bounded_response() -> Result
             project: "ipc".into(),
             worker: "local",
             status: Status::Running,
+            queued_for: None,
         })
     })? {
         std::thread::yield_now();

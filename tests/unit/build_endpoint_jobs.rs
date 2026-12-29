@@ -12,6 +12,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -131,7 +132,7 @@ printf '\000asm\001\000\000\000' > "$7"
             build: true,
             test: false,
             read: true,
-            cancel: false,
+            cancel: true,
         },
     )?;
     let available = || Available {
@@ -183,6 +184,7 @@ printf '\000asm\001\000\000\000' > "$7"
             .collect::<Vec<_>>();
         cli.send(frontend::command(&args)?.context("expected job request")?)
     };
+    let headroom = AtomicBool::new(true);
     let mut exercise = || -> Result<()> {
         // The request fits, but its identity would exceed the client's
         // frame. Reject before acquiring a lease or creating any scratch.
@@ -195,6 +197,39 @@ printf '\000asm\001\000\000\000' > "$7"
             "build operation declined"
         );
         assert_eq!(fs::read_dir(base.join("jobs"))?.count(), 0);
+        // An older conflicting holder leaves the acknowledged ticket queued.
+        // No child may materialize files and cancellation must retire only
+        // this ticket, never the older holder. Take a new socket per request.
+        let blocker = pool.submit(Claim::isolated(
+            [0].into(),
+            40,
+            40,
+            &[(&compiler, &pin)],
+            &base.join("probe"),
+            &base.join("probe-profiles"),
+        )?)?;
+        let mut lease = pool
+            .try_start(blocker, &available())?
+            .context("start blocker")?;
+        let first = send("submit --source app.watt --recipe build")?;
+        let cancelled = first["identity"]["job"]
+            .as_str()
+            .context("missing queued job")?;
+        assert_eq!(
+            send(&format!("status --job {cancelled}"))?["status"],
+            "Queued"
+        );
+        assert!(!base.join("jobs").join(cancelled).join("input").exists());
+        assert!(send(&format!("result --job {cancelled}")).is_err());
+        assert_eq!(
+            send(&format!("cancel --job {cancelled}"))?["status"],
+            "Cancelled"
+        );
+        let retired = send(&format!("result --job {cancelled}"))?;
+        assert_eq!(retired["receipt"]["status"], "Cancelled");
+        assert_eq!(retired["receipt"]["identity"], first["identity"]);
+        assert!(retired["receipt"]["queued_for"].is_object());
+        assert!(!base.join("jobs").join(cancelled).exists());
         let submitted = send("submit --source app.watt --recipe build")?;
         let identity = &submitted["identity"];
         let job = identity["job"].as_str().context("missing job")?;
@@ -202,7 +237,29 @@ printf '\000asm\001\000\000\000' > "$7"
         let scratch = base.join("jobs").join(job);
         assert!(scratch.is_dir());
         let status = format!("status --job {job}");
-        let running = send(&status)?;
+        let pending_ledger = fs::read(base.join("ledger/ledger"))?;
+        assert_eq!(send(&status)?["status"], "Queued");
+        assert_eq!(send(&status)?["status"], "Queued");
+        assert_eq!(fs::read(base.join("ledger/ledger"))?, pending_ledger);
+        assert!(!scratch.join("input").exists());
+        assert!(send(&format!("result --job {job}")).is_err());
+        // Even after the conflicting holder releases, temporarily exhausted
+        // live resources must preserve the ticket rather than start or retry.
+        headroom.store(false, Ordering::Release);
+        lease.release()?;
+        assert_eq!(send(&status)?["status"], "Queued");
+        assert!(!scratch.join("input").exists());
+        headroom.store(true, Ordering::Release);
+        let deadline = Instant::now() + settings.timeout;
+        let running = loop {
+            let state = send(&status)?;
+            if state["status"] == "Running" {
+                break state;
+            }
+            assert_eq!(state["status"], "Queued");
+            ensure!(Instant::now() < deadline, "queued ticket did not start");
+            thread::sleep(Duration::from_millis(2));
+        };
         assert_eq!(running["status"], "Running");
         assert_eq!(running["project"], "ipc");
         assert_eq!(running["worker"], "local");
@@ -247,6 +304,7 @@ printf '\000asm\001\000\000\000' > "$7"
         assert_eq!(&rows[0]["receipt"]["identity"], identity);
         assert_eq!(rows[0]["receipt"]["status"], "Succeeded");
         assert_eq!(rows[0]["receipt"]["exit_code"], 0);
+        assert!(rows[0]["receipt"]["queued_for"].is_object());
         let module = base.join("out/app.wasm");
         let wasm = b"\0asm\x01\0\0\0";
         assert_eq!(fs::read(&module)?, wasm);
@@ -290,9 +348,20 @@ printf '\000asm\001\000\000\000' > "$7"
     };
     thread::scope(|scope| {
         let (stop, rx) = mpsc::channel::<()>();
+        let headroom = &headroom;
         let host = scope.spawn(move || -> Result<()> {
             while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(2)) {
-                endpoint.tick(&mut broker, &session, &policy, || Ok(available()))?;
+                endpoint.tick(&mut broker, &session, &policy, || {
+                    Ok(if headroom.load(Ordering::Acquire) {
+                        available()
+                    } else {
+                        Available {
+                            cpus: [].into(),
+                            memory: 0,
+                            disk: 0,
+                        }
+                    })
+                })?;
             }
             // A buffered reply and a queued connection both predate revocation.
             // Neither may advance on a denied maintenance turn.

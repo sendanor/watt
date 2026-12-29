@@ -181,6 +181,7 @@ fn check_manifest(receipt: &Receipt, manifest: &[Artifact], max_bytes: u64) -> R
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, serde::Deserialize)]
 pub enum Status {
+    Queued,
     Running,
     Cancelled,
     Failed,
@@ -213,6 +214,8 @@ pub struct Receipt {
     pub status: Status,
     pub exit_code: Option<i32>,
     pub elapsed: Duration,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_for: Option<Duration>,
     pub error: Option<String>,
 }
 
@@ -417,7 +420,14 @@ pub struct Project {
     current: Option<Arc<Generation>>,
     jobs: BTreeMap<String, Job>,
     reservations: BTreeMap<String, reserved::Reservation>,
+    pending: Option<PendingAdmission>,
     reservation_cursor: Option<String>,
+}
+
+struct PendingAdmission {
+    id: String,
+    snapshot: snapshot::Snapshot,
+    since: Instant,
 }
 
 fn directory(path: &Path) -> Result<(u64, u64)> {
@@ -509,6 +519,7 @@ impl Project {
             current: None,
             jobs: BTreeMap::new(),
             reservations: BTreeMap::new(),
+            pending: None,
             reservation_cursor: None,
         })
     }
@@ -608,7 +619,9 @@ impl Project {
         policy: &reserved::Policy,
         available: &admission::Available,
     ) -> Result<Identity> {
-        self.submit_inner(recipe, entry, None, Some((policy, available)), |_| Ok(()))
+        self.submit_inner(recipe, entry, None, Some((policy, Some(available))), |_| {
+            Ok(())
+        })
     }
 
     fn settle_reservation(&mut self, id: &str) -> Result<()> {
@@ -646,6 +659,9 @@ impl Project {
         };
         self.reservation_cursor = Some(id.clone());
         if let Some(job) = self.jobs.get_mut(&id) {
+            if job.receipt.status == Status::Queued {
+                return Ok(());
+            }
             if job
                 .worker
                 .as_ref()
@@ -677,7 +693,7 @@ impl Project {
         recipe: Recipe,
         entry: &Path,
         expected: Option<&str>,
-        admit: Option<(&reserved::Policy, &admission::Available)>,
+        admit: Option<(&reserved::Policy, Option<&admission::Available>)>,
         check_reply: impl FnOnce(&Identity) -> Result<()>,
     ) -> Result<Identity> {
         self.retry_settled_reservations()?;
@@ -730,18 +746,37 @@ impl Project {
         let dir = self.storage.join(&name);
         DirBuilder::new().mode(0o700).create(&dir)?;
         let mut scratch = Some(Scratch(dir.clone()));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
-        let compiler = self.compiler.clone();
-        let pin = self.pin.clone();
-        let start = Instant::now();
-        let deadline = start
-            .checked_add(self.limits.time)
-            .context("invalid job deadline")?;
-        let (profiles, proof) = if let Some((policy, available)) = admit {
+        if let Some((policy, available)) = admit {
             let reservation =
                 policy.prepare(self, &name, scratch.take().context("missing job scratch")?)?;
             self.reservations.insert(name.clone(), reservation);
+            let Some(available) = available else {
+                // Acknowledged jobs keep this exact pending ticket across ticks.
+                // Bounded to one unsettled job per project; no worker exists yet.
+                self.pending = Some(PendingAdmission {
+                    id: name.clone(),
+                    snapshot,
+                    since: Instant::now(),
+                });
+                self.jobs.insert(
+                    name,
+                    Job {
+                        receipt: Receipt {
+                            identity: identity.clone(),
+                            status: Status::Queued,
+                            exit_code: None,
+                            elapsed: Duration::ZERO,
+                            queued_for: Some(Duration::ZERO),
+                            error: None,
+                        },
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        worker: None,
+                        products: Vec::new(),
+                    },
+                );
+                self.current = Some(local);
+                return Ok(identity);
+            };
             let start_result = self.reservations.get_mut(&name).unwrap().start(available);
             match start_result {
                 Ok(true) => {}
@@ -759,7 +794,31 @@ impl Project {
                     return Err(error);
                 }
             }
-            let reservation = self.reservations.get_mut(&name).unwrap();
+        }
+        let job = self.launch(&identity, snapshot, scratch, None)?;
+        self.current = Some(local);
+        self.jobs.insert(name, job);
+        Ok(identity)
+    }
+
+    fn launch(
+        &mut self,
+        identity: &Identity,
+        snapshot: snapshot::Snapshot,
+        mut scratch: Option<Scratch>,
+        queued_for: Option<Duration>,
+    ) -> Result<Job> {
+        let name = identity.job.clone();
+        let dir = self.storage.join(&name);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let compiler = self.compiler.clone();
+        let pin = self.pin.clone();
+        let start = Instant::now();
+        let deadline = start
+            .checked_add(self.limits.time)
+            .context("invalid job deadline")?;
+        let (profiles, proof) = if let Some(reservation) = self.reservations.get_mut(&name) {
             reservation.before_spawn();
             (
                 Some(reservation.profiles.clone()),
@@ -819,21 +878,100 @@ impl Project {
                 return Err(error.into());
             }
         };
-        let job = Job {
+        Ok(Job {
             receipt: Receipt {
                 identity: identity.clone(),
                 status: Status::Running,
                 exit_code: None,
                 elapsed: Duration::ZERO,
+                queued_for,
                 error: None,
             },
             cancel,
             worker: Some(worker),
             products: Vec::new(),
+        })
+    }
+
+    // One bounded attempt per tick. No retry constructs another ticket or
+    // captures changed source. A valid low-headroom observation simply waits.
+    fn advance_pending(&mut self, available: &admission::Available) -> Result<()> {
+        let Some(pending) = self.pending.as_ref() else {
+            return Ok(());
         };
-        self.current = Some(local);
-        self.jobs.insert(name, job);
-        Ok(identity)
+        let id = pending.id.clone();
+        let waited = pending.since.elapsed();
+        self.jobs
+            .get_mut(&id)
+            .context("missing queued job")?
+            .receipt
+            .queued_for = Some(waited);
+        if waited >= self.limits.time {
+            self.pending = None;
+            let job = self.jobs.get_mut(&id).context("missing queued job")?;
+            job.receipt.status = Status::Failed;
+            job.receipt.error = Some("host admission wait deadline exceeded".into());
+            return self.settle_reservation_with(&id, false);
+        }
+        let reservation = self
+            .reservations
+            .get_mut(&id)
+            .context("missing queued reservation")?;
+        match reservation.start_now(available) {
+            Ok(false) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => {
+                // A durable commit may have taken effect before an I/O error.
+                // Never retry/spawn or discard scratch on an uncertain ticket.
+                reservation.before_spawn();
+                self.pending = None;
+                let job = self.jobs.get_mut(&id).context("missing queued job")?;
+                job.receipt.status = Status::Failed;
+                job.receipt.error = Some("host admission outcome uncertain".into());
+                return Err(e.into());
+            }
+            Ok(true) => {}
+        }
+        let pending = self.pending.take().context("missing queued snapshot")?;
+        let waited = pending.since.elapsed();
+        if waited >= self.limits.time {
+            // The durable start transaction may itself cross the wait bound.
+            // Retire that active lease without launching anything.
+            let job = self.jobs.get_mut(&id).context("missing queued job")?;
+            job.receipt.queued_for = Some(waited);
+            job.receipt.status = Status::Failed;
+            job.receipt.error = Some("host admission wait deadline exceeded".into());
+            return self.settle_reservation_with(&id, false);
+        }
+        let identity = self
+            .jobs
+            .get(&id)
+            .context("missing queued job")?
+            .receipt
+            .identity
+            .clone();
+        match self.launch(&identity, pending.snapshot, None, Some(waited)) {
+            Ok(job) => {
+                self.jobs.insert(id, job);
+            }
+            Err(error) => {
+                let job = self.jobs.get_mut(&id).context("missing queued job")?;
+                job.receipt.status = Status::Failed;
+                job.receipt.error = Some("could not launch admitted job".into());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn queue_elapsed(&self, id: &str) -> Result<Option<Duration>> {
+        let job = self.jobs.get(id).context("unknown build job")?;
+        Ok(self
+            .pending
+            .as_ref()
+            .filter(|pending| pending.id == id)
+            .map(|pending| pending.since.elapsed())
+            .or(job.receipt.queued_for))
     }
 
     pub fn status(&mut self, id: &str) -> Result<Status> {
@@ -842,7 +980,7 @@ impl Project {
             job.finish(false);
         }
         let status = job.receipt.status;
-        if job.worker.is_none() {
+        if status != Status::Queued && job.worker.is_none() {
             self.settle_reservation(id)?;
         }
         Ok(status)
@@ -850,7 +988,17 @@ impl Project {
 
     pub fn cancel(&mut self, id: &str) -> Result<Status> {
         let job = self.jobs.get_mut(id).context("unknown build job")?;
-        job.finish(true);
+        if job.receipt.status == Status::Queued {
+            ensure!(
+                self.pending.as_ref().is_some_and(|p| p.id == id),
+                "queued identity mismatch"
+            );
+            let pending = self.pending.take().context("missing queued snapshot")?;
+            job.receipt.queued_for = Some(pending.since.elapsed());
+            job.receipt.status = Status::Cancelled;
+        } else {
+            job.finish(true);
+        }
         let status = job.receipt.status;
         // Only a failure after addressing a real job can be ambiguous.
         // Leave the exact lease and the original cause for host maintenance.
@@ -860,6 +1008,7 @@ impl Project {
 
     pub fn result(&mut self, id: &str) -> Result<&Receipt> {
         let job = self.jobs.get_mut(id).context("unknown build job")?;
+        ensure!(job.receipt.status != Status::Queued, "job still queued");
         job.finish(false);
         self.settle_reservation(id)?;
         Ok(&self.completed(id)?.receipt)
@@ -867,7 +1016,10 @@ impl Project {
 
     fn completed(&self, id: &str) -> Result<&Job> {
         let job = self.jobs.get(id).context("unknown build job")?;
-        ensure!(job.worker.is_none(), "read the completed job result first");
+        ensure!(
+            job.receipt.status != Status::Queued && job.worker.is_none(),
+            "read the completed job result first"
+        );
         ensure!(
             job.receipt.identity.project == self.id && job.receipt.identity.job == id,
             "job identity mismatch"

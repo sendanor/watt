@@ -66,7 +66,10 @@ fn dispatch(p: &mut Project, grant: &Permit, request: Request) -> Result<Value> 
         Request::Cancel { job } => json!({"job":job,"status":p.cancel(&job)?}),
         Request::Result { job } => {
             ensure!(
-                p.status(&job)? != super::Status::Running,
+                !matches!(
+                    p.status(&job)?,
+                    super::Status::Queued | super::Status::Running
+                ),
                 "job still running"
             );
             json!(p.result(&job)?)
