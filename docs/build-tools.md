@@ -246,7 +246,8 @@ job may start while an earlier heavy job holds independent resources. A blocked
 older request may be passed only when the newcomer will not consume the older
 request's future capacity or resources. The scheduler ranks older requests
 against earlier reservations, then reserves aggregate currently eligible older
-capacity. A nominally runnable middle ticket blocked by an older reservation
+capacity, including eligible jobs compatible with each blocked older future
+reservation. A nominally runnable middle ticket blocked by an older reservation
 cannot become a global barrier for a disjoint light job.
 There is no fixed two-job cap in the component.
 

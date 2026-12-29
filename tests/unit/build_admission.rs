@@ -726,3 +726,39 @@ fn exact_release_retry_after_committed_retirement_does_not_remove_later_ticket()
     assert!(p.try_start(later, &free()).is_err());
     active.release().unwrap();
 }
+
+#[test]
+fn blocked_older_and_ranked_eligible_jobs_reserve_joint_future_capacity() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let h = p
+        .submit(f.heavy("running-h", &cache, &[0], 10, 10))
+        .unwrap();
+    let mut running = p.try_start(h, &free()).unwrap().unwrap();
+    let a = p.submit(f.heavy("older-a", &cache, &[1], 70, 10)).unwrap();
+    let b = p
+        .submit(f.light("eligible-b", &artifact, &[2], 20, 10))
+        .unwrap();
+    let c = p
+        .submit(f.light("later-c", &artifact, &[3], 20, 10))
+        .unwrap();
+    assert!(p.try_start(a, &free()).unwrap().is_none());
+    // H+A conflicts, A+B fits after H exits (90), and pairwise A+C fits
+    // (90). C must still wait because A+B+C would exceed 100 and starve B.
+    assert!(p.try_start(c, &free()).unwrap().is_none());
+    let mut second = p
+        .try_start(b, &free())
+        .unwrap()
+        .expect("B is eligible while H blocks A");
+    running.release().unwrap();
+    let mut older = p
+        .try_start(a, &free())
+        .unwrap()
+        .expect("A's 70 reserved with active B's 20");
+    assert!(p.try_start(c, &free()).unwrap().is_none());
+    second.release().unwrap();
+    p.try_start(c, &free()).unwrap().unwrap().release().unwrap();
+    older.release().unwrap();
+}

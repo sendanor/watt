@@ -553,9 +553,15 @@ impl Ledger {
                 );
             let preserves_older = protected.iter().all(|older| {
                 // Every older future reservation remains protected, even if
-                // it is not runnable now. Compatible active jobs need not
-                // exit before that older job; reserve their capacities too.
-                let remain = active.iter().copied().filter(|a| a.compatible(older));
+                // it is not runnable now. Compatible active AND already-ranked
+                // eligible jobs may coexist with that older claim. Reserve
+                // their aggregate capacity, not just independent pairs; an
+                // eligible claim identical to older is counted only once.
+                let remain = active
+                    .iter()
+                    .chain(&eligible)
+                    .copied()
+                    .filter(|a| !std::ptr::eq(*a, *older) && a.compatible(older));
                 current.compatible(older) && self.fits(remain.chain([current, *older]), &future)
             });
             let ready = fits_now && preserves_older;
