@@ -1390,11 +1390,11 @@ impl Linker<'_> {
                     })
                 }
                 Payload::ElementSection(r) => map.parse_element_section(&mut elements, r)?,
-                // TODO WATT-060 Preserve table indices and reference element types through linking and validation.
+                // WATT-060 Preserve table indices and reference element types through linking and validation.
                 Payload::TableSection(r) => map.parse_table_section(&mut tables, r)?,
                 // TODO WATT-063 Retain memory indices for operations, segments, ownership and limits.
                 Payload::MemorySection(r) => map.parse_memory_section(&mut memories, r)?,
-                // TODO WATT-062 Validate extended initializer operands and remap imported globals.
+                // WATT-062 Validate extended initializer operands and remap imported globals.
                 Payload::GlobalSection(r) => map.parse_global_section(&mut globals, r)?,
                 Payload::DataCountSection { count: n, .. } => {
                     count = Some(enc::DataCountSection { count: n })
