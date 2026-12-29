@@ -364,12 +364,34 @@ impl Active {
 pub struct Retired {
     identity: LeafIdentity,
     elapsed: Duration,
+    // Only the authenticated replacement controller can hold this live
+    // capability. A deserialized seal or a normal stop cannot recreate it.
+    recovery: Option<Arc<PreparedSeal>>,
 }
 impl Retired {
     /// Synthetic token for journal codec tests only.
     #[cfg(test)]
     pub(crate) fn fixture(identity: LeafIdentity, elapsed: Duration) -> Self {
-        Self { identity, elapsed }
+        Self {
+            identity,
+            elapsed,
+            recovery: None,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn recovered_fixture(
+        identity: LeafIdentity,
+        seal: PreparedSeal,
+        elapsed: Duration,
+    ) -> Self {
+        Self {
+            identity,
+            elapsed,
+            recovery: Some(Arc::new(seal)),
+        }
+    }
+    pub(super) fn recovery(&self) -> Option<&Arc<PreparedSeal>> {
+        self.recovery.as_ref()
     }
     pub fn identity(&self) -> &LeafIdentity {
         &self.identity
@@ -1288,7 +1310,9 @@ impl Supervisor {
             || self.inspect_recovered(seal, bound, gate, build, &check),
             check,
         )?;
-        self.stop_verified(bound, &pin, seal.limits)
+        let mut retired = self.stop_verified(bound, &pin, seal.limits)?;
+        retired.recovery = Some(Arc::new(seal.clone()));
+        Ok(retired)
     }
 
     fn inspect_recovered(
@@ -1405,6 +1429,7 @@ impl Supervisor {
                 return Ok(Retired {
                     identity: identity.clone(),
                     elapsed: start.elapsed(),
+                    recovery: None,
                 });
             }
             require(

@@ -76,6 +76,55 @@ pub(super) fn cancelled_envelope(
     ))?)
 }
 
+const NO_CAPTURE: &str = "worker retired without a verified command receipt";
+
+fn lost_receipt(
+    project: &Project,
+    record: &journal::Record,
+    stopped: &journal::StopEvidence,
+) -> Result<Receipt> {
+    let saved: super::SavedInput = serde_json::from_slice(&stopped.worker.identity)?;
+    Ok(Receipt {
+        identity: saved.restore(project, record)?,
+        status: Status::Failed,
+        exit_code: None,
+        // The surviving observation is the replacement controller's stop
+        // interval. Never invent queue, dispatch or command timing after loss.
+        elapsed: stopped.elapsed,
+        queued_for: None,
+        error: Some(NO_CAPTURE.into()),
+    })
+}
+
+pub(super) fn lost_envelope(
+    receipt: &Receipt,
+    leaf: &LeafIdentity,
+    stopped: &journal::StopEvidence,
+    archive: journal::Binding,
+) -> Result<Vec<u8>> {
+    ensure!(
+        valid_leaf(leaf)
+            && !stopped.cancelled
+            && stopped.captured.is_none()
+            && receipt.status == Status::Failed
+            && receipt.exit_code.is_none()
+            && receipt.error.as_deref() == Some(NO_CAPTURE)
+            && receipt.queued_for.is_none()
+            && receipt.elapsed == stopped.elapsed
+            && archive != [0; 32]
+            && receipt.identity.recipe == Recipe::Build
+            && serde_json::to_vec(&receipt.identity)? == stopped.worker.identity
+            && DurableQueue::binding(&receipt.identity, leaf.binding.ticket)? == leaf.binding,
+        "invalid recovered worker loss"
+    );
+    Ok(serde_json::to_vec(&(
+        receipt,
+        "supervised-loss-v1",
+        leaf,
+        archive,
+    ))?)
+}
+
 pub(super) fn envelope(
     receipt: &Receipt,
     manifest: &[Artifact],
@@ -116,6 +165,27 @@ pub(super) fn restore(
     policy: &reserved::Policy,
     record: &journal::Record,
 ) -> Result<Job> {
+    if let journal::State::WorkerLost {
+        leaf,
+        evidence,
+        archive,
+        envelope,
+    } = &record.state
+    {
+        let receipt = lost_receipt(project, record, evidence)?;
+        ensure!(
+            leaf.binding == record.binding
+                && lost_envelope(&receipt, leaf, evidence, *archive)? == *envelope
+                && missing_products(policy, &record.job)?,
+            "recovered worker or product inventory changed"
+        );
+        return Ok(Job {
+            receipt,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            products: Vec::new(),
+        });
+    }
     if let journal::State::WorkerCancelled {
         leaf,
         evidence,
@@ -408,28 +478,8 @@ impl Project {
         expected: JobBinding,
         owner: &mut RecoveryStop<'_>,
     ) -> Result<manager::Retired> {
-        ensure!(
-            self.current.is_none()
-                && self.editor.is_none()
-                && self.durable.is_none()
-                && self.jobs.is_empty()
-                && self.reservations.is_empty()
-                && self.pending.is_none(),
-            "worker recovery requires a fresh sealed project"
-        );
         let policy = owner.policy;
-        policy.require_enforced()?;
-        policy.journal_separate(journal.root())?;
-        ensure!(
-            [&self.root, &self.storage, &self.output, &self.compiler]
-                .iter()
-                .all(|path| !path.starts_with(journal.root()) && !journal.root().starts_with(path)),
-            "journal overlaps project resources"
-        );
-        ensure!(
-            policy.journal_binding(self)? == journal.binding(),
-            "recovery policy differs"
-        );
+        self.check_recovery_owner(journal, policy)?;
         let (worker, leaf) = journal.bound_worker(job, expected)?;
         journal.check_stop_capacity()?;
         let saved: super::SavedInput = serde_json::from_slice(&worker.identity)?;
@@ -491,6 +541,110 @@ impl Project {
         ensure!(retirement.identity() == leaf, "different retired worker");
         journal.mark_retired(job, &retirement, None)?;
         Ok(retirement)
+    }
+
+    fn check_recovery_owner(
+        &self,
+        journal: &journal::Journal,
+        policy: &reserved::Policy,
+    ) -> Result<()> {
+        ensure!(
+            self.current.is_none()
+                && self.editor.is_none()
+                && self.durable.is_none()
+                && self.jobs.is_empty()
+                && self.reservations.is_empty()
+                && self.pending.is_none(),
+            "worker recovery requires a fresh sealed project"
+        );
+        policy.require_enforced()?;
+        policy.journal_separate(journal.root())?;
+        ensure!(
+            [&self.root, &self.storage, &self.output, &self.compiler]
+                .iter()
+                .all(|path| !path.starts_with(journal.root()) && !journal.root().starts_with(path)),
+            "journal overlaps project resources"
+        );
+        ensure!(
+            policy.journal_binding(self)? == journal.binding(),
+            "recovery policy differs"
+        );
+        Ok(())
+    }
+
+    /// Separate operator authorization after retire_bound_build. Keep the
+    /// same exclusive journal, product lock and original reservation. Before
+    /// calling, archive the exact Bound and Stopped journals, charged ledger,
+    /// source, work identities, unfinished bytes and proof hashes outside the
+    /// service under an independent storage reservation. Leave the original
+    /// private work and profile directories empty and in place. Never call
+    /// this with a client request, an ordinary stop or a new journal handle.
+    ///
+    /// The callback independently verifies the archive and returns its
+    /// approved digest. It must not acquire either gate. Only after success
+    /// can the operator remove the empty directories and reopen the project.
+    pub fn settle_retired_build(
+        &self,
+        journal: &mut journal::Journal,
+        job: &str,
+        retired: &manager::Retired,
+        policy: &reserved::Policy,
+        archive: journal::Binding,
+        mut authorize: impl FnMut(&Identity) -> Result<journal::Binding>,
+    ) -> Result<Receipt> {
+        self.check_recovery_owner(journal, policy)?;
+        let leaf = retired.identity();
+        let stopped = journal.stopped_worker(job, retired)?;
+        let seal = &stopped.worker.seal;
+        policy.check_placement(seal.limits, &seal.affinity, self.limits.time)?;
+        let receipt = lost_receipt(self, journal.record(job, leaf.binding)?, stopped)?;
+        let envelope = lost_envelope(&receipt, leaf, stopped, archive)?;
+        let claim = policy.recovery_claim(self, job)?;
+        let products = policy.retained_root()?;
+        let binding = journal.binding();
+        let others: Vec<_> = journal
+            .records()?
+            .iter()
+            .filter(|r| r.job != job)
+            .cloned()
+            .collect();
+        policy
+            .pool()
+            .check_retired(&others.iter().map(|r| r.binding.ticket).collect())?;
+        let mut check = || -> Result<journal::Binding> {
+            let approved = authorize(&receipt.identity)?;
+            ensure!(
+                binding == policy.journal_binding(self)?
+                    && self.capture(Path::new(&receipt.identity.entry))?.digest
+                        == receipt.identity.snapshot,
+                "recovery policy or source changed"
+            );
+            let mut expected = std::collections::BTreeSet::new();
+            for record in &others {
+                self.history_item(policy, record)?;
+                if matches!(record.state, journal::State::WorkerTerminal { .. }) {
+                    expected.insert(std::ffi::OsString::from(format!("receipt-{}", record.job)));
+                }
+            }
+            let actual = fs::read_dir(products)?
+                .map(|item| item.map(|entry| entry.file_name()))
+                .collect::<io::Result<std::collections::BTreeSet<_>>>()?;
+            ensure!(actual == expected, "recovery product inventory changed");
+            Ok(approved)
+        };
+        journal.settle_recovered(
+            job,
+            retired,
+            journal::LossSettlement {
+                pool: policy.pool(),
+                claim: &claim,
+                products,
+                archive,
+            },
+            envelope,
+            || check().map_err(io::Error::other),
+        )?;
+        Ok(receipt)
     }
 
     pub(in crate::build_jobs) fn run_durable_build(

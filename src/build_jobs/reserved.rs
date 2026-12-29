@@ -555,10 +555,16 @@ impl Policy {
         job: &str,
         ticket: [u8; 32],
     ) -> Result<()> {
+        let claim = self.recovery_claim(project, job)?;
+        self.pool.confirm_active(ticket, &claim)?;
+        Ok(())
+    }
+
+    pub(super) fn recovery_claim(&self, project: &Project, job: &str) -> Result<admission::Claim> {
         self.require_enforced()?;
         self.retained_root()?;
         self.check(project)?;
-        let claim = admission::Claim::isolated(
+        Ok(admission::Claim::isolated(
             self.cpus.clone(),
             self.memory,
             self.disk,
@@ -566,9 +572,7 @@ impl Policy {
             &project.storage.join(job),
             &self.recovery_profiles(job),
         )?
-        .with_tasks(self.tasks)?;
-        self.pool.confirm_active(ticket, &claim)?;
-        Ok(())
+        .with_tasks(self.tasks)?)
     }
 
     pub(super) fn disk_bytes(&self) -> u64 {

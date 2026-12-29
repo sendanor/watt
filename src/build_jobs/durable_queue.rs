@@ -110,6 +110,7 @@ impl DurableQueue {
                 record.state,
                 journal::State::Terminal { .. }
                     | journal::State::WorkerCancelled { .. }
+                    | journal::State::WorkerLost { .. }
                     | journal::State::WorkerTerminal {
                         evidence: Some(_),
                         files: Some(_),
@@ -231,6 +232,21 @@ impl DurableQueue {
             .find(|r| r.job == receipt.identity.job)
             .context("unknown durable job")?;
         let binding = Self::binding(&receipt.identity, prior.binding.ticket)?;
+        if let journal::State::WorkerLost {
+            leaf,
+            evidence,
+            archive,
+            envelope,
+        } = &prior.state
+        {
+            ensure!(
+                job.products.is_empty()
+                    && binding == prior.binding
+                    && worker::lost_envelope(receipt, leaf, evidence, *archive)? == *envelope,
+                "recovered worker publication unconfirmed"
+            );
+            return Ok(());
+        }
         if let journal::State::WorkerCancelled {
             leaf,
             evidence,
@@ -317,7 +333,9 @@ impl Project {
             if records.iter().any(|r| {
                 matches!(
                     r.state,
-                    journal::State::WorkerTerminal { .. } | journal::State::WorkerCancelled { .. }
+                    journal::State::WorkerTerminal { .. }
+                        | journal::State::WorkerCancelled { .. }
+                        | journal::State::WorkerLost { .. }
                 )
             }) {
                 policy.require_enforced()?;
@@ -357,41 +375,42 @@ impl Project {
         );
         let mut jobs = BTreeMap::new();
         for record in records {
-            if matches!(
-                record.state,
-                journal::State::WorkerTerminal { .. } | journal::State::WorkerCancelled { .. }
-            ) {
-                policy.require_enforced()?;
-                let restored = worker::restore(self, policy, record)?;
-                jobs.insert(record.job.clone(), restored);
-                continue;
-            }
-            let journal::State::Terminal { status, envelope } = &record.state else {
-                anyhow::bail!("durable journal has unresolved work")
-            };
-            let (saved, _, _, _): (SavedReceipt, IgnoredAny, IgnoredAny, IgnoredAny) =
-                serde_json::from_slice(envelope).context("invalid historical receipt")?;
-            let receipt = saved.restore(self, record)?;
-            let (expected, bytes) = DurableQueue::envelope(&receipt, record.binding)?;
-            ensure!(
-                *status == expected && bytes == *envelope,
-                "historical terminal envelope differs"
-            );
-            jobs.insert(
-                record.job.clone(),
-                Job {
-                    receipt,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    worker: None,
-                    products: Vec::new(),
-                },
-            );
+            jobs.insert(record.job.clone(), self.history_item(policy, record)?);
         }
         let tickets = records.iter().map(|record| record.binding.ticket).collect();
         policy.pool().check_retired(&tickets)?;
         journal.records()?;
         self.jobs = jobs;
         Ok(())
+    }
+
+    fn history_item(&self, policy: &reserved::Policy, record: &journal::Record) -> Result<Job> {
+        if matches!(
+            record.state,
+            journal::State::WorkerTerminal { .. }
+                | journal::State::WorkerCancelled { .. }
+                | journal::State::WorkerLost { .. }
+        ) {
+            policy.require_enforced()?;
+            return worker::restore(self, policy, record);
+        }
+        let journal::State::Terminal { status, envelope } = &record.state else {
+            anyhow::bail!("durable journal has unresolved work")
+        };
+        let (saved, _, _, _): (SavedReceipt, IgnoredAny, IgnoredAny, IgnoredAny) =
+            serde_json::from_slice(envelope).context("invalid historical receipt")?;
+        let receipt = saved.restore(self, record)?;
+        let (expected, bytes) = DurableQueue::envelope(&receipt, record.binding)?;
+        ensure!(
+            *status == expected && bytes == *envelope,
+            "historical terminal envelope differs"
+        );
+        Ok(Job {
+            receipt,
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            products: Vec::new(),
+        })
     }
 
     pub(super) fn settle_durable_queue(&mut self, id: &str, wait: bool) -> Result<()> {

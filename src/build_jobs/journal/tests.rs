@@ -557,16 +557,40 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
 // independently of the external systemd proof.
 #[test]
 fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result<()> {
-    restore_worker_case(false)
+    restore_worker_case(WorkerCase::Complete)
 }
 
 #[test]
 fn active_cancellation_reopens_without_products_only_after_verified_retirement(
 ) -> anyhow::Result<()> {
-    restore_worker_case(true)
+    restore_worker_case(WorkerCase::Cancelled)
 }
 
-fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
+#[test]
+fn archived_worker_loss_releases_once_without_replay_or_products() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::Lost)
+}
+
+#[test]
+fn lost_worker_keeps_charge_when_archive_or_authority_changes_at_commit() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::Withdrawn)?;
+    restore_worker_case(WorkerCase::Drift)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WorkerCase {
+    Complete,
+    Cancelled,
+    Lost,
+    Withdrawn,
+    Drift,
+}
+
+fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
+    let loss = matches!(
+        case,
+        WorkerCase::Lost | WorkerCase::Withdrawn | WorkerCase::Drift
+    );
     use crate::build_jobs::{
         admission,
         broker::{Broker, Grants, Request, Response},
@@ -598,7 +622,7 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
                 files: 1,
                 input_bytes: 4096,
                 output_bytes: 4096,
-                jobs: 1,
+                jobs: if loss { 2 } else { 1 },
                 time: Duration::from_secs(8),
             },
             compiler.clone(),
@@ -663,7 +687,12 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
         recipe: Recipe::Build,
         generation: journal.allocate_generation()?,
         entry: "example.watt".into(),
-        snapshot: "b".repeat(64),
+        snapshot: if loss {
+            fs::write(source.join("example.watt"), "(module)")?;
+            project.capture(Path::new("example.watt"))?.digest
+        } else {
+            "b".repeat(64)
+        },
         compiler_sha256: pin.clone(),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -675,8 +704,8 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
         50,
         1 << 20,
         &[(&compiler, &pin)],
-        &make("work")?,
-        &make("raw")?,
+        &make(if loss { "storage/saved" } else { "work" })?,
+        &make(if loss { "profiles/saved" } else { "raw" })?,
     )?
     .with_tasks(4)?;
     let charged = pool.submit(claim.clone())?;
@@ -719,7 +748,154 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
         gate_mount: 4,
         main_pid: 4,
     };
-    if cancelled {
+    if loss {
+        let input = serde_json::to_vec(&receipt.identity)?;
+        let mut seal = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
+        seal.affinity = cpu.to_string();
+        seal.limits.memory_bytes = 50;
+        seal.limits.tasks = 4;
+        seal.limits.runtime = project.limits.time;
+        journal.queue("saved", ticket)?;
+        journal.admitting("saved", ticket, input.clone())?;
+        journal.plan_worker("saved", &seal, input)?;
+        journal.bind_worker("saved", &leaf)?;
+        drop(lease);
+        let work = storage.join("saved");
+        let raw = profiles.join("saved");
+        let ledger = scratch.0.join("ledger/ledger");
+        let original = fs::read(&ledger)?;
+        let elapsed = Duration::from_millis(20);
+        let retired = Retired::recovered_fixture(leaf.clone(), seal.clone(), elapsed);
+        journal.mark_retired("saved", &retired, None)?;
+        let stopped = fs::read(journal_root.join(STATE))?;
+        let archive: Binding = Sha256::digest(&stopped).into();
+        let settle = |j: &mut Journal, proof: &Retired| {
+            project.settle_retired_build(j, "saved", proof, &policy, archive, |_| Ok(archive))
+        };
+        // A normal retirement or even identical deserialized evidence does
+        // not convey this exact live recovery controller's approval.
+        let ordinary = Retired::fixture(leaf.clone(), elapsed);
+        assert!(settle(&mut journal, &ordinary).is_err());
+        let other = Retired::recovered_fixture(leaf.clone(), seal, elapsed);
+        assert!(settle(&mut journal, &other).is_err());
+        assert!(project
+            .settle_retired_build(&mut journal, "saved", &retired, &policy, archive, |_| Ok(
+                [9; 32]
+            ))
+            .is_err());
+        let artifact = make("products/receipt-saved")?;
+        assert!(settle(&mut journal, &retired).is_err());
+        fs::remove_dir(artifact)?;
+        fs::write(source.join("example.watt"), "(module (func))")?;
+        assert!(settle(&mut journal, &retired).is_err());
+        fs::write(source.join("example.watt"), "(module)")?;
+        for (index, dir) in [&work, &raw].into_iter().enumerate() {
+            let replaced = scratch.0.join("replaced");
+            fs::rename(dir, &replaced)?;
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+            assert!(settle(&mut journal, &retired).is_err());
+            fs::remove_dir(dir)?;
+            fs::rename(&replaced, dir)?;
+            fs::write(dir.join("provisional"), b"unpublished")?;
+            assert!(settle(&mut journal, &retired).is_err());
+            fs::rename(
+                dir.join("provisional"),
+                scratch.0.join(format!("evidence-{index}")),
+            )?;
+        }
+        assert_eq!(fs::read(&ledger)?, original);
+        assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
+        let mut approvals = 0;
+        let result = project.settle_retired_build(
+            &mut journal,
+            "saved",
+            &retired,
+            &policy,
+            archive,
+            |identity| {
+                assert_eq!(identity.job, "saved");
+                approvals += 1;
+                if approvals == 2 {
+                    if case == WorkerCase::Withdrawn {
+                        anyhow::bail!("settlement authority withdrawn");
+                    }
+                    if case == WorkerCase::Drift {
+                        fs::write(raw.join("late"), b"unexpected producer")?;
+                    }
+                }
+                Ok(archive)
+            },
+        );
+        assert_eq!(approvals, 2);
+        if case != WorkerCase::Lost {
+            assert!(result.is_err());
+            pool.confirm_active(ticket.ticket, &claim)?;
+            assert_eq!(fs::read(&ledger)?, original);
+            assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
+            assert!(journal_root.join(STAGED).is_file());
+            return Ok(());
+        }
+        let failed = result?;
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(failed.exit_code, None);
+        assert_eq!(failed.queued_for, None);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("worker retired without a verified command receipt")
+        );
+        assert!(settle(&mut journal, &retired).is_err());
+        pool.check_retired(&[ticket.ticket].into_iter().collect())?;
+        let released = fs::read(&ledger)?;
+        drop(journal);
+        drop(policy);
+        fs::remove_dir(work)?;
+        fs::remove_dir(raw)?;
+        let policy = make_policy()?
+            .enforce()?
+            .open_retained_products(products.clone())?;
+        let mut restored = new_project()?;
+        restored.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
+        restored.restore_durable_history(&policy)?;
+        assert_eq!(
+            serde_json::to_vec(restored.result("saved")?)?,
+            serde_json::to_vec(&failed)?
+        );
+        assert!(restored.list("saved")?.is_empty());
+        assert!(restored.get("saved", "module.wasm").is_err());
+        assert!(restored.pull("saved", "module.wasm", "wrong.wasm").is_err());
+        assert!(restored.current.is_none() && restored.pending.is_none());
+        assert_eq!(fs::read(&ledger)?, released);
+        let mut broker = Broker::new(1, 1)?;
+        broker.register(restored)?;
+        let session = broker.authorize(
+            "restore",
+            Grants {
+                build: true,
+                read: true,
+                cancel: true,
+                test: false,
+            },
+        )?;
+        fs::write(source.join("other.watt"), "(module)")?;
+        let fresh = broker.submit_checked(
+            &session,
+            Recipe::Build,
+            Path::new("other.watt"),
+            &policy,
+            None,
+            |_| Ok(()),
+        )?;
+        assert!(fresh.generation > ticket.generation);
+        assert!(matches!(
+            broker.dispatch(&session, Request::Cancel { job: fresh.job })?,
+            Response::Cancel {
+                status: Status::Cancelled,
+                ..
+            }
+        ));
+        return Ok(());
+    }
+    if case == WorkerCase::Cancelled {
         use std::sync::atomic::AtomicBool;
         let submitted = serde_json::to_vec(&receipt.identity)?;
         let plan = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
