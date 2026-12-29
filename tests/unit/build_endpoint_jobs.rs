@@ -9,7 +9,7 @@ use crate::build_jobs::{
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -291,10 +291,25 @@ printf '\000asm\001\000\000\000' > "$7"
             while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(2)) {
                 endpoint.tick(&mut broker, &session, &policy, || Ok(available()))?;
             }
+            // A buffered reply and a queued connection both predate revocation.
+            // Neither may advance on a denied maintenance turn.
+            let (mut peer, stream) = std::os::unix::net::UnixStream::pair()?;
+            peer.set_nonblocking(true)?;
+            endpoint.clients.push(super::Pending {
+                stream,
+                accepted: Instant::now(),
+                bytes: b"buffered".to_vec(),
+                written: Some(0),
+            });
+            let queued = endpoint.connection.connect()?;
             broker.revoke(&session)?;
             assert!(endpoint
                 .tick(&mut broker, &session, &policy, || Ok(available()))
                 .is_err());
+            assert!(endpoint.clients.is_empty());
+            assert_eq!(peer.read(&mut [0u8; 1])?, 0);
+            drop(endpoint.listener.accept()?);
+            drop(queued);
             assert!(endpoint
                 .tick(&mut broker, &observer, &policy, || Ok(available()))
                 .is_err());

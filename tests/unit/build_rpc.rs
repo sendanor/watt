@@ -84,6 +84,15 @@ fn build_rpc_only_explicit_calls_reach_the_broker() {
     assert_eq!(result["isError"], false);
     assert_eq!(result["structuredContent"], value);
     assert_eq!(result["content"][0]["text"], value.to_string());
+    let uncertain = client
+        .handle(call.clone(), |_| {
+            Err(anyhow::anyhow!("private path").context(crate::build_jobs::Unconfirmed::Cancel))
+        })
+        .unwrap();
+    assert_eq!(
+        uncertain["result"],
+        failed("Cancellation outcome uncertain. Host reservation release unconfirmed. Check job status.")
+    );
     let denied = client
         .handle(call, |_| anyhow::bail!("private path"))
         .unwrap();

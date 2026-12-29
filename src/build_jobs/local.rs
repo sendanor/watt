@@ -8,6 +8,7 @@
 use super::admission::{checked_private_root, descriptor, pin_path, Available};
 use super::broker::{Broker, Request, Response, Session};
 use super::reserved::Policy;
+use super::Unconfirmed;
 use anyhow::{ensure, Context, Result};
 use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,8 @@ struct Call {
 struct Reply {
     version: u8,
     result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unconfirmed: Option<Unconfirmed>,
 }
 
 /// Recheck the authorized socket on every connection. A long-lived MCP
@@ -134,6 +137,7 @@ impl Connection {
     }
 
     pub fn send(&self, request: Request) -> Result<Value> {
+        let cancelling = matches!(request, Request::Cancel { .. });
         let bytes = serde_json::to_vec(&Call {
             version: 1,
             reply_bytes: self.settings.message_bytes,
@@ -179,6 +183,13 @@ impl Connection {
         }
         let reply: Reply = serde_json::from_slice(&answer).context("invalid build response")?;
         ensure!(reply.version == 1, "unsupported build protocol");
+        if let Some(error) = reply.unconfirmed {
+            ensure!(
+                cancelling && reply.result.is_none(),
+                "invalid build response"
+            );
+            return Err(error.into());
+        }
         reply
             .result
             .filter(Value::is_object)
@@ -186,9 +197,17 @@ impl Connection {
     }
 }
 
-fn encode(response: Option<&Response>, limit: usize) -> Result<Vec<u8>> {
+fn encode(
+    response: Option<&Response>,
+    unconfirmed: Option<Unconfirmed>,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let result = response.map(serde_json::to_value).transpose()?;
-    let bytes = serde_json::to_vec(&Reply { version: 1, result })?;
+    let bytes = serde_json::to_vec(&Reply {
+        version: 1,
+        result,
+        unconfirmed,
+    })?;
     ensure!(bytes.len() <= limit, "oversized build reply");
     Ok(bytes)
 }
@@ -235,7 +254,7 @@ impl Pending {
         let call: Call = serde_json::from_slice(&self.bytes)?;
         ensure!(call.version == 1, "unsupported build protocol");
         let limit = settings.message_bytes.min(call.reply_bytes);
-        let result = match dispatch(call.request, limit) {
+        let (result, unconfirmed) = match dispatch(call.request, limit) {
             Ok(mut response) => {
                 // Rust's error chain can mention host paths. Only the
                 // declared artifacts carry diagnostics for a client.
@@ -244,11 +263,11 @@ impl Pending {
                         receipt.error = Some("build worker failure".into());
                     }
                 }
-                Some(response)
+                (Some(response), None)
             }
-            Err(_) => None,
+            Err(error) => (None, error.downcast::<Unconfirmed>().ok()),
         };
-        self.bytes = encode(result.as_ref(), limit)?;
+        self.bytes = encode(result.as_ref(), unconfirmed, limit)?;
         self.written = Some(0);
         Ok(true)
     }
@@ -303,15 +322,18 @@ impl Endpoint {
         policy: &Policy,
         mut observer: impl FnMut() -> Result<Available>,
     ) -> Result<()> {
+        if let Some(bound) = &self.binding {
+            if !broker.live_binding(session, bound)? {
+                // Withhold even replies buffered under the old authorization.
+                // Maintenance errors still reach the host on a denied tick.
+                self.clients.clear();
+                broker.reap_finished()?;
+                anyhow::bail!("session denied");
+            }
+        }
         self.connection.check()?;
-        let (owner, id) = broker.binding(session)?;
-        if let Some((bound, first_id)) = &self.binding {
-            ensure!(
-                std::sync::Arc::ptr_eq(bound, &owner) && *first_id == id,
-                "build listener session changed"
-            );
-        } else {
-            self.binding = Some((owner, id));
+        if self.binding.is_none() {
+            self.binding = Some(broker.binding(session)?);
         }
         let settings = self.connection.settings;
         if self.clients.len() < settings.clients {
@@ -350,6 +372,7 @@ impl Endpoint {
                                     Some(&Response::Submit {
                                         identity: identity.clone(),
                                     }),
+                                    None,
                                     limit,
                                 )
                                 .map(drop)
@@ -357,9 +380,15 @@ impl Endpoint {
                         )?;
                         Ok(Response::Submit { identity })
                     }
-                    request => broker.dispatch_checked(session, request, |reply| {
-                        encode(Some(reply), limit).map(drop)
-                    }),
+                    request => {
+                        // The uncertain reply must also fit before cancellation.
+                        if matches!(request, Request::Cancel { .. }) {
+                            encode(None, Some(Unconfirmed::Cancel), limit)?;
+                        }
+                        broker.dispatch_checked(session, request, |reply| {
+                            encode(Some(reply), None, limit).map(drop)
+                        })
+                    }
                 })
                 .unwrap_or(false)
         });

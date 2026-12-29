@@ -185,6 +185,26 @@ pub enum Status {
     Succeeded,
 }
 
+// This marker crosses the local transport without exposing the underlying
+// host error. An operation may have taken effect before settlement failed.
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Unconfirmed {
+    Cancel,
+}
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancel => f.write_str(
+                "Cancellation outcome uncertain. Host reservation release unconfirmed. Check job status.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Receipt {
     pub identity: Identity,
@@ -830,7 +850,9 @@ impl Project {
         let job = self.jobs.get_mut(id).context("unknown build job")?;
         job.finish(true);
         let status = job.receipt.status;
-        self.settle_reservation(id)?;
+        // Only a failure after addressing a real job can be ambiguous.
+        // Leave the exact lease and the original cause for host maintenance.
+        self.settle_reservation(id).context(Unconfirmed::Cancel)?;
         Ok(status)
     }
 

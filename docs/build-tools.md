@@ -63,6 +63,13 @@ A full connection queue fails before transmission. After sending a request,
 a lost reply leaves the outcome uncertain. Check the job and destination
 before deciding how to recover. Clients never replay the request automatically.
 
+A cancellation can stop a worker before the host can retire its reservation.
+In that case the local reply has a null result and `"unconfirmed":"cancel"`.
+The CLI adapter returns an error and MCP reports a tool error. Check the
+same job's status with read permission. Host ticks continue settling the
+original reservation after session revocation, without accepting requests
+or delivering buffered replies for the revoked session.
+
 The component tests use an isolated worker fixture. Service startup,
 durable restart recovery and enforcement of host-wide resource budgets
 remain separate acceptance work.

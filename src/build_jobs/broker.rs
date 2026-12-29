@@ -326,6 +326,18 @@ impl Broker {
         Ok((self.identity.clone(), session.id))
     }
 
+    // A revoked session can no longer serve requests, but its original
+    // broker must still be able to advance independent host maintenance.
+    pub(super) fn live_binding(&self, session: &Session, bound: &(Arc<()>, u64)) -> Result<bool> {
+        ensure!(
+            Arc::ptr_eq(&self.identity, &bound.0)
+                && Arc::ptr_eq(&session.broker, &bound.0)
+                && session.id == bound.1,
+            "build listener session changed"
+        );
+        Ok(self.sessions.contains_key(&session.id))
+    }
+
     pub fn revoke(&mut self, session: &Session) -> Result<()> {
         self.authorization(session)?;
         self.sessions.remove(&session.id);

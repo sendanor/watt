@@ -412,6 +412,7 @@ fn independent_reserved_cancel_retries_publication_after_reap() -> Result<()> {
     let gate = File::open(f.root.0.join("ledger/gate"))?;
     gate.lock()?;
     let error = p.cancel(&job.job).unwrap_err();
+    assert!(error.is::<crate::build_jobs::Unconfirmed>());
     assert_eq!(
         error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
         Some(std::io::ErrorKind::WouldBlock)
@@ -710,5 +711,109 @@ fn build_frontends_share_a_reserved_job_and_keep_installation_authority_separate
     assert!(b.dispatch(&installer, retry).is_err());
     assert_eq!(fs::read_dir(&out)?.count(), 1);
     assert_eq!(fs::read(out.join(name))?, b"PASS fixture\n");
+    Ok(())
+}
+
+#[test]
+fn socket_cancel_preserves_uncertainty_until_an_owner_tick_retires_the_lease() -> Result<()> {
+    use crate::build_jobs::{
+        local::{Connection, Endpoint, Settings},
+        Unconfirmed,
+    };
+    use std::io::{Error, ErrorKind};
+    let f = Fixture::new()?;
+    let policy = f.policy(0)?;
+    let mut broker = Broker::new(1, 2)?;
+    let project = f.project("held")?;
+    let storage = project.storage.clone();
+    broker.register(project)?;
+    let session = broker.authorize("held", PILOT)?;
+    let reader = broker.authorize(
+        "held",
+        Grants {
+            cancel: false,
+            ..PILOT
+        },
+    )?;
+    let settings = Settings {
+        message_bytes: 4096,
+        clients: 1,
+        timeout: Duration::from_secs(3),
+    };
+    let socket = f.root.0.join("owner.sock");
+    let mut host = Endpoint::bind(&socket, settings)?;
+    let mut foreign = Endpoint::bind(&f.root.0.join("foreign.sock"), settings)?;
+    let mut other = Broker::new(1, 1)?;
+    other.register(f.project("other")?)?;
+    let first = other.authorize("other", PILOT)?;
+    let no_submit = || -> Result<admission::Available> { panic!("unexpected submission") };
+    foreign.tick(&mut other, &first, &policy, no_submit)?;
+    host.tick(&mut broker, &session, &policy, no_submit)?;
+    let id = broker
+        .submit_reserved(
+            &session,
+            Recipe::Test,
+            Path::new("long.watt"),
+            &policy,
+            &available(),
+        )?
+        .job;
+    let scratch = storage.join(&id);
+    wait_until(|| Ok(scratch.join("ready").exists()))?;
+    assert_eq!(broker_status(&mut broker, &session, &id)?, Status::Running);
+
+    // Cancel a real FIFO-blocked child while the ledger cannot commit.
+    let gate = File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    let conn = Connection::open(&socket, settings)?;
+    let job = id.clone();
+    let client = std::thread::spawn(move || {
+        let missing = conn
+            .send(Request::Cancel {
+                job: "missing".into(),
+            })
+            .unwrap_err();
+        assert_eq!(missing.to_string(), "build operation declined");
+        conn.send(Request::Cancel { job }).unwrap_err()
+    });
+    let busy = |e: &anyhow::Error| {
+        assert_eq!(
+            e.downcast_ref::<Error>().map(Error::kind),
+            Some(ErrorKind::WouldBlock)
+        );
+    };
+    wait_until(|| {
+        if let Err(error) = host.tick(&mut broker, &session, &policy, no_submit) {
+            busy(&error);
+        }
+        Ok(client.is_finished())
+    })?;
+    let error = client.join().expect("cancel client panicked");
+    assert!(error.is::<Unconfirmed>());
+    assert_eq!(error.to_string(), Unconfirmed::Cancel.to_string());
+    assert!(error.downcast_ref::<Error>().is_none());
+
+    broker.revoke(&session)?;
+    busy(
+        &host
+            .tick(&mut broker, &session, &policy, no_submit)
+            .unwrap_err(),
+    );
+    assert!(scratch.is_dir());
+    drop(gate);
+
+    // The other listener has the same numeric session ID but a different
+    // broker. Neither it nor a substitute session may settle this lease.
+    assert!(foreign
+        .tick(&mut broker, &session, &policy, no_submit)
+        .is_err());
+    assert!(host.tick(&mut broker, &reader, &policy, no_submit).is_err());
+    assert!(scratch.is_dir());
+    let denied = host
+        .tick(&mut broker, &session, &policy, no_submit)
+        .unwrap_err();
+    assert_eq!(denied.to_string(), "session denied");
+    assert!(!scratch.exists());
+    assert_eq!(broker_status(&mut broker, &reader, &id)?, Status::Cancelled);
     Ok(())
 }

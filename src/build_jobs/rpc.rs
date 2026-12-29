@@ -39,6 +39,9 @@ fn call(mut fields: Map<String, Value>, send: impl FnOnce(Request) -> Result<Val
             "content":[{"type":"text","text":result.to_string()}],
             "structuredContent":result, "isError":false
         }),
+        Err(error) if error.is::<super::Unconfirmed>() => {
+            failed(&super::Unconfirmed::Cancel.to_string())
+        }
         _ => failed("Build operation failed."),
     }
 }
