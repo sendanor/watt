@@ -28,7 +28,7 @@ pub struct Scalar {
     pub range: [i32; 2],
 }
 
-// TODO WATT-139 Match the native declaration checks and v2 harness in the guest compiler.
+// WATT-139 The guest compiler and C0 share declaration checks and the v2 harness format.
 pub(crate) use declaration::Declaration;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

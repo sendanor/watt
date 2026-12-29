@@ -123,23 +123,23 @@ emitted.
   paths, pair `reader.original_position() - body.range().start` before decoding
   with `function.byte_len()` after probes and before emitting the opcode.
 * [Guest scanning](../bootstrap/compiler.watt#L547) skips opaque annotations
-  before token allocation. [Linking](../bootstrap/compiler.watt#L5741)
+  before token allocation. [Linking](../bootstrap/compiler.watt#L5861)
   retains source locations.
   The guest tracks call and type operand widths relative to the unlinked
   guest encoding and excludes inserted probes when checking raw offsets.
-  In [each body](../bootstrap/compiler.watt#L4464), the locals vector starts
-  at `mark + 5`. The [branch recorder](../bootstrap/compiler.watt#L6593)
+  In [each body](../bootstrap/compiler.watt#L4469), the locals vector starts
+  at `mark + 5`. The [branch recorder](../bootstrap/compiler.watt#L6715)
   captures each output position after folded operands and probes, before
   the actual instruction. Pages for rows are allocated on demand.
   Type-only dependencies validate their hints without emitting records.
 * [Native emission](../src/compiler.rs#L1523) and
-  [guest assembly](../bootstrap/compiler.watt#L1802) must order records
+  [guest assembly](../bootstrap/compiler.watt#L1806) must order records
   around actual section anchors. A named anchor must be present and
   nonempty. Data count precedes code. Emit validated, ordered branch
   records before code. Reject invalid known hints at the source declaration
   before publishing any output. Preserve opaque bytes by default without
   interpreting their contents or promising that embedded offsets still
-  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5359).
+  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5479).
 * [Native profiling](../src/measure/probes.rs) and
   [guest measurement](../bootstrap/measure.watt) remap hints after inserting
   probes. Each driver copy retains original report positions. A malformed
