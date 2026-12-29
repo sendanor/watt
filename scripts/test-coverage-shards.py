@@ -100,6 +100,93 @@ print(f"\ntest result: ok. {len(selected)} passed; 0 failed; 0 ignored; 0 measur
 """
 
 
+class AdmissionTests(unittest.TestCase):
+    """No compiler, test binary or inherited lease required."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.cwd = self.root / "project" / "src"
+        self.home = self.root / "cache"
+        self.cwd.mkdir(parents=True)
+        self.home.mkdir()
+        self.module = runpy.run_path(str(RUNNER))
+
+    def preflight(self, **overrides):
+        env = {"HOME": str(self.root), "CARGO_HOME": str(self.home)} | overrides
+        return subprocess.run([sys.executable, "-IB", RUNNER, "--preflight-cargo"], cwd=self.cwd,
+                              env=env, capture_output=True, text=True, timeout=5)
+
+    def test_config_ancestors_and_home(self):
+        for folder in (self.cwd / ".cargo", self.cwd.parent / ".cargo", self.home):
+            folder.mkdir(exist_ok=True)
+            for name in ("config", "config.toml"):
+                path = folder / name
+                with self.subTest(path=path):
+                    path.write_text("""[target.'cfg(unix)']
+runner = ["other", "arg"]
+""")
+                    result = self.preflight()
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(str(path), result.stderr)
+                    path.unlink()
+
+    def test_legacy_or_indirect_configuration_is_not_hidden(self):
+        (self.home / "config").write_text('[build]\njobs=1\n[target.host]\nlinker="ld"\n')
+        self.assertEqual(self.preflight().returncode, 0)
+        path = self.home / "config.toml"
+        for text in ('target.x86_64-unknown-linux-gnu.runner="other"', 'build.target=["elsewhere"]',
+                     'include=["override.toml"]', 'invalid='):
+            with self.subTest(text=text):
+                path.write_text(text)
+                self.assertEqual(self.preflight().returncode, 2)
+        path.unlink()
+        (self.root / ".cargo").mkdir()
+        (self.root / ".cargo" / "config.toml").write_text('build.target="other"')
+        self.assertEqual(self.preflight(CARGO_HOME="").returncode, 2)
+
+    def test_inherited_dispatch_override(self):
+        for name in ("CARGO_BUILD_TARGET", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"):
+            self.assertEqual(self.preflight(**{name: "other"}).returncode, 2)
+
+    def test_every_runtime_component_is_pinned_before_dispatch(self):
+        digest = self.module["runtime_sha256"]
+        register = self.module["register_target"]
+        env = dict(PATH="bin", LD_LIBRARY_PATH="libs", CARGO_MANIFEST_DIR="src", OUT_DIR="build")
+        expected = digest(env)
+        self.assertNotEqual(digest({}), digest({"LD_LIBRARY_PATH": ""}))
+        targets = {"watt": NAMES, "cli": NAMES}
+        register(self.root, "watt", targets, {"context": {"runtime_sha256": expected}})
+        with patch.object(os, "getcwd", return_value=str(self.cwd)):
+            changed = [digest(env)]
+        changed.extend(digest(env | {key: "changed"}) for key in env)
+        for actual in changed:
+            with self.assertRaisesRegex(ValueError, "runtime changed"):
+                register(self.root, "cli", targets, {"context": {"runtime_sha256": actual}})
+            self.assertFalse((self.root / "registered-cli.json").exists())
+            self.assertFalse((self.root / "inventory-cli").exists())
+        self.assertEqual(len(register(self.root, "cli", targets, {"context": {"runtime_sha256": expected}})), 2)
+
+    def test_receipt_must_bind_registration_and_group(self):
+        verify = self.module["verify_runtimes"]
+        runtime = self.module["runtime_sha256"]({})
+        receipts = {}
+        for kind in ("watt", "cli"):
+            context = {"cli_sha256": "a" * 64, "runtime_sha256": runtime, "slots": 2}
+            item = {"binary": kind, "binary_sha256": "b" * 64}
+            (self.root / f"registered-{kind}.json").write_text(json.dumps(dict(item, context=context)))
+            receipts[kind] = dict(item, cli_sha256=context["cli_sha256"], runtime_sha256=runtime,
+                                  groups=[{"runtime_sha256": runtime}])
+        verify(self.root, receipts, 2)
+        for entry in (receipts["cli"], receipts["watt"]["groups"][0]):
+            with patch.dict(entry, runtime_sha256="0" * 64), self.assertRaisesRegex(ValueError, "runtime changed"):
+                verify(self.root, receipts, 2)
+        (self.root / "registered-cli.json").unlink()
+        with self.assertRaisesRegex(ValueError, "registrations"):
+            verify(self.root, receipts, 2)
+
+
 class ShardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -366,7 +453,14 @@ class ShardTests(unittest.TestCase):
         result = self.run_case(action="--verify")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Excluded Cargo build profiles: 1", result.stdout)
-        self.assertEqual(set(json.loads((self.work / "shard-receipts.json").read_bytes())), set(TARGETS))
+        receipts = json.loads((self.work / "shard-receipts.json").read_bytes())
+        self.assertEqual(set(receipts), set(TARGETS))
+        expected = runpy.run_path(str(RUNNER))["runtime_sha256"](self.command()[1])
+        for kind, receipt in receipts.items():
+            registration = json.loads((self.work / f"registered-{kind}.json").read_bytes())
+            self.assertEqual(registration["context"]["runtime_sha256"], expected)
+            self.assertEqual(receipt["runtime_sha256"], expected)
+            self.assertEqual({group["runtime_sha256"] for group in receipt["groups"]}, {expected})
 
     def test_runner_hard_stop_reaps_owned_child(self):
         if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
