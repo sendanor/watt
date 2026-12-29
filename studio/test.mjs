@@ -7062,3 +7062,71 @@ test("only the host grants program memory to Studio and MCP runs", async () => {
 
 import { memory64Tests } from "./test-memory64.mjs";
 memory64Tests({ test, env, post, rpc, tool, commit, storedDisk, encode });
+
+// WATT-064. These modules return the same value independently of the host.
+// A shared memory needs a fixed maximum. Atomic instructions are valid on
+// private memory too, so checking only the shared memory flag is insufficient.
+test("ordinary Studio declines both shared pages and atomic instructions", async () => {
+  const owner = "thread-boundary";
+  const files = {}, artifacts = {};
+  const head = "0061736d010000000105016000017f03020100050401";
+  const main = "0101070801046d61696e0000";
+  for (const [name, shared, atomic] of [
+    ["plain", false, false], ["shared", true, false],
+    ["atomic", false, true], ["both", true, true],
+  ]) {
+    const prefix = atomic ? "i32.atomic." : "i32.";
+    files[name + ".wat"] = '(module (memory 1 1' + (shared ? " shared" : "") +
+      ') (func (export "main") (result i32) i32.const 0 i32.const 42 ' +
+      prefix + "store i32.const 0 " + prefix + "load))\n";
+    const body = atomic ? "0a120110004100412afe1702004100fe1002000b" : "0a10010e004100412a36020041002802000b";
+    const data = Buffer.from(head + (shared ? "03" : "01") + main + body, "hex");
+    assert.equal(new WebAssembly.Instance(new WebAssembly.Module(data)).exports.main(), 42);
+    artifacts[name + ".wasm"] = encode(data);
+  }
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
+  const snapshot = () => [
+    db.prepare("SELECT * FROM disks WHERE owner=?").all(owner),
+    db.prepare("SELECT * FROM disk_parts WHERE owner=? ORDER BY path").all(owner),
+  ];
+  const before = snapshot();
+  const shell = async (raw, fields = {}) => {
+    const result = await post({ action: "shell", raw, revision: 1, ...fields }, owner);
+    assert.deepEqual(snapshot(), before);
+    return result;
+  };
+  const mcp = async path => {
+    const result = await tool("run", { path }, owner);
+    assert.deepEqual(snapshot(), before);
+    return result;
+  };
+  assert.equal((await shell("run plain.wasm")).output, "42");
+  for (const name of ["shared", "atomic", "both"]) {
+    const raw = "run " + name + ".wasm";
+    const result = await shell(raw);
+    assert.equal(result.passed, false);
+    assert.equal(result.revision, 1);
+    assert.match(result.output, name === "atomic"
+      ? /^Error: threads support is not enabled/
+      : /^Error: threads must be enabled for shared memories/);
+    assert.deepEqual(await shell(raw, { wasmProfile: "threads" }), result);
+    const failed = await shell("build " + name + ".wat plain.wasm");
+    const source = files[name + ".wat"];
+    const at = source.indexOf(name === "atomic" ? "i32.atomic.store" : "shared");
+    assert.ok(at >= 0);
+    assert.ok(failed.error.endsWith(name + ".wat: compiler: invalid or unsupported source near byte " + at));
+    const declined = await mcp(name + ".wat");
+    assert.equal(declined.isError, true);
+    assert.equal(declined.content[0].text, "Wasm execution failed.");
+    assert.equal(declined.structuredContent, undefined);
+  }
+  const rejected = await rpc("tools/call", {
+    name: "run", arguments: { path: "plain.wat", wasmProfile: "threads" },
+  }, owner);
+  assert.equal(rejected.error?.code, -32602);
+  assert.deepEqual(snapshot(), before);
+  const control = await mcp("plain.wat");
+  assert.equal(control.structuredContent.revision, 1);
+  assert.equal(control.structuredContent.output, "42");
+  assert.equal((await shell("run plain.wasm")).output, "42");
+});
