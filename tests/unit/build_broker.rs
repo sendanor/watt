@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn fixture(id: &str) -> Result<(Scratch, Project)> {
     let dir = std::env::var_os("WATT_TEST_SCRATCH")
@@ -568,6 +568,28 @@ fn retained_orphan_blocks_conflicts_and_legacy_but_not_disjoint_reserved_worker(
         matches!(b.dispatch(&session,Request::Submit{recipe:Recipe::Test,entry:"short.watt".into()}),Err(err) if err.to_string()=="local broker worker busy")
     );
     assert!(orphan.is_dir());
+    // Both failed attempts on A fell on submissions. Host ticks must see
+    // the fault even when their own turn always lands on healthy B.
+    for expected in [2, 1] {
+        if expected == 1 {
+            let denied = b.dispatch(
+                &session,
+                Request::Submit {
+                    recipe: Recipe::Test,
+                    entry: "short.watt".into(),
+                },
+            );
+            let Err(error) = denied else {
+                panic!("legacy job admitted")
+            };
+            assert_eq!(error.to_string(), "local broker worker busy");
+        }
+        let error = b.reap_finished().unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(detail.contains(&format!("submission maintenance failures: {expected}")));
+        assert!(detail.contains("a-orphan") && detail.contains("not confirmed stopped and reaped"));
+        assert!(orphan.is_dir());
+    }
     // The test created this reservation without any child; now explicitly
     // provide that no-launch proof and permit its own durable release.
     b.projects
@@ -581,6 +603,64 @@ fn retained_orphan_blocks_conflicts_and_legacy_but_not_disjoint_reserved_worker(
         b.reap_finished()?;
     }
     assert!(!orphan.exists());
+    Ok(())
+}
+
+#[test]
+fn broker_withholds_sealed_chunks_until_the_reservation_is_released() -> Result<()> {
+    let f = MaintenanceFixture::new()?;
+    let mut b = Broker::new(1, 1)?;
+    b.register(f.project("read")?)?;
+    let session = b.authorize(
+        "read",
+        Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: false,
+        },
+    )?;
+    let job = b
+        .submit_reserved(
+            &session,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &f.policy(0)?,
+            &f.available(),
+        )?
+        .job;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !b.projects["read"].jobs[&job]
+        .worker
+        .as_ref()
+        .unwrap()
+        .is_finished()
+    {
+        ensure!(Instant::now() < deadline, "reserved fixture timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let get = || Request::Get {
+        job: job.clone(),
+        artifact: "stdout".into(),
+        offset: 0,
+        length: 4,
+    };
+    let gate = std::fs::File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    let Err(error) = b.dispatch(&session, get()) else {
+        panic!("early product read")
+    };
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert!(b.projects["read"].reservations.contains_key(&job));
+    drop(gate);
+    let Response::Get { bytes, .. } = b.dispatch(&session, get())? else {
+        panic!("missing product")
+    };
+    assert_eq!(bytes, b"PASS");
+    assert!(b.projects["read"].reservations.is_empty());
     Ok(())
 }
 

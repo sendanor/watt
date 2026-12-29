@@ -607,7 +607,12 @@ impl Project {
             }
             job.finish(false);
         }
-        self.settle_reservation_with(&id, wait)
+        let result = self.settle_reservation_with(&id, wait);
+        if wait {
+            result
+        } else {
+            result.with_context(|| format!("release reservation {id}"))
+        }
     }
     // The host maintenance path is nonblocking on the shared ledger. An
     // explicit local submission keeps the original bounded wait for its own

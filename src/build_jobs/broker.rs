@@ -97,6 +97,13 @@ pub enum Response {
 
 const CHUNK_BYTES: u32 = 64 * 1024;
 
+// Only the host may learn about another project's cleanup failure. Keep
+// the first cause and coalesce later failures until the next host tick.
+struct MaintenanceFault {
+    first: anyhow::Error,
+    count: usize,
+}
+
 /// Lives for the service lifetime, not a request lifetime. Dropping it
 /// reaps the owned jobs. Disconnect/revoke alone does not cancel jobs.
 /// TODO WATT-076 Persist terminal receipts and generations across restart;
@@ -113,6 +120,7 @@ pub struct Broker {
     mount: Option<u64>,
     reservation_pool: Option<super::admission::Pool>,
     reap_cursor: Option<String>,
+    maintenance_fault: Option<MaintenanceFault>,
 }
 
 impl Broker {
@@ -132,6 +140,7 @@ impl Broker {
             mount: None,
             reservation_pool: None,
             reap_cursor: None,
+            maintenance_fault: None,
         })
     }
 
@@ -245,6 +254,29 @@ impl Broker {
     /// cancellation or waiting on a contended ledger gate. An error is
     /// visible to the host but the next tick advances to another project.
     pub fn reap_finished(&mut self) -> Result<()> {
+        // Even when reporting an earlier error, advance the fair cursor.
+        // Never feed an aggregated error back into the pending slot.
+        let current = self.reap_one();
+        let Some(MaintenanceFault { first, count }) = self.maintenance_fault.take() else {
+            return current;
+        };
+        let summary = format!("submission maintenance failures: {count}");
+        match current {
+            Ok(()) => Err(first.context(summary)),
+            Err(error) => Err(error.context(format!("{summary}, first failure: {first:#}"))),
+        }
+    }
+
+    fn maintain_on_submit(&mut self) {
+        if let Err(first) = self.reap_one() {
+            match &mut self.maintenance_fault {
+                Some(fault) => fault.count = fault.count.saturating_add(1),
+                None => self.maintenance_fault = Some(MaintenanceFault { first, count: 1 }),
+            }
+        }
+    }
+
+    fn reap_one(&mut self) -> Result<()> {
         use std::ops::Bound::{Excluded, Unbounded};
         let next = self
             .reap_cursor
@@ -265,6 +297,7 @@ impl Broker {
             .get_mut(&id)
             .context("maintenance project unavailable")?
             .reap_finished_now()
+            .with_context(|| format!("reap project {id}"))
     }
 
     /// Host-only coordinated pilot. Never called by the wire/CLI/MCP
@@ -292,7 +325,7 @@ impl Broker {
         // checked by the actual ledger below. A maintenance error does not
         // authorize its release or turn it into a global broker admission ban.
         // The owning host observes errors through its own maintenance tick.
-        let _ = self.reap_finished();
+        self.maintain_on_submit();
         // Never mix a pilot reservation with a legacy unreserved running job.
         ensure!(
             self.projects
@@ -340,7 +373,7 @@ impl Broker {
             );
             // Legacy jobs have no typed resource claims: they still cannot
             // start while any reservation remains, including an orphan.
-            let _ = self.reap_finished();
+            self.maintain_on_submit();
             ensure!(
                 self.projects.values().all(|p| p.reservations.is_empty()
                     && p.jobs

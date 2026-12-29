@@ -302,7 +302,10 @@ expires. A fair cursor visits at most one registered project and one reservation
 per tick, advancing even on an error and never waiting for a contended ledger
 gate. This bounds the number of lock/reap attempts independently of the queue;
 storage sync and OS calls are not strict real-time guarantees. Both submission
-paths also perform one such step. A retained unrelated orphan does not turn a
+paths also perform one such step. The broker keeps one pending failure and
+a saturating count for the host. The next host tick reports these failures
+even if its own step succeeds. Clients receive no other project's details.
+A retained unrelated orphan does not turn a
 reserved submission into a global broker error: its claims remain durable and
 are checked by the actual ledger, while the legacy unreserved path still
 requires all reservations retired. They join only finished workers and retry
