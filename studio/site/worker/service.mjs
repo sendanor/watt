@@ -246,7 +246,7 @@ async function browser(body, env, owner, modules, audience) {
   }
   return operate(env, owner, action, body, modules);
 }
-
+// TODO WATT-074 Verify the independent local host with the same owner, disk, command and MCP contracts.
 export async function serve(request, env, modules) {
   const url = new URL(request.url);
   const external = url.pathname === "/api/mcp";
