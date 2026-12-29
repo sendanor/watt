@@ -1,0 +1,126 @@
+# WATT-133: proposed local native run admission and acceptance
+
+**Design only.** No production selection, endpoint or grant is enabled.
+The scoped fixture adapter at bf27a7b is evidence for supervision, not
+production authorization or runtime acceptance. WATT-142's locked native
+engine and the checks below are prerequisites to actual operator opt-in.
+
+## One shared authorization and dispatch path
+
+* Leave the default local and Sites Wasmi path and UI/MCP schemas unchanged.
+  An optional callback is owned exclusively by the local server, not a Sites
+  binding, HTTP header, parameter, tool grant, compiler product or browser
+  capability. The local ingress constructs a per-request closure over the
+  sanitized Request (preserving its abort signal); shared serve accepts the
+  optional local capability only along with its trusted local identity.
+* Keep localHandler normal session/origin/header handling and service.mjs::serve
+  session/profile or scoped external bearer validation, origin, content limits,
+  schemas, read-only annotations and rate accounting. Pass the closure through
+  mcp to operate, or browser to shell; invoke only after existing compute
+  admission. MCP run is currently readOnlyHint=true: do not accidentally
+  require a writable bearer or grant writes to a read-only bearer.
+* In disk.mjs::operate, select only ordinary run after current owner snapshot,
+  revision checks, project source resolution and trusted compilation. Initial
+  scope: exact main, no arguments, compiler override, suite, coverage or
+  alternate toolset. In shell.mjs::shell, select only a single trusted
+  pure-run plan for a saved artifact (no temporary binaries, pending outputs,
+  dirty editor, alternate toolset, changes or other commands). Existing
+  dirty-save behavior, dispatch and compute accounting stay in place.
+  All read, compile, test, profile, WASI, replacement tool, write/commit and
+  compound command paths remain existing.
+* Classify supported bytes before admission/spawn, using an immutable snapshot.
+  Initial closed-module subset: exactly a function export main typed () -> i32,
+  no imports, memory, tables, globals, start, shared memory or host dependencies.
+  Distinguish well-formed unsupported modules from invalid input and preserve
+  ordinary error behavior. The fixture section validator alone does not establish
+  this contract. Preserve shared invoke input bound (binary plus main bytes
+  ≤1 MiB) and all existing policy checks. Operator limits may further restrict
+  native work; do not silently bypass them.
+* Explicit unsupported/not-selected, before admission, is the only decision
+  permitting ordinary Wasmi execution. Once selected, denial, input/pin failure,
+  cancellation, timeout, trap, invalid output, stale workspace, failed start
+  or unconfirmed teardown is terminal. Never catch and retry with Wasmi.
+  Preserve existing {revision,path,output,passed} (MCP) and shell result shapes,
+  including error mapping and no exposed job ID, PID, executable path, credential
+  or scratch contents. No native workspace write or publication in this scope.
+
+## Local ownership, supervision and operator configuration
+
+Use the local registry and supervised child path only after shared admission.
+Revalidate exact authenticated actor, credential, pinned owner workspace
+identity/revision at admission and before result publication.
+Admit with writesWorkspace:false; no publication/commit handle. The runner
+must prove a terminal succeeded receipt with reaped child and closed pipes
+before returning a result. Disconnect cancellation must use the exact initiating
+request signal, including already-aborted requests and the admission race.
+Stale head or revoked/expired credential rejects result. The supervisor owns
+child arguments and scratch, not the request. Shutdown waits for in-flight
+admissions, job cancellation and confirmed teardown before database close;
+uncertainty fails closed.
+
+Require explicit local operator selection and a validated absolute executable/
+hash pin, owner-private scratch separate from state/stage, positive input/output
+byte limits, deadline and reviewed native host limits (including run fuel).
+Pin checked at startup, before launch and terminal inspection. No caller path,
+shell, env, host grant or limit injection. Do not copy fixture-specific
+64-byte/2s settings into production defaults. Threads/shared memory remain
+unsupported; no arbitrary new general language memory cap. The supervisor's
+allowlisted environment and one Rayon thread are part of the current scoped
+child; general native execution policy needs separate review.
+
+## Hard compatibility gate before enabling
+
+* Pin exact accepted WATT-142 Wasmtime executable and matching Studio sealed
+  stage. No alternate native engine/fixture binary acceptance.
+* Current Wasmi studio/runtime/src/lib.rs::run initializes 2,000,000 fuel;
+  native src/host.rs::pure_store uses default 1,000,000 WATT_RUN_FUEL.
+  Engines count fuel differently. Wall deadline is not a fuel substitute.
+  Document operator policy, measure fuel-boundary programs on both actual
+  engines, and retain finite enforced budget. No claim of equal instruction
+  thresholds without evidence and no enable if an unintended contract weakening
+  remains. Runtime resource and trap behavior must be qualified explicitly.
+* Under existing Wasmi run, main 42 outputs exactly "42"; native.test.mjs
+  accepts "42\n" from CLI. Verify canonical signed i32 response (full range,
+  exact newline validation) and normalize only the verified CLI terminator
+  to preserve public output. Test trap, fuel exhausted, timeout, invalid module/
+  output/export, unsupported operation and error type/status/shape through real
+  shared endpoints. Do not simply expose stderr or collapse failures into
+  success. Preserve Wasmi default behavior and supported error contract.
+  This mismatch and the fuel policy gate rule out turning on the existing
+  fixture adapter as a production selector.
+
+## Targeted deterministic acceptance (not executed here)
+
+Use actual shared public /api/studio, /mcp, /api/mcp, with local test-only
+injected counting runner, real SQLite and matching sealed modules; do not use
+fixture_local_job as the public action. Trace admission, starts, Wasmi invokes,
+terminal/reap, workspace commits and per-owner quota deltas; compare a
+default-disabled baseline. Use deterministic race barriers, not timing guesses.
+
+1. Authorized saved main 42 and signed i32 extremes return identical public
+   result, one compute charge, one start, zero Wasmi fallback and zero workspace
+   commits. Ordinary read-only scoped bearer run remains allowed. Disabled
+   host/Sites use original Wasmi only.
+2. Missing/forged/wrong-owner credentials, cross-origin/profile mismatch,
+   wrong bearer audience, expired/revoked grant, invalid args, compute exhausted
+   and stale revision before admission: zero launch. Body/header native/
+   executable/limit selection must not be accepted.
+3. Disconnect before admission/while running, cancellation, deadline, revoked
+   credential or changed head after start: one supervised stop where launched
+   and no successful publication. Record deterministic failure and confirmed
+   reaping. Native denial or invalid result: no Wasmi retry.
+4. Dirty editor, mounted/alternate toolset/override, arguments, nonmain,
+   unsupported modules (memory/imports, start, other return type), compound
+   commands and pending writes take only existing paths; invalid input is
+   not repaired by retry. Ordinary guarded workspace write/commit and tests/
+   coverage remain intact; revision/content unchanged during pure native run
+   except independent legitimate concurrent writes.
+5. Reject missing/tampered executable pin, unsafe scratch, invalid limits.
+   During shutdown, reject new admission and drain in-flight owned requests
+   before closing DB. Verify no scratch leak or child survival.
+6. Replace test double with exact accepted native executable and repeat only
+   affected compatibility, authorization, interruption and policy cases.
+   Record binary/engine/stage/source digests, exact commands and results.
+   No full repeated suite just to reprove unchanged source; independent QA
+   determines required coverage/host gates. No production enable until those
+   gates and fuel/error contract are accepted.
