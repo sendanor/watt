@@ -38,27 +38,29 @@ class BrokerEvidence(unittest.TestCase):
         for key in ("WATT_BUILD_CLI", "WATT_SYSTEMCTL", "WATT_SYSTEMD_RUN"):
             tools[key], tools[key + "_SHA256"] = "/" + key.lower(), sha(key.encode())
         self.plan = dict(tree="reviewed", trust="cooperative-user-manager", storage="trusted-cooperative",
-                         tools=tools, cpu=1, free_floor_bytes=12345)
+                         tools=tools, cpu=4, free_floor_bytes=12345)
         save(root / "approved.json", self.plan)
         pins = broker["validate"](self.plan, "reviewed")
         pins.update(BROKER_PROOF=self.unit["binary"], BROKER_PROOF_SHA256=self.unit["binary_sha256"])
         unit = proof["CGROUP"] / "watt-broker-control.service"
         floor = self.plan["free_floor_bytes"]
         free = floor + proof["DISK"]
-        save(root / "request.json", dict(coverage=True, cpu=1, floor=floor, pins=pins, unit=unit.name))
-        save(root / "launch.json", [pins["WATT_SYSTEMD_RUN"], "--unit=" + unit.name, "--controller",
+        save(root / "request.json", dict(coverage=True, cpu=4, floor=floor, pins=pins, unit=unit.name))
+        save(root / "launch.json", [pins["WATT_SYSTEMD_RUN"], "--unit=" + unit.name,
+                                     "--property=CPUQuota=100%", "--property=CPUQuotaPeriodSec=100ms",
+                                     "--property=CPUAffinity=4", "--controller",
                                      str(root), broker["digest"](root / "request.json")])
         save(root / "launch-status.json", 0)
-        config = proof["configuration"](root, pins, 1, unit, floor)
+        config = proof["configuration"](root, pins, 4, unit, floor, coverage=True)
         save(root / "plan.json", config)
         epoch = "ff" * 16
         config["admission"]["epoch"] = epoch
         save(root / "service.json", config)
         save(root / "controller.json", dict(unit=str(unit), invocation="1" * 32,
-             values={"cpu.max": "50000 100000", "memory.max": "1073741824",
-                     "memory.swap.max": "0", "pids.max": "48"}, free=free, cpu=1,
+             values={"cpu.max": "100000 100000", "memory.max": "1073741824",
+                     "memory.swap.max": "0", "pids.max": "48"}, free=free, cpu=4,
              identity=[1, 2], namespace=[7, 8], mount=9))
-        budget = f"1\t2\t{epoch}\t7\t8\t9\t1\t1610612736\t67108864\t60\t3"
+        budget = f"1\t2\t{epoch}\t7\t8\t9\t4\t1610612736\t67108864\t60\t3"
         save(root / "ledger-1.tsv", f"watt-admission-v3\t{budget}\t1\n".encode())
         binding = b"x" * 32
         products = str(root / "products").encode().hex()
@@ -137,7 +139,7 @@ class BrokerEvidence(unittest.TestCase):
 
     def test_missing_or_changed_controller_ledger_and_journal(self):
         for name, old, bad in [("ledger-1.tsv", b"v3", b"v4"), ("ledger-4.tsv", b"32768", b"32769"),
-                               ("ledger/ledger", b"v5", b"v3"), ("controller.json", b"50000", b"50001"),
+                               ("ledger/ledger", b"v5", b"v3"), ("controller.json", b"100000 100000", b"50000 100000"),
                                ("journal/journal", b"Succeeded", b"Cancelled")]:
             path = self.root / name
             data = path.read_bytes()
@@ -181,6 +183,23 @@ class BrokerEvidence(unittest.TestCase):
 
     def test_reserve_rounds_each_file_separately(self):
         self.assertEqual(proof["retention_reserve"]([0, 1, 4096, 4097]), 40960)
+
+    def test_only_coverage_on_cpu4_uses_a_full_controller_cpu(self):
+        for cpu, coverage, quota in [(4, False, 50000), (1, True, 50000), (4, True, 100000)]:
+            self.assertEqual(proof["controller_quota"](cpu, coverage), quota)
+        self.verify()
+        for name, old, bad in [("launch.json", b"CPUQuota=100%", b"CPUQuota=50%"),
+                               ("launch.json", b"CPUAffinity=4", b"CPUAffinity=3"),
+                               ("launch.json", b"QuotaPeriodSec=100ms", b"QuotaPeriodSec=50ms"),
+                               ("plan.json", b'"cpu_quota_us": 100000', b'"cpu_quota_us": 50000'),
+                               ("service.json", b'"cpu_quota_us": 100000', b'"cpu_quota_us": 50000')]:
+            path = self.root / name
+            data = path.read_bytes()
+            self.assertIn(old, data)
+            path.write_bytes(data.replace(old, bad))
+            with self.subTest(name=name, old=old), self.assertRaises(ValueError):
+                self.verify()
+            path.write_bytes(data)
 
     def test_strict_operator_policy(self):
         for changed in (dict(tree="other"), dict(trust="implicit"), dict(storage="auto"),

@@ -118,6 +118,37 @@ class AdmissionTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-IB", RUNNER, "--preflight-cargo"], cwd=self.cwd,
                               env=env, capture_output=True, text=True, timeout=5)
 
+    def test_eight_slot_dispatch_is_only_a_permutation(self):
+        order = self.module["dispatch_order"]
+        times = self.module["GROUP_MS"]
+        plans = {k: ([[f"{k}_{i}"] for i in range(len(costs))], None, None)
+                 for k, costs in times.items()}
+        expected = [(k, i) for k, (groups, _, _) in plans.items() for i in range(len(groups))]
+        before = json.dumps(plans)
+        fallback = order(plans, 8)
+        partition = hashlib.sha256(json.dumps(plans["environment"][0]).encode()).hexdigest()
+        with patch.dict(order.__globals__, ENVIRONMENT_PARTITION=partition):
+            weighted = order(plans, 8)
+            self.assertCountEqual(weighted, expected)
+            self.assertEqual(json.dumps(plans), before)
+            self.assertEqual(weighted[0], ("measurement_abi", 0))
+            self.assertEqual([k for k, _ in weighted[1:8]], ["environment"] * 7)
+            self.assertEqual(weighted[8:10], [("watt", 0), ("cli", 0)])
+            self.assertEqual(weighted[10][0], "environment")
+            costs = [times[k][i] for k, i in weighted[1:8] + weighted[10:]]
+            self.assertEqual(costs, sorted(costs, reverse=True))
+            for slots in (1, 2, 7, 9, 10, 12):
+                self.assertEqual(order(plans, slots), fallback)
+            plans["environment"][0][0][0] += "_changed"
+            self.assertEqual(order(plans, 8), fallback)
+
+    def test_unmeasured_targets_keep_the_original_cancellation_order(self):
+        order = self.module["dispatch_order"]
+        plans = {k: ([NAMES[::2], NAMES[1::2]] if k in self.module["SHARDED"] else [NAMES], None, None)
+                 for k in TARGETS}
+        for slots in (2, 8):
+            self.assertEqual(order(plans, slots)[:3], [("environment", 0), ("watt", 0), ("cli", 0)])
+
     def test_config_ancestors_and_home(self):
         for folder in (self.cwd / ".cargo", self.cwd.parent / ".cargo", self.home):
             folder.mkdir(exist_ok=True)

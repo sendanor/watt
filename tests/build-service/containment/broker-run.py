@@ -80,7 +80,13 @@ def capacity(root, floor):
     return free
 
 
-def configuration(root, pins, cpu, unit, floor):
+def controller_quota(cpu, coverage):
+    # The instrumented gate runs inside the controller on reserved CPU4.
+    # Separate worker services retain their own 50% ceiling.
+    return 100000 if coverage is True and cpu == 4 else 50000
+
+
+def configuration(root, pins, cpu, unit, floor, *, coverage=False):
     return {
         "project": "restart", "compiler_sha256": pins["WATT_BUILD_CLI_SHA256"],
         **{name: str(root / name) for name in ("source", "scratch", "profiles", "output", "socket")},
@@ -97,7 +103,8 @@ def configuration(root, pins, cpu, unit, floor):
                 "cgroup_root": str(CGROUP), "memory_floor": 128 * MIB,
                 "pid_floor": 8, "pid_headroom": 32, "tasks": 12,
                 "scratch_available_bytes": DISK, "pressure": dict(cpu=9500, memory=1000, io=5000),
-                "service_unit": dict(path=str(unit), cpu_quota_us=50000, cpu_period_us=100000,
+                "service_unit": dict(path=str(unit), cpu_quota_us=controller_quota(cpu, coverage),
+                                     cpu_period_us=100000,
                                      memory_bytes=MEMORY, swap_bytes=0, tasks=TASKS,
                                      storage="trusted-cooperative", free_floor_bytes=floor),
             },
@@ -328,7 +335,8 @@ def controller(root, request):
     targeted = request.get("service_cases") == "withdraw-loss-recover"
     if targeted:
         require(cpu == 4, "service case reservation must be CPU4")
-    quota_us = 100000 if targeted else 50000
+    coverage = request.get("coverage", False)
+    quota_us = controller_quota(cpu, coverage)
     require(controls == {"cpu.max": f"{quota_us} 100000", "memory.max": str(MEMORY),
                          "memory.swap.max": "0", "pids.max": str(TASKS)}, "wrong live ceilings")
     save(root / "controller.json", dict(unit=str(unit), identity=identity(unit), cpu=cpu,
@@ -372,7 +380,6 @@ def controller(root, request):
         return out, err, proc.pid
 
     proof = pins["BROKER_PROOF"]
-    coverage = request.get("coverage", False)
     if coverage:
         require(pins["WATT_GATE"] == pins["WATT_BUILD_CLI"], "expected sealed CLI gate")
         (root / "raw").mkdir(mode=0o700)
@@ -403,9 +410,7 @@ def controller(root, request):
                 f"{label} test inventory differs")
         return out, pid
 
-    config = configuration(root, pins, cpu, unit, floor)
-    if targeted:
-        config["admission"]["host"]["service_unit"]["cpu_quota_us"] = quota_us
+    config = configuration(root, pins, cpu, unit, floor, coverage=coverage)
     save(root / "plan.json", config)
     env["WATT_BROKER_PLAN"] = str(root / "plan.json")
     execute("provision", [PROVISION])
@@ -510,7 +515,7 @@ def launch(root, *, coverage=False, service_cases=False):
     save(file, request)
     props = ["Restart=no", "UMask=0077", "ExitType=cgroup", "KillMode=control-group",
              "Delegate=no", "NoNewPrivileges=yes", "SendSIGKILL=yes", "TimeoutStopSec=1500ms",
-             "RuntimeMaxSec=360s", "Nice=10", "CPUQuota=100%" if service_cases else "CPUQuota=50%",
+             "RuntimeMaxSec=360s", "Nice=10", f"CPUQuota={controller_quota(cpu, coverage) // 1000}%",
              "CPUQuotaPeriodSec=100ms",
              f"CPUAffinity={cpu}", f"MemoryMax={MEMORY}", "MemorySwapMax=0", f"TasksMax={TASKS}"]
     command = [pins["WATT_SYSTEMD_RUN"], "--user", "--pipe", "--wait", "--collect", "--quiet",

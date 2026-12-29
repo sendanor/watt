@@ -37,6 +37,22 @@ class Admission(unittest.TestCase):
                 changed = ["src/unexpected.rs" if p == path else p for p in all_files]
                 gate["inventory"](changed, sorted(gate["ordinary_paths"](changed)))
 
+    def test_interleave_is_required_in_every_coverage_scope(self):
+        regions = runpy.run_path(str(Path(__file__).with_name("coverage-profile-regions.py")))
+        root = Path.cwd()
+        paths = {str(path) for path in Path("src").rglob("*.rs") if path.is_file()}
+        module = "src/compiler/interleave.rs"
+        self.assertEqual(len(paths), 106)
+        self.assertIn(module, gate["ordinary_paths"](paths))
+        scopes = regions["scope_inventory"](root, paths)
+        self.assertEqual({name: len(scope["mapped_sources"]) for name, scope in scopes.items()},
+                         {"ordinary": 101, "jit": 102, "operator": 102, "threads": 103})
+        for scope in scopes.values():
+            self.assertIn(module, scope["mapped_sources"])
+        replaced = (paths - {module}) | {"src/compiler/unreviewed.rs"}
+        with self.assertRaisesRegex(ValueError, "review changed production inventory"):
+            regions["scope_inventory"](root, replaced)
+
     def test_durable_inventory_is_indivisible_and_unit_sources_stay_measured(self):
         regions = runpy.run_path(str(Path(__file__).with_name("coverage-profile-regions.py")))
         production = gate["DURABLE_PRODUCTION"]

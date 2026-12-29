@@ -127,8 +127,35 @@ validate reasons. The native rule associates the directive with the
 specific source range. A stale, ambiguous or malformed directive cannot
 suppress the hint. `--simd-hints` adds the shared SIMD rules. This native
 advisory does not run in style checks, external documentation reports,
-the language server, WATTLE or WATT Studio. Those guests retain their
-existing rule set and can report this new code as unknown.
+the language server, WATTLE or WATT Studio.
+
+## WATTLE and WATT Studio lint follow-up
+
+Both environments run the [guest shell](../bootstrap/shell.watt) and
+[guest source tool](../bootstrap/source.watt). Ordinary guest lint omits
+`SIMD_INTERLEAVE`. With `--simd-hints`, a well-formed directive for this
+rule is reported as unknown. Use native lint for this review today.
+
+The guest checks specific SIMD patterns and reports at most one matching
+site per function. It derives the end of a finding from a fixed number of
+source nodes. The native [source scanner](../src/source/tools/hints.rs)
+can find several windows in a function. Each window has its own end, even
+though the proposed scheduling width is always three.
+
+The follow-up is to implement the same bounded stack and dependency
+analysis in the shared guest source tool. Check both dependency depth
+and the actual change in order at width three. Discard provisional
+findings if a later instruction makes the function ambiguous. Preserve
+each window's original byte range for text, JSON and `@lint-ignore`.
+Keep the existing optional rules behind `--simd-hints`.
+
+Verify both hosts against the [native cases](../tests/interleave/cli.rs)
+and [source fixture](../tests/interleave/lint.wat). Ordinary lint should
+then suggest the same comparison once at line 6, column 5. Check flat
+and folded input, suppressed and stale directives, already scheduled
+windows and the initializer counterexample above. Strict status and disk
+contents must stay unchanged. This work concerns advice only. The build
+comparison still runs in C0.
 
 ## Check the experiment
 

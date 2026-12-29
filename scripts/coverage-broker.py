@@ -176,9 +176,14 @@ def verify_receipts(root, request):
             and result.get("output_sha256") == digest(root / "restart.stdout"),
             "broker final event, headroom, module or output differs")
     launch = decode((root / "launch.json").read_bytes())
+    quota = PROOF["controller_quota"](request["cpu"], True)
     require((root / "launch-status.json").read_bytes() == b"0\n"
             and launch[0] == request["pins"]["WATT_SYSTEMD_RUN"] and launch[-3] == "--controller"
             and launch[-1] == digest(root / "request.json")
+            and [arg for arg in launch if arg.startswith("--property=CPUAffinity=")] ==
+            [f'--property=CPUAffinity={request["cpu"]}']
+            and [arg for arg in launch if arg.startswith("--property=CPUQuota")] ==
+            [f"--property=CPUQuota={quota // 1000}%", "--property=CPUQuotaPeriodSec=100ms"]
             and f'--unit={request["unit"]}' in launch, "broker launcher did not confirm these results")
     original = Path(launch[-2])
     controller = decode((root / "controller.json").read_bytes())
@@ -190,10 +195,10 @@ def verify_receipts(root, request):
             and type(controller["free"]) is int and controller["free"] >= need
             and len(controller["namespace"]) == 2
             and all(type(v) is int and v > 0 for v in [*controller["namespace"], controller["mount"]])
-            and controller["values"] == {"cpu.max": "50000 100000", "memory.max": str(PROOF["MEMORY"]),
+            and controller["values"] == {"cpu.max": f"{quota} 100000", "memory.max": str(PROOF["MEMORY"]),
                                          "memory.swap.max": "0", "pids.max": str(PROOF["TASKS"])},
             "broker controller identity, headroom or limits differ")
-    config = PROOF["configuration"](original, request["pins"], request["cpu"], unit, request["floor"])
+    config = PROOF["configuration"](original, request["pins"], request["cpu"], unit, request["floor"], coverage=True)
     require(config == decode((root / "plan.json").read_bytes()), "broker initial policy differs")
     verify_ledger(root, original, config, controller)
 

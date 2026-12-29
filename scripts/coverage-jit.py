@@ -82,7 +82,7 @@ def digest(path):
 # include-only body and exact source mapping of these optional scopes.
 OPERATOR_SOURCES = {"src/native_operator.rs", "src/native_profile_main.rs"}
 THREAD_SOURCES = {"src/thread_pair/main.rs", "src/thread_pair/engine.rs"}
-ORDINARY_ADDITIONS = {"src/host/gc_profile.rs"}
+ORDINARY_ADDITIONS = {"src/compiler/interleave.rs", "src/host/gc_profile.rs"}
 OPTIONAL_SOURCES = OPERATOR_SOURCES | THREAD_SOURCES
 
 

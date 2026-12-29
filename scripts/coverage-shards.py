@@ -566,7 +566,7 @@ def test_target(work):
         plans = dict(zip(kinds, pool.map(discover, kinds)))
         preflight_cargo(callback=collect)
         phase("ordinary-dispatch")
-        dispatch(pool, work, plans, cli, cli_identity)
+        dispatch(pool, work, plans, cli, cli_identity, slots)
         phase("ordinary-dispatched")
 
 
@@ -646,7 +646,39 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
     return groups, group, receipt
 
 
-def dispatch(pool, work, plans, cli, cli_identity):
+# Rounded milliseconds from dispatch through profile verification in an
+# eight-slot ordinary run. These estimates only order already admitted jobs.
+# Recheck with a fresh sample when the expensive WATTLE cases change.
+GROUP_MS = {
+    "agent": [1158], "ai": [26592, 33620, 27207, 33324, 59710, 40601, 12113, 27531],
+    "branch_hints": [7187], "build_cache": [83436],
+    "cli": [98275, 51537, 130507, 126390, 47798, 65493, 50796, 56269], "contracts": [10684],
+    "custom_sections": [785], "disk": [49780],
+    "environment": [372029, 510172, 318792, 318793, 470218, 500550, 428684, 415208],
+    "exceptions": [1449], "gc_reference": [401], "git": [20601], "git_changes": [6519],
+    "guest_coverage": [33508], "lint_stdin": [128732],
+    "measure": [8429, 2908, 8262, 22558, 4335, 2362, 7208, 2677], "measurement_abi": [189],
+    "memory_accounting": [251], "multi_memory": [2876], "proof": [3398],
+    "qa_regressions": [20654, 2148, 1987, 1738, 11621, 2532, 5527, 4097], "references": [5428],
+    "simd_endian_hints": [10029], "source_test_artifacts": [51620],
+    "source_tools": [18180, 28388, 37815, 18543, 48705, 10817, 23941, 8361], "test_cache": [1621],
+    "typed_references": [4847], "ux": [73197], "watt": [305213], "workspace": [617],
+}
+ENVIRONMENT_PARTITION = "3363b1ca327df9d7cef7f91c7a1e774f9d2e9336cd6b4828daa5d51181472ebc"
+
+
+def dispatch_order(plans, slots):
+    jobs = [(kind, index) for kind, (groups, _, _) in plans.items() for index in range(len(groups))]
+    if (slots == 8 and plans.keys() == GROUP_MS.keys()
+            and all(len(plans[k][0]) == len(times) for k, times in GROUP_MS.items())
+            and hashlib.sha256(json.dumps(plans["environment"][0]).encode()).hexdigest() == ENVIRONMENT_PARTITION):
+        # Get an early result alongside seven expensive groups. Offer the
+        # unit suite and first CLI group before the last environment group.
+        longest = sorted(jobs, key=lambda job: -GROUP_MS[job[0]][job[1]])
+        env = [job for job in longest if job[0] == "environment"]
+        first = [("measurement_abi", 0), *env[:-1], ("watt", 0), ("cli", 0), env[-1]]
+        return first + [job for job in longest if job not in first]
+
     # Leave space for the unsplit unit suite alongside the first
     # environment groups. Offer the first CLI group on the next free
     # slot. These are queue priorities, never barriers between targets.
@@ -660,6 +692,10 @@ def dispatch(pool, work, plans, cli, cli_identity):
             return 2, index, kind
         return 3, index, kind
 
+    return sorted(jobs, key=priority)
+
+
+def dispatch(pool, work, plans, cli, cli_identity, slots):
     def execute(job):
         kind, index = job
         groups, group, _ = plans[kind]
@@ -669,8 +705,7 @@ def dispatch(pool, work, plans, cli, cli_identity):
             STOP.set()
             raise
 
-    jobs = sorted(((kind, index) for kind, (groups, _, _) in plans.items()
-                   for index in range(len(groups))), key=priority)
+    jobs = dispatch_order(plans, slots)
     results = dict(zip(jobs, pool.map(execute, jobs)))
     for kind, (groups, _, _) in plans.items():
         for index, names in enumerate(groups):
