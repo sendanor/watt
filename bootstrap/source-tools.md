@@ -178,10 +178,93 @@ fit in one unshared memory32's initial allocation and have no partial
 value and the byte range if using `v128.load`, `i32x4.add` with a splatted
 increment, and `v128.store`. Measure the whole loop with the same input.
 
+`SIMD_BYTE_EQUAL` identifies a descending, fixed-length byte equality loop
+with three named i32 parameters and one unshared memory32. It requires the
+same decremented index in both byte addresses, exits only for mismatch or
+exhaustion, and rejects shadowed exit/loop labels, extra instructions,
+memory selection or offset.
+Consider `v128.load`, `i8x16.eq` and `i8x16.all_true` only for complete
+16-byte chunks proven in bounds for both ranges without address wrap.
+The scalar tail and original-order fallback are necessary: preloading a
+chunk with an invalid lower address can turn an earlier mismatch into a
+trap. Overlap is harmless for these read-only accesses; unaligned loads
+are permitted. Do not infer this hint for NUL scans, writes or recurrent
+hashes. Measure actual input lengths and mismatch distributions before
+changing the program.
+
+`SIMD_ENDIAN32_BLOCK` identifies a function's initial 64-byte endian-word
+conversion loop with an exact one-argument pure byte-reversal helper,
+zero-initialized named induction local, stride four and fixed destination
+range inside initial memory. Consider `v128.load`, `i8x16.shuffle` and
+`v128.store` for four 16-byte groups only under a widened complete-range
+bounds and non-wrapping check and a disjoint source/destination proof.
+Keep the final induction value 64 and original scalar loop on guard
+failure, including partial writes and trap order. This neither matches the
+recurrent SHA schedule and rounds nor predicts an implementation speedup.
+
 The native linter checks its source snapshot first and passes the same
-bytes to the bundled source tool. Its private `simd-hints` record contains
-only the suggestions. WATTLE and Studio use the same detector when rendering
+bytes to the bundled source tool. Its private `simd-review` record contains
+active suggestions and the lint-ignore audit. WATTLE and Studio use the same detector when rendering
 the lint report.
+
+### Dismiss one reviewed advisory finding
+
+When a measured result or a program-specific constraint makes a SIMD
+suggestion a false positive, place a standard WAT line comment directly
+before the first instruction of that particular suggested span:
+
+```wat
+;; @lint-ignore SIMD_I32_STORE_QUAD: Packing and extraction cost more for this call.
+(i32.store (i32.const 65520) (local.get $a))
+```
+
+A directive requires the exact stable rule code, a colon and a nonempty
+reason (trimmed WAT whitespace). The reason must contain ordinary visible
+Unicode text, not just Unicode whitespace, default-ignorable code points,
+common combining-only ranges or blank fillers. Invalid UTF-8, C0/C1/DEL controls other than tab, Unicode
+bidi formatting controls, and Unicode line/paragraph separators are malformed
+wherever they occur. Legitimate international text may retain joiners and
+variation selectors beside visible text. This explicit policy does not attempt
+to determine glyph rendering or the linguistic quality of a reason. The
+comment must be followed by the proposed first token with only whitespace
+in between. It does not apply to a function, file, comment group, arbitrary
+range or later finding. A different rule, a moved target or an intervening
+comment/token cannot consume it. Consecutive directives for the same next
+site are ambiguous and cannot dismiss any finding. This is an ordinary WAT
+comment, not new WATT syntax, and the formatter preserves its binding.
+Nested block comments, quoted strings, and ordinary prose do not enable it.
+It is not counted as source documentation.
+
+The explicit allowlist contains `SIMD_I32_QUAD`, `SIMD_I32_LOAD_QUAD`,
+`SIMD_I32_STORE_QUAD`, `SIMD_BYTE_EQUAL`, `SIMD_ENDIAN32_BLOCK`,
+`SIMD_I64_PAIR`, `SIMD_F32_QUAD`, `SIMD_F64_PAIR`, `SIMD_I8_STORE_GROUP`,
+`SIMD_I16_STORE_GROUP`, and `SIMD_I32_ARRAY_ADD`. Other
+lint codes are not silenced. The target span covers the complete original
+block or loop for the three loop rules, or exactly two, four, eight, or sixteen
+adjacent operations as appropriate to the reported rule. The active `hints` array omits a dismissed finding; if a directive
+was found, `lint_ignores` records its exact original code, reason, comment
+`span`, file, and status (`suppressed`, `unmatched`, `unknown`, `malformed`,
+or `duplicate`). When a code contains malformed bytes or disallowed characters,
+its audit code may be empty; its exact attempted spelling remains at the
+comment span. Unsafe or invisible-only reason text is omitted from the audit
+rather than echoing control bytes to a terminal. A suppressed entry also contains the original finding's
+half-open `target` span. The text report shows the same audit information
+and the target location. This audit is informational, independent of the
+warning budget and strict verdict; there is no audit field when no directive
+was found. An unmatched directive is reported only when its advisory rules
+actually ran. Without `--simd-hints`, or after a compiler rejection, the
+mechanism does not suppress or report advisory findings. Compiler validation,
+ordinary lint diagnostics, source/test coverage, execution and artifacts are
+unchanged.
+
+The source tool's existing comment scanner and detector implement the
+association once. The native CLI consumes that same tool's private review
+record; WATTLE and Studio use the same source tool. Extend the allowlist only
+with independently reviewed, implemented advisory findings and their exact
+span calculation. The byte-equality and endian-block rules are included here together with
+their respective matchers and exact block/loop spans; unimplemented future
+rules are not pre-authorized. A separate approval and tests are needed for any ordinary
+lint diagnostic rule; compiler errors and acceptance checks are never eligible.
 
 ### Lint several files from the native CLI
 

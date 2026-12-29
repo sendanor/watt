@@ -7002,6 +7002,48 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
         })
     );
     assert_eq!(p.read("dev"), before);
+
+    let annotated = source.replacen(
+        "    (i32.store (",
+        "    ;; @lint-ignore SIMD_I32_STORE_QUAD: mittaus, λ ja 🚀\n    (i32.store (",
+        1,
+    );
+    put(&p, "annotated.wat", &annotated);
+    p.put("annotated.wat", &annotated);
+    let before = p.read("dev");
+    let native: serde_json::Value = serde_json::from_str(&p.cli(
+        &["lint", "annotated.wat", "--simd-hints", "--json", "--strict"],
+        0,
+    ))
+    .unwrap();
+    let guest: serde_json::Value = serde_json::from_str(&shell(
+        &p,
+        &["lint", "annotated.wat", "--simd-hints", "--json", "--strict"],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(native, guest);
+    assert_eq!(native["hints"], serde_json::json!([]));
+    let audit = &native["lint_ignores"][0];
+    assert_eq!(audit["status"], "suppressed");
+    assert_eq!(audit["code"], "SIMD_I32_STORE_QUAD");
+    assert_eq!(audit["reason"], "mittaus, λ ja 🚀");
+    assert_eq!(
+        audit["target"]["start"],
+        annotated.find("(i32.store (").unwrap()
+    );
+    assert_eq!(
+        p.cli(&["lint", "annotated.wat", "--simd-hints", "--strict"], 0),
+        shell(&p, &["lint", "annotated.wat", "--simd-hints", "--strict"], 0)
+    );
+    let ordinary: serde_json::Value = serde_json::from_str(&shell(
+        &p,
+        &["lint", "annotated.wat", "--json", "--strict"],
+        0,
+    ))
+    .unwrap();
+    assert!(ordinary.get("lint_ignores").is_none());
+    assert_eq!(p.read("dev"), before);
 }
 
 #[test]

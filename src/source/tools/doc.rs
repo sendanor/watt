@@ -35,6 +35,10 @@ fn lines<'a>(tree: &Tree<'a>, t: &Token) -> impl Iterator<Item = (usize, &'a str
                     return None;
                 }
             }
+            // Policy comments are never editable prose or documentation.
+            if !block && line.trim_start_matches([' ', '\t']).starts_with("@lint-ignore") {
+                return None;
+            }
             let text = text.trim_end();
             (!text.is_empty()).then_some((start, text))
         })
@@ -379,7 +383,7 @@ pub(super) fn render(
     view: &Snapshot,
     format: &str,
     lint: bool,
-    hints: Option<&[SimdHint]>,
+    review: Option<&SimdReview>,
 ) -> Result<()> {
     // Bound warning display only. Always keep a compiler error visible
     // and compute strict status from the complete analysis in the caller.
@@ -402,14 +406,17 @@ pub(super) fn render(
         .collect();
     let omitted = view.diagnostics.len() - visible.len();
     if format == "json" {
-        if omitted != 0 || hints.is_some() {
+        if omitted != 0 || review.is_some() {
             let mut report = serde_json::to_value(view)?;
             if omitted != 0 {
                 report["diagnostics"] = serde_json::to_value(visible)?;
                 report["omitted"] = omitted.into();
             }
-            if let Some(hints) = hints {
-                report["hints"] = serde_json::to_value(hints)?;
+            if let Some(review) = review {
+                report["hints"] = serde_json::to_value(&review.hints)?;
+                if !review.lint_ignores.is_empty() {
+                    report["lint_ignores"] = serde_json::to_value(&review.lint_ignores)?;
+                }
             }
             println!("{report}");
         } else {
@@ -456,8 +463,20 @@ pub(super) fn render(
     if omitted != 0 {
         eprintln!("Omitted {omitted} of {shown} diagnostics (WATT_LINT_DIAGNOSTICS={limit})");
     }
-    for hint in hints.unwrap_or_default() {
-        println!("{}:{} {} {}", hint.file, hint.span, hint.code, hint.message);
+    if let Some(review) = review {
+        for hint in &review.hints {
+            println!("{}:{} {} {}", hint.file, hint.span, hint.code, hint.message);
+        }
+        for ignored in &review.lint_ignores {
+            print!(
+                "{}:{} lint-ignore {} {} {}",
+                ignored.file, ignored.span, ignored.code, ignored.status, ignored.reason
+            );
+            if let Some(target) = &ignored.target {
+                print!(" target {}:{}", ignored.file, target);
+            }
+            println!();
+        }
     }
     Ok(())
 }

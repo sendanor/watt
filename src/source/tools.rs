@@ -701,6 +701,24 @@ struct SimdHint {
     file: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct LintIgnore {
+    code: String,
+    reason: String,
+    status: String,
+    span: Span,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<Span>,
+    #[serde(skip_deserializing)]
+    file: String,
+}
+
+#[derive(Default, Deserialize)]
+struct SimdReview {
+    hints: Vec<SimdHint>,
+    lint_ignores: Vec<LintIgnore>,
+}
+
 struct ReportOptions {
     root: Option<String>,
     format: String,
@@ -767,20 +785,23 @@ impl ReportOptions {
         if self.lint && (checked.is_ok() || json) {
             view.lint(&tree);
         }
-        let mut hints: Vec<SimdHint> = Vec::new();
+        let mut review = SimdReview::default();
         if let Err(error) = checked {
             view.compile_error(tree.input(), &error);
         } else if self.simd_hints {
-            hints = serde_json::from_slice(&host::simd_hint_record(&text)?)?;
-            for hint in &mut hints {
+            review = serde_json::from_slice(&host::simd_hint_record(&text)?)?;
+            for hint in &mut review.hints {
                 hint.file = file.to_owned();
+            }
+            for ignored in &mut review.lint_ignores {
+                ignored.file = file.to_owned();
             }
         }
         doc::render(
             &view,
             &self.format,
             self.lint,
-            self.simd_hints.then_some(&hints),
+            self.simd_hints.then_some(&review),
         )?;
         Ok(u8::from(
             view.diagnostics
