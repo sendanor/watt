@@ -1,6 +1,9 @@
 # WATT build tools and distributed test workers
 
-**WATT-076 design.** The CLI and MCP operations here are proposed.
+**WATT-076 design and component tests.** The job command parser and
+MCP session handler are tested separately from production activation.
+The examples below describe the approved interface and require the
+local broker. A stock CLI without that adapter cannot run them.
 The local Rust test worker experiment exercises the compiler project's
 test adapter. Other WATT projects use the native WATT adapter by default.
 
@@ -26,11 +29,33 @@ The following operations share one native implementation.
 | Artifact pull | Stage and verify a chosen artifact at an authorized destination on explicit request |
 | Worker add | Owner-authorized setup of a compatible local or SSH worker |
 
-Names and argument spelling need review. Commands such as
-`watt build submit`, `watt build status`, `watt build artifact get`
-and `watt build worker add` illustrate the intended namespace only.
-The existing `watt build FILE -o OUTPUT` and `watt test FILE` remain
-valid, including literal paths that resemble proposed command words.
+### Local job requests
+
+The operator starts a private service explicitly and authorizes a
+project and its permissions. The planned transport connects both
+clients to one local Unix socket.
+A tool request cannot choose that endpoint, a project root, a compiler
+or an SSH host. This requires no network port or background installation.
+
+| Command after `watt build` | MCP tool | Tool arguments |
+| --- | --- | --- |
+| `submit --source FILE --recipe build` | `build_submit` | `source`, `recipe` (`build` or `test`) |
+| `status --job ID` | `build_status` | `job` |
+| `cancel --job ID` | `build_cancel` | `job` |
+| `result --job ID` | `build_result` | `job` |
+| `artifact list --job ID` | `build_artifact_list` | `job` |
+| `artifact get --job ID --artifact NAME` | `build_artifact_get` | `job`, `artifact`, optional `offset` and `length` |
+| `artifact pull --job ID --artifact NAME --destination FILE` | `build_artifact_pull` | `job`, `artifact`, `destination` |
+
+For a test job, use `submit --source FILE --recipe test`. A read
+starts at byte zero unless `--offset N` is present. Use `--length N`
+to request 1 through 65,536 bytes, with 65,536 as the default. The
+destination is one new file name under the approved output directory.
+Read access by itself does not allow installation.
+
+An explicit job selector distinguishes these operations from
+`watt build FILE -o OUTPUT`. For example, `watt build submit -o result.wasm`
+still names a source file. WATTLE keeps the existing file grammar.
 There is no required CI script, Git repository, GitHub workflow or
 NixOS knowledge.
 
@@ -230,9 +255,10 @@ no fresh coverage.
    original tests. Record source, toolchain, worker, artifacts, test
    inventory, receipts, results and elapsed times.
 
-No MCP server, generic adapter, distributed worker, project manifest
-format or artifact retrieval service is implemented by this design.
-The existing local libtest proof is intentionally separate.
+The component tests exercise the local job lifecycle, typed client
+requests and explicit retrieval. End-to-end startup, durable receipts,
+physical resource enforcement and cross-host acceptance remain separate
+requirements. The compiler project has its own libtest adapter checks.
 
 ### Host resource admission component (candidate)
 

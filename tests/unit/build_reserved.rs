@@ -481,3 +481,108 @@ fn submit_only_client_does_not_block_legacy_admission_after_exit() -> Result<()>
     b.reap_finished()?;
     Ok(())
 }
+
+// A real reserved worker finishes while its lease cannot be released.
+// Installing an artifact must also honor a completed A -> B -> A edit.
+fn exercise_reserved_pull(restore: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new()?;
+    let p = f.project("guarded")?;
+    let storage = p.storage.clone();
+    let out = p.output.clone();
+    let mut b = Broker::new(1, 1)?;
+    let editor = b.register_coordinated(p)?;
+    let s = b.authorize_pull(&editor, PILOT)?;
+    let job = b
+        .submit_reserved(
+            &s,
+            Recipe::Test,
+            Path::new("long.watt"),
+            &f.policy(0)?,
+            &available(),
+        )?
+        .job;
+    let barrier = storage.join(&job).join("ready");
+    wait_until(|| Ok(barrier.exists()))?;
+    assert_eq!(broker_status(&mut b, &s, &job)?, Status::Running);
+    if restore {
+        for contents in ["(module $b)", "(module)"] {
+            editor.edit(|root| {
+                fs::write(root.join("long.watt"), contents)?;
+                Ok(())
+            })?;
+        }
+    }
+    let pull = || Request::Pull {
+        job: job.clone(),
+        artifact: "stdout".into(),
+        destination: "output.txt".into(),
+    };
+    let gate = File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    wait_until(|| {
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(0x800)
+            .open(&barrier)
+        {
+            Ok(mut file) => {
+                file.write_all(b"release\n")?;
+                Ok(true)
+            }
+            Err(e) if e.raw_os_error() == Some(6) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    })?;
+    wait_until(|| {
+        let Err(error) = b.dispatch(&s, pull()) else {
+            anyhow::bail!("early pull")
+        };
+        if error.to_string() == "job still running" {
+            return Ok(false);
+        }
+        ensure!(
+            error.downcast_ref::<std::io::Error>().map(|e| e.kind())
+                == Some(std::io::ErrorKind::WouldBlock),
+            "unexpected pull error: {error:#}"
+        );
+        Ok(true)
+    })?;
+    assert!(storage.join(&job).is_dir());
+    assert!(fs::read_dir(&out)?.next().is_none());
+    drop(gate);
+    if restore {
+        let Err(error) = b.dispatch(&s, pull()) else {
+            anyhow::bail!("stale install")
+        };
+        assert_eq!(error.to_string(), "project edited since submission");
+        assert!(fs::read_dir(&out)?.next().is_none());
+    } else {
+        assert!(
+            matches!(b.dispatch(&s,pull())?, Response::Pull {job:id, artifact, destination}
+            if id == job && artifact.length == 13 && destination == "output.txt")
+        );
+        let path = out.join("output.txt");
+        let before = fs::symlink_metadata(&path)?;
+        assert_eq!(before.nlink(), 1);
+        assert!(b.dispatch(&s, pull()).is_err());
+        assert_eq!(before.ino(), fs::symlink_metadata(&path)?.ino());
+        assert_eq!(fs::read(path)?, b"PASS fixture\n");
+        assert_eq!(fs::read_dir(&out)?.count(), 1);
+    }
+    assert!(
+        matches!(b.dispatch(&s,Request::Get {job:job.clone(),artifact:"stdout".into(),offset:0,length:4})?,Response::Get{bytes,..} if bytes==b"PASS")
+    );
+    assert!(!storage.join(&job).exists());
+    Ok(())
+}
+
+#[test]
+fn independent_reserved_pull_retries_after_durable_release() -> Result<()> {
+    exercise_reserved_pull(false)
+}
+
+#[test]
+fn independent_reserved_pull_refuses_reverted_edit_but_get_still_reads() -> Result<()> {
+    exercise_reserved_pull(true)
+}

@@ -8,10 +8,14 @@
 pub mod admission;
 pub mod broker;
 pub mod client;
+mod commands;
 mod execute;
+pub mod frontend;
 mod product;
 pub mod reserved;
+mod rpc;
 mod snapshot;
+mod tools;
 pub mod wire;
 
 use anyhow::{ensure, Context, Result};

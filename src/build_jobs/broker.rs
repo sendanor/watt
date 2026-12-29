@@ -74,7 +74,7 @@ pub struct Session {
     id: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Submit {
@@ -140,7 +140,7 @@ pub enum Response {
     },
 }
 
-const CHUNK_BYTES: u32 = 64 * 1024;
+pub(super) const CHUNK_BYTES: u32 = 64 * 1024;
 
 // Only the host may learn about another project's cleanup failure. Keep
 // the first cause and coalesce later failures until the next host tick.
