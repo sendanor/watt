@@ -2188,3 +2188,100 @@ fn durable_history_rejects_timeout_before_the_admission_deadline() -> Result<()>
     assert!(project.jobs.is_empty());
     Ok(())
 }
+
+#[test]
+fn supervised_flight_preserves_history_and_cancels_the_original_ticket() -> Result<()> {
+    use crate::build_jobs::{
+        journal::{Budget, Journal},
+        Unconfirmed,
+    };
+
+    let fixture = MaintenanceFixture::new()?;
+    let mut project = fixture.project("flight")?;
+    let policy = fixture.policy(0)?;
+    let root = fixture.root.0.join("journal");
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let binding = policy.journal_binding(&project)?;
+    let budget = Budget {
+        bytes: 16384,
+        jobs: 8,
+    };
+    project.attach_durable_queue(&policy, Journal::initialize(&root, binding, budget)?)?;
+    let mut broker = Broker::new(1, 2)?;
+    broker.register(project)?;
+    let grants = Grants {
+        build: true,
+        test: false,
+        read: true,
+        cancel: true,
+    };
+    let session = broker.authorize("flight", grants)?;
+    let foreign = broker.authorize("flight", grants)?;
+    let submit = |broker: &mut Broker| {
+        broker.submit_checked(
+            &session,
+            Recipe::Build,
+            Path::new("short.watt"),
+            &policy,
+            None,
+            |_| Ok(()),
+        )
+    };
+    let prior = submit(&mut broker)?;
+    broker.dispatch(
+        &session,
+        Request::Cancel {
+            job: prior.job.clone(),
+        },
+    )?;
+    let current = submit(&mut broker)?;
+    assert!(broker.begin_flight(&foreign, &policy).is_err());
+    let (flight, worker) = broker.begin_flight(&session, &policy)?.unwrap();
+    let status = Request::Status {
+        job: current.job.clone(),
+    };
+    let cancel = Request::Cancel {
+        job: current.job.clone(),
+    };
+    assert!(matches!(
+        broker.flight_request(&session, &flight, &status)?,
+        Some(Response::Status {
+            status: Status::Queued,
+            ..
+        })
+    ));
+    assert!(broker.flight_request(&foreign, &flight, &cancel).is_err());
+    assert!(!flight.cancelled.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        matches!(broker.dispatch(&session, Request::Result {job: prior.job})?,
+        Response::Result {receipt} if receipt.status == Status::Cancelled)
+    );
+    assert!(broker
+        .dispatch(
+            &session,
+            Request::Result {
+                job: current.job.clone()
+            }
+        )
+        .is_err());
+    let error = broker
+        .flight_request(&session, &flight, &cancel)
+        .err()
+        .unwrap();
+    assert!(error.is::<Unconfirmed>());
+    assert!(flight.cancelled.load(std::sync::atomic::Ordering::Acquire));
+    let scratch = worker.storage.join(&current.job);
+    assert!(scratch.is_dir());
+    broker.finish_flight(&flight, worker)?;
+    assert!(matches!(
+        broker.dispatch(&session, status)?,
+        Response::Status {
+            status: Status::Cancelled,
+            ..
+        }
+    ));
+    assert!(!scratch.exists());
+    drop(broker);
+    assert_eq!(Journal::open(&root, binding, budget)?.records()?.len(), 2);
+    Ok(())
+}

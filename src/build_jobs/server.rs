@@ -2,6 +2,8 @@
 //! The operator controls the invocation, private configuration, fixed mounts,
 //! sealed CLI and shared ledger. Neither a request nor a workspace file can
 //! change the policy. Configuration changes require restarting the service.
+mod activation;
+
 use super::admission::observations::{HostView, Pressure, UnitLimits};
 use super::admission::{
     checked_private_root, descriptor, fd_mount_id, pin_path, Available, Budget, Pool,
@@ -66,6 +68,8 @@ struct Config {
     transport: Transport,
     #[serde(deserialize_with = "object")]
     admission: Admission,
+    #[serde(default, deserialize_with = "activation::settings")]
+    durable: Option<activation::Settings>,
 }
 
 #[derive(Deserialize)]
@@ -764,6 +768,9 @@ fn connected(file: &mut File) -> Result<bool> {
 /// RPC peers inherit only the grant set on this private Unix socket.
 pub fn serve(path: &Path) -> Result<()> {
     let config = config(path)?;
+    if config.durable.is_some() {
+        return activation::serve(path);
+    }
     let compiler = std::env::current_exe()?;
     config.paths(path, &compiler)?;
     let project = config.project(compiler)?;

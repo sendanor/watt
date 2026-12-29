@@ -904,6 +904,193 @@ fn terminal(p: &mut Project, job: &str) -> Result<()> {
     Ok(())
 }
 
+// A single socket retains the session and all previous terminal jobs.
+// Only the worker gets the pending bytes, journal writer and reservation.
+// Neither the phase marker nor a cancel signal proves retirement.
+pub(super) struct Flight {
+    session: u64,
+    pub(super) identity: Identity,
+    since: std::time::Instant,
+    admitted: std::sync::OnceLock<std::time::Duration>,
+    pub(super) cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Flight {
+    pub(super) fn attempt(
+        &self,
+        worker: &mut Project,
+        available: &super::admission::Available,
+        run: &mut super::SupervisedBuild<'_>,
+    ) -> Result<bool> {
+        worker.run_durable_build_with(
+            self.session,
+            &self.identity.job,
+            available,
+            run,
+            |elapsed| {
+                self.admitted.get_or_init(|| elapsed);
+            },
+        )
+    }
+
+    pub(super) fn interrupt(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Broker {
+    pub(super) fn begin_flight(
+        &mut self,
+        session: &Session,
+        policy: &super::reserved::Policy,
+    ) -> Result<Option<(Flight, Project)>> {
+        let auth = self.authorization(session)?;
+        let id = auth.project.clone();
+        let build = auth.grants.build;
+        let p = self.projects.get(&id).context("project unavailable")?;
+        let Some(pending) = &p.pending else {
+            return Ok(None);
+        };
+        ensure!(
+            build
+                && pending.session == session.id
+                && pending.rust.is_none()
+                && self
+                    .reservation_pool
+                    .as_ref()
+                    .is_some_and(|pool| pool.same_epoch(policy.pool())),
+            "unauthorized durable worker"
+        );
+        self.check_mounts(std::iter::empty())?;
+        let p = self.projects.get_mut(&id).context("project unavailable")?;
+        let pending = p.pending.as_ref().context("missing durable queue")?;
+        let key = pending.id.clone();
+        let job = p.jobs.get(&key).context("missing queued job")?;
+        let durable = p.durable.as_ref().context("missing journal")?;
+        ensure!(
+            p.reservations.len() == 1
+                && p.reservations.contains_key(&key)
+                && p.editor.is_none()
+                && p.saved.is_none()
+                && job.receipt.status == Status::Queued
+                && job.worker.is_none()
+                && job.receipt.identity.project == id
+                && job.receipt.identity.job == key
+                && job.receipt.identity.recipe == Recipe::Build,
+            "unexpected supervised build selection"
+        );
+        let flight = Flight {
+            session: session.id,
+            identity: job.receipt.identity.clone(),
+            since: pending.since,
+            admitted: std::sync::OnceLock::new(),
+            cancelled: job.cancel.clone(),
+        };
+        let worker = Project {
+            id: p.id.clone(),
+            root: p.root.clone(),
+            root_id: p.root_id,
+            storage: p.storage.clone(),
+            storage_id: p.storage_id,
+            output: p.output.clone(),
+            output_id: p.output_id,
+            compiler: p.compiler.clone(),
+            pin: p.pin.clone(),
+            reserved_compiler: p.reserved_compiler,
+            saved: None,
+            limits: p.limits,
+            host_limits: p.host_limits.clone(),
+            editor: None,
+            current: p.current.clone(),
+            durable: Some(durable.clone()),
+            jobs: BTreeMap::from([(
+                key.clone(),
+                p.jobs.remove(&key).context("missing queued build")?,
+            )]),
+            reservations: std::mem::take(&mut p.reservations),
+            pending: p.pending.take(),
+            reservation_cursor: None,
+        };
+        Ok(Some((flight, worker)))
+    }
+
+    pub(super) fn finish_flight(&mut self, flight: &Flight, mut worker: Project) -> Result<()> {
+        let p = self
+            .projects
+            .get_mut(&flight.identity.project)
+            .context("project unavailable")?;
+        let job = &flight.identity.job;
+        ensure!(
+            p.id == worker.id
+                && p.pending.is_none()
+                && p.reservations.is_empty()
+                && !p.jobs.contains_key(job)
+                && worker.jobs.len() == 1
+                && worker
+                    .jobs
+                    .get(job)
+                    .is_some_and(|j| Arc::ptr_eq(&j.cancel, &flight.cancelled)),
+            "supervised project ownership changed"
+        );
+        p.pending = worker.pending.take();
+        p.reservations = std::mem::take(&mut worker.reservations);
+        p.jobs.append(&mut worker.jobs);
+        // A cancellation before the ledger committed admission is still a
+        // normal queued cancellation. Never run this path for an active leaf.
+        if p.pending.is_some() && flight.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            p.stop_pending(job)?;
+            // The regular maintenance cursor retries a contended ledger.
+            if let Err(error) = p.settle_reservation_with(job, false) {
+                if !error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn flight_request(
+        &self,
+        session: &Session,
+        flight: &Flight,
+        request: &Request,
+    ) -> Result<Option<Response>> {
+        let auth = self.authorization(session)?;
+        ensure!(
+            session.id == flight.session && auth.project == flight.identity.project,
+            "foreign supervised job"
+        );
+        self.check_mounts(std::iter::empty())?;
+        let key = &flight.identity.job;
+        match request {
+            Request::Status { job } if job == key => {
+                ensure!(auth.grants.read, "read denied");
+                let (status, wait) = match flight.admitted.get() {
+                    Some(wait) => (Status::Running, *wait),
+                    None => (Status::Queued, flight.since.elapsed()),
+                };
+                Ok(Some(Response::Status {
+                    job: job.clone(),
+                    project: auth.project.clone(),
+                    status,
+                    worker: "local",
+                    queued_for: Some(wait),
+                }))
+            }
+            Request::Cancel { job } if job == key => {
+                ensure!(auth.grants.cancel, "cancel denied");
+                flight.interrupt();
+                Err(super::Unconfirmed::Cancel.into())
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/build_broker.rs"]
 mod tests;
