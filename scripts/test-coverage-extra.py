@@ -2,6 +2,7 @@
 """Fast independent exact-scope/producer controls; no WATT build or suite."""
 import copy
 import importlib.util
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -102,19 +103,74 @@ class Tests(unittest.TestCase):
             f'openat(AT_FDCWD, "{raw}", O_RDWR|O_CREAT, 0600) = 7\n')
         self.assertEqual(extra.traced_profile_writers(self.root), {str(raw): {100, 200}})
 
+    def stopped_pair(self, entries, flags):
+        path = str(self.root / "pair")
+        common = ["/scratch/input.wasm", "a" * 64]
+        supervisor = [path, "run", *common, *entries, *flags]
+        worker = [path, "--worker", *common, "100", "3", "7", *entries, str(int("--trace" in flags))]
+        (self.root / "trace.100").write_text(
+            f'execve("{path}", {json.dumps(supervisor)}, 0x0) = 0\n'
+            'clone(child_stack=NULL, flags=CLONE_VM|CLONE_VFORK|SIGCHLD) = 101\n'
+            'wait4(101, 0x7ffc, WNOHANG, NULL) = 0\n'
+            'kill(101, SIGKILL)                 = 0\n'
+            'wait4(101, [{WIFSIGNALED(s) && WTERMSIG(s) == SIGKILL}], 0, NULL) = 101\n'
+            '+++ exited with 2 +++\n')
+        (self.root / "trace.101").write_text(
+            f'execve("{path}", {json.dumps(worker)}, 0x0) = 0\n+++ killed by SIGKILL +++\n')
+        return extra.trace_processes(self.root, {"watt-thread-pair": Path(path)})
+
+    def test_supervisor_stop_requires_the_exact_command_kill_and_reap(self):
+        for entries, flags in [
+            (["park", "send"], ["--trace"]),
+            (["park", "send"], ["--trace", "--cancel-on-eof"]),
+            (["busy", "observe"], ["--cancel-on-eof"]),
+            (["busy", "observe"], ["--cancel-on-eof", "--trace"]),
+        ]:
+            pair = self.stopped_pair(entries, flags)
+            extra.check_supervisor_stop(self.root, pair, 101)
+        other = self.stopped_pair(["send", "receive32"], [])
+        with self.assertRaisesRegex(ValueError, "intended pair stop"):
+            extra.check_supervisor_stop(self.root, other, 101)
+        pair = self.stopped_pair(["park", "send"], ["--trace"])
+        supervisor = self.root / "trace.100"
+        body = supervisor.read_text()
+        for old, new in [
+            ("kill(101,", "kill(111,"), ("SIGKILL)                 = 0", "SIGKILL) = -1 ESRCH"),
+            ("SIGCHLD) = 101", "SIGCHLD) = 123"), ("CLONE_VM", "CLONE_THREAD"),
+            ("kill(101,", "--- SIGCHLD {si_pid=101, si_status=SIGKILL} ---\nkill(101,"),
+            ("wait4(101, [{", "wait4(102, [{"), ("WTERMSIG(s) == SIGKILL", "WTERMSIG(s) == SIGTERM"),
+        ]:
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                supervisor.write_text(body.replace(old, new))
+                extra.check_supervisor_stop(self.root, pair, 101)
+        supervisor.write_text(body)
+        for key, value in [("exit", "exited with 0"), ("role", "integration"), ("worker", True)]:
+            with self.assertRaisesRegex(ValueError, "wrong stopping supervisor"):
+                extra.check_supervisor_stop(self.root, {**pair, 100: dict(pair[100], **{key: value})}, 101)
+        pair[101]["pair_args"][1] = "/scratch/other.wasm"
+        with self.assertRaisesRegex(ValueError, "intended pair stop"):
+            extra.check_supervisor_stop(self.root, pair, 101)
+        (self.root / "trace.333").write_text("kill(101, SIGKILL) = 0\n")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            extra.check_supervisor_stop(self.root, pair, 101)
+
     def test_missing_normal_exit_or_wrong_writer_fail_closed(self):
         raw = self.root / "1_0-100.profraw"
         raw.write_bytes(b"synthetic")
         record = {"id": raw.name, "module": "1_0", "pid": 100, "sha256": "fixture"}
         refs = {"watt-thread-pair": {"module": "1_0", "schema": "test"}}
-        processes = {100: {"role": "watt-thread-pair", "exit": "exited with 0", "worker": False},
-                     101: {"role": "watt-thread-pair", "exit": "killed by SIGKILL", "worker": True}}
+        processes = self.stopped_pair(["park", "send"], ["--trace"])
         previous = extra.SHARDS.copy()
         try:
             extra.SHARDS["profile_record"] = lambda path: record
             extra.SHARDS["profile_schema"] = lambda path: "test"
-            (self.root / "trace.100").write_text(
-                f'openat(AT_FDCWD, "{raw}", O_RDWR|O_CREAT, 0600) = 4\n')
+            supervisor = self.root / "trace.100"
+            original = supervisor.read_text().replace("+++ exited",
+                f'openat(AT_FDCWD, "{raw}", O_RDWR|O_CREAT, 0600) = 4\n+++ exited')
+            supervisor.write_text(original.replace("kill(101,", "kill(999,"))
+            with self.assertRaisesRegex(ValueError, "supervisor stop"):
+                extra.bind_raw(self.root, processes, refs, True)
+            supervisor.write_text(original)
             self.assertEqual(extra.bind_raw(self.root, processes, refs, True),
                              {"watt-thread-pair": [record]})
             normal = copy.deepcopy(processes)

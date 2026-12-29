@@ -37,6 +37,39 @@ class Admission(unittest.TestCase):
                 changed = ["src/unexpected.rs" if p == path else p for p in all_files]
                 gate["inventory"](changed, sorted(gate["ordinary_paths"](changed)))
 
+    def test_durable_inventory_is_indivisible_and_unit_sources_stay_measured(self):
+        regions = runpy.run_path(str(Path(__file__).with_name("coverage-profile-regions.py")))
+        production = gate["DURABLE_PRODUCTION"]
+        units = gate["DURABLE_UNITS"]
+        self.assertFalse(production & units)
+        extra = production | units
+        paths = {str(path) for path in Path("src").rglob("*.rs")} | extra
+        ordinary = gate["ordinary_paths"](paths)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src/build_jobs").mkdir(parents=True)
+            (root / "src/build_jobs.rs").write_text("mod durable_queue;\n")
+            for name in units:
+                module = Path(name).parent
+                (root / module.with_suffix(".rs")).write_text(
+                    f'#[cfg(test)]\n#[path = "{module.name}/tests.rs"]\nmod tests;\n')
+            for name in ["Cargo.toml", *(value[0] for value in regions["EXPECTED_TARGETS"].values())]:
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(name, target)
+            scopes = regions["scope_inventory"](root, paths)
+            self.assertEqual(set(scopes["ordinary"]["mapped_sources"]), ordinary)
+            for scope in scopes.values():
+                self.assertTrue(extra <= set(scope["mapped_sources"]))
+            for missing in [extra] + [{name} for name in sorted(extra)]:
+                with self.assertRaisesRegex(ValueError, "incomplete durable"):
+                    regions["scope_inventory"](root, paths - missing)
+                with self.assertRaisesRegex(ValueError, "ordinary mapped"):
+                    gate["inventory"](paths, ordinary - missing, root)
+            (root / "src/build_jobs/journal.rs").write_text("mod tests;\n")
+            with self.assertRaisesRegex(ValueError, "unit-only declaration"):
+                regions["scope_inventory"](root, paths)
+
     def test_both_files_need_full_counts(self):
         paths = {guard: True, shared: True}
         for path, other in ((guard, shared), (shared, guard)):

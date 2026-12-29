@@ -17,8 +17,17 @@ Its include expands the existing main source, not a separately executable
 source body. Changing that file requires a new review. A new mapped test-only
 file belongs to the ordinary unit inventory; this is not a generic exclusion.
 
-Build and run each mode independently on the same clean, exact source,
-toolchain, lockfile and target ABI:
+With the durable queue, the joint inventory adds seven production files and
+three `#[cfg(test)]` modules under `src/build_jobs`. The latter belong to the
+ordinary unit object. The complete mapped sets then contain 99 ordinary,
+100 JIT, 100 operator and 101 thread sources. The include-only entrypoint
+brings the tracked union to 104 files. The preflight checks the named files
+and original baseline digest before any build. Keep separately compiled
+containment proofs outside the Rust production inventory.
+
+Use one integrated coverage campaign after reconciling the exact source
+and test inventories. Build and run each mode independently on that same
+clean source, toolchain, lockfile and target ABI:
 
 - ordinary: feature-off CLI and unit objects, complete original suite.
 - JIT: separate target, exact `test-jit-cache` only; existing JIT receipt with
@@ -182,9 +191,13 @@ clears. The ordinary shipping pair and uninstrumented tests do not compile
 this adapter. A separate watchdog owns the tracer; runner death or expiry
 terminates its process group, and strace kills tracees on tracer death.
 Each normal process must have one matching module/PID raw profile opened
-by that actual traced PID or its own CLONE_THREAD descendant. A genuinely
-SIGKILLed hidden worker has no admissible raw profile; the actual integration
-test must still prove cancellation/reaping and successful subsequent run.
+by that actual traced PID or its own CLONE_THREAD descendant. Only a
+supervised stop in the park/send or busy/observe tests may omit the
+hidden worker's profile. The matching supervisor must create that child,
+successfully send SIGKILL to its PID, reap it with that signal and exit 2.
+Check the exact inputs, entry names, cancellation flags and retained traces.
+The integration tests still have to prove cancellation or deadline expiry
+and a successful subsequent run.
 Do not count discovery, build-script, test harness or killed-worker counters.
 Merge only verified raw files per exact executable using failure-mode=any.
 Retain all producer, profile, artifact and test receipts.

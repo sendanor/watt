@@ -36,6 +36,22 @@ class Joint(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "source hashes"):
                         joint.check_source_hashes(root, root, tracked, lease.fileno())
 
+    def test_copied_supervisor_stop_evidence_must_match(self):
+        with tempfile.TemporaryDirectory() as work:
+            original = Path(work)
+            kept = original / "kept"
+            kept.mkdir()
+            for name in ("trace.101", "trace.102"):
+                (original / name).write_text(name)
+                (kept / name).write_text(name)
+            joint.check_supervisor_traces(original, kept)
+            (kept / "trace.101").write_text("different sender")
+            with self.assertRaisesRegex(ValueError, "supervisor traces"):
+                joint.check_supervisor_traces(original, kept)
+            (kept / "trace.101").unlink()
+            with self.assertRaisesRegex(ValueError, "supervisor traces"):
+                joint.check_supervisor_traces(original, kept)
+
     def test_exact_harness_and_tracer_must_succeed_even_when_cli_rejection_is_expected(self):
         objects = {"watt-unit": Path("/unit"), "integration": Path("/suite")}
         child = {"role": "watt-cli", "path": "/cli", "exit": "exited with 2"}

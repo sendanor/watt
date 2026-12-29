@@ -150,8 +150,14 @@ def trace_processes(directory, objects):
                               text, re.MULTILINE)
         require(len(terminal) == 1, "missing actual process exit evidence")
         require(pid not in result, "duplicate traced PID")
-        result[pid] = {"role": by_path[path], "path": path, "exit": terminal[0],
-                       "worker": '"--worker"' in args}
+        item = {"role": by_path[path], "path": path, "exit": terminal[0], "worker": False}
+        if item["role"] == "watt-thread-pair":
+            argv, end = json.JSONDecoder().raw_decode(args)
+            require(isinstance(argv, list) and argv and argv[0] == path and args[end:].startswith(", "),
+                    "missing exact pair arguments")
+            item["pair_args"] = argv[1:]
+            item["worker"] = argv[1:2] == ["--worker"]
+        result[pid] = item
     require(result, "no actual instrumented process in trace")
     return result
 
@@ -184,6 +190,40 @@ def traced_profile_writers(directory):
     return {path: {leader(tid) for tid in tids} for path, tids in opens.items()}
 
 
+def check_supervisor_stop(directory, processes, pid):
+    # A missing raw is admissible only for a deliberate cancellation or
+    # deadline. A SIGKILL from outside the pair, a direct --worker probe
+    # and a successful kill of an already observed zombie are insufficient.
+    worker = processes[pid]
+    kill = re.compile(rf"^kill\({pid}, SIGKILL\)\s+= 0$", re.MULTILINE)
+    senders = []
+    for path in directory.glob("trace.*"):
+        text = path.read_text()
+        for match in kill.finditer(text):
+            senders.append((int(path.suffix[1:]), text[:match.start()], text[match.end():]))
+    require(len(senders) == 1, "missing or ambiguous supervisor stop")
+    sender, before, after = senders[0]
+    parent = processes.get(sender, {})
+    require(parent.get("role") == "watt-thread-pair" and not parent["worker"]
+            and parent["path"] == worker["path"] and parent["exit"] == "exited with 2",
+            "wrong stopping supervisor")
+    args = parent["pair_args"]
+    child = worker["pair_args"]
+    require(args[:1] == ["run"] and args[3:] in (
+        ["park", "send", "--trace"], ["park", "send", "--trace", "--cancel-on-eof"],
+        ["busy", "observe", "--cancel-on-eof"], ["busy", "observe", "--cancel-on-eof", "--trace"])
+        and len(child) == 9 and child[:3] == ["--worker", *args[1:3]]
+        and child[6:8] == args[3:5] and child[8] == ("1" if "--trace" in args[5:] else "0"),
+        "worker does not match an intended pair stop")
+    created = re.findall(rf"^(?:clone3?|v?fork)\((?!.*CLONE_THREAD).*\)\s+= {pid}$", before, re.MULTILINE)
+    reaped = re.findall(rf"^wait4\({pid}, \[\{{WIFSIGNALED\(s\) && WTERMSIG\(s\) == SIGKILL\}}\], "
+                        rf"0, NULL\)\s+= {pid}$", after, re.MULTILINE)
+    require(len(created) == len(reaped) == 1 and 0 <= before.find("execve(") < before.index(created[0])
+            and after.index(reaped[0]) < after.find("+++ exited with 2 +++")
+            and not re.search(rf"^--- SIGCHLD .*\bsi_pid={pid},", before, re.MULTILINE),
+            "missing ordered supervisor launch, kill and reap")
+
+
 def bind_raw(directory, processes, references, allow_killed):
     records = [SHARDS["profile_record"](path) for path in sorted(directory.glob("*.profraw"))]
     grouped = {role: [] for role in references}
@@ -207,6 +247,7 @@ def bind_raw(directory, processes, references, allow_killed):
         require(allow_killed and producer["role"] == "watt-thread-pair"
                 and producer["worker"] and producer["exit"] == "killed by SIGKILL",
                 "normally exiting instrumented executable has no raw profile")
+        check_supervisor_stop(directory, processes, pid)
     # Verify the exact counter schema of every actual raw, not a sampled
     # first producer. Cache an identical byte digest within this group only;
     # all selected raw files are also decoded by failure-mode=any merge.
@@ -226,7 +267,8 @@ def traced(command, env, directory, timeout):
     directory.mkdir(mode=0o700)
     env = dict(env, LLVM_PROFILE_FILE=str(directory / "%m-%p.profraw"))
     argv = ["strace", "-ff", "--kill-on-exit", "-s", "4096", "-e",
-            "trace=execve,execveat,open,openat,openat2,clone,clone3,exit,exit_group", "-o", str(directory / "trace"), *map(str, command)]
+            "trace=execve,execveat,open,openat,openat2,clone,clone3,fork,vfork,kill,wait4,exit,exit_group",
+            "-o", str(directory / "trace"), *map(str, command)]
     start = time.monotonic()
     status, output, tracer_pid = SHARDS["run"](argv, env, timeout)
     (directory / "output.log").write_text(output)
