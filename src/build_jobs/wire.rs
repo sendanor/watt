@@ -1,7 +1,10 @@
 //! Single-connection worker adapter for a private directory prepared by the
 //! operator. The transport authenticates the peer. Neither paths nor grants
 //! come from the client. A disconnect drops the job table and reaps children.
-use super::{Limits, Project, Recipe};
+use super::admission::{self, Available};
+use super::broker::{self, Broker, Grants, Request as BrokerRequest, Response, Session};
+use super::reserved::Policy;
+use super::{Limits, Project, Recipe, Status, Unconfirmed};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -89,11 +92,223 @@ fn emit(out: &mut impl Write, response: Value) -> Result<()> {
     Ok(())
 }
 
-pub fn serve(base: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<()> {
-    let path = base.join("permit.json");
-    let bytes = std::fs::read(path)?;
-    let permit = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes));
-    let grant: Permit = serde_json::from_slice(&bytes)?;
+pub fn serve(base: &Path, input: impl BufRead, mut out: impl Write) -> Result<()> {
+    let bytes = std::fs::read(base.join("permit.json"))?;
+    let (permit, grant, limits) = parse_permit(&bytes)?;
+    let mut p = Project::with_compiler(
+        grant.project.clone(),
+        base.join("input"),
+        base.join("work"),
+        base.join("output"),
+        limits,
+        base.join("watt"),
+    )?;
+    emit(&mut out, greeting(&p, &grant, &permit, limits)?)?;
+    frames(input, out, &permit, |request| {
+        dispatch(&mut p, &grant, request)
+    })
+}
+
+/// Serve an already authenticated, deadline-bounded stream for an
+/// operator-approved permit and the worker host's enforced reservation policy.
+pub fn serve_reserved(
+    base: &Path,
+    input: impl BufRead,
+    mut out: impl Write,
+    policy: &Policy,
+    mut observe: impl FnMut() -> Result<Available>,
+) -> Result<()> {
+    policy.require_enforced()?;
+    admission::checked_private_root(base)?;
+    let bytes = super::server::private_config_bytes(&base.join("permit.json"))?;
+    let (permit, grant, limits) = parse_permit(&bytes)?;
+    ensure!(
+        grant.toolchain.len() == 64
+            && grant
+                .toolchain
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+            && (grant.build || grant.test)
+            && limits.jobs > 0
+            && limits.files > 0
+            && limits.input_bytes > 0
+            && limits.output_bytes > 0
+            && !limits.time.is_zero()
+            && std::time::Instant::now().checked_add(limits.time).is_some(),
+        "invalid reserved worker permit"
+    );
+    let source = base.join("input");
+    let storage = base.join("work");
+    let compiler = base.join("watt");
+    admission::checked_private_root(&source)?;
+    let _compiler = admission::sealed_input(&compiler, &grant.compiler, true)?;
+    let project = Project::open_reserved(
+        grant.project.clone(),
+        source,
+        storage.clone(),
+        base.join("output"),
+        limits,
+        compiler,
+        &grant.compiler,
+    )?;
+    let scratch = super::server::claim_scratch(&storage)?;
+    policy.check(&project)?;
+    let greeting = greeting(&project, &grant, &permit, limits)?;
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(project)?;
+    let session = broker.authorize(
+        &grant.project,
+        Grants {
+            build: grant.build,
+            test: grant.test,
+            read: true,
+            cancel: true,
+        },
+    )?;
+    let result = (|| {
+        emit(&mut out, greeting)?;
+        frames(input, out, &permit, |request| {
+            dispatch_reserved(&mut broker, &session, &grant, policy, &mut observe, request).map_err(
+                |error| {
+                    if error.is::<Unconfirmed>() {
+                        anyhow::anyhow!("worker cancellation unconfirmed; check status")
+                    } else {
+                        anyhow::anyhow!("worker request declined")
+                    }
+                },
+            )
+        })
+    })();
+    let revoked = broker.revoke(&session);
+    // Project::drop cancels and joins its children before settling reservations.
+    // On uncertain reaping or lease release, the reservation retains scratch.
+    drop(broker);
+    super::server::check_empty(&scratch, &storage).context("cannot confirm worker cleanup")?;
+    revoked?;
+    result
+}
+
+fn dispatch_reserved(
+    broker: &mut Broker,
+    session: &Session,
+    grant: &Permit,
+    policy: &Policy,
+    observe: &mut impl FnMut() -> Result<Available>,
+    request: Request,
+) -> Result<Value> {
+    let request = match request {
+        Request::Submit { recipe } => {
+            ensure!(
+                match recipe {
+                    Recipe::Build => grant.build,
+                    Recipe::Test => grant.test,
+                },
+                "recipe not authorized"
+            );
+            let available = observe()?;
+            // Immediate admission preserves the V1 state model. The checked
+            // identity describes the retained snapshot that the worker uses.
+            let identity = broker.submit_checked(
+                session,
+                recipe,
+                Path::new(&grant.entry),
+                policy,
+                Some(&available),
+                |identity| {
+                    ensure!(
+                        identity.entry == grant.entry
+                            && identity.snapshot == grant.snapshot
+                            && identity.compiler_sha256 == grant.compiler
+                            && identity.generation == 1,
+                        "worker inputs differ from permit"
+                    );
+                    Ok(())
+                },
+            )?;
+            return Ok(json!(identity));
+        }
+        Request::Status { job } => BrokerRequest::Status { job },
+        Request::Cancel { job } => BrokerRequest::Cancel { job },
+        Request::Result { job } => BrokerRequest::Result { job },
+        Request::List { job } => BrokerRequest::List { job },
+        Request::Get { job, artifact } => return reserved_product(broker, session, job, artifact),
+    };
+    Ok(match broker.dispatch(session, request)? {
+        Response::Status { job, status, .. } | Response::Cancel { job, status } => {
+            ensure!(status != Status::Queued, "unexpected queued worker job");
+            json!({"job":job,"status":status})
+        }
+        Response::Result { mut receipt } => {
+            ensure!(
+                receipt.queued_for.is_none(),
+                "unexpected queued worker receipt"
+            );
+            if receipt.error.is_some() {
+                receipt.error = Some("build worker failure".into());
+            }
+            json!(receipt)
+        }
+        Response::List { job, artifacts } => json!({"job":job,"artifacts":artifacts}),
+        _ => anyhow::bail!("unexpected worker response"),
+    })
+}
+
+fn reserved_product(
+    broker: &mut Broker,
+    session: &Session,
+    job: String,
+    name: String,
+) -> Result<Value> {
+    let get = |broker: &mut Broker, offset| {
+        broker.dispatch(
+            session,
+            BrokerRequest::Get {
+                job: job.clone(),
+                artifact: name.clone(),
+                offset,
+                length: broker::CHUNK_BYTES,
+            },
+        )
+    };
+    let Response::Get {
+        artifact,
+        mut bytes,
+        ..
+    } = get(broker, 0)?
+    else {
+        anyhow::bail!("unexpected worker artifact response");
+    };
+    let length = usize::try_from(artifact.length)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= length,
+        "unexpected worker artifact length"
+    );
+    bytes.try_reserve_exact(length - bytes.len())?;
+    // V1 sends one complete artifact. Internally the broker still authorizes
+    // and validates length, job identity and content for each bounded read.
+    while bytes.len() < length {
+        let Response::Get {
+            artifact: item,
+            bytes: chunk,
+            ..
+        } = get(broker, bytes.len() as u64)?
+        else {
+            anyhow::bail!("unexpected worker artifact response");
+        };
+        ensure!(
+            item == artifact && !chunk.is_empty() && chunk.len() <= length - bytes.len(),
+            "worker artifact changed"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(json!({"job":job,"artifact":artifact,"bytes":bytes}))
+}
+
+fn parse_permit(bytes: &[u8]) -> Result<(String, Permit, Limits)> {
+    let permit = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes));
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let grant: Permit = super::server::object(&mut json)?;
+    json.end()?;
     ensure!(
         grant.protocol == 1 && !grant.toolchain.is_empty(),
         "unsupported worker permit"
@@ -105,14 +320,10 @@ pub fn serve(base: &Path, mut input: impl BufRead, mut out: impl Write) -> Resul
         time: Duration::from_millis(grant.max_ms),
         jobs: grant.jobs,
     };
-    let mut p = Project::with_compiler(
-        grant.project.clone(),
-        base.join("input"),
-        base.join("work"),
-        base.join("output"),
-        limits,
-        base.join("watt"),
-    )?;
+    Ok((permit, grant, limits))
+}
+
+fn greeting(p: &Project, grant: &Permit, permit: &str, limits: Limits) -> Result<Value> {
     ensure!(
         p.pin == grant.compiler,
         "worker compiler differs from permit"
@@ -125,17 +336,21 @@ pub fn serve(base: &Path, mut input: impl BufRead, mut out: impl Write) -> Resul
     let members:Vec<_>=source.files.iter().map(|(name,data)|json!({
         "name":name,"length":data.len(),"sha256":format!("{:x}",<sha2::Sha256 as sha2::Digest>::digest(data))
     })).collect();
-    emit(
-        &mut out,
-        json!({
+    Ok(json!({
             "protocol":1,"permit":permit,"project":grant.project,"arch":std::env::consts::ARCH,
             "os":std::env::consts::OS,"toolchain":grant.toolchain,"compiler":p.pin,
             "snapshot":source.digest,"members":members,"limits":limits,
             "host_limits":p.host_limits,
             "recipes":{"build":grant.build,"test":grant.test}
-        }),
-    )?;
-    drop(source);
+    }))
+}
+
+fn frames(
+    mut input: impl BufRead,
+    mut out: impl Write,
+    permit: &str,
+    mut dispatch: impl FnMut(Request) -> Result<Value>,
+) -> Result<()> {
     // Length bounds apply before allocation. An invalid envelope ends the
     // session, while a denied operation leaves the original job available.
     for sequence in 1..=u32::MAX {
@@ -152,7 +367,7 @@ pub fn serve(base: &Path, mut input: impl BufRead, mut out: impl Write) -> Resul
             frame.sequence == sequence && frame.protocol == 1 && frame.permit == permit,
             "worker binding mismatch"
         );
-        let result = match dispatch(&mut p, &grant, frame.request) {
+        let result = match dispatch(frame.request) {
             Ok(data) => json!({"ok":true,"data":data}),
             Err(err) => json!({"ok":false,"error":err.to_string()}),
         };

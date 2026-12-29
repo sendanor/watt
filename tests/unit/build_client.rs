@@ -337,19 +337,85 @@ fn denial_is_recoverable_but_disconnect_bad_binding_and_oversize_end_the_session
 
 #[test]
 fn loopback_worker_builds_the_saved_closure_and_pull_rechecks_the_dependency() -> Result<()> {
+    loopback_build(false)
+}
+
+#[test]
+fn reserved_worker_retries_the_authorized_snapshot_and_retires_its_lease() -> Result<()> {
+    loopback_build(true)
+}
+
+fn reserved_loopback(
+    base: &Path,
+    input: impl BufRead,
+    output: impl Write,
+    busy: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    use crate::build_jobs::{
+        admission::{Available, Budget, Pool},
+        reserved::Policy,
+    };
+    use rustix::thread::{sched_getaffinity, CpuSet};
+
+    let mask = sched_getaffinity(None)?;
+    let cpu = (0..CpuSet::MAX_CPU)
+        .find(|&n| mask.is_set(n))
+        .context("no CPU")? as u32;
+    let budget = Budget {
+        cpus: [cpu].into(),
+        memory: 1 << 30,
+        disk: 1 << 29,
+        tasks: 16,
+        jobs: 1,
+    };
+    let pool = Pool::initialize_new(&base.join("ledger"), budget.clone())?;
+    let profiles = base.join("profiles");
+    fs::DirBuilder::new().mode(0o700).create(&profiles)?;
+    let policy = Policy::new(
+        pool,
+        budget.cpus.clone(),
+        budget.memory,
+        budget.disk,
+        profiles,
+    )?
+    .tasks(budget.tasks)
+    .enforce()?;
+    wire::serve_reserved(base, input, output, &policy, || {
+        Ok(Available {
+            cpus: if busy.load(std::sync::atomic::Ordering::SeqCst) {
+                Default::default()
+            } else {
+                budget.cpus.clone()
+            },
+            memory: budget.memory,
+            disk: budget.disk,
+            tasks: budget.tasks,
+        })
+    })
+}
+
+fn loopback_build(reserved: bool) -> Result<()> {
     use std::io::BufReader;
-    use std::os::unix::{fs::symlink, net::UnixStream};
+    use std::os::unix::{
+        fs::{symlink, PermissionsExt},
+        net::UnixStream,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    let base = std::env::var_os("WATT_TEST_SCRATCH")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .canonicalize()?
-        .join(format!(
-            "watt-loopback-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        ));
+    let parent = if reserved {
+        // The admission ledger needs the same trusted private HOME as the broker.
+        std::path::PathBuf::from(std::env::var_os("HOME").context("private HOME")?)
+    } else {
+        std::env::var_os("WATT_TEST_SCRATCH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    };
+    let base = parent.canonicalize()?.join(format!(
+        "watt-loopback-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
     fs::DirBuilder::new().mode(0o700).create(&base)?;
     let _scratch = Scratch(base.clone());
     for path in ["app", "jobs", "exports", "input", "work", "output"] {
@@ -375,7 +441,12 @@ fn loopback_worker_builds_the_saved_closure_and_pull_rechecks_the_dependency() -
         .parent()
         .unwrap()
         .join("watt");
-    symlink(&cli, base.join("watt"))?;
+    if reserved {
+        fs::copy(&cli, base.join("watt"))?;
+        fs::set_permissions(base.join("watt"), fs::Permissions::from_mode(0o500))?;
+    } else {
+        symlink(&cli, base.join("watt"))?;
+    }
     let limits = Limits {
         files: 2,
         input_bytes: 4096,
@@ -407,6 +478,9 @@ fn loopback_worker_builds_the_saved_closure_and_pull_rechecks_the_dependency() -
     }))?;
     let digest = format!("{:x}", Sha256::digest(&permit));
     fs::write(base.join("permit.json"), permit)?;
+    if reserved {
+        fs::set_permissions(base.join("permit.json"), fs::Permissions::from_mode(0o600))?;
+    }
     let pins = WorkerPins {
         permit_sha256: &digest,
         compiler_sha256: &project.pin,
@@ -423,8 +497,16 @@ fn loopback_worker_builds_the_saved_closure_and_pull_rechecks_the_dependency() -
         stream.set_write_timeout(Some(timeout))?;
     }
     let worker = &base;
+    let busy = &AtomicBool::new(false);
     let returned = std::thread::scope(|scope| -> Result<_> {
-        let handle = scope.spawn(move || wire::serve(worker, BufReader::new(&peer), &peer));
+        let handle = scope.spawn(move || {
+            let input = BufReader::new(&peer);
+            if reserved {
+                reserved_loopback(worker, input, &peer, busy)
+            } else {
+                wire::serve(worker, input, &peer)
+            }
+        });
         let mut client = Client::connect(
             BufReader::new(host.try_clone()?),
             host,
@@ -432,7 +514,38 @@ fn loopback_worker_builds_the_saved_closure_and_pull_rechecks_the_dependency() -
             entry,
             pins,
         )?;
-        let job = client.submit(&mut submission)?.job;
+        if reserved {
+            let ledger = worker.join("ledger/ledger");
+            let before = fs::read(&ledger)?;
+            let dependency = worker.join("input/a.watt");
+            let original = fs::read_to_string(&dependency)?;
+            // Change only the worker copy after the hello. Keep CPU available
+            // so that resource pressure cannot mask a stale snapshot.
+            fs::write(&dependency, original.replace("42", "43"))?;
+            for exhausted in [false, true] {
+                if exhausted {
+                    fs::write(&dependency, &original)?;
+                    busy.store(true, Ordering::SeqCst);
+                }
+                let err = client.submit(&mut submission).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    r#"worker rejected request: "worker request declined""#
+                );
+                assert!(!submission.is_bound());
+                if !exhausted {
+                    assert_eq!(fs::read(&ledger)?, before);
+                }
+                assert_eq!(fs::read_to_string(&ledger)?.lines().count(), 1);
+                for name in ["work", "profiles", "output", "exports"] {
+                    assert_eq!(fs::read_dir(worker.join(name))?.count(), 0, "{name}");
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        }
+        let identity = client.submit(&mut submission)?;
+        assert_eq!(identity.snapshot, submission.snapshot());
+        let job = identity.job;
         let deadline = Instant::now() + timeout;
         while client.status(&job)? == Status::Running {
             ensure!(Instant::now() < deadline, "loopback worker did not finish");
@@ -464,7 +577,32 @@ fn loopback_worker_builds_the_saved_closure_and_pull_rechecks_the_dependency() -
     for dir in ["jobs", "exports", "work", "output"] {
         assert_eq!(fs::read_dir(base.join(dir))?.count(), 0, "{dir}");
     }
+    if reserved {
+        assert_eq!(
+            fs::read_to_string(base.join("ledger/ledger"))?
+                .lines()
+                .count(),
+            1
+        );
+        assert!(base
+            .join("profiles")
+            .join(&returned.receipt().identity.job)
+            .is_dir());
+        let kept = project.output.join("saved.wasm");
+        fs::write(&kept, b"prior")?;
+        assert!(project
+            .pull_remote(&submission, MODULE, &returned, "saved.wasm")
+            .is_err());
+        assert_eq!(fs::read(&kept)?, b"prior");
+        fs::remove_file(kept)?;
+    }
     project.pull_remote(&submission, MODULE, &returned, "saved.wasm")?;
+    if reserved {
+        assert_eq!(
+            crate::host::run(&fs::read(project.output.join("saved.wasm"))?, "main")?,
+            42
+        );
+    }
     fs::write(
         project.root.join("a.watt"),
         r#"(module (func (export "f") (result i32) i32.const 43))"#,

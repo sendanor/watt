@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 // Serde's struct visitor also accepts positional arrays. Operator policy
 // requires named fields. Keep streaming map decoding so duplicate keys
 // reach the existing derive checks instead of being overwritten in a map.
-fn object<'de, D, T>(input: D) -> std::result::Result<T, D::Error>
+pub(super) fn object<'de, D, T>(input: D) -> std::result::Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -147,6 +147,25 @@ fn id(meta: &Metadata) -> (u64, u64) {
 }
 
 fn config(path: &Path) -> Result<Config> {
+    with_config(path, |input| {
+        let mut json = serde_json::Deserializer::from_reader(BufReader::new(input));
+        let config = object(&mut json).context("invalid build service configuration")?;
+        json.end().context("invalid build service configuration")?;
+        Ok(config)
+    })
+}
+
+/// The v1 handshake pins the exact permit bytes including whitespace.
+/// Local service configuration continues to be decoded directly as a stream.
+pub(super) fn private_config_bytes(path: &Path) -> Result<Vec<u8>> {
+    with_config(path, |input| {
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn with_config<T>(path: &Path, read: impl FnOnce(&mut io::Take<File>) -> Result<T>) -> Result<T> {
     let dir = path
         .parent()
         .context("missing build configuration directory")?;
@@ -170,12 +189,7 @@ fn config(path: &Path) -> Result<Config> {
     );
     // Bound this read to the approved file size, even if a writer appends.
     let mut input = File::open(descriptor(&pin))?.take(before.len());
-    let config = {
-        let mut json = serde_json::Deserializer::from_reader(BufReader::new(&mut input));
-        let config = object(&mut json).context("invalid build service configuration")?;
-        json.end().context("invalid build service configuration")?;
-        config
-    };
+    let config = read(&mut input)?;
     let after = pin_path(path)?.metadata()?;
     ensure!(
         input.limit() == 0
@@ -441,7 +455,7 @@ fn session(broker: &mut Broker, config: &Config, project: Project) -> Result<Ses
     }
 }
 
-fn claim_scratch(path: &Path) -> Result<File> {
+pub(super) fn claim_scratch(path: &Path) -> Result<File> {
     let expected = checked_private_root(path)?;
     let pinned = pin_path(path)?;
     ensure!(
@@ -454,7 +468,7 @@ fn claim_scratch(path: &Path) -> Result<File> {
     Ok(dir)
 }
 
-fn check_empty(dir: &File, path: &Path) -> Result<()> {
+pub(super) fn check_empty(dir: &File, path: &Path) -> Result<()> {
     ensure!(
         checked_private_root(path)? == id(&dir.metadata()?)
             && fs::read_dir(descriptor(dir))?.next().is_none(),

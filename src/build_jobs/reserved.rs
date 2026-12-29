@@ -65,6 +65,11 @@ impl Policy {
         Ok(self)
     }
 
+    pub(super) fn require_enforced(&self) -> Result<()> {
+        ensure!(self.enforce, "worker requires an enforced host reservation");
+        Ok(())
+    }
+
     pub(super) fn tasks(mut self, count: u64) -> Self {
         self.tasks = count;
         self

@@ -451,6 +451,18 @@ binary can run on another host. Later a pinned Nix shell can supply
 a common reproducible builder/worker toolchain internally, without
 becoming a user prerequisite.
 
+The internal v1 stdio adapter can serve a single preinstalled snapshot
+through the reserved broker. The host authenticates the connection and
+bounds its lifetime. It provides the operator's 0600 permit and a sealed
+0500 CLI, an enforced policy, fresh capacity observations and private
+scratch. The worker checks the same entry, source digest and compiler
+before submission. Version 1 has no queued state. When capacity is
+unavailable, the worker declines the submission without a job and retires
+the pending ticket. A cancellation without a confirmed reap requires a
+status check. Loss of the transport never authorizes an automatic retry.
+The original unreserved test adapter is unsuitable for a remote endpoint.
+Provisioning and source transfer still require separate authorization.
+
 ## Explicit artifact retrieval
 
 The service publishes only declared outputs after sealing an execution
