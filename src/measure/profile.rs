@@ -215,6 +215,8 @@ impl ProfileSources {
     }
 }
 
+mod reports;
+
 pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) -> Result<u8> {
     let name = o.invoke.as_deref().unwrap_or("main");
     let n = o.iterations.unwrap_or(1);
@@ -238,12 +240,7 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
             (!prebuilt).then_some(&sources),
             !o.no_sampling,
         )?;
-        if let Some(file) = &o.pprof {
-            write(file, &report.pprof)?;
-        }
-        if let Some(file) = &o.report {
-            write(file, report.json.as_bytes())?;
-        }
+        reports::save(o, workspace.outputs, &report.pprof, &report.json)?;
         report.print();
         return Ok(0);
     };
@@ -293,14 +290,20 @@ pub(super) fn run(path: &Path, o: &Options, workspace: compiler::Workspace<'_>) 
     let pages: u64 = sites.iter().filter_map(|s| s.growth_pages).sum();
     let report = results.report(&invocation, json!({"wasm_sha256":wasm_sha256,"instrumented_sha256":sha(&copy),"export":name,
         "timing":timing,"cpu":cpu,"instructions":instructions,"growth_bytes":pages*65536,"sites":sites,"unavailable":unavailable}))?;
-    if let Some(file) = &o.pprof {
-        write(
-            file,
-            &pprof::encode(&sites, &stacks, &wasm_sha256, &unavailable),
-        )?;
-    }
-    o.print(&report)?;
-    if !o.json {
+    let text = serde_json::to_string_pretty(&report)?;
+    let pb = o
+        .pprof
+        .as_ref()
+        .map(|_| pprof::encode(&sites, &stacks, &wasm_sha256, &unavailable));
+    reports::save(
+        o,
+        workspace.outputs,
+        pb.as_deref().unwrap_or_default(),
+        &text,
+    )?;
+    if o.json {
+        println!("{text}");
+    } else {
         println!(
             "{} {} instructions={instructions} growth_bytes={} timing={timing}",
             single_line(name),
