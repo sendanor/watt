@@ -1,0 +1,175 @@
+"""One authorized broker supplement on the exact ordinary Cargo unit object."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+SHARDS = runpy.run_path(str(HERE / "coverage-shards.py"))
+PROOF = runpy.run_path(str(HERE.parent / "tests/build-service/containment/broker-run.py"))
+CASE = PROOF["COVERAGE_CASE"]
+require, digest = SHARDS["require"], SHARDS["digest"]
+
+
+def decode(data):
+    return json.loads(data, object_pairs_hook=SHARDS["unique_pairs"])
+
+
+def validate(plan, tree):
+    require(set(plan) == {"tree", "cpu", "storage", "free_floor_bytes", "trust", "tools"}
+            and plan["tree"] == tree and plan["storage"] == "trusted-cooperative"
+            and plan["trust"] == "cooperative-user-manager"
+            and type(plan["cpu"]) is int and plan["cpu"] >= 0
+            and type(plan["free_floor_bytes"]) is int
+            and 0 < plan["free_floor_bytes"] <= 2**64 - 1 - PROOF["DISK"],
+            "invalid broker operator approval")
+    names = {"WATT_SYSTEMCTL", "WATT_SYSTEMD_RUN", "WATT_BUILD_CLI"}
+    pins = plan["tools"]
+    require(set(pins) == names | {name + "_SHA256" for name in names}
+            and all(isinstance(value, str) for value in pins.values())
+            and all(Path(pins[name]).is_absolute() and len(pins[name + "_SHA256"]) == 64
+                    and all(c in "0123456789abcdef" for c in pins[name + "_SHA256"]) for name in names),
+            "invalid broker tool pins")
+    return dict(pins, WATT_GATE=pins["WATT_BUILD_CLI"], WATT_GATE_SHA256=pins["WATT_BUILD_CLI_SHA256"])
+
+
+def approval(work):
+    require(not any(k in os.environ for k in ("WATT_BROKER_PROOF", "WATT_BROKER_COVERAGE_ROLE")),
+            "do not export proof authority into the Cargo suite")
+    path = Path(os.environ["WATT_COVERAGE_BROKER_PLAN"])
+    require(path.is_absolute() and path.resolve(strict=True) == path and path.is_file(),
+            "expected canonical broker approval file")
+    data = path.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == os.environ["WATT_COVERAGE_BROKER_PLAN_SHA256"],
+            "reviewed broker approval digest differs")
+    plan = decode(data)
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True, pass_fds=(9,)).strip()
+    pins = validate(plan, tree)
+    require(plan["cpu"] in os.sched_getaffinity(0), "broker CPU outside existing reservation")
+    require(Path(pins["WATT_BUILD_CLI"]) != Path.cwd() / "target/debug/watt",
+            "keep the sealed normal CLI separate from the instrumented build")
+    PROOF["capacity"](work, plan["free_floor_bytes"])
+    PROOF["verify_tools"](pins, work, names=PROOF["TOOLS"][:-1])
+    return data, plan, pins
+
+
+def producer_records(root, unit, proof_binary):
+    cases = unit["names"]
+    require(cases.count(CASE) == 1, "operator case missing from ordinary discovery")
+    results = {}
+    for step, count in (("provision", 1), ("restart", 2)):
+        record = decode((root / (step + ".json")).read_bytes())
+        out = (root / (step + ".stdout")).read_bytes()
+        summary = (f"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                   f"{len(cases)-1} filtered out;").encode()
+        require(record["argv"] == [proof_binary, "--exact", CASE, "--nocapture", "--test-threads=1"]
+                and record["status"] == 0 and not (root / (step + ".stderr")).read_bytes()
+                and out.count(summary) == out.count(b"test result: ") == count
+                and out.count(f"test {CASE} ...".encode()) == count,
+                f"wrong operator {step} producer result")
+        results[step] = record["pid"]
+    output = (root / "restart.stdout").read_bytes()
+    module = (root / "reference/reference.wasm").read_bytes()
+    results["producer"] = PROOF["witnesses"](output, root / "service.json", module, results["restart"])
+    require(len(set(results.values())) == 3 and all(type(pid) is int and pid > 0 for pid in results.values()),
+            "reused or invalid operator PID")
+    return results
+
+
+def profiles(root, discovery, producers):
+    raw = root / "raw"
+    require(raw.resolve() == raw and raw.is_dir(), "missing operator profiles")
+    paths = sorted(raw.iterdir())
+    require(len(paths) == len(producers) and set(root.rglob("*.profraw")) == set(paths),
+            "missing or extra broker profile")
+    records = [SHARDS["profile_record"](path) for path in paths]
+    result = {}
+    for role, pid in producers.items():
+        record = SHARDS["leader_record"](records, pid, discovery["profile"]["module"])
+        path = raw / record["id"]
+        require(SHARDS["profile_schema"](path) == discovery["schema_sha256"]
+                and SHARDS["profile_record"](path) == record, "broker profile schema or identity differs")
+        result[role] = record
+    return result
+
+
+def verify(root, unit, tree):
+    plan = decode((root / "approved.json").read_bytes())
+    pins = validate(plan, tree)
+    request = decode((root / "request.json").read_bytes())
+    actual = request["pins"]
+    require(request["coverage"] is True and request["cpu"] == plan["cpu"]
+            and request["floor"] == plan["free_floor_bytes"]
+            and actual == dict(pins, BROKER_PROOF=unit["binary"], BROKER_PROOF_SHA256=unit["binary_sha256"])
+            and actual["WATT_BUILD_CLI_SHA256"] not in (unit["binary_sha256"], unit["cli_sha256"]),
+            "broker request not bound to approved normal CLI and ordinary unit")
+    require((root / "launch-status.json").read_bytes() == b"0\n"
+            and decode((root / "verified.json").read_bytes())["output_sha256"] == digest(root / "restart.stdout")
+            and digest(root / "request.json") == decode((root / "launch.json").read_bytes())[-1],
+            "broker launcher did not confirm these results")
+    pids = producer_records(root, unit, actual["BROKER_PROOF"])
+    return profiles(root, unit["discovery"], pids)
+
+
+def run(work, receipt):
+    raw, plan, pins = approval(work)
+    require((work / "broker-plan.json").read_bytes() == raw, "changed broker plan after preflight")
+    unit = decode((receipt / "shard-receipts.json").read_bytes())["watt"]
+    binary = Path(unit["binary"])
+    require(binary.resolve(strict=True) == binary
+            and (work / "unit-object").read_text() == str(binary) + "\n"
+            and digest(binary) == unit["binary_sha256"]
+            and CASE in unit["names"] and pins["WATT_BUILD_CLI_SHA256"] != unit["cli_sha256"],
+            "unexpected broker coverage inputs")
+    # Only this child controller gets the private authority. Preserve the
+    # existing host reservation while narrowing this launcher to one CPU.
+    os.sched_setaffinity(0, {plan["cpu"]})
+    os.environ.update(pins, BROKER_PROOF=str(binary), BROKER_PROOF_SHA256=unit["binary_sha256"],
+                      WATT_BROKER_PROOF="1", WATT_BROKER_STORAGE=plan["storage"],
+                      WATT_BROKER_FREE_FLOOR_BYTES=str(plan["free_floor_bytes"]))
+    root = work / "broker"
+    PROOF["launch"](root, coverage=True)
+    require(digest(binary) == unit["binary_sha256"], "broker test object changed")
+    PROOF["save"](root / "approved.json", raw)
+    records = verify(root, unit, plan["tree"])
+    PROOF["save"](root / "producers.json", records)
+    kept = receipt / "broker"
+    # Retain exactly the byte witnesses, storage and producer evidence.
+    inventory = []
+    for path in sorted(root.rglob("*")):
+        mode = path.lstat().st_mode
+        require(stat.S_ISREG(mode) or stat.S_ISDIR(mode), "unexpected broker proof file")
+        if stat.S_ISREG(mode):
+            inventory.append(f"{digest(path)}  {path.relative_to(root)}\n")
+    PROOF["save"](root / "SHA256SUMS", "".join(inventory).encode())
+    shutil.copytree(root, kept, symlinks=True)
+    require(verify(kept, unit, plan["tree"]) == records, "copied broker profiles differ")
+    # Keep separate producer inventories. Pass LLVM exactly the approved
+    # profiles, never an ambient recursive wildcard over worker scratch.
+    shards = decode((receipt / "shard-receipts.json").read_bytes())
+    ordinary = [work / name for shard in shards.values() for name in shard["profiles"]]
+    require(set(ordinary) == set(work.glob("*.profraw")) and len(ordinary) == len(set(ordinary)),
+            "changed sharded inventory before broker merge")
+    selected = [kept / "raw" / record["id"] for record in records.values()]
+    subprocess.run(["llvm-profdata", "merge", "-failure-mode=any", "-sparse", *ordinary, *selected,
+                    "-o", work / "merged"], check=True, pass_fds=(9,))
+    require(profiles(kept, unit["discovery"], producer_records(kept, unit, str(binary))) == records,
+            "changed broker profiles during merge")
+
+    print("Verified operator broker restart on three ordinary unit producers.")
+
+
+if __name__ == "__main__":
+    action, scratch, evidence = sys.argv[1:]
+    work = SHARDS["work_directory"](scratch)
+    if action == "preflight":
+        PROOF["save"](work / "broker-plan.json", approval(work)[0])
+    elif action == "run":
+        run(work, Path(evidence))
+    else:
+        sys.exit("expected broker preflight or run")

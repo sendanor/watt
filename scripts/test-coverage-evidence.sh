@@ -90,7 +90,7 @@ git restore Cargo.lock
 # Exercise finalization with a real lease and synthetic artifacts. The
 # duplicate descriptor models a surviving child without a timing race.
 coverage_verifier=$root/scripts/coverage-joint.py
-for scenario in held wrong-owner swapped assessment log nested plan manifest cleanup success; do
+for scenario in held wrong-owner swapped assessment log nested broker plan manifest cleanup success; do
     (
         umask 077
         work=$scratch/work-$scenario
@@ -111,6 +111,7 @@ for scenario in held wrong-owner swapped assessment log nested plan manifest cle
             swapped) mv "$work/.watt-test-lock" "$work/stale" && : > "$work/.watt-test-lock" ;;
             assessment) echo extra >> "$coverage_evidence/four-profile-final.json" ;;
             log) echo extra >> "$coverage_evidence/four-profile-review.log" ;;
+            broker) echo extra >> "$coverage_evidence/broker/profile" ;;
             nested) echo extra >> "$coverage_evidence/extra-operator/profile" ;;
             plan) echo extra >> "$coverage_evidence/approved-extra-plan.json" ;;
             manifest) sha256sum() {
@@ -125,7 +126,7 @@ for scenario in held wrong-owner swapped assessment log nested plan manifest cle
         result=0
         coverage_joint_finish 2>"$scratch/$scenario.log" || result=$?
         case "$scenario" in
-            held|wrong-owner|swapped|assessment|log|nested|plan|manifest)
+            held|wrong-owner|swapped|assessment|log|nested|broker|plan|manifest)
                 test "$result" = 2
                 test ! -e "$coverage_evidence/COMPLETE"
                 test -d "$work" ;;

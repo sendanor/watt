@@ -129,6 +129,8 @@ if [ "$jit_gate" = 1 ]; then
         python3 -IB scripts/test-coverage-profile-regions.py
         python3 -IB scripts/test-coverage-extra.py
         python3 -IB scripts/test-coverage-joint.py
+        python3 -IB scripts/test-coverage-broker.py
+        python3 -IB scripts/coverage-broker.py preflight "$work" "$coverage_evidence"
     fi
 fi
 if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
@@ -193,7 +195,11 @@ else
     unit=$(sed -n 's/^ *Running unittests src\/main.rs (\(.*\))$/\1/p' "$work/tests.log")
 fi
 test -f "$unit"
-llvm-profdata merge -failure-mode=any -sparse "$work"/*.profraw -o "$work/merged"
+if [ "$four_gate" = 1 ]; then
+    python3 -IB scripts/coverage-broker.py run "$work" "$coverage_evidence" >> "$work/tests.log"
+else
+    llvm-profdata merge -failure-mode=any -sparse "$work"/*.profraw -o "$work/merged"
+fi
 rust_coverage() {
     llvm-cov "$@" "$CARGO_TARGET_DIR/debug/watt" -object "$unit" -instr-profile="$work/merged" src
 }

@@ -180,19 +180,66 @@ pub fn produce() -> Result<()> {
     exercise(None)
 }
 
+const COVERAGE_CASE: &str =
+    "build_jobs::server::broker_fixture::broker_coverage_needs_separate_operator_approval";
+const ROLE: &str = "WATT_BROKER_COVERAGE_ROLE";
+
+// Ordinary discovery and offline testing never imply authority to create
+// a service. The joint runner invokes exactly this case again inside the
+// approved capped controller. The standalone proof stays independent.
+#[test]
+fn broker_coverage_needs_separate_operator_approval() -> Result<()> {
+    match env::var(ROLE) {
+        Err(env::VarError::NotPresent) => {
+            ensure!(
+                opt_in().is_err(),
+                "unexpected operator approval in ordinary suite"
+            );
+            assert!(provision().is_err());
+            assert!(produce().is_err());
+            assert!(run().is_err());
+            Ok(())
+        }
+        Ok(role) => {
+            opt_in()?;
+            ensure!(
+                env::var("WATT_GATE")? == env::var("WATT_BUILD_CLI")?,
+                "joint proof requires the sealed normal CLI as gate"
+            );
+            match role.as_str() {
+                "provision" => provision(),
+                "restart" => restart(true),
+                "producer" => produce(),
+                _ => anyhow::bail!("unknown broker coverage role"),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn run() -> Result<()> {
+    restart(false)
+}
+
+fn restart(coverage: bool) -> Result<()> {
     use std::process::{Command, Stdio};
     opt_in()?;
     // Exec this same trusted test image. The producer owns the only live
     // broker and has exited before this process opens any service root.
-    let child = Command::new("/proc/self/exe")
-        .args([
+    let mut command = Command::new("/proc/self/exe");
+    if coverage {
+        command
+            .args(["--exact", COVERAGE_CASE])
+            .env(ROLE, "producer");
+    } else {
+        command.args([
             "--ignored",
             "--exact",
             "supervised_build_producer_on_verified_volume",
-            "--nocapture",
-            "--test-threads=1",
-        ])
+        ]);
+    }
+    let child = command
+        .args(["--nocapture", "--test-threads=1"])
         .env("WATT_BROKER_PARENT", std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
