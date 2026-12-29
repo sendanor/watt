@@ -46,7 +46,10 @@ impl<'a> Pending<'a> {
         } else {
             None
         };
-        let directory = path.with_added_extension("writing");
+        // The destination may already use every available filename byte.
+        // Reserve an independent, bounded sibling for this resolved path.
+        let key = crate::measure::sha(path.as_os_str().as_encoded_bytes());
+        let directory = path.with_file_name(format!(".watt-{key}.writing"));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

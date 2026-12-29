@@ -2,8 +2,20 @@ use super::*;
 
 #[test]
 fn restores_the_first_file_if_the_second_install_fails() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("watt-report-pair-{}", std::process::id()));
-    fs::create_dir(&dir)?;
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = std::env::var_os("WATT_TEST_SCRATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = root.join(format!("watt-report-pair-{}", std::process::id()));
+    fs::create_dir(&path)?;
+    let scratch = Scratch(path);
+    let dir = &scratch.0;
     let pb = dir.join("profile.pb");
     let json = dir.join("profile.json");
     fs::write(&json, b"earlier json")?;
@@ -30,8 +42,6 @@ fn restores_the_first_file_if_the_second_install_fails() -> Result<()> {
             }
         }
     }
-    fs::remove_file(pb)?;
-    fs::remove_file(json)?;
-    fs::remove_dir(dir)?;
+    assert_eq!(fs::read_dir(dir)?.count(), 2);
     Ok(())
 }

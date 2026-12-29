@@ -2173,7 +2173,11 @@ fn profile_publishes_both_files_after_staging_each_report() {
     p.put("input.wat", include_str!("../examples/hello.wat"));
     p.put("counts.pb", "prior binary");
     p.put("counts.json", "prior json");
-    p.put("counts.json.writing/keep", "another writer");
+    let dest = p.0.canonicalize().unwrap().join("counts.json");
+    let key = Sha256::digest(dest.as_os_str().as_encoded_bytes());
+    let busy = format!(".watt-{key:x}.writing");
+    let keep = format!("{busy}/keep");
+    p.put(&keep, "another writer");
     let profile = |code| {
         p.cli(
             &[
@@ -2193,9 +2197,9 @@ fn profile_publishes_both_files_after_staging_each_report() {
     assert!(rejected.contains("counts.json"), "{rejected}");
     assert_eq!(p.read("counts.pb"), b"prior binary");
     assert_eq!(p.read("counts.json"), b"prior json");
-    assert_eq!(p.read("counts.json.writing/keep"), b"another writer");
-    std::fs::remove_file(p.0.join("counts.json.writing/keep")).unwrap();
-    std::fs::remove_dir(p.0.join("counts.json.writing")).unwrap();
+    assert_eq!(p.read(&keep), b"another writer");
+    std::fs::remove_file(p.0.join(&keep)).unwrap();
+    std::fs::remove_dir(p.0.join(&busy)).unwrap();
     let output = profile(0);
     let report: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(report["results"], json!([42]));
@@ -2204,7 +2208,5 @@ fn profile_publishes_both_files_after_staging_each_report() {
         output.strip_suffix('\n').unwrap().as_bytes()
     );
     check_pprof(&p.read("counts.pb"), &report);
-    for f in ["counts.json.writing", "counts.pb.writing"] {
-        assert!(!p.0.join(f).exists());
-    }
+    assert_eq!(std::fs::read_dir(&p.0).unwrap().count(), 3);
 }
