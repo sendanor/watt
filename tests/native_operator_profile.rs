@@ -322,7 +322,8 @@ fn operator_exceptions_direct_wasi_preserves_exit_and_trap_and_refuses_other_gra
     ];
     // A module initializer can exit before the command entry point. Calling
     // the export as well would turn both cases into a trap.
-    for (status, expected) in [(42, 42), (256, 2)] {
+    // WASIp1 rejects status >= 126 before returning a typed I32Exit.
+    for (status, expected) in [(42, 42), (125, 125), (126, 2), (256, 2)] {
         let image = put(
             &p,
             &format!(
@@ -336,7 +337,7 @@ fn operator_exceptions_direct_wasi_preserves_exit_and_trap_and_refuses_other_gra
         let diagnostic = operator(&p, EX, expected, &grants);
         if expected == 2 {
             assert!(
-                diagnostic.contains("invalid command exit status"),
+                diagnostic.contains("exit with invalid exit status outside of [0..126)"),
                 "{diagnostic}"
             );
         } else {
