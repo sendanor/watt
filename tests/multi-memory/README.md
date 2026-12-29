@@ -113,7 +113,9 @@ operand or instruction itself.
   The [native store](../../src/host/aggregate.rs) charges an explicit byte
   grant across distinct allocations. The [Studio program store](../../studio/runtime/src/program.rs)
   shares its 8 MiB grant between the target and an untrusted suite. Aliased
-  imports reuse an allocation. Trusted drivers own separate stores.
+  imports reuse an allocation. Trusted drivers use a separate memory grant.
+  The [native benchmark](../../src/host.rs) installs the scratch grant only
+  during driver initialization, then restores the program grant in that store.
   [Native accounting](../memory_accounting.rs) and [Studio](../../studio/test.mjs)
   have separate checks. Keep [resource policy](../../docs/resource-boundaries.md)
   and the full [acceptance plan](../../PLAN.md) distinct from compiler checks.
