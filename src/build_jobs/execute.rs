@@ -117,6 +117,25 @@ fn reaped_after_sample(
     reaped()
 }
 
+fn verified_process_sample(
+    usage: Result<Option<(u64, u64)>>,
+    deadline: Instant,
+    reaped: impl FnMut() -> io::Result<bool>,
+) -> Result<Option<(u64, u64)>> {
+    let reason = match usage {
+        Ok(Some(usage)) => return Ok(Some(usage)),
+        Ok(None) => anyhow::anyhow!("terminal process state without a confirmed reap"),
+        Err(error) => error,
+    };
+    match reaped_after_sample(deadline, reaped) {
+        Ok(true) => Ok(None),
+        Ok(false) => Err(anyhow::anyhow!("sample WATT child resources: {reason}")),
+        Err(wait) => Err(anyhow::anyhow!(
+            "sample WATT child resources: {reason}; could not confirm reap: {wait}"
+        )),
+    }
+}
+
 fn process_usage(status: &str) -> Result<Option<(u64, u64)>> {
     let field = |key| status.lines().find_map(|line| line.strip_prefix(key));
     let state = field("State:")
@@ -219,32 +238,28 @@ impl ResourceMonitor<'_> {
         tree_blocks(&self.profiles, &mut used, self.budget.disk, limits)
     }
 
-    fn process(&self, child: &mut Child, deadline: Instant) -> Result<()> {
+    // True means try_wait already obtained this child's exit status.
+    fn process_ended(&self, child: &mut Child, deadline: Instant) -> Result<bool> {
         let status = fs::read(format!("/proc/{}/status", child.id()));
         let usage = status
             .map_err(anyhow::Error::from)
             .and_then(|status| process_usage(&String::from_utf8_lossy(&status)));
-        match usage {
-            Ok(Some((memory, tasks))) => {
-                ensure!(
-                    memory <= self.budget.memory,
-                    "WATT job resident memory exceeds {} bytes",
-                    self.budget.memory
-                );
-                ensure!(
-                    tasks <= self.budget.tasks,
-                    "WATT job thread count exceeds {}",
-                    self.budget.tasks
-                );
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if !reaped_after_sample(deadline, || Ok(child.try_wait()?.is_some()))? {
-                    return Err(anyhow::anyhow!("sample WATT child resources: {error}"));
-                }
-            }
-        }
-        Ok(())
+        let Some((memory, tasks)) =
+            verified_process_sample(usage, deadline, || Ok(child.try_wait()?.is_some()))?
+        else {
+            return Ok(true);
+        };
+        ensure!(
+            memory <= self.budget.memory,
+            "WATT job resident memory exceeds {} bytes",
+            self.budget.memory
+        );
+        ensure!(
+            tasks <= self.budget.tasks,
+            "WATT job thread count exceeds {}",
+            self.budget.tasks
+        );
+        Ok(false)
     }
 }
 
@@ -279,7 +294,9 @@ impl Limits<'_> {
                 return Ok(());
             }
             if let Some(resources) = resources {
-                resources.process(child, self.deadline)?;
+                if resources.process_ended(child, self.deadline)? {
+                    return Ok(());
+                }
                 if Instant::now() >= next_disk {
                     resources.disk(self)?;
                     next_disk = Instant::now() + Duration::from_millis(50);
@@ -587,6 +604,45 @@ mod tests {
         });
         assert!(failure.is_err());
         assert_eq!(calls, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_sample_needs_a_reap_and_live_sample_errors_keep_their_reason() -> Result<()> {
+        for state in ["Z", "X", "x"] {
+            let status = format!("State: {state}\nThreads: 1\n");
+            let mut replies = [false, true].into_iter();
+            assert_eq!(
+                verified_process_sample(process_usage(&status), Instant::now(), || {
+                    Ok(replies
+                        .next()
+                        .expect("unbounded wait for a terminal sample"))
+                })?,
+                None
+            );
+            assert_eq!(replies.next(), None);
+            let error =
+                verified_process_sample(process_usage(&status), Instant::now(), || Ok(false))
+                    .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("terminal process state without a confirmed reap"));
+        }
+
+        let malformed = "State: R\nThreads: 1\n";
+        let error = verified_process_sample(process_usage(malformed), Instant::now(), || Ok(false))
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing WATT process resident memory"));
+        let error = verified_process_sample(process_usage(malformed), Instant::now(), || {
+            Err(io::Error::other("exit unavailable"))
+        })
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing WATT process resident memory"));
+        assert!(error.to_string().contains("exit unavailable"));
         Ok(())
     }
 

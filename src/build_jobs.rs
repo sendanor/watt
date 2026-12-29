@@ -884,7 +884,21 @@ impl Project {
             if let Some(proof) = proof {
                 proof.store(child_safe, Ordering::Release);
             }
-            (start.elapsed(), cleaned.and(outcome))
+            let result = cleaned.and(outcome);
+            if placement.is_some() {
+                if let Err(cause) = &result {
+                    // This stream belongs to the operator. The local protocol
+                    // returns only a generic failure and authorized products.
+                    let record = serde_json::json!({
+                        "event": "worker_failure",
+                        "job": request.job,
+                        "reaped_or_not_started": child_safe,
+                        "causes": cause.chain().map(ToString::to_string).collect::<Vec<_>>(),
+                    });
+                    let _ = writeln!(io::stderr().lock(), "{record}");
+                }
+            }
+            (start.elapsed(), result)
         });
         let worker = match worker {
             Ok(worker) => {
