@@ -89,6 +89,25 @@ child; general native execution policy needs separate review.
   This mismatch and the fuel policy gate rule out turning on the existing
   fixture adapter as a production selector.
 
+## Integration checks for the local host
+
+* Reject a valid executable pin that differs from the sealed stage's
+  `watt_sha256`. Recheck the executable after asynchronous admission,
+  immediately before spawn. The fixture checks it before admission.
+* Bind the authenticated owner and exact workspace head used to read or
+  compile the bytes. Pause before registry admission, erase and recreate
+  the disk at the same numeric revision, then verify zero starts. A fresh
+  head captured only inside `localJobs.start` cannot detect this change.
+* Exercise both `run x.wasm` and `--compiler alt.wasm run x.wasm`. The
+  [shared shell](../../bootstrap/shell.watt#L968) skips compilation for
+  saved modules and emits the same launch for both. Resolve whether an
+  unused override excludes native selection before enabling this path.
+  Keep any required distinction in the trusted shell plan.
+* Compare the public failure responses for a trap and exhausted fuel.
+  The [fixture supervisor](supervisor.mjs#L182) currently classifies both
+  nonzero exits as `native_failed`. Agree on the public mapping before
+  enabling the adapter. Keep raw child errors private.
+
 ## Targeted deterministic acceptance (not executed here)
 
 Use actual shared public /api/studio, /mcp, /api/mcp, with local test-only
