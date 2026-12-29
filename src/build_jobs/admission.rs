@@ -615,7 +615,10 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn unhex(s: &str) -> Result<Vec<u8>> {
-    check(s.len() % 2 == 0 && s.is_ascii(), "invalid path encoding")?;
+    check(
+        s.len().is_multiple_of(2) && s.is_ascii(),
+        "invalid path encoding",
+    )?;
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| invalid("invalid path encoding")))
