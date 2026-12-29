@@ -60,7 +60,7 @@ The [C0 validator](seed.md#c0-profile) enables direct and indirect tail calls an
 
 Use a scalar wrapper to pass test inputs and observe vector results. Standalone test interfaces accept scalar types only, even for an unused member. Both C0 and the guest compiler accept vector parameters and results on functions measured by a [fixed v2 benchmark](measure.md#repeat-a-fixed-input-in-the-native-cli). An unknown annotation between vector lanes counts as whitespace in either source compiler. The native profile command and local WATTLE accept [vector arguments](../docs/measurement-values.md). Scalar programs remain usable on hosts without SIMD. A module that uses vectors requires host support.
 
-The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and C3 on recursion, multiple results and malformed calls. An out-of-bounds, uninitialized or incompatible table entry traps at runtime. The usual fuel limits apply. See the [typed call candidate](#typed-function-references) for `return_call_ref`.
+The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and C3 on recursion, multiple results and malformed calls. An out-of-bounds, uninitialized or incompatible table entry traps at runtime. The usual fuel limits apply. See the [typed call rules](#typed-function-references) for `return_call_ref`.
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
@@ -86,7 +86,7 @@ Use the [reference fixtures](../docs/wasm-features.md#reference-types-and-tables
 
 ### Typed function references
 
-WATT-061 and the typed tail call in WATT-058 are under review. In the
+In the
 [shared example](../tests/typed-references/calls.wat.txt), `$Step` names a
 function type. Push the arguments, then the function reference. Both
 `call_ref $Step` and `return_call_ref $Step` accept `(ref $Step)` and
@@ -131,7 +131,7 @@ For a guest module with concrete references and a raw
 `metadata.code.branch_hint` section, place native imports before
 `import-source` function bindings. The [guest check](../scripts/check-c1-typed-raw-hints.mjs)
 rejects the reverse order when mapping concrete types to unlinked offsets.
-Prefer instruction annotations. See the [host and validation boundaries](../docs/wasm-features.md#typed-function-reference-candidate)
+Prefer instruction annotations. See the [host and validation boundaries](../docs/wasm-features.md#typed-function-references)
 before selecting an execution environment.
 
 ### Extended constant expressions

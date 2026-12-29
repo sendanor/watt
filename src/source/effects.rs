@@ -26,12 +26,12 @@ impl Body {
     fn observe(&mut self, op: Operator<'_>) {
         use Operator::*;
         let effects: &[&str] = match op {
-            // TODO WATT-058 Verify return_call_ref effects and stack attribution with typed dispatch.
+            // WATT-058 A direct tail transfer inherits the same callee effects as a call.
             Call { function_index } | ReturnCall { function_index } => {
                 self.calls.push(function_index);
                 return;
             }
-            // TODO WATT-061 Verify typed dispatch preserves the conservative indirect effect closure.
+            // WATT-061 Both typed transfers can reach any compatible function.
             CallRef { .. } | ReturnCallRef { .. } => {
                 // The operand is a reference. Only an actual table
                 // instruction used to obtain it incurs a table effect.

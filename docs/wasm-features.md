@@ -82,7 +82,7 @@ The [WATT-142 migration](../CHANGELOG.md) [pins both native crates](../Cargo.tom
 on the [48 LTS line](https://docs.wasmtime.dev/stability-release.html#version-support).
 At migration the native execution profile enabled `WASM2` plus tail
 calls, extended constants and multiple memories. It disabled branch
-hinting and kept fuel accounting enabled. See the [typed function reference candidate](#typed-function-reference-candidate)
+hinting and kept fuel accounting enabled. See the [typed function reference profile](#typed-function-references)
 for the current change to those checks. [Build validation](../src/compiler.rs)
 can still accept standard exceptions.
 The [engine configuration](https://github.com/bytecodealliance/wasmtime/blob/v48.0.12/crates/wasmtime/src/config.rs#L2642-L2644)
@@ -257,7 +257,7 @@ WATT-060 covers nullable function and external references in ordinary WAT.
 The `gc-drc` feature of Wasmtime 48.0.12 supplies storage for `externref`.
 The [disabled controls](../tests/references/disabled.txt) cover i31, a
 struct and relaxed SIMD. Keep their ordinary source, execution and
-profiling refusals. Typed calls have [separate fixtures](#typed-function-reference-candidate).
+profiling refusals. Typed calls have [separate fixtures](#typed-function-references).
 
 Run the [reference check](../scripts/check-references.mjs) from the project
 root with WABT and Node 24. Use `--reference-only` for the independent
@@ -288,11 +288,11 @@ file checks guest source maps and linked declarations. An import used only
 to check a type must add no runtime element segment. Two aliases of a
 single library function still need separate local declarations for `ref.func`.
 
-## Typed function reference candidate
+## Typed function references
 
 The [native validator](../src/compiler.rs), [command engine](../src/host.rs)
 and [profiler](../src/measure/profile.rs) enable `FUNCTION_REFERENCES` for
-deterministic execution in this candidate. Keep fuel enabled. The
+deterministic execution. Keep fuel enabled. The
 [raw engine checks](../tests/unit/engine_profile.rs) exercise typed calls
 and retain the GC, relaxed SIMD, memory64, threads and exception refusals.
 Source compilation can admit standard exceptions and memory64 separately
@@ -306,9 +306,9 @@ only if the bytes validate with that feature and fail without it under
 the same other settings. [Malformed input](../studio/runtime/src/tests.rs)
 keeps its validation error. No alternative engine runs the module.
 
-Use the [shared fixtures](../tests/typed-references/README.md#combined-source-candidate)
+Use the [shared fixtures](../tests/typed-references/README.md#combined-source-checks)
 to compare C0 and C1/C3. Verify both null traps, signature mismatches,
 undeclared targets, conservative effects, deep tail transfers and fuel.
 Compare source and binary counters and check the suspended callers in
-the trace separately. [WATT-058 and WATT-061](../PLAN.md) still require
-shared compatibility, coverage and independent acceptance.
+the trace separately. See the [native stack sample](../tests/typed-references/README.md#sample-a-typed-tail-transfer)
+and the [WATT-058 and WATT-061 receipts](../CHANGELOG.md).
