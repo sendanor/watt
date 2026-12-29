@@ -1887,7 +1887,7 @@ fn guest_source_pairs_keep_user_sections_out_of_coverage_policy() {
     );
     assert_eq!(
         log,
-        format!("{pass}PASS coverage 1/2 lines, missing [7]\n42\n")
+        format!("PASS coverage 1/2 lines, missing [7]\n{pass}42\n")
     );
     let app = p.read("dev/files/app.wasm");
     let cases = p.read("dev/files/cases.wasm");
@@ -1902,9 +1902,9 @@ fn guest_source_pairs_keep_user_sections_out_of_coverage_policy() {
         "{replay}"
     );
     let strict = shell(&p, &["test", "strict.watt", "app.wasm", "cases.wasm"], 1);
-    assert!(
-        strict.contains("FAIL coverage 1/2 lines, missing [7]"),
-        "{strict}"
+    assert_eq!(
+        strict,
+        format!("FAIL coverage 1/2 lines, missing [7]\n{pass}")
     );
     assert_eq!(p.read("dev/files/app.wasm"), app);
     assert_eq!(p.read("dev/files/cases.wasm"), cases);
