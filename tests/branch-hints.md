@@ -121,14 +121,16 @@ emitted. Unknown annotations still need separate support.
 * [Native profiling](../src/measure/probes.rs) and
   [guest measurement](../bootstrap/measure.watt) remap hints after inserting
   probes. Each driver copy retains original report positions. A malformed
-  hint traps before a copy length is returned. The guest ABI has no
-  diagnostic field. Source diagnostics belong to the compiler. For a saved
-  binary, the [native caller](../src/measure/profile.rs) and
-  [Studio caller](../studio/site/worker/pprof.mjs) still need preflight
-  validation to identify the offending function and byte to the user.
+  hint traps before a copy length is returned. The compiler reports source
+  locations. For saved binaries the [native caller](../src/measure/profile.rs)
+  validates records against the affected bodies before execution.
+  The [Studio caller](../studio/site/worker/pprof.mjs) waits for interpreter
+  validation and checks the counter rewrite before invoking the export.
+  It reads the offending payload byte offset from the
+  [measurement driver](../bootstrap/measure.md) on failure.
 * [Native tests](../src/host/policy.rs) distinguish source policy, disposable
   targets, saved targets and saved suites. A saved target carrying
   `watt.tests.v1` is ambiguous. A saved suite needs the suite ABI and a
   unique valid record that refers to its own imports and tests. The
-  [Studio host](../studio/runtime/src/lib.rs) needs its own review when
-  implementing the guest profile.
+  [Studio host](../studio/runtime/src/lib.rs) checks the selected target
+  role separately from the contents of user-controlled sections.
