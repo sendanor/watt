@@ -5,8 +5,11 @@ import importlib.util
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 here = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("joint", here / "coverage-joint.py")
@@ -89,6 +92,45 @@ class Joint(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "classifier failed"):
             self.review(spec, value, 2, "arbitrary failure")
 
+    def test_classifier_binds_input_bytes_and_pipe_even_with_same_mapping(self):
+        spec, clean = self.mapping()
+        missed = copy.deepcopy(clean)
+        missed["uncovered"]["operator"]["lines"] = [["source", 1]]
+        suffix = "\nCoverage profile supplement: exact feature mapping review required\n"
+        raw = (json.dumps(missed) + suffix).encode()
+        replacement = (json.dumps(clean) + suffix).encode()
+
+        def run(command, stdout, stderr, pass_fds):
+            self.assertEqual(stdout, subprocess.PIPE)
+            self.assertEqual(stderr, subprocess.STDOUT)
+            self.assertEqual(pass_fds, (9,))
+            path = Path(command[3])
+            pin = command[command.index("--spec-sha256") + 1]
+            original = path.read_bytes()
+            path.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "classifier input digest"):
+                joint.REGIONS.read_spec(path, pin)
+            path.write_bytes(original)
+            self.assertEqual(joint.REGIONS.read_spec(path, pin), spec)
+            return subprocess.CompletedProcess(command, 2, raw)
+
+        with tempfile.TemporaryDirectory() as work, patch.object(subprocess, "run", run):
+            root = Path(work)
+            self.assertEqual(joint.EXTRA.classify(root, spec, None), 2)
+            result, status, text = joint.classifier_result(root)
+            self.assertEqual(status["review_log_sha256"], hashlib.sha256(raw).hexdigest())
+            with self.assertRaisesRegex(ValueError, "uncovered"):
+                joint.reviewed_mapping(result, 2, text, clean["delta_sha256"])
+            (root / "four-profile-review.log").write_bytes(replacement)
+            with self.assertRaisesRegex(ValueError, "classifier status"):
+                joint.classifier_result(root)
+        with tempfile.TemporaryDirectory() as work, patch.object(subprocess, "run", run):
+            root = Path(work)
+            (root / "four-profile-review.log").write_bytes(replacement)
+            with self.assertRaises(FileExistsError):
+                joint.EXTRA.classify(root, spec, None)
+            self.assertFalse((root / "four-profile-status.json").exists())
+
     def test_classifier_status_pins_both_spec_and_exact_review_log(self):
         spec, clean = self.mapping()
         missed = copy.deepcopy(clean)
@@ -159,5 +201,43 @@ class Joint(unittest.TestCase):
             joint.file_status(path)
 
 
+def publication_fixture(work, receipt):
+    """Populate only synthetic receipts for the shell lease/publication test."""
+    spec, clean = Joint().mapping()
+    scopes = {}
+    for name in ("jit", "extra-operator", "extra-threads"):
+        stage = receipt / name
+        stage.mkdir()
+        (stage / "profile").write_bytes(b"data")
+        (stage / "SHA256SUMS").write_text(joint.digest(stage / "profile") + "  profile\n")
+        scopes[name] = joint.manifest_tree(stage)
+    for name in ("reviewed-inventory.json", "shard-receipts.json", "base-spec.json", "jit-cli-joint.profdata"):
+        (receipt / name).write_bytes(b"fixture")
+    joint.json_new(receipt / "build-profile-receipts.json", [])
+    (receipt / "jit.measured").write_text("src/host/test_jit_cache.rs\n")
+    for mode in ("ordinary", "jit"):
+        (receipt / (mode + ".status")).write_text("0\n")
+    files = {path.name: joint.digest(path) for path in receipt.iterdir() if path.is_file()}
+    joint.json_new(receipt / "base-seal.json", {"run": joint.run_identity(work, receipt), "files": files,
+                                                "jit": {"manifest_sha256": scopes["jit"]}})
+    joint.json_new(receipt / "approved-extra-plan.json", {})
+    approved = joint.digest(receipt / "approved-extra-plan.json")
+    (receipt / "approved-extra-plan.sha256").write_text(approved + "\n")
+    joint.json_new(receipt / "four-profile-spec.json", spec)
+    (receipt / "four-profile-review.log").write_text(json.dumps(clean) +
+        "\nCoverage profile supplement: exact feature mapping review required\n")
+    status = {"status": 2, "spec_sha256": joint.digest(receipt / "four-profile-spec.json"),
+              "review_log_sha256": joint.digest(receipt / "four-profile-review.log")}
+    joint.json_new(receipt / "four-profile-status.json", status)
+    joint.record_assessment(receipt, {**status, "status": 0, "classifier_status": 2,
+        "reviewed_delta_sha256": clean["delta_sha256"], "approved_plan_sha256": approved,
+        "base_seal_sha256": joint.digest(receipt / "base-seal.json"),
+        "extra_manifests": {mode: scopes["extra-" + mode] for mode in ("operator", "threads")}})
+    return joint.digest(receipt / "four-profile-final.json")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 4 and sys.argv[1] == "--publication-fixture":
+        print(publication_fixture(Path(sys.argv[2]), Path(sys.argv[3])))
+    else:
+        unittest.main()

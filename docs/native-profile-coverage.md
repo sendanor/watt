@@ -227,7 +227,9 @@ scripts/coverage.sh --resume "$work" "$receipt" "$reviewed_plan" "$reviewed_plan
 
 This executes the two exact feature scopes and retains their actual
 producer evidence, four-profile spec and mapping review log. The classifier
-status pins the SHA-256 digests of both the spec and the log. Two runs can
+checks the SHA-256 digest of the bytes it parses. Its parent captures both
+output streams in one pipe and hashes those bytes before accepting the
+saved log. The status pins both the input and the output. Two runs can
 share a mapping digest even when different regions are uncovered. The gate
 exits nonzero until the exact mapping digest is independently approved.
 If a feature fails, completed same-run scopes remain verifiable and
@@ -247,7 +249,10 @@ spec/log, so it does not rerun tests or LLVM exports. Any missing,
 changed, failed or uncovered evidence returns nonzero and preserves the
 private directory. The checked assessment in `four-profile-final.json`
 is provisional until the runner reacquires the same lease, checks ownership,
-verifies the receipt checksums and publishes `COMPLETE` atomically. If a
+verifies the receipt checksums and publishes `COMPLETE` atomically. The
+publisher checks the assessment against the digest supplied directly by
+the verifier. It rechecks the approved plan, classifier result, base and
+feature manifests, profiles and exact outer checksum list. If a
 descendant still holds the lease, retry finalization after it exits. The
 runner revalidates the evidence and requires an identical assessment.
 A later scratch cleanup failure produces a warning and leaves the verified

@@ -119,6 +119,11 @@ coverage_evidence_objects() {
     )
 }
 
+coverage_verify_publication() {
+    python3 -IB "$coverage_verifier" verify-publication "$work" "$coverage_evidence" \
+        --assessment-sha256 "$coverage_assessment" 9<&8
+}
+
 coverage_evidence_finish() {
     [ -n "$coverage_evidence" ] || return 0
     # Never label a receipt complete if the source changed while measuring.
@@ -171,6 +176,9 @@ coverage_evidence_finish() {
         # Readers must never see a short marker or a replaced receipt.
         marker=$(mktemp .complete.XXXXXXXX) || exit 1
         printf '%s\n' watt-coverage-evidence-v1 > "$marker" || exit 1
+        if [ "${four_gate:-0}" = 1 ]; then
+            coverage_verify_publication || exit 1
+        fi
         ln -T "$marker" COMPLETE || exit 1
         rm -f "$marker" || echo 'Warning: retained temporary coverage marker.' >&2 || :
     )

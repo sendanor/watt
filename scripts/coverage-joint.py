@@ -3,6 +3,7 @@
 Only exact same-run evidence may be resumed. No Cargo/test invocation here.
 """
 import argparse
+from contextlib import redirect_stdout
 import hashlib
 import importlib.util
 import json
@@ -59,7 +60,8 @@ def manifest_tree(root):
     path = root / "SHA256SUMS"
     require(path.is_file() and not path.is_symlink(), "missing exact scope manifest")
     entries = {}
-    for line in path.read_text().splitlines():
+    raw = path.read_bytes()
+    for line in raw.decode().splitlines():
         match = re.fullmatch(r"([a-f0-9]{64})  (.+)", line)
         require(match is not None, "malformed exact scope manifest")
         entry = root / match[2]
@@ -72,7 +74,8 @@ def manifest_tree(root):
     require(set(entries) == {p for p in inventory if p.is_file() and p != path}
             and all(digest(entry) == value for entry, value in entries.items()),
             "scope evidence hash/file inventory differs")
-    return digest(path)
+    require(path.read_bytes() == raw, "scope manifest changed")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def check_source_hashes(root, receipt, tracked, lease):
@@ -229,8 +232,10 @@ def seal(root, work, receipt, sha, shards):
     print("Ordinary/JIT same-run base sealed; extra profile tests may begin.")
 
 
-def verify_base(root, work, receipt):
-    record = json.loads((receipt / "base-seal.json").read_text())
+def verify_base(root, work, receipt, raw_seal=None):
+    if raw_seal is None:
+        raw_seal = (receipt / "base-seal.json").read_bytes()
+    record = json.loads(raw_seal)
     require(record["run"] == run_identity(work, receipt), "different same-run coverage lease")
     files = {"identity.txt", "source-files.nul", "source.sha256", "ordinary.status", "jit.status",
              "jit.measured", "watt.instrumented", "unit.instrumented", "summary.profdata", "rust.lcov",
@@ -319,16 +324,20 @@ def record_assessment(receipt, result):
 def finalize(root, work, receipt, reviewed):
     require(not (receipt / "COMPLETE").exists() and not (receipt / "COMPLETE").is_symlink(),
             "coverage receipt already finalized")
-    base = verify_base(root, work, receipt)
+    raw_seal = (receipt / "base-seal.json").read_bytes()
+    base_sha = hashlib.sha256(raw_seal).hexdigest()
+    base = verify_base(root, work, receipt, raw_seal)
     combined, status, output = classifier_result(receipt)
     require(set(combined["modes"]) == set(REGIONS.MODES), "joint profile spec differs")
     require(all(combined[key] == value for key, value in base.items() if key != "modes")
             and all(combined["modes"][mode] == entries for mode, entries in base["modes"].items()),
             "joint base profile identity differs")
     approved = receipt / "approved-extra-plan.json"
-    approved_sha = (receipt / "approved-extra-plan.sha256").read_text().strip()
-    require(digest(approved) == approved_sha, "approved extra plan changed")
-    reviewed_plan = json.loads(approved.read_text())
+    approved_bytes = approved.read_bytes()
+    approved_sha = hashlib.sha256(approved_bytes).hexdigest()
+    require((receipt / "approved-extra-plan.sha256").read_bytes() == (approved_sha + "\n").encode(),
+            "approved extra plan changed")
+    reviewed_plan = json.loads(approved_bytes)
     plans = EXTRA.validated_plan(reviewed_plan, base)
     manifests = {}
     for mode in ("operator", "threads"):
@@ -363,26 +372,78 @@ def finalize(root, work, receipt, reviewed):
                 require(SHARDS["profile_record"](kept / raw["id"]) == raw,
                         "retained scope raw profile differs")
     reviewed_mapping(combined, status["status"], output, reviewed)
-    require(digest(receipt / "four-profile-spec.json") == status["spec_sha256"]
+    require(digest(receipt / "base-seal.json") == base_sha
+            and digest(receipt / "four-profile-spec.json") == status["spec_sha256"]
             and digest(receipt / "four-profile-review.log") == status["review_log_sha256"]
             and json.loads((receipt / "four-profile-status.json").read_bytes()) == status,
             "classifier evidence changed during finalization")
     result = {
         "status": 0, "reviewed_delta_sha256": reviewed, "spec_sha256": status["spec_sha256"],
         "review_log_sha256": status["review_log_sha256"],
-        "base_seal_sha256": digest(receipt / "base-seal.json"), "extra_manifests": manifests}
+        "classifier_status": status["status"], "approved_plan_sha256": approved_sha,
+        "base_seal_sha256": base_sha, "extra_manifests": manifests}
     record_assessment(receipt, result)
-    print("Verified four independently retained same-run coverage scopes; exact mapping review accepted.")
+    # Pass a digest of the in-memory decision directly to the publishing
+    # shell. A replacement file cannot authorize its own publication.
+    return hashlib.sha256((json.dumps(result, sort_keys=True, indent=2) + "\n").encode()).hexdigest()
+
+
+def verify_publication(work, receipt, assessment_sha):
+    final = (receipt / "four-profile-final.json").read_bytes()
+    require(hashlib.sha256(final).hexdigest() == assessment_sha, "final assessment changed")
+    result = json.loads(final)
+    require(result["status"] == 0, "failed final assessment")
+    seal = (receipt / "base-seal.json").read_bytes()
+    require(hashlib.sha256(seal).hexdigest() == result["base_seal_sha256"], "base seal changed")
+    base = json.loads(seal)
+    require(base["run"] == run_identity(work, receipt), "different publication lease")
+    # Rebuild the expected checksum set from the verified assessment, not
+    # from the files observed by sha256sum after the lease handoff.
+    approved = result["approved_plan_sha256"]
+    expected = dict(base["files"])
+    expected.update({
+        "base-seal.json": result["base_seal_sha256"],
+        "outcome.txt": hashlib.sha256(b"coverage_gate_exit=0\n").hexdigest(),
+        "approved-extra-plan.json": approved,
+        "approved-extra-plan.sha256": hashlib.sha256((approved + "\n").encode()).hexdigest(),
+        "four-profile-final.json": assessment_sha,
+        "four-profile-spec.json": result["spec_sha256"],
+        "four-profile-review.log": result["review_log_sha256"],
+    })
+    manifests = {"jit": base["jit"]["manifest_sha256"],
+                 "extra-operator": result["extra_manifests"]["operator"],
+                 "extra-threads": result["extra_manifests"]["threads"]}
+    for name, sha in manifests.items():
+        require(manifest_tree(receipt / name) == sha, "scope manifest differs from assessment")
+        expected[name + "/SHA256SUMS"] = sha
+    profiles = [SHARDS["profile_record"](path) for path in sorted((receipt / "build-profiles").glob("*.profraw"))]
+    require(profiles == json.loads((receipt / "build-profile-receipts.json").read_bytes()),
+            "excluded build profile evidence changed")
+    expected.update({"build-profiles/" + item["id"]: item["sha256"] for item in profiles})
+    spec, status, output = classifier_result(receipt)
+    require(status == {"status": result["classifier_status"], "spec_sha256": result["spec_sha256"],
+                       "review_log_sha256": result["review_log_sha256"]}, "classifier binding changed")
+    reviewed_mapping(spec, status["status"], output, result["reviewed_delta_sha256"])
+    expected["four-profile-status.json"] = hashlib.sha256(
+        (json.dumps(status, sort_keys=True, indent=2) + "\n").encode()).hexdigest()
+    for name, sha in expected.items():
+        path = receipt / name
+        require(path.is_file() and path.resolve() == path and digest(path) == sha,
+                f"changed publication input: {name}")
+    manifest = (receipt / "SHA256SUMS").read_bytes().splitlines(keepends=True)
+    require(sorted(manifest) == sorted(f"{sha}  {name}\n".encode() for name, sha in expected.items()),
+            "joint manifest differs from assessment")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("seal", "verify", "finalize"))
+    parser.add_argument("action", choices=("seal", "verify", "finalize", "verify-publication"))
     parser.add_argument("work", type=Path)
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--inventory-sha")
     parser.add_argument("--shards", type=int)
     parser.add_argument("--reviewed-delta-sha256")
+    parser.add_argument("--assessment-sha256")
     args = parser.parse_args()
     root = Path.cwd().resolve()
     if args.action == "seal":
@@ -391,9 +452,13 @@ def main():
         seal(root, args.work, args.receipt, args.inventory_sha, args.shards)
     elif args.action == "verify":
         verify_base(root, args.work, args.receipt)
+    elif args.action == "verify-publication":
+        verify_publication(args.work, args.receipt, args.assessment_sha256)
     else:
         require(args.reviewed_delta_sha256 is not None, "missing independent mapping review")
-        finalize(root, args.work, args.receipt, args.reviewed_delta_sha256)
+        with redirect_stdout(sys.stderr):
+            assessed = finalize(root, args.work, args.receipt, args.reviewed_delta_sha256)
+        print(assessed)
 
 
 if __name__ == "__main__":

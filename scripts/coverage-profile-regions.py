@@ -294,21 +294,29 @@ def export(root, tracked, item):
             "totals": totals}
 
 
+def read_spec(path, expected):
+    data = path.read_bytes()
+    require(expected is None or hashlib.sha256(data).hexdigest() == expected,
+            "classifier input digest differs")
+    return json.loads(data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", type=Path, nargs="?")
     parser.add_argument("--inventory-only", action="store_true",
                         help="read-only exact source, feature, object-role preflight")
+    parser.add_argument("--spec-sha256")
     parser.add_argument("--reviewed-delta-sha256")
     args = parser.parse_args()
     root = Path.cwd().resolve()
     if args.inventory_only:
-        require(args.spec is None and args.reviewed_delta_sha256 is None,
+        require(args.spec is None and args.spec_sha256 is None and args.reviewed_delta_sha256 is None,
                 "inventory-only cannot accept coverage evidence")
         print(json.dumps(checkout(root), sort_keys=True))
         return 0
     require(args.spec is not None, "expected exact coverage evidence spec")
-    spec = json.loads(args.spec.read_text())
+    spec = read_spec(args.spec, args.spec_sha256)
     tracked = identity(root, spec)
     require(set(spec["modes"]) == set(MODES), "unexpected feature modes")
     scopes, used_objects, used_profiles = {}, set(), set()

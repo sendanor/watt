@@ -65,8 +65,9 @@ coverage_resume() {
         exit 2
     fi
     [ "$action" = --finalize ] && [ "$#" = 1 ] || exit 2
-    python3 -IB scripts/coverage-joint.py finalize "$work" "$coverage_evidence" \
-        --reviewed-delta-sha256 "$1"
+    coverage_verifier=$PWD/scripts/coverage-joint.py
+    coverage_assessment=$(python3 -IB "$coverage_verifier" finalize "$work" "$coverage_evidence" \
+        --reviewed-delta-sha256 "$1")
     coverage_commit=$(git rev-parse HEAD)
     coverage_tree=$(git rev-parse 'HEAD^{tree}')
     coverage_joint_finish

@@ -3,6 +3,7 @@
 are separate prerequisites. No test result or profile is reused across modes.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import mmap
@@ -534,9 +535,11 @@ def main():
         print(f"Actual artifact inventory requires review: {candidate} SHA256={digest(candidate)}")
         return 2
     validate_base(base)
-    require(args.reviewed_plan is not None
-            and digest(args.reviewed_plan) == args.reviewed_plan_sha256, "reviewed case plan digest differs")
-    reviewed = json.loads(args.reviewed_plan.read_text())
+    require(args.reviewed_plan is not None, "missing reviewed case plan")
+    plan_bytes = args.reviewed_plan.read_bytes()
+    require(hashlib.sha256(plan_bytes).hexdigest() == args.reviewed_plan_sha256,
+            "reviewed case plan digest differs")
+    reviewed = json.loads(plan_bytes)
     plans = validated_plan(reviewed, base)
     if args.resume:
         require("prepared_sha256" in reviewed and all(
@@ -557,19 +560,31 @@ def main():
         else:
             base["modes"][mode] = run_scope(work, receipt, mode, plans[mode], root, base)
     REGIONS.identity(root, base)
+    return classify(receipt, base, args.reviewed_delta_sha256)
+
+
+def classify(receipt, base, reviewed):
+    # The classifier must parse these exact bytes, even if a pathname is
+    # replaced and restored during its run. Its output belongs to the pipe.
+    source = (json.dumps(base, sort_keys=True, indent=2) + "\n").encode()
+    spec_sha = hashlib.sha256(source).hexdigest()
     combined = receipt / "four-profile-spec.json"
-    json_new(combined, base)
-    spec_sha = digest(combined)
-    command = [sys.executable, "-IB", str(HERE / "coverage-profile-regions.py"), str(combined)]
-    if args.reviewed_delta_sha256:
-        command += ["--reviewed-delta-sha256", args.reviewed_delta_sha256]
+    with combined.open("xb") as stream:
+        stream.write(source)
+    command = [sys.executable, "-IB", str(HERE / "coverage-profile-regions.py"), str(combined),
+               "--spec-sha256", spec_sha]
+    if reviewed:
+        command += ["--reviewed-delta-sha256", reviewed]
+    process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=(LOCK,))
     review = receipt / "four-profile-review.log"
     with review.open("xb") as log:
-        process = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, pass_fds=(LOCK,))
-    require(digest(combined) == spec_sha, "joint profile spec changed during classification")
+        log.write(process.stdout)
+    log_sha = hashlib.sha256(process.stdout).hexdigest()
+    require(digest(combined) == spec_sha and digest(review) == log_sha,
+            "joint profile spec or review log changed during classification")
     json_new(receipt / "four-profile-status.json", {"status": process.returncode,
                                                     "spec_sha256": spec_sha,
-                                                    "review_log_sha256": digest(review)})
+                                                    "review_log_sha256": log_sha})
     return process.returncode
 
 
