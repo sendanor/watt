@@ -1,0 +1,327 @@
+//! Persist and revalidate products in a dedicated per-job directory. The
+//! host owns the receipt, directory assignment and enclosing journal. A
+//! verified product set alone cannot authorize a read or retire a lease.
+use super::admission::{checked_private_root, descriptor, fd_mount_id, pin_path};
+use super::product::Product;
+use super::{check_manifest, Artifact, Receipt};
+use anyhow::{ensure, Context, Result};
+use rustix::fs::{openat, Mode, OFlags};
+use std::collections::BTreeSet;
+use std::fs::{self, File, Metadata};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+
+/// Owns the exact bytes that passed validation. A later change on disk
+/// cannot affect an existing result or be served through that result.
+pub struct Verified {
+    products: Vec<Product>,
+}
+
+impl Verified {
+    pub fn manifest(&self) -> impl Iterator<Item = &Artifact> {
+        self.products.iter().map(Product::info)
+    }
+
+    pub fn get(&self, name: &str) -> Result<&[u8]> {
+        self.products
+            .iter()
+            .find(|product| product.info().name == name)
+            .context("unknown retained artifact")?
+            .verified()
+    }
+}
+
+/// The operator provisions a new empty directory per ticket, outside
+/// project trees. Create each fixed product once and leave partial state for
+/// reconciliation on failure. The enclosing journal is the publication
+/// point, so no reader may discover products by enumerating the store.
+pub fn seal(
+    root: &Path,
+    receipt: &Receipt,
+    products: &[(Artifact, &[u8])],
+    output_bytes: u64,
+) -> Result<Verified> {
+    let manifest: Vec<_> = products.iter().map(|(item, _)| item.clone()).collect();
+    check_manifest(receipt, &manifest, output_bytes)?;
+    for (item, bytes) in products {
+        item.verify_bytes(bytes)?;
+    }
+    let identity = checked_private_root(root)?;
+    let parent = root.parent().context("missing product parent")?;
+    let parent_id = checked_private_root(parent)?;
+    let parent_fd = File::open(descriptor(&pin_path(parent)?))?;
+    let directory = File::open(descriptor(&pin_path(root)?))?;
+    ensure!(
+        file_id(&parent_fd.metadata()?) == parent_id
+            && file_id(&directory.metadata()?) == identity
+            && fd_mount_id(&directory)? == fd_mount_id(&parent_fd)?
+            && fs::read_dir(descriptor(&directory))?.next().is_none(),
+        "expected a fresh private product directory"
+    );
+    for (item, bytes) in products {
+        let mut file = File::from(openat(
+            &directory,
+            item.name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        file.sync_all()?;
+    }
+    directory.sync_all()?;
+    parent_fd.sync_all()?;
+    let result = verify(root, receipt, &manifest, output_bytes)?;
+    ensure!(
+        checked_private_root(parent)? == parent_id && checked_private_root(root)? == identity,
+        "retained product root changed during sealing"
+    );
+    Ok(result)
+}
+
+/// Read only finalized files beneath an operator-owned, private directory.
+/// All metadata and the aggregate output allowance are checked first. Do
+/// not infer expected artifacts from the observed directory.
+pub fn verify(
+    root: &Path,
+    receipt: &Receipt,
+    manifest: &[Artifact],
+    output_bytes: u64,
+) -> Result<Verified> {
+    check_manifest(receipt, manifest, output_bytes)?;
+    let identity = checked_private_root(root)?;
+    let directory = File::open(descriptor(&pin_path(root)?))?;
+    let owner = directory.metadata()?.uid();
+    let mount = fd_mount_id(&directory)?;
+    let check_inventory = || -> Result<()> {
+        ensure!(
+            checked_private_root(root)? == identity && file_id(&directory.metadata()?) == identity,
+            "retained product directory changed"
+        );
+        let mut wanted: BTreeSet<_> = manifest.iter().map(|item| item.name).collect();
+        for entry in fs::read_dir(descriptor(&directory))? {
+            let name = entry?.file_name();
+            ensure!(
+                name.to_str().is_some_and(|name| wanted.remove(name)),
+                "unexpected retained product file"
+            );
+        }
+        ensure!(wanted.is_empty(), "missing retained product file");
+        Ok(())
+    };
+    check_inventory()?;
+    let products = manifest
+        .iter()
+        .map(|item| read_product(&directory, owner, mount, item))
+        .collect::<Result<_>>()?;
+    check_inventory()?;
+    Ok(Verified { products })
+}
+
+fn file_id(meta: &Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+fn same_file(before: &Metadata, after: &Metadata) -> bool {
+    file_id(before) == file_id(after)
+        && before.len() == after.len()
+        && before.uid() == after.uid()
+        && before.mode() == after.mode()
+        && before.nlink() == after.nlink()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+}
+
+fn read_product(directory: &File, owner: u32, mount: u64, item: &Artifact) -> Result<Product> {
+    let pin = || -> Result<File> {
+        Ok(File::from(openat(
+            directory,
+            item.name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?))
+    };
+    let pinned = pin()?;
+    let before = pinned.metadata()?;
+    ensure!(
+        before.is_file()
+            && before.uid() == owner
+            && before.mode() & 0o7777 == 0o400
+            && before.nlink() == 1
+            && before.len() == item.length
+            && fd_mount_id(&pinned)? == mount,
+        "retained artifact is not a sealed regular file on the expected mount"
+    );
+    let mut file = File::open(descriptor(&pinned))?;
+    ensure!(
+        same_file(&before, &file.metadata()?) && fd_mount_id(&file)? == mount,
+        "retained artifact changed during opening"
+    );
+    let size = usize::try_from(item.length)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size)?;
+    bytes.resize(size, 0);
+    file.read_exact(&mut bytes)?;
+    let mut extra = [0];
+    ensure!(
+        file.read(&mut extra)? == 0,
+        "retained artifact grew during read"
+    );
+    let current = pin()?;
+    ensure!(
+        same_file(&before, &file.metadata()?)
+            && same_file(&before, &current.metadata()?)
+            && fd_mount_id(&current)? == mount,
+        "retained artifact changed during read"
+    );
+    let product = Product::from_manifest(item.clone(), bytes);
+    product.verified()?;
+    Ok(product)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_jobs::{HostLimits, Identity, Limits, Recipe, Scratch, Status};
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    const WASM: &[u8] = b"\0asm\x01\0\0\0";
+
+    fn fixture() -> Result<(Scratch, Receipt)> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("private HOME")?);
+        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        let root = home.join(format!(".watt-products-{}", uuid.trim()));
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let receipt = Receipt {
+            identity: Identity {
+                version: 1,
+                project: "fixture".into(),
+                job: "123-456-0".into(),
+                generation: 1,
+                recipe: Recipe::Build,
+                entry: "main.watt".into(),
+                snapshot: "a".repeat(64),
+                compiler_sha256: "b".repeat(64),
+                os: std::env::consts::OS,
+                arch: std::env::consts::ARCH,
+                limits: Limits {
+                    files: 1,
+                    input_bytes: 10,
+                    output_bytes: 64,
+                    time: Duration::from_secs(1),
+                    jobs: 1,
+                },
+                host_limits: HostLimits::read()?,
+            },
+            status: Status::Succeeded,
+            exit_code: Some(0),
+            elapsed: Duration::ZERO,
+            queued_for: None,
+            error: None,
+        };
+        Ok((Scratch(root), receipt))
+    }
+
+    fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        Ok(())
+    }
+
+    #[test]
+    fn sealing_validates_before_writing_and_never_replaces_products() -> Result<()> {
+        let (root, receipt) = fixture()?;
+        let path = root.0.join("products");
+        DirBuilder::new().mode(0o700).create(&path)?;
+        let module = Product::new("module.wasm", "application/wasm", WASM.to_vec());
+        let rejected = [(module.info().clone(), &b"bad wasm"[..])];
+        assert!(seal(&path, &receipt, &rejected, 8).is_err());
+        let products = [(module.info().clone(), WASM)];
+        assert!(seal(&path, &receipt, &products, 7).is_err());
+        assert_eq!(fs::read_dir(&path)?.count(), 0);
+        let sealed = seal(&path, &receipt, &products, 8)?;
+        let file = path.join("module.wasm");
+        let before = fs::metadata(&file)?;
+        assert_eq!(before.mode() & 0o7777, 0o400);
+        assert!(seal(&path, &receipt, &products, 8).is_err());
+        assert_eq!(file_id(&before), file_id(&fs::metadata(&file)?));
+        drop(sealed);
+        let loaded = verify(&path, &receipt, &[module.info().clone()], 8)?;
+        assert_eq!(loaded.get("module.wasm")?, WASM);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_retained_set_is_reverified_into_immutable_bytes() -> Result<()> {
+        let (root, receipt) = fixture()?;
+        let product = Product::new("module.wasm", "application/wasm", WASM.to_vec());
+        let stdout = Product::new("stdout", "application/octet-stream", b"ok".to_vec());
+        let manifest = [product.info().clone(), stdout.info().clone()];
+        // Aggregate excess must be rejected before attempting to open a root.
+        let error = verify(&root.0.join("absent"), &receipt, &manifest, 9)
+            .err()
+            .context("accepted an over-budget manifest")?;
+        assert_eq!(error.to_string(), "artifact manifest exceeds output limit");
+        let path = root.0.join("module.wasm");
+        write(&path, WASM)?;
+        write(&root.0.join("stdout"), b"ok")?;
+        let result = verify(&root.0, &receipt, &manifest, 10)?;
+        assert!(result.manifest().eq(&manifest));
+        assert_eq!(result.get("module.wasm")?, WASM);
+        assert_eq!(result.get("stdout")?, b"ok");
+        assert!(result.get("stderr").is_err());
+        fs::remove_file(&path)?;
+        let mut altered = WASM.to_vec();
+        altered[7] = 1;
+        write(&path, &altered)?;
+        assert!(verify(&root.0, &receipt, &manifest, 10).is_err());
+        fs::remove_file(&path)?;
+        // A digest and Wasm header can match even when the binary is invalid.
+        let mut malformed = WASM.to_vec();
+        malformed.push(0xff);
+        write(&path, &malformed)?;
+        let wrong = Product::new("module.wasm", "application/wasm", malformed);
+        let invalid = [wrong.info().clone(), stdout.info().clone()];
+        assert!(verify(&root.0, &receipt, &invalid, 11).is_err());
+        assert_eq!(result.get("module.wasm")?, WASM);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_reader_refuses_extra_links_writable_or_missing_files() -> Result<()> {
+        let (root, receipt) = fixture()?;
+        let product = Product::new("module.wasm", "application/wasm", WASM.to_vec());
+        let manifest = [product.info().clone()];
+        let path = root.0.join("module.wasm");
+        let extra = root.0.join("extra");
+        assert!(verify(&root.0, &receipt, &manifest, 8).is_err());
+        write(&path, WASM)?;
+        write(&extra, WASM)?;
+        assert!(verify(&root.0, &receipt, &manifest, 8).is_err());
+        fs::remove_file(&extra)?;
+
+        let (outside, _) = fixture()?;
+        let target = outside.0.join("source");
+        fs::rename(&path, &target)?;
+        symlink(&target, &path)?;
+        assert!(verify(&root.0, &receipt, &manifest, 8).is_err());
+        fs::remove_file(&path)?;
+        fs::hard_link(&target, &path)?;
+        assert!(verify(&root.0, &receipt, &manifest, 8).is_err());
+        fs::remove_file(&target)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert!(verify(&root.0, &receipt, &manifest, 8).is_err());
+        Ok(())
+    }
+}

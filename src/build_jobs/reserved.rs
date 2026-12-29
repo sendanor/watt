@@ -433,10 +433,7 @@ impl Reservation {
         let State::Pending { ticket, .. } = &self.state else {
             anyhow::bail!("expected a pending journal reservation")
         };
-        Ok(Sha256::new_with_prefix(b"watt-admission-ticket-v1\0")
-            .chain_update(ticket.journal_bytes())
-            .finalize()
-            .into())
+        Ok(ticket.journal_digest())
     }
     pub(super) fn never_started(&self) -> bool {
         matches!(self.state, State::Pending { .. })

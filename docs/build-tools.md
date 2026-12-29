@@ -921,7 +921,7 @@ streaming protocol; persistence across service restart remains separate.
 
 The host-only [journal](../src/build_jobs/journal.rs) provides explicit
 initialization and restart of one owner-private project metadata directory.
-It is not yet attached to the broker or the remote worker. The operator
+It supports the opt-in broker queue below. The operator
 binds the directory to a digest of the project, exact configuration and
 admission-ledger epoch. Never supply that binding from a request or
 initialize an empty replacement as a restart. Separate configured metadata
@@ -987,9 +987,22 @@ writer sets mode 0600 on the open staging file even under a restrictive
 umask and verifies its owner, mode, link count, identity, length and
 contents before replacement. Uncertain writes or failed cancellations
 retain the reservation and private evidence for operator reconciliation.
-No old session or
-in-memory job is imported on reopening. Durable historical result/artifact
-retrieval remains a separate integration task.
+Reopening never restores a session or installation grant. Before ordinary
+broker registration, the host can explicitly call
+`Project::restore_durable_history` to restore completed cancellations and
+admission timeouts. The host checks every canonical terminal envelope
+against this project, policy, submission and generation, confirms the
+tickets are absent from the original live ledger and imports the entire
+validated set together. A fresh read grant is required.
+
+The [product store](../src/build_jobs/retained_products.rs) separately
+checks an operator-supplied manifest and output budget before creating
+files in a fresh private job directory. It flushes mode-0400, single-link
+files, their directory and its parent. Readback rejects unexpected files,
+cross-mount entries, changed contents, and malformed Wasm. Incomplete
+writes stay private for reconciliation. Successful reads own their exact
+immutable bytes. The store alone cannot authorize an active receipt or
+retire a generation.
 
 This scope intentionally **does not start a journaled active worker**:
 the current service-wide direct-child launcher cannot supply independent

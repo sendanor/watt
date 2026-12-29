@@ -23,10 +23,10 @@ impl Product {
             length: bytes.len() as u64,
             sha256: format!("{:x}", Sha256::digest(&bytes)),
         };
-        Self::sealed(info, bytes)
+        Self::from_manifest(info, bytes)
     }
 
-    fn sealed(info: Artifact, bytes: Vec<u8>) -> Self {
+    pub(super) fn from_manifest(info: Artifact, bytes: Vec<u8>) -> Self {
         Self {
             info,
             bytes: bytes.into_boxed_slice(),
@@ -63,7 +63,7 @@ impl Product {
         bytes[0] ^= 1;
         // Construct a distinct unverified object with the original metadata;
         // do not introduce a production mutable-payload accessor.
-        Self::sealed(self.info.clone(), bytes)
+        Self::from_manifest(self.info.clone(), bytes)
     }
 
     #[cfg(test)]

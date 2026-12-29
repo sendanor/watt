@@ -551,6 +551,13 @@ pub struct Ticket {
     number: u64,
 }
 impl Ticket {
+    pub(super) fn journal_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::new_with_prefix(b"watt-admission-ticket-v1\0")
+            .chain_update(self.journal_bytes())
+            .finalize()
+            .into()
+    }
     /// Exact opaque identity for a host recovery record, never a reconstructed
     /// authority token. The journal stores a domain-separated digest of it.
     pub(super) fn journal_bytes(&self) -> [u8; 56] {
@@ -879,6 +886,27 @@ impl Pool {
         }
         .journal_bytes())
     }
+    // A terminal record is inconsistent if the original epoch still
+    // charges its ticket. Recheck the live gate and ledger without minting
+    // authority from the journal or changing any reservation.
+    pub(super) fn check_retired(&self, tickets: &BTreeSet<[u8; 32]>) -> Result<()> {
+        self.transaction(|ledger| {
+            for number in ledger.entries.keys() {
+                let ticket = Ticket {
+                    pool: self.identity,
+                    gate: ledger.gate,
+                    epoch: ledger.epoch,
+                    number: *number,
+                };
+                check(
+                    !tickets.contains(&ticket.journal_digest()),
+                    "historical reservation remains in ledger",
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn journal_root(&self) -> &Path {
         &self.root
     }

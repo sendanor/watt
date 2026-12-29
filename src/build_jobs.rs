@@ -19,6 +19,7 @@ pub mod local;
 mod product;
 pub mod profile_manifest;
 pub mod reserved;
+pub mod retained_products;
 mod rpc;
 pub mod server;
 mod snapshot;

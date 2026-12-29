@@ -2,10 +2,77 @@
 //! specific external launcher/reaper, so this adapter permits only queued
 //! work and independently verifiable cancellation before spawn. The ordinary
 //! unjournaled path is unchanged. No wire request enables this mode.
-use super::{journal, reserved, Artifact, Identity, Project, Receipt, Status};
+use super::{journal, reserved, Artifact, Identity, Job, Project, Receipt, Recipe, Status};
 use anyhow::{ensure, Context, Result};
+use serde::{de::IgnoredAny, Deserialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+// Read only fields that vary per job. Rebuild all policy and platform
+// fields from the trusted owner, then compare the entire canonical envelope
+// byte for byte. Ignored fields, duplicates and extra data cannot survive
+// this comparison or change the project's limits.
+#[derive(Deserialize)]
+struct SavedInput {
+    recipe: Recipe,
+    entry: String,
+    snapshot: String,
+}
+
+#[derive(Deserialize)]
+struct SavedReceipt {
+    identity: SavedInput,
+    status: Status,
+    exit_code: Option<i32>,
+    elapsed: Duration,
+    queued_for: Duration,
+    error: Option<String>,
+}
+
+impl SavedReceipt {
+    fn restore(self, project: &Project, record: &journal::Record) -> Result<Receipt> {
+        let input = self.identity;
+        ensure!(
+            !input.entry.is_empty()
+                && input.snapshot.len() == 64
+                && input
+                    .snapshot
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')),
+            "invalid historical input identity"
+        );
+        let identity = Identity {
+            version: 1,
+            project: project.id.clone(),
+            job: record.job.clone(),
+            generation: record.binding.generation,
+            recipe: input.recipe,
+            entry: input.entry,
+            snapshot: input.snapshot,
+            compiler_sha256: project.pin.clone(),
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            limits: project.limits,
+            host_limits: project.host_limits.clone(),
+        };
+        ensure!(
+            DurableQueue::binding(&identity, record.binding.ticket)? == record.binding,
+            "historical submission identity differs"
+        );
+        Ok(Receipt {
+            identity,
+            status: self.status,
+            exit_code: self.exit_code,
+            elapsed: self.elapsed,
+            queued_for: Some(self.queued_for),
+            error: self.error,
+        })
+    }
+}
 
 pub(super) struct DurableQueue(Mutex<journal::Journal>);
 impl DurableQueue {
@@ -164,6 +231,68 @@ impl Project {
         durable.check_policy(self, policy)?;
         durable.ready()?;
         self.durable = Some(durable);
+        Ok(())
+    }
+
+    /// Optional host-only restart step after attaching the original journal
+    /// and before registering the project. Make the entire validated history
+    /// available or none of it. Never inherit a session, editor, installation
+    /// generation, worker or reservation from an earlier broker.
+    pub fn restore_durable_history(&mut self, policy: &reserved::Policy) -> Result<()> {
+        ensure!(
+            self.current.is_none()
+                && self.editor.is_none()
+                && self.jobs.is_empty()
+                && self.reservations.is_empty()
+                && self.pending.is_none(),
+            "history requires a fresh project"
+        );
+        let durable = self.durable.as_ref().context("missing durable queue")?;
+        durable.check_policy(self, policy)?;
+        let journal = durable.journal()?;
+        let records = journal.records()?;
+        ensure!(
+            records.len() <= self.limits.jobs,
+            "historical job budget exceeded"
+        );
+        let mut jobs = BTreeMap::new();
+        for record in records {
+            let journal::State::Terminal { status, envelope } = &record.state else {
+                anyhow::bail!("durable journal has unresolved work")
+            };
+            let (saved, _, _, _): (SavedReceipt, IgnoredAny, IgnoredAny, IgnoredAny) =
+                serde_json::from_slice(envelope).context("invalid historical receipt")?;
+            let receipt = saved.restore(self, record)?;
+            ensure!(
+                receipt.elapsed.is_zero()
+                    && match receipt.status {
+                        Status::Cancelled => receipt.error.is_none(),
+                        Status::Failed =>
+                            receipt.error.as_deref()
+                                == Some("host admission wait deadline exceeded"),
+                        _ => false,
+                    },
+                "invalid never-started outcome"
+            );
+            let (expected, bytes) = DurableQueue::envelope(&receipt, record.binding)?;
+            ensure!(
+                *status == expected && bytes == *envelope,
+                "historical terminal envelope differs"
+            );
+            jobs.insert(
+                record.job.clone(),
+                Job {
+                    receipt,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    worker: None,
+                    products: Vec::new(),
+                },
+            );
+        }
+        let tickets = records.iter().map(|record| record.binding.ticket).collect();
+        policy.pool().check_retired(&tickets)?;
+        journal.records()?;
+        self.jobs = jobs;
         Ok(())
     }
 

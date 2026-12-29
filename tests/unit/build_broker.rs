@@ -2007,3 +2007,138 @@ fn durable_queue_unsettled_state_retains_ticket_and_scratch_across_drop() -> Res
     assert!(Journal::open(&root, binding, budget).is_err());
     Ok(())
 }
+
+#[test]
+fn durable_history_requires_explicit_restore_and_fresh_authorization() -> Result<()> {
+    use crate::build_jobs::journal::{Budget, Journal, TerminalStatus};
+    let fixture = MaintenanceFixture::new()?;
+    let mut project = fixture.project("history")?;
+    let policy = fixture.policy(0)?;
+    let root = fixture.root.0.join("journal");
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let binding = policy.journal_binding(&project)?;
+    let budget = Budget {
+        bytes: 32768,
+        jobs: 8,
+    };
+    project.attach_durable_queue(&policy, Journal::initialize(&root, binding, budget)?)?;
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(project)?;
+    let old = broker.authorize(
+        "history",
+        Grants {
+            test: true,
+            cancel: true,
+            ..READER
+        },
+    )?;
+    let ledger = fixture.root.0.join("ledger/ledger");
+    let mut waiting = Vec::new();
+    let mut receipts = Vec::new();
+    for deadline in [false, true] {
+        let id = broker.submit_checked(
+            &old,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy,
+            None,
+            |_| Ok(()),
+        )?;
+        if deadline {
+            waiting = fs::read(&ledger)?;
+            let p = broker.projects.get_mut("history").unwrap();
+            p.pending.as_mut().unwrap().since = Instant::now() - p.limits.time;
+            assert!(p.expire_pending()?);
+        } else {
+            broker.dispatch(
+                &old,
+                Request::Cancel {
+                    job: id.job.clone(),
+                },
+            )?;
+        }
+        let Response::Result { receipt } =
+            broker.dispatch(&old, Request::Result { job: id.job })?
+        else {
+            panic!("missing completed cancellation")
+        };
+        receipts.push(receipt);
+    }
+    let prior = &broker.projects["history"];
+    let mut reopened = Project::open_reserved(
+        prior.id.clone(),
+        prior.root.clone(),
+        prior.storage.clone(),
+        prior.output.clone(),
+        prior.limits,
+        prior.compiler.clone(),
+        &prior.pin,
+    )?;
+    let mut rejected = Project::open_reserved(
+        prior.id.clone(),
+        prior.root.clone(),
+        prior.storage.clone(),
+        prior.output.clone(),
+        prior.limits,
+        prior.compiler.clone(),
+        &prior.pin,
+    )?;
+    drop(broker);
+    reopened.attach_durable_queue(&policy, Journal::open(&root, binding, budget)?)?;
+    assert!(reopened
+        .restore_durable_history(&fixture.policy(1)?)
+        .is_err());
+    assert!(reopened.jobs.is_empty());
+    let settled = fs::read(&ledger)?;
+    fs::write(&ledger, &waiting)?;
+    assert_eq!(
+        reopened
+            .restore_durable_history(&policy)
+            .unwrap_err()
+            .to_string(),
+        "historical reservation remains in ledger"
+    );
+    assert!(reopened.jobs.is_empty());
+    assert_eq!(fs::read(&ledger)?, waiting);
+    fs::write(&ledger, settled)?;
+    reopened.restore_durable_history(&policy)?;
+    assert!(reopened.current.is_none());
+    assert!(reopened.restore_durable_history(&policy).is_err());
+    let mut broker = Broker::new(1, 2)?;
+    broker.register(reopened)?;
+    let denied = broker.authorize("history", EMPTY)?;
+    let reader = broker.authorize("history", READER)?;
+    for expected in receipts {
+        let job = expected.identity.job.clone();
+        let request = || Request::Result { job: job.clone() };
+        assert!(broker.dispatch(&old, request()).is_err());
+        assert!(broker.dispatch(&denied, request()).is_err());
+        let Response::Result { receipt } = broker.dispatch(&reader, request())? else {
+            panic!("missing recovered receipt")
+        };
+        assert_eq!(
+            serde_json::to_vec(&receipt)?,
+            serde_json::to_vec(&expected)?
+        );
+        assert!(
+            matches!(broker.dispatch(&reader, Request::List { job })?, Response::List { artifacts, .. } if artifacts.is_empty())
+        );
+    }
+    drop(broker);
+    // Even a well-formed journal can contain a misbound application
+    // envelope. Do not retain earlier successfully decoded jobs on error.
+    let mut journal = Journal::open(&root, binding, budget)?;
+    let first = journal.records()?[0].clone();
+    let mut other = first.binding;
+    other.ticket = [4; 32];
+    other.submission = [5; 32];
+    journal.queue("other", other)?;
+    let crate::build_jobs::journal::State::Terminal { envelope, .. } = first.state else {
+        panic!("missing terminal record")
+    };
+    journal.publish_terminal("other", other, TerminalStatus::Cancelled, envelope)?;
+    rejected.attach_durable_queue(&policy, journal)?;
+    assert!(rejected.restore_durable_history(&policy).is_err());
+    assert!(rejected.jobs.is_empty());
+    Ok(())
+}
