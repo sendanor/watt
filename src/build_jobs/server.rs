@@ -6,7 +6,7 @@ use super::admission::observations::{HostView, Pressure};
 use super::admission::{
     checked_private_root, descriptor, fd_mount_id, pin_path, Available, Budget, Pool,
 };
-use super::broker::{Broker, Grants, Session};
+use super::broker::{Broker, Grants, PendingObservationFailure, Session};
 use super::local::{Endpoint, Settings};
 use super::reserved::Policy;
 use super::{Limits, Project};
@@ -437,16 +437,26 @@ fn run(
     let session = session(&mut broker, config, project)?;
     let mut endpoint = Endpoint::bind(&config.socket, config.settings())?;
     let result = (|| -> Result<()> {
+        let mut last_observation_error = None;
         while connected()? {
             // One fair maintenance turn even when no client connects. A
             // contended ledger only defers maintenance, never replays an RPC.
-            if let Err(error) = endpoint.tick(&mut broker, &session, policy, &mut observe) {
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_none_or(|e| e.kind() != io::ErrorKind::WouldBlock)
-                {
-                    return Err(error);
+            match endpoint.tick(&mut broker, &session, policy, &mut observe) {
+                Ok(()) => last_observation_error = None,
+                Err(error) if error.is::<PendingObservationFailure>() => {
+                    // This is an operator diagnostic, never a client error or
+                    // a reason to block polling/cancellation. Coalesce repeats.
+                    let detail = format!("{error:#}");
+                    if last_observation_error.as_ref() != Some(&detail) {
+                        eprintln!("{detail}");
+                        last_observation_error = Some(detail);
+                    }
                 }
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock) => {}
+                Err(error) => return Err(error),
             }
             std::thread::sleep(Duration::from_millis(2));
         }

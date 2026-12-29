@@ -923,3 +923,33 @@ fn ledger_v3_requires_canonical_task_counts_in_header_and_claims() {
     );
     p.cancel(t).unwrap();
 }
+
+#[test]
+fn pending_cancel_retries_same_ticket_without_reusing_or_changing_active_tickets() {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let cache = f.dir("cancel-cache");
+    let ticket = pool.submit(f.heavy("waiting", &cache, &[0], 5, 5)).unwrap();
+    let gate = File::open(f.0.join("ledger/gate")).unwrap();
+    gate.try_lock().unwrap();
+    assert_eq!(
+        pool.cancel_now(ticket).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(gate);
+    pool.cancel_now(ticket).unwrap();
+    // Model a lost success after ledger rename: an exact retry only confirms
+    // durability, and never modifies a newer reservation.
+    let newer = pool.submit(f.heavy("newer", &cache, &[0], 5, 5)).unwrap();
+    let bytes = fs::read(f.0.join("ledger/ledger")).unwrap();
+    pool.cancel_now(ticket).unwrap();
+    assert_eq!(fs::read(f.0.join("ledger/ledger")).unwrap(), bytes);
+    let mut lease = pool.try_start(newer, &free()).unwrap().unwrap();
+    assert!(pool.cancel_now(newer).is_err());
+    let future = Ticket {
+        number: newer.number + 1,
+        ..newer
+    };
+    assert!(pool.cancel_now(future).is_err());
+    lease.release().unwrap();
+}

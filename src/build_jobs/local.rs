@@ -322,12 +322,28 @@ impl Endpoint {
         policy: &Policy,
         mut observer: impl FnMut() -> Result<Available>,
     ) -> Result<()> {
+        // The listener's host owns these turns even when its client session
+        // is stale. Never make expiry or retirement depend on observations.
+        let maintenance = broker.reap_finished();
+        let pending = broker.maintain_pending(|| {
+            // Expiry/revocation remains independent of the listener path,
+            // but never start a child after the private socket identity drifts.
+            self.connection.check()?;
+            observer()
+        });
+        let host_result = match (maintenance, pending) {
+            (Err(error), Err(other)) => {
+                Err(error.context(format!("pending maintenance: {other:#}")))
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        };
         if let Some(bound) = &self.binding {
             if !broker.live_binding(session, bound)? {
                 // Withhold even replies buffered under the old authorization.
                 // Maintenance errors still reach the host on a denied tick.
                 self.clients.clear();
-                broker.reap_finished()?;
+                host_result?;
                 anyhow::bail!("session denied");
             }
         }
@@ -351,17 +367,6 @@ impl Endpoint {
                 Err(e) => return Err(e.into()),
             }
         }
-        // Failures in authentication and accept must never discard a
-        // pending maintenance error. Advance one turn even on idle ticks.
-        let maintenance = broker.reap_finished();
-        // Advance only the accepted ticket, never replay a client request.
-        // Observe again just before trying admission; idle ticks do not
-        // sample the host when no pending job exists.
-        let pending = if broker.has_pending(session)? {
-            broker.advance_pending(session, &observer()?)
-        } else {
-            Ok(())
-        };
         // Never dispatch Submit through the legacy unreserved path.
         // Each operation, including chunk reads, checks the live session.
         self.clients.retain_mut(|client| {
@@ -399,7 +404,7 @@ impl Endpoint {
                 })
                 .unwrap_or(false)
         });
-        maintenance.and(pending)
+        host_result
     }
 }
 

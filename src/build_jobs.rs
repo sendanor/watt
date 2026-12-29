@@ -917,9 +917,30 @@ impl Project {
         })
     }
 
+    // Expiry never depends on a valid resource observation. Detach the
+    // snapshot first, using the same invariant as cancellation/revocation.
+    fn expire_pending(&mut self) -> Result<bool> {
+        let Some(pending) = self.pending.as_ref() else {
+            return Ok(false);
+        };
+        if pending.since.elapsed() < self.limits.time {
+            return Ok(false);
+        }
+        let id = pending.id.clone();
+        self.stop_pending(&id)?;
+        let job = self.jobs.get_mut(&id).context("missing queued job")?;
+        job.receipt.status = Status::Failed;
+        job.receipt.error = Some("host admission wait deadline exceeded".into());
+        self.settle_reservation_with(&id, false)?;
+        Ok(true)
+    }
+
     // One bounded attempt per tick. No retry constructs another ticket or
     // captures changed source. A valid low-headroom observation simply waits.
     fn advance_pending(&mut self, available: &admission::Available) -> Result<()> {
+        if self.expire_pending()? {
+            return Ok(());
+        }
         let Some(pending) = self.pending.as_ref() else {
             return Ok(());
         };
@@ -930,13 +951,6 @@ impl Project {
             .context("missing queued job")?
             .receipt
             .queued_for = Some(waited);
-        if waited >= self.limits.time {
-            self.pending = None;
-            let job = self.jobs.get_mut(&id).context("missing queued job")?;
-            job.receipt.status = Status::Failed;
-            job.receipt.error = Some("host admission wait deadline exceeded".into());
-            return self.settle_reservation_with(&id, false);
-        }
         let reservation = self
             .reservations
             .get_mut(&id)
@@ -999,13 +1013,18 @@ impl Project {
     }
 
     pub fn status(&mut self, id: &str) -> Result<Status> {
+        self.status_with(id, true)
+    }
+
+    // Socket status/terminal reads must not wait on another controller's gate.
+    fn status_with(&mut self, id: &str, wait: bool) -> Result<Status> {
         let job = self.jobs.get_mut(id).context("unknown build job")?;
         if job.worker.as_ref().is_some_and(JoinHandle::is_finished) {
             job.finish(false);
         }
         let status = job.receipt.status;
-        if status != Status::Queued && job.worker.is_none() {
-            self.settle_reservation(id)?;
+        if job.worker.is_none() && !matches!(status, Status::Queued | Status::Running) {
+            self.settle_reservation_with(id, wait)?;
         }
         Ok(status)
     }

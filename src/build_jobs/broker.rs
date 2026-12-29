@@ -148,6 +148,15 @@ pub(super) const CHUNK_BYTES: u32 = 64 * 1024;
 
 // Only the host may learn about another project's cleanup failure. Keep
 // the first cause and coalesce later failures until the next host tick.
+#[derive(Debug)]
+pub(super) struct PendingObservationFailure;
+
+impl std::fmt::Display for PendingObservationFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("queued build host observation failed")
+    }
+}
+
 struct MaintenanceFault {
     first: anyhow::Error,
     count: usize,
@@ -169,6 +178,7 @@ pub struct Broker {
     mount: Option<u64>,
     reservation_pool: Option<super::admission::Pool>,
     reap_cursor: Option<String>,
+    pending_cursor: Option<String>,
     maintenance_fault: Option<MaintenanceFault>,
 }
 
@@ -189,6 +199,7 @@ impl Broker {
             mount: None,
             reservation_pool: None,
             reap_cursor: None,
+            pending_cursor: None,
             maintenance_fault: None,
         })
     }
@@ -496,6 +507,7 @@ impl Broker {
 
     // A private listener owns one authenticated project. One bounded
     // pending attempt in each tick preserves cross-ledger ticket ordering.
+    #[cfg(test)]
     pub(super) fn has_pending(&self, session: &Session) -> Result<bool> {
         let auth = self.authorization(session)?;
         Ok(self
@@ -507,6 +519,7 @@ impl Broker {
             .is_some_and(|q| q.session == session.id))
     }
 
+    #[cfg(test)]
     pub(super) fn advance_pending(
         &mut self,
         session: &Session,
@@ -518,6 +531,48 @@ impl Broker {
             .get_mut(&id)
             .context("project unavailable")?
             .advance_pending(available)
+    }
+
+    // Trusted host maintenance is independent of which client is polling.
+    // Check the original session and wait deadline before any observation.
+    pub(super) fn maintain_pending(
+        &mut self,
+        mut observe: impl FnMut() -> Result<super::admission::Available>,
+    ) -> Result<()> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let next = self
+            .pending_cursor
+            .as_ref()
+            .and_then(|cursor| {
+                self.projects
+                    .range((Excluded(cursor.clone()), Unbounded))
+                    .next()
+                    .map(|(id, _)| id.clone())
+            })
+            .or_else(|| self.projects.keys().next().cloned());
+        let Some(id) = next else {
+            self.pending_cursor = None;
+            return Ok(());
+        };
+        self.pending_cursor = Some(id.clone());
+        let project = self.projects.get_mut(&id).context("project unavailable")?;
+        let Some(pending) = project.pending.as_ref() else {
+            return Ok(());
+        };
+        let authorized = self
+            .sessions
+            .get(&pending.session)
+            .is_some_and(|auth| auth.project == id);
+        if !authorized {
+            let job = pending.id.clone();
+            project.stop_pending(&job)?;
+            return project.settle_reservation_with(&job, false);
+        }
+        if project.expire_pending()? {
+            return Ok(());
+        }
+        let available = observe().context(PendingObservationFailure)?;
+        project.advance_pending(&available)
     }
 
     pub fn dispatch(&mut self, session: &Session, request: Request) -> Result<Response> {
@@ -567,7 +622,7 @@ impl Broker {
             },
             Request::Status { job } => {
                 ensure!(grants.read, "read denied");
-                let status = p.status(&job)?;
+                let status = p.status_with(&job, false)?;
                 let queued_for = p.queue_elapsed(&job)?;
                 Response::Status {
                     job,
@@ -693,7 +748,7 @@ fn disjoint(a: Directory<'_>, b: Directory<'_>) -> Result<()> {
 /// requests from both clients without waiting for compilation to complete.
 fn terminal(p: &mut Project, job: &str) -> Result<()> {
     ensure!(
-        !matches!(p.status(job)?, Status::Queued | Status::Running),
+        !matches!(p.status_with(job, false)?, Status::Queued | Status::Running),
         "job still running"
     );
     Ok(())

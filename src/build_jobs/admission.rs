@@ -1181,12 +1181,16 @@ impl Pool {
     fn cancel_with(&self, ticket: Ticket, wait: std::time::Duration) -> Result<()> {
         let n = self.ticket(ticket)?;
         self.transaction_with(wait, |l| {
-            check(
-                l.entries.get(&n).is_some_and(|e| !e.active),
-                "cannot cancel active/unknown reservation",
-            )?;
-            l.entries.remove(&n);
-            Ok(())
+            match l.entries.get(&n) {
+                Some(e) if !e.active => {
+                    l.entries.remove(&n);
+                    Ok(())
+                }
+                // Failed post-rename sync can commit cancellation without
+                // returning success. Retry the same epoch ticket's durability.
+                None if n > 0 && n < l.next => self.sync_root(),
+                _ => Err(invalid("cannot cancel active/unknown reservation")),
+            }
         })
     }
 }
