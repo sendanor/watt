@@ -7649,6 +7649,67 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
             p.cli(&["disk", "put", "dev", "legacy.wasm", "legacy.wasm"], 0);
             let legacy = ["bench", "legacy.wasm", "--target", "square.wasm"];
             assert!(shell_benchmark_budget(&p, "0", &legacy, 0).contains("small result=1764"));
+
+            // A saved mixed suite budgets fixed tuples only. The scalar
+            // still uses the original generator and has no per-call rows.
+            command(
+                &p,
+                "mixed",
+                r#"(module
+                  (func (export "id") (param i32) (result i32) local.get 0)
+                  (func (export "sum") (param i32 i32) (result i64)
+                    (i64.add (i64.extend_i32_s (local.get 0)) (i64.extend_i32_s (local.get 1)))))"#,
+            );
+            p.put(
+                "mixed-suite.watt",
+                r#"(interface $Api
+                (func $id (param i32) (result i32))
+                (func $sum (param i32 i32) (result i64)))
+              (benchmark-suite $Both (target $Api)
+                (benchmark $id "scalar" (args 4) (expect 4) (range -1 -1))
+                (benchmark $sum "signed" (args 42 -1) (expect 41)))"#,
+            );
+            p.cli(
+                &[
+                    "bench",
+                    "mixed-suite.watt",
+                    "--emit-wasm",
+                    "-o",
+                    "mixed-suite.wasm",
+                ],
+                0,
+            );
+            p.cli(
+                &["disk", "put", "dev", "mixed-suite.wasm", "mixed-suite.wasm"],
+                0,
+            );
+            let mixed = [
+                "bench",
+                "mixed-suite.wasm",
+                "--target",
+                "mixed.wasm",
+                "--iterations",
+                "2",
+                "--samples",
+                "2",
+                "--json",
+                "--report",
+                "mixed.json",
+            ];
+            let displayed = shell_benchmark_budget(&p, "32", &mixed, 0);
+            let stored = p.cli(&["disk", "cat", "dev", "mixed.json"], 0);
+            assert_eq!(displayed.trim_end(), stored);
+            let report: Value = serde_json::from_str(&stored).unwrap();
+            let cases = report["runtime"].as_array().unwrap();
+            assert_eq!(cases.len(), 2);
+            assert!(cases[0].get("results").is_none());
+            assert_eq!(cases[0]["checksum"], -30_784);
+            assert_eq!(cases[1]["results"], json!(vec![["0x0000000000000029"]; 4]));
+            let before = p.read("dev");
+            let err = shell_benchmark_budget(&p, "31", &mixed, 2);
+            assert!(err.contains("benchmark results need 32 bytes"), "{err}");
+            assert_eq!(p.read("dev"), before);
+
             // Each of the six timed calls returns one packed i64.
             let exact = shell_benchmark_budget(&p, "48", &[&args[..], &["--json"]].concat(), 0);
             let accepted: Value = serde_json::from_str(&exact).unwrap();

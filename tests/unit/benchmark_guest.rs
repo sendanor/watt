@@ -54,10 +54,11 @@ fn benchmark_guest_v2_checks_saved_rows_and_output_boundaries() -> Result<()> {
     let bytes = serde_json::to_vec_pretty(&report)?;
     let mut published = Vec::new();
     for space in [bytes.len() - 1, bytes.len()] {
-        let result = report.publish_guest(false, Some(space), |data| {
+        let save = |data| {
             published = data;
             Ok(())
-        });
+        };
+        let result = report.publish_guest(false, Some((space, save)));
         if space < bytes.len() {
             let error = result.unwrap_err();
             assert!(error.is::<host::Rejection>());
