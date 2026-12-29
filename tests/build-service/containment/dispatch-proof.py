@@ -21,7 +21,7 @@ SERVICE = HERE.with_name("service-run.py")
 BROKER = HERE.with_name("broker-run.py")
 PINS = {
     SERVICE: "75aa71d5f78f739f15ea8beb92081d338c0ba74d43ae87f8cbe8ce524a5e8a95",
-    BROKER: "4f32abcae21867b7157ecd96fb56b43ca64dc2e8b7a954ae88b1a2920baea6b1",
+    BROKER: "1db83d30edeb745bd231eaf63f64eef4367db69eb251ed03ca49bc8bc9906e19",
 }
 for path, pin in PINS.items():
     if path.resolve(strict=True) != path or hashlib.sha256(path.read_bytes()).hexdigest() != pin:
