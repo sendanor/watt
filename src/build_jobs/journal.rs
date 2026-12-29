@@ -3,7 +3,7 @@
 //! establish retirement and seal all products before publishing it. Recovery
 //! returns unsettled records unchanged; it never reclaims a ledger lease.
 use super::admission::{checked_private_root, descriptor, pin_path};
-use super::generation_supervisor::{Captured, LeafIdentity, PreparedSeal, Retired};
+use super::generation_supervisor::{BuildCapture, Captured, LeafIdentity, PreparedSeal, Retired};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -108,6 +108,8 @@ pub struct StopEvidence {
     pub worker: WorkerPlan,
     pub elapsed: std::time::Duration,
     pub captured: Option<(u32, i32)>,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -137,6 +139,13 @@ pub enum State {
     Stopped {
         leaf: Box<LeafIdentity>,
         evidence: Box<StopEvidence>,
+    },
+    /// A positive stop and an authenticated post-dispatch cancellation.
+    /// No command outcome or retained product is exposed for this job.
+    WorkerCancelled {
+        leaf: Box<LeafIdentity>,
+        evidence: Box<StopEvidence>,
+        envelope: Vec<u8>,
     },
     /// Only the generation supervisor can provide the retirement capability.
     WorkerTerminal {
@@ -182,6 +191,7 @@ impl State {
                 worker: worker.as_ref().clone(),
                 elapsed: std::time::Duration::MAX,
                 captured: Some((u32::MAX, i32::MIN)),
+                cancelled: false,
             }),
         };
         let bytes = |state: &Self| serde_json::to_vec(state).map_err(io::Error::other);
@@ -265,6 +275,21 @@ impl Contents {
                         worker.validate(record.binding, &leaf.unit, leaf.plan)?;
                     }
                 }
+                State::WorkerCancelled {
+                    leaf,
+                    evidence,
+                    envelope,
+                } => {
+                    require(
+                        leaf.binding == record.binding
+                            && evidence.cancelled
+                            && !envelope.is_empty(),
+                        "missing exact cancelled generation",
+                    )?;
+                    evidence
+                        .worker
+                        .validate(record.binding, &leaf.unit, leaf.plan)?;
+                }
                 State::Stopped { leaf, evidence } => {
                     require(leaf.binding == record.binding, "stopped worker differs")?;
                     evidence
@@ -284,14 +309,15 @@ impl Contents {
                             .worker
                             .validate(record.binding, &leaf.unit, leaf.plan)?;
                         require(
-                            evidence.captured.is_some_and(|(pid, code)| {
-                                pid == *child_pid
-                                    && matches!(
-                                        (code, *status),
-                                        (0, TerminalStatus::Succeeded)
-                                            | (1..=255, TerminalStatus::Failed)
-                                    )
-                            }),
+                            !evidence.cancelled
+                                && evidence.captured.is_some_and(|(pid, code)| {
+                                    pid == *child_pid
+                                        && matches!(
+                                            (code, *status),
+                                            (0, TerminalStatus::Succeeded)
+                                                | (1..=255, TerminalStatus::Failed)
+                                        )
+                                }),
                             "terminal command differs from retired capture",
                         )?;
                     }
@@ -726,6 +752,34 @@ impl Journal {
         retired: &Retired,
         capture: Option<&Captured>,
     ) -> Result<()> {
+        self.record_stop(job, retired, capture, false)
+    }
+
+    pub(super) fn mark_after_capture(
+        &mut self,
+        job: &str,
+        retired: &Retired,
+        capture: &Result<Captured>,
+        token: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        // Only a completed capture for this exact leaf or a typed stop
+        // signal can be cancelled. A coincident I/O failure remains held.
+        let cancelled = token.load(std::sync::atomic::Ordering::Acquire)
+            && match capture {
+                Ok(command) => command.identity() == retired.identity(),
+                Err(error) => BuildCapture::cancelled_capture(error),
+            };
+        self.record_stop(job, retired, capture.as_ref().ok(), cancelled)?;
+        Ok(cancelled)
+    }
+
+    fn record_stop(
+        &mut self,
+        job: &str,
+        retired: &Retired,
+        capture: Option<&Captured>,
+        cancelled: bool,
+    ) -> Result<()> {
         let leaf = retired.identity();
         self.transition(job, leaf.binding, |state| {
             let State::Bound {
@@ -745,6 +799,7 @@ impl Journal {
                     worker: worker.as_ref().clone(),
                     elapsed: retired.elapsed(),
                     captured,
+                    cancelled,
                 }),
             })
         })
@@ -777,7 +832,7 @@ impl Journal {
         let leaf = retired.identity();
         let evidence = self.stopped_worker(job, retired)?;
         require(
-            evidence.captured.is_some(),
+            !evidence.cancelled && evidence.captured.is_some(),
             "missing completed command capture",
         )?;
         let mut next = self.contents.clone();
@@ -794,6 +849,32 @@ impl Journal {
             retained_bytes: Some(products.bytes),
             child_pid,
             status,
+            envelope,
+        };
+        self.encode(&next)?;
+        Ok(Publication {
+            next,
+            previous: self.state_seal,
+        })
+    }
+
+    pub(super) fn prepare_cancelled_stop(
+        &self,
+        job: &str,
+        retired: &Retired,
+        envelope: Vec<u8>,
+    ) -> Result<Publication> {
+        let evidence = self.stopped_worker(job, retired)?;
+        require(evidence.cancelled, "no verified post-dispatch cancellation")?;
+        let mut next = self.contents.clone();
+        let record = next
+            .records
+            .iter_mut()
+            .find(|r| r.job == job)
+            .ok_or_else(|| invalid("missing cancelled worker"))?;
+        record.state = State::WorkerCancelled {
+            leaf: Box::new(retired.identity().clone()),
+            evidence: Box::new(evidence.clone()),
             envelope,
         };
         self.encode(&next)?;

@@ -557,6 +557,16 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
 // independently of the external systemd proof.
 #[test]
 fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result<()> {
+    restore_worker_case(false)
+}
+
+#[test]
+fn active_cancellation_reopens_without_products_only_after_verified_retirement(
+) -> anyhow::Result<()> {
+    restore_worker_case(true)
+}
+
+fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
     use crate::build_jobs::{
         admission,
         broker::{Broker, Grants, Request, Response},
@@ -709,6 +719,93 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
         gate_mount: 4,
         main_pid: 4,
     };
+    if cancelled {
+        use std::sync::atomic::AtomicBool;
+        let submitted = serde_json::to_vec(&receipt.identity)?;
+        let plan = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
+        journal.queue("saved", ticket)?;
+        journal.admitting("saved", ticket, submitted.clone())?;
+        journal.plan_worker("saved", &plan, submitted)?;
+        journal.bind_worker("saved", &leaf)?;
+        let held = journal.contents.clone();
+        let retired = Retired::fixture(leaf.clone(), Duration::from_millis(20));
+        let requested = AtomicBool::new(true);
+        assert!(journal
+            .prepare_cancelled_stop("saved", &retired, vec![1])
+            .is_err());
+        // A simultaneous token cannot turn a broken protocol, untyped
+        // diagnostic or recovery stop into a confirmed cancellation.
+        for err in [
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+            invalid("gated build cancelled"),
+        ] {
+            assert!(!journal.mark_after_capture("saved", &retired, &Err(err), &requested)?);
+            assert!(journal
+                .prepare_cancelled_stop("saved", &retired, vec![1])
+                .is_err());
+            pool.confirm_active(ticket.ticket, &claim)?;
+            journal.commit(held.clone())?;
+        }
+        let interrupted = Err(BuildCapture::check_cancelled(&requested).unwrap_err());
+        assert!(!journal.mark_after_capture(
+            "saved",
+            &retired,
+            &interrupted,
+            &AtomicBool::new(false)
+        )?);
+        assert!(journal
+            .prepare_cancelled_stop("saved", &retired, vec![1])
+            .is_err());
+        journal.commit(held)?;
+        assert!(journal.mark_after_capture("saved", &retired, &interrupted, &requested)?);
+        let mut cancelled = receipt;
+        cancelled.exit_code = None;
+        cancelled.status = Status::Cancelled;
+        let envelope = serde_json::to_vec(&(&cancelled, "supervised-cancel-v1", &leaf))?;
+        let publication = journal.prepare_cancelled_stop("saved", &retired, envelope)?;
+        journal.publish_retired(publication, || Ok(()))?;
+        let mut project = new_project()?;
+        assert!(project
+            .attach_durable_queue(&policy, journal)
+            .unwrap_err()
+            .to_string()
+            .contains("remains in ledger"));
+        let update = admission::Retention {
+            root: &products,
+            owner: epoch,
+            previous: 0,
+            additional: 0,
+        };
+        lease.with_retention(ticket.ticket, &claim, Some(update), || Ok(true))?;
+        let reopen = || Journal::open(&journal_root, epoch, LIMIT);
+        let alleged = make("products/receipt-saved")?;
+        project.attach_durable_queue(&policy, reopen()?)?;
+        assert!(project.restore_durable_history(&policy).is_err());
+        assert!(project.jobs.is_empty());
+        fs::remove_dir(alleged)?;
+        project.restore_durable_history(&policy)?;
+        assert_eq!(
+            serde_json::to_vec(project.result("saved")?)?,
+            serde_json::to_vec(&cancelled)?
+        );
+        assert_eq!(project.cancel("saved")?, Status::Cancelled);
+        assert!(project.list("saved")?.is_empty());
+        for name in ["stdout", "stderr", "module.wasm"] {
+            assert!(project.get("saved", name).is_err());
+        }
+        assert!(project.pull("saved", "module.wasm", "wrong.wasm").is_err());
+        assert!(!output.join("wrong.wasm").exists());
+        assert!(fs::read_dir(&products)?.next().is_none());
+        drop(project);
+        let mut journal = reopen()?;
+        let mut changed = journal.contents.clone();
+        let State::WorkerCancelled { evidence, .. } = &mut changed.records[0].state else {
+            unreachable!()
+        };
+        evidence.cancelled = false;
+        assert!(journal.commit(changed).is_err());
+        return Ok(());
+    }
     let bytes = b"\0asm\x01\0\0\0";
     let module = Product::new("module.wasm", "application/wasm", bytes.to_vec());
     let root = make("products/receipt-saved")?;
@@ -729,6 +826,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
                 },
                 elapsed: Duration::from_millis(10),
                 captured: Some((5, 0)),
+                cancelled: false,
             })),
             leaf: Box::new(leaf),
             products: (dev, ino, mount),
