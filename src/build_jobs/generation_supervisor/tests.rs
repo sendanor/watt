@@ -343,3 +343,37 @@ fn recovery_needs_exact_bound_phase_and_refuses_a_vanished_generation() -> Resul
     assert!(!scratch.0.join("contacted").try_exists()?);
     Ok(())
 }
+
+#[test]
+fn recovery_rechecks_authority_and_deadline_after_inspection() -> Result<()> {
+    use std::cell::Cell;
+    let scratch = Scratch::new()?;
+    for outcome in ["revoked", "expired", "approved"] {
+        let inspected = Cell::new(false);
+        let expired = Cell::new(false);
+        let mut approvals = 0;
+        let result = recovery_pin(
+            || {
+                assert_eq!(inspected.get(), approvals == 1);
+                approvals += 1;
+                if approvals == 2 {
+                    expired.set(outcome == "expired");
+                    require(outcome != "revoked", "recovery revoked")?;
+                }
+                Ok(())
+            },
+            || {
+                inspected.set(true);
+                pin_path(&scratch.0)
+            },
+            || require(!expired.get(), "deadline elapsed"),
+        );
+        assert_eq!(approvals, 2);
+        match outcome {
+            "revoked" => assert_eq!(result.unwrap_err().to_string(), "recovery revoked"),
+            "expired" => assert_eq!(result.unwrap_err().to_string(), "deadline elapsed"),
+            _ => assert_eq!(id(&result?.metadata()?), id(&fs::metadata(&scratch.0)?)),
+        }
+    }
+    Ok(())
+}

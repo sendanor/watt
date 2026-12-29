@@ -915,7 +915,15 @@ mod tests {
         assert_eq!(result.stdout, b"out");
         assert_eq!(result.stderr, b"err");
         assert_eq!(result.module.unwrap(), b"\0asm\x01\0\0\0");
-        assert!(parse(&plan, &data[..data.len() - 1]).is_err());
+        // EOF after GO is never a Captured value eligible for publication,
+        // even when only the last byte of a valid module is missing.
+        for cut in [0, 1, 4, 5, data.len() - 1] {
+            let Err(error) = parse(&plan, &data[..cut]) else {
+                panic!("partial receipt accepted at cut {cut}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "cut {cut}");
+            assert_eq!(error.to_string(), "truncated build receipt", "cut {cut}");
+        }
         assert!(parse(&plan, &[0xff; 4]).is_err());
         let mut corrupt = data.clone();
         *corrupt.last_mut().unwrap() ^= 1;
