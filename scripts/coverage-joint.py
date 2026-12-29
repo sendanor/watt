@@ -73,6 +73,17 @@ def manifest_tree(root):
     return digest(path)
 
 
+def check_source_hashes(root, receipt, tracked, lease):
+    # Reproduce the capture byte for byte. Checking only the listed hashes
+    # would silently accept a lost final record or a duplicated path.
+    require((receipt / "source-files.nul").read_bytes() == tracked,
+            "retained tracked source listing differs")
+    current = subprocess.check_output(["xargs", "-0", "sha256sum", "--"],
+                                      input=tracked, cwd=root, pass_fds=(lease,))
+    require((receipt / "source.sha256").read_bytes() == current,
+            "retained tracked source hashes differ")
+
+
 def source_identity(root, receipt):
     actual = REGIONS.checkout(root)
     tools = REGIONS.toolchain()
@@ -83,10 +94,8 @@ def source_identity(root, receipt):
         expected.extend(tools[tool].splitlines())
     require((receipt / "identity.txt").read_text().splitlines() == expected,
             "retained base source/toolchain/arguments differ")
-    require((receipt / "source-files.nul").read_bytes() == subprocess.check_output(
-        ["git", "ls-files", "-z"], cwd=root), "retained tracked source listing differs")
-    subprocess.run(["sha256sum", "--quiet", "-c", receipt / "source.sha256"],
-                   cwd=root, check=True, pass_fds=(9,))
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
+    check_source_hashes(root, receipt, tracked, 9)
     actual["toolchain"] = tools
     return actual
 
@@ -265,6 +274,20 @@ def reviewed_mapping(spec, status, output, reviewed):
         "classifier failed for a reason other than pending exact mapping review")
 
 
+def check_harness(attempt, processes, objects, kind, names):
+    # The tracer and the actual libtest harness must both succeed. Child
+    # CLIs may legitimately fail while exercising rejection paths.
+    command = EXTRA.harness_command(objects, kind, names)
+    require(type(attempt["status"]) is int and attempt["status"] == 0
+            and type(attempt["tracer_pid"]) is int and attempt["tracer_pid"] > 0
+            and attempt["command"] == command, "scope test attempt differs")
+    role = "watt-unit" if kind == "unit" else "integration"
+    harnesses = [p for p in processes.values() if p["role"] in ("watt-unit", "integration")]
+    require(len(harnesses) == 1 and harnesses[0]["role"] == role
+            and harnesses[0]["path"] == command[0] and harnesses[0]["exit"] == "exited with 0",
+            "missing or failed scope test harness")
+
+
 def finalize(root, work, receipt, reviewed):
     require(not (receipt / "COMPLETE").exists() and not (receipt / "four-profile-final.json").exists(),
             "coverage receipt already finalized")
@@ -303,6 +326,8 @@ def finalize(root, work, receipt, reviewed):
                     selection["run"], len(selection["all"]) - len(selection["run"])),
                     "scope exact test result differs")
             processes = EXTRA.trace_processes(directory, objects)
+            check_harness(json.loads((kept / "attempt.json").read_text()), processes,
+                          objects, kind, selection["run"])
             require({str(key): value for key, value in processes.items()} ==
                     json.loads((kept / "producers.json").read_text()), "scope process inventory changed")
             grouped = EXTRA.bind_raw(directory, processes, prepared["references"],

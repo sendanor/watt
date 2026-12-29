@@ -36,7 +36,7 @@ toolchain, lockfile and target ABI:
   Build-script and test-harness-only profiles stay separate.
 - threads: separate target with exactly `native-threads`, feature-on normal
   CLI and unit objects plus the real `watt-thread-pair` executable. The
-  integration test uses both actual CLI paths, and its three Linux cases
+  integration test uses both actual CLI paths, and its four Linux cases
   exercise real parent/child behavior, failure, cancellation and reaping.
   The parent and hidden worker are the same instrumented executable.
   Current production `env_clear()` intentionally drops arbitrary environment

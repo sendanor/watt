@@ -55,7 +55,7 @@ CASES = {
             "fixed_pair_checks_memory_indices_zero_growth_and_busy_cancellation",
         },
         "unit": {
-            "host::cache::tests::engines_support_external_values_without_typed_calls_gc_or_relaxed_simd",
+            "host::cache::tests::engines_support_typed_and_external_values_without_gc_or_relaxed_simd",
             "measure::profile::reports::tests::profile_engines_enforce_the_raw_module_profile",
         },
     },
@@ -368,6 +368,14 @@ def verify_prepared(work, mode, root, base):
     return objects, prepared
 
 
+def harness_command(objects, kind, names):
+    role = "watt-unit" if kind == "unit" else "integration"
+    args = [str(objects[role]), "--show-output", "--format", "pretty", "--test-threads=1", "--color", "never"]
+    if kind == "unit":
+        args += ["--exact", *names]
+    return args
+
+
 def run_scope(work, receipt, mode, plan, root, base):
     stage, retained = work / ("extra-" + mode), receipt / ("extra-" + mode)
     retained.mkdir(mode=0o700)
@@ -377,12 +385,10 @@ def run_scope(work, receipt, mode, plan, root, base):
             "actual test inventory differs from reviewed plan")
     env = base_environment(work, stage / "scratch")
     all_profiles = {role: [] for role in objects}
-    for kind, role in (("unit", "watt-unit"), ("integration", "integration")):
+    for kind in ("unit", "integration"):
         directory = stage / ("run-" + kind)
         names = plan[kind]["run"]
-        args = [objects[role], "--show-output", "--format", "pretty", "--test-threads=1", "--color", "never"]
-        if kind == "unit":
-            args += ["--exact", *names]
+        args = harness_command(objects, kind, names)
         output = traced(args, env, directory, 600 * len(names))
         require(SHARDS["group_pass"](output, names, len(plan[kind]["all"]) - len(names)),
                 "actual exact test result differs from reviewed case plan")

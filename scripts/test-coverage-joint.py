@@ -15,6 +15,40 @@ spec.loader.exec_module(joint)
 
 
 class Joint(unittest.TestCase):
+    def test_source_checksums_require_the_whole_tracked_list(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            tracked = b"a\0two words\0"
+            listing, hashes = root / "source-files.nul", root / "source.sha256"
+            listing.write_bytes(tracked)
+            rows = []
+            for name in ("a", "two words"):
+                (root / name).write_text(name)
+                rows.append(f"{joint.digest(root / name)}  {name}\n")
+            hashes.write_text("".join(rows))
+            with listing.open("rb") as lease:
+                joint.check_source_hashes(root, root, tracked, lease.fileno())
+                for bad in (rows[:1], rows[:1] * 2, rows[::-1]):
+                    hashes.write_text("".join(bad))
+                    with self.assertRaisesRegex(ValueError, "source hashes"):
+                        joint.check_source_hashes(root, root, tracked, lease.fileno())
+
+    def test_exact_harness_and_tracer_must_succeed_even_when_cli_rejection_is_expected(self):
+        objects = {"watt-unit": Path("/unit"), "integration": Path("/suite")}
+        child = {"role": "watt-cli", "path": "/cli", "exit": "exited with 2"}
+        for kind, role in (("unit", "watt-unit"), ("integration", "integration")):
+            command = joint.EXTRA.harness_command(objects, kind, ["one"])
+            attempt = {"command": command, "status": 0, "tracer_pid": 50}
+            harness = {"role": role, "path": str(objects[role]), "exit": "exited with 0"}
+            processes = {51: harness, 52: child}
+            joint.check_harness(attempt, processes, objects, kind, ["one"])
+            for bad in (dict(attempt, status=2), dict(attempt, command=command[:-1])):
+                with self.assertRaisesRegex(ValueError, "test attempt"):
+                    joint.check_harness(bad, processes, objects, kind, ["one"])
+            for bad in ({52: child}, {51: harness, 53: harness}, {51: dict(harness, exit="exited with 1")}):
+                with self.assertRaisesRegex(ValueError, "test harness"):
+                    joint.check_harness(attempt, bad, objects, kind, ["one"])
+
     def mapping(self):
         spec = {"commit": "commit", "tree": "tree", "sources": {}, "config": {},
                 "scope_inventory": {}, "toolchain": {}}

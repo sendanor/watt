@@ -41,6 +41,13 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extra.validated_plan(altered, plan)
 
+    def test_required_thread_cache_selector_exists_before_discovery(self):
+        prefix = "host::cache::tests::"
+        case, = [name.removeprefix(prefix) for name in extra.CASES["threads"]["unit"]
+                 if name.startswith(prefix)]
+        source = (here.parent / "tests/unit/cache.rs").read_text()
+        self.assertIn(f"#[test]\nfn {case}(", source)
+
     def test_actual_process_path_and_terminal_status(self):
         path = self.root / "binary"
         (self.root / "trace.100").write_text(
