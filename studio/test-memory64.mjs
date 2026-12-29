@@ -237,7 +237,7 @@ export function memory64Tests({ test, env, post, rpc, tool, commit, storedDisk, 
     const before = storedDisk(owner);
     assert.equal(before.artifacts["out.wasm"], Buffer.from(fixtures.mixed.hex, "hex").toString("base64"));
     const bad = await shell("build invalid.wat");
-    assert.equal(bad.passed, false);
+    assert.deepEqual(Object.keys(bad), ["error"]);
     assert.match(bad.error, /invalid\.wat: compiler:/);
     assert.equal((await tool("build", { path: "invalid.wat" }, owner)).isError, true);
     assert.deepEqual(storedDisk(owner), before);
