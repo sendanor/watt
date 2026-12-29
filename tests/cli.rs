@@ -44,6 +44,13 @@ fn explicit_wasm_profile_is_a_request_not_host_authority() {
         p.cli(&["run", "--wasm-profile", "deterministic", "plain.wasm"], 0),
         "42\n"
     );
+    for source in ["plain.wasm", "missing.wasm"] {
+        let log = p.cli(&["run", source, "--wasm-profile", "gc"], 2);
+        assert!(
+            log.contains("gc is not authorized by the native host operator"),
+            "{log}"
+        );
+    }
     // Even stable input needs a separate operator grant when explicitly
     // selecting the relaxed profile. Missing input must not be read first.
     for source in ["plain.wasm", "missing.wasm"] {

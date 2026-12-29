@@ -183,27 +183,27 @@ mod tests {
         let mut limited = store(&engine, Some(2 * PAGE), 1_000_000)?;
         let instance = Instance::new(&mut limited, &module, &[])?;
         let cycle = instance.get_typed_func::<i32, i32>(&mut limited, "cycle")?;
-        assert_eq!(cycle.call(&mut limited, 8000)?, 1);
-        let mut denied = false;
-        for _ in 0..8 {
-            match cycle.call(&mut limited, 8000) {
-                Ok(value) => assert_eq!(value, 1),
-                Err(error) => {
-                    assert_ne!(error.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
-                    denied = true;
-                    break;
-                }
-            }
+        // DRC keeps the unreachable cycles alive. Four payloads occupy
+        // 128,000 bytes before headers. A fifth needs at least 160,000,
+        // beyond this store's two pages even without object metadata.
+        for _ in 0..4 {
+            assert_eq!(cycle.call(&mut limited, 8000)?, 1);
         }
-        assert!(denied, "cyclic allocation escaped the explicit budget");
-        assert!(limited.gc_heap_capacity() <= 2 * PAGE);
-        assert!(limited.get_fuel()? > 0);
-        assert_eq!(limited.data().used, limited.gc_heap_capacity());
-        // DRC cannot collect cyclic graphs; do not promise reclamation. The
-        // next call in this store remains subject to its same capacity grant.
-        limited.gc(None)?;
-        assert!(cycle.call(&mut limited, 8000).is_err());
-        assert_eq!(limited.data().used, limited.gc_heap_capacity());
+        for collect in [false, true] {
+            if collect {
+                limited.gc(None)?;
+            }
+            let error = cycle.call(&mut limited, 8000).unwrap_err();
+            assert!(
+                error
+                    .downcast_ref::<wasmtime::GcHeapOutOfMemory<()>>()
+                    .is_some(),
+                "unexpected allocation failure: {error:#}"
+            );
+            assert_eq!(limited.gc_heap_capacity(), 2 * PAGE);
+            assert!(limited.get_fuel()? > 0);
+            assert_eq!(limited.data().used, limited.gc_heap_capacity());
+        }
         drop(limited);
         let mut fresh = store(&engine, Some(2 * PAGE), 1_000_000)?;
         assert_eq!(fresh.gc_heap_capacity(), 0);

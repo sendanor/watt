@@ -6,8 +6,8 @@ test and evidence gate, or the feature-specific semantic tests. Until the
 combined gate calls it and validates all four scope receipts, a successful
 invocation is not a full coverage result.
 
-The reviewed current tree at a9ca74e has 94 tracked Rust source files,
-89 ordinary mapped files (including the test-only GC module), one JIT-only
+The reviewed source inventory has 94 tracked Rust source files,
+89 ordinary mapped files (including the shared GC module), one JIT-only
 source, one operator-only source, two native-thread-only sources, and one
 include-only entrypoint. A future source change is classified and checked
 against the exact tracked inventory rather than an obsolete fixed count. The latter is exactly the current four-line
@@ -119,8 +119,9 @@ ordinary sharded inventory, retained exact base seal, Linux integration
 inventories, isolated profile-producer receipts and joint success
 condition. Historical JIT-only revisions retain their legacy behavior;
 the current optional feature declarations cannot use that fallback. Preserve the existing JIT guard and independent
-negative checks. Add the GC test-only module to ordinary rather than
-dropping it. The exact test inventories must come from the compiled
+negative checks. The GC module belongs to the ordinary unit and operator
+builds. Any new operator-only mappings require independent hits even when
+the same lines run in unit tests. The exact inventories must come from the compiled
 libtest executables and independently reviewed lists, not source regex
 counts or a Cargo process's status alone.
 
