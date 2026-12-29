@@ -257,11 +257,29 @@ fn trusted_ancestors(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+// The host-only worker lifecycle uses the same pinned ancestry checks before
+// creating per-job directories under an operator-owned private parent.
+pub fn checked_private_root(path: &Path) -> Result<Identity> {
+    let (_file, meta) = checked_pin(path, None)?;
+    check(
+        meta.is_dir() && meta.uid() == uid()? && meta.mode() & 0o777 == 0o700,
+        "expected owner-private root",
+    )?;
+    Ok(id(&meta))
+}
 fn control(meta: &fs::Metadata) -> Result<()> {
     check(
         meta.is_file() && meta.uid() == uid()? && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1,
         "invalid admission control file",
     )
+}
+pub fn checked_sealed_artifact(path: &Path, pin: &str) -> Result<()> {
+    let (_file, meta) = checked_pin(path, None)?;
+    check(
+        meta.is_file() && meta.mode() & 0o111 != 0,
+        "expected executable sealed artifact",
+    )?;
+    Resource::check_mode(&meta, &Mode::Read(pin.into()))
 }
 fn sealed_digest(s: &str) -> bool {
     s.len() == 64
@@ -1005,6 +1023,13 @@ impl Pool {
             "ticket belongs to another host ledger epoch",
         )?;
         Ok(ticket.number)
+    }
+    pub fn same_epoch(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.gate == other.gate
+            && self.epoch == other.epoch
+            && self.namespace == other.namespace
+            && self.mount == other.mount
     }
     pub fn submit(&self, claim: Claim) -> Result<Ticket> {
         self.transaction(|l| {

@@ -111,6 +111,7 @@ pub struct Broker {
     max_sessions: usize,
     mounts: Mounts,
     mount: Option<u64>,
+    reservation_pool: Option<super::admission::Pool>,
 }
 
 impl Broker {
@@ -128,6 +129,7 @@ impl Broker {
             max_sessions,
             mounts: Mounts::read()?,
             mount: None,
+            reservation_pool: None,
         })
     }
 
@@ -146,7 +148,8 @@ impl Broker {
         // An imported Project must not already own an unsettled worker.
         // Otherwise registration could bypass the broker admission check.
         ensure!(
-            project.jobs.values().all(|job| job.worker.is_none()),
+            project.jobs.values().all(|job| job.worker.is_none())
+                && project.reservations.is_empty(),
             "project owns an unsettled worker"
         );
         let paths = project_directories(&project);
@@ -235,6 +238,56 @@ impl Broker {
         self.sessions.get(&session.id).context("session denied")
     }
 
+    /// Host-only coordinated pilot. Never called by the wire/CLI/MCP
+    /// dispatcher: actual affinity/resource enforcement and legacy exclusion
+    /// must be supplied by the owning service before operational enablement.
+    pub fn submit_reserved(
+        &mut self,
+        session: &Session,
+        recipe: Recipe,
+        entry: &Path,
+        policy: &super::reserved::Policy,
+        available: &super::admission::Available,
+    ) -> Result<Identity> {
+        let auth = self.authorization(session)?;
+        ensure!(
+            match recipe {
+                Recipe::Build => auth.grants.build,
+                Recipe::Test => auth.grants.test,
+            },
+            "recipe denied"
+        );
+        let project_id = auth.project.clone();
+        self.check_mounts(std::iter::empty())?;
+        // Never mix a pilot reservation with a legacy unreserved running job.
+        ensure!(
+            self.projects
+                .values()
+                .all(|p| p.jobs.iter().all(|(id, job)| job
+                    .worker
+                    .as_ref()
+                    .is_none_or(|w| w.is_finished())
+                    || p.reservations.contains_key(id))),
+            "unreserved broker worker busy"
+        );
+        ensure!(
+            self.reservation_pool
+                .as_ref()
+                .is_none_or(|pool| pool.same_epoch(policy.pool())),
+            "broker reservation pool differs"
+        );
+        for project in self.projects.values() {
+            policy.check(project)?;
+        }
+        if self.reservation_pool.is_none() {
+            self.reservation_pool = Some(policy.pool().clone());
+        }
+        self.projects
+            .get_mut(&project_id)
+            .context("project unavailable")?
+            .submit_reserved(recipe, entry, policy, available)
+    }
+
     pub fn dispatch(&mut self, session: &Session, request: Request) -> Result<Response> {
         let auth = self.authorization(session)?;
         let project_id = auth.project.clone();
@@ -252,10 +305,10 @@ impl Broker {
                 "recipe denied"
             );
             ensure!(
-                self.projects.values().all(|p| p
-                    .jobs
-                    .values()
-                    .all(|j| j.worker.as_ref().is_none_or(|worker| worker.is_finished()))),
+                self.projects.values().all(|p| p.reservations.is_empty()
+                    && p.jobs
+                        .values()
+                        .all(|j| j.worker.as_ref().is_none_or(|worker| worker.is_finished()))),
                 "local broker worker busy"
             );
         }

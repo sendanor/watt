@@ -1,0 +1,206 @@
+//! Host-only reservation lifecycle for the fixed local build/test worker.
+//! No wire request constructs this policy. The current adapter has no OS
+//! affinity/cgroup enforcement; production admission and legacy-lock migration
+//! remain deliberately disabled. This route is for coordinated isolated pilots.
+use super::{admission, digest, directory, Project, Scratch};
+use anyhow::{ensure, Context, Result};
+use std::collections::BTreeSet;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// The trusted operator chooses conservative resource reservations, captures
+/// current physical-host availability separately, and retains profile files.
+/// None of these parameters are deserialized from a project or MCP request.
+pub struct Policy {
+    pool: admission::Pool,
+    cpus: BTreeSet<u32>,
+    memory: u64,
+    disk: u64,
+    profile_root: PathBuf,
+    profile_identity: (u64, u64),
+}
+impl Policy {
+    pub fn new(
+        pool: admission::Pool,
+        cpus: BTreeSet<u32>,
+        memory: u64,
+        disk: u64,
+        profile_root: PathBuf,
+    ) -> Result<Self> {
+        ensure!(
+            !cpus.is_empty() && memory > 0 && disk > 0,
+            "missing host reservation policy"
+        );
+        let profile_identity = admission::checked_private_root(&profile_root)?;
+        Ok(Self {
+            pool,
+            cpus,
+            memory,
+            disk,
+            profile_root,
+            profile_identity,
+        })
+    }
+    pub(super) fn pool(&self) -> &admission::Pool {
+        &self.pool
+    }
+    pub(super) fn check(&self, project: &Project) -> Result<()> {
+        ensure!(
+            project.reserved_compiler,
+            "project has no reviewed sealed compiler"
+        );
+        ensure!(
+            admission::checked_private_root(&self.profile_root)? == self.profile_identity,
+            "profile root changed"
+        );
+        ensure!(
+            admission::checked_private_root(&project.storage)? == project.storage_id,
+            "private job storage changed"
+        );
+        for (root, id) in [
+            (&project.root, project.root_id),
+            (&project.storage, project.storage_id),
+            (&project.output, project.output_id),
+        ] {
+            ensure!(
+                directory(root)? == id
+                    && id != self.profile_identity
+                    && !root.starts_with(&self.profile_root)
+                    && !self.profile_root.starts_with(root),
+                "profile root overlaps project directory"
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn prepare(
+        &self,
+        project: &Project,
+        name: &str,
+        mut scratch: Scratch,
+    ) -> Result<Reservation> {
+        self.check(project)?;
+        let profiles = self.profile_root.join(name);
+        DirBuilder::new().mode(0o700).create(&profiles)?;
+        let mut profile_guard = Scratch(profiles.clone());
+        let claim = admission::Claim::isolated(
+            self.cpus.clone(),
+            self.memory,
+            self.disk,
+            &[(&project.compiler, &project.pin)],
+            &scratch.0,
+            &profiles,
+        )?;
+        // Metadata/seal checks precede the digest read; the reviewed exact
+        // immutable toolchain is also rechecked before and after execution.
+        ensure!(
+            fs::symlink_metadata(&project.compiler)?.mode() & 0o111 != 0
+                && digest(&project.compiler)? == project.pin,
+            "sealed compiler identity changed or not executable"
+        );
+        let ticket = match self.pool.submit(claim) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                // A failed post-rename directory sync can leave a pending
+                // ticket committed without a returned token. Keep its exact
+                // roots for verified operator recovery, never reset it.
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    scratch.0.clear();
+                    profile_guard.0.clear();
+                }
+                return Err(error)
+                    .context("submit host reservation; inspect uncertain durable state on error");
+            }
+        };
+        profile_guard.0.clear();
+        Ok(Reservation {
+            state: State::Pending {
+                pool: self.pool.clone(),
+                ticket,
+            },
+            scratch,
+            profiles,
+            safe: Arc::new(AtomicBool::new(true)),
+            launched: false,
+            released: false,
+        })
+    }
+}
+
+enum State {
+    Pending {
+        pool: admission::Pool,
+        ticket: admission::Ticket,
+    },
+    Active(admission::Lease),
+}
+/// Retained in the Project, not moved into the spawn closure. A lost or
+/// failed worker cannot lose its token or allow cleanup of live private files.
+pub(super) struct Reservation {
+    state: State,
+    scratch: Scratch,
+    pub(super) profiles: PathBuf,
+    pub(super) safe: Arc<AtomicBool>,
+    launched: bool,
+    released: bool,
+}
+impl Reservation {
+    pub(super) fn start(&mut self, available: &admission::Available) -> Result<bool> {
+        let State::Pending { pool, ticket } = &self.state else {
+            anyhow::bail!("reservation already started")
+        };
+        let Some(lease) = pool.try_start(*ticket, available)? else {
+            return Ok(false);
+        };
+        self.state = State::Active(lease);
+        Ok(true)
+    }
+    pub(super) fn before_spawn(&mut self) {
+        self.safe.store(false, Ordering::Release);
+    }
+    pub(super) fn spawned(&mut self) {
+        self.launched = true;
+    }
+    pub(super) fn spawn_failed(&mut self) {
+        self.safe.store(true, Ordering::Release);
+    }
+    pub(super) fn settle(&mut self) -> Result<()> {
+        ensure!(
+            self.safe.load(Ordering::Acquire),
+            "reserved worker not confirmed stopped and reaped"
+        );
+        if self.released {
+            return Ok(());
+        }
+        match &mut self.state {
+            State::Pending { pool, ticket } => pool
+                .cancel(*ticket)
+                .context("cancel pending host admission")?,
+            State::Active(lease) => lease.release().context("release host admission")?,
+        }
+        self.released = true;
+        // The actual process and all output readers are done and the durable
+        // reservation has retired. Scratch is now safe to delete. Keep actual
+        // raw profiles for the operator; a never-launched empty directory has
+        // no result to retain.
+        if !self.launched {
+            let _ = fs::remove_dir(&self.profiles);
+        }
+        Ok(())
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.released {
+            // Durable ledger still reserves these exact roots. Preserve the
+            // private evidence rather than invalidating a possible active job.
+            self.scratch.0.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/build_reserved.rs"]
+mod tests;
