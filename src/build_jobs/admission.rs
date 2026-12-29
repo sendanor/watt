@@ -45,15 +45,73 @@ fn physical(path: &Path) -> Result<fs::Metadata> {
     check(meta.is_dir() || meta.is_file(), "unsupported resource kind")?;
     Ok(meta)
 }
-// Obtain the kernel mount ID of the actual opened inode, not a lexical or
-// device-number approximation. Different bind mounts have distinct mount IDs.
-fn mount_id(path: &Path) -> Result<u64> {
-    let meta = physical(path)?;
-    let file = File::open(path)?;
+// The same Linux O_PATH/O_NOFOLLOW flags used by the sealed snapshot
+// adapter. Never open a resource for I/O just to discover its mount identity.
+const O_PATH: i32 = 0x20_0000;
+const O_NONBLOCK: i32 = 0x800;
+fn no_follow() -> Result<i32> {
+    if cfg!(target_arch = "aarch64") {
+        Ok(0x8000)
+    } else if cfg!(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64"
+    )) {
+        Ok(0x2_0000)
+    } else {
+        Err(invalid("unsupported Linux admission file flags"))
+    }
+}
+fn descriptor(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+// Pin one basename at a time: an intermediate symlink cannot be followed
+// after its predecessor was checked. O_PATH never invokes FIFO/device I/O.
+fn pin_path(path: &Path) -> Result<File> {
+    use std::path::Component;
+    check(path.is_absolute(), "relative resource path")?;
+    let flags = O_PATH | no_follow()?;
+    let mut current = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open("/")?;
+    for component in path.components().skip(1) {
+        let Component::Normal(name) = component else {
+            return Err(invalid("invalid resource component"));
+        };
+        check(
+            current.metadata()?.is_dir(),
+            "expected pinned directory without symlinks",
+        )?;
+        current = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(descriptor(&current).join(name))?;
+    }
+    Ok(current)
+}
+fn same_meta(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    id(a) == id(b) && a.file_type() == b.file_type() && a.uid() == b.uid() && a.mode() == b.mode()
+}
+fn checked_pin(path: &Path, expected: Option<Identity>) -> Result<(File, fs::Metadata)> {
+    trusted_ancestors(path)?;
+    let before = physical(path)?;
+    let file = pin_path(path)?;
+    let pinned = file.metadata()?;
     check(
-        id(&meta) == id(&file.metadata()?),
-        "resource changed opening mount identity",
+        (pinned.is_dir() || pinned.is_file())
+            && same_meta(&before, &pinned)
+            && expected.is_none_or(|value| value == id(&pinned)),
+        "resource changed opening pinned identity",
     )?;
+    trusted_ancestors(path)?;
+    check(
+        same_meta(&physical(path)?, &pinned),
+        "resource path changed after pin",
+    )?;
+    Ok((file, pinned))
+}
+fn fd_mount_id(file: &File) -> Result<u64> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
     let mut ids = info
         .lines()
@@ -63,6 +121,16 @@ fn mount_id(path: &Path) -> Result<u64> {
         .ok_or_else(|| invalid("missing resource mount ID"))?)?;
     check(ids.next().is_none(), "ambiguous resource mount ID")?;
     Ok(value)
+}
+fn mount_probe(path: &Path, expected: Identity) -> Result<(fs::Metadata, u64)> {
+    let (file, pinned) = checked_pin(path, Some(expected))?;
+    let mount = fd_mount_id(&file)?;
+    trusted_ancestors(path)?;
+    check(
+        same_meta(&physical(path)?, &pinned) && same_meta(&file.metadata()?, &pinned),
+        "resource changed during mount probe",
+    )?;
+    Ok((pinned, mount))
 }
 fn namespace_id() -> Result<Identity> {
     Ok(id(&fs::metadata("/proc/self/ns/mnt")?))
@@ -231,10 +299,9 @@ struct Resource {
     mode: Mode,
 }
 impl Resource {
-    fn new(path: &Path, mode: Mode) -> Result<Self> {
-        let meta = physical(path)?;
+    fn check_mode(meta: &fs::Metadata, mode: &Mode) -> Result<()> {
         let owner = uid()?;
-        match &mode {
+        match mode {
             Mode::Read(pin) => {
                 // The caller has verified the full artifact manifest. This
                 // additional local check prevents claiming a writable root as
@@ -250,21 +317,26 @@ impl Resource {
                 meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0,
                 "expected host-owned mutable directory",
             )?,
-            Mode::PrivateWrite => {
-                private_directory(path)?;
-            }
+            Mode::PrivateWrite => check(
+                meta.is_dir() && meta.uid() == owner && meta.mode() & 0o777 == 0o700,
+                "expected owner-private resource",
+            )?,
         }
+        Ok(())
+    }
+    fn new(path: &Path, mode: Mode) -> Result<Self> {
+        let (_file, meta) = checked_pin(path, None)?;
+        Self::check_mode(&meta, &mode)?;
         Ok(Self {
             path: path.to_owned(),
             identity: id(&meta),
             mode,
         })
     }
-    fn verify(&self) -> Result<()> {
-        check(
-            Self::new(&self.path, self.mode.clone())? == *self,
-            "resource identity changed",
-        )
+    fn verify_mount(&self) -> Result<u64> {
+        let (pinned, mount) = mount_probe(&self.path, self.identity)?;
+        Self::check_mode(&pinned, &self.mode)?;
+        Ok(mount)
     }
     fn overlaps(&self, other: &Self) -> bool {
         self.identity == other.identity
@@ -383,12 +455,12 @@ impl Claim {
         let root = &pool.root;
         let root_ancestors = ancestors_ids(root)?;
         for r in &self.resources {
-            r.verify()?;
+            trusted_ancestors(&r.path)?;
             // Deliberately support only a single backing mount and mount
             // namespace in this local primitive. A bind alias has a different
             // mount ID, even when device/inode match; submounts are refused.
             check(
-                mount_id(&r.path)? == pool.mount,
+                r.verify_mount()? == pool.mount,
                 "resource crosses host admission mount",
             )?;
             no_nested_mount(&r.path, points)?;
@@ -740,22 +812,28 @@ impl Pool {
             "invalid admission budget",
         )?;
         trusted_ancestors(root)?;
+        let identity = private_directory(root)?;
         let pool = Self {
             root: root.to_owned(),
-            identity: private_directory(root)?,
+            identity,
             gate: None,
             epoch: None,
             namespace: namespace_id()?,
-            mount: mount_id(root)?,
+            mount: mount_probe(root, identity)?.1,
             budget,
         };
         pool.mount_view()?;
         Ok(pool)
     }
     fn mount_view(&self) -> Result<Vec<PathBuf>> {
+        let (pinned, mount) = mount_probe(&self.root, self.identity)?;
         check(
-            namespace_id()? == self.namespace && mount_id(&self.root)? == self.mount,
-            "admission mount namespace changed",
+            namespace_id()? == self.namespace
+                && mount == self.mount
+                && pinned.is_dir()
+                && pinned.uid() == uid()?
+                && pinned.mode() & 0o777 == 0o700,
+            "admission mount namespace or root changed",
         )?;
         let points = mountpoints()?;
         no_nested_mount(&self.root, &points)?;
@@ -774,8 +852,14 @@ impl Pool {
         let existing = || -> Result<File> {
             let m = fs::symlink_metadata(&p)?;
             control(&m)?;
-            let f = OpenOptions::new().read(true).write(true).open(&p)?;
-            check(id(&f.metadata()?) == id(&m), "admission gate changed")?;
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(no_follow()? | O_NONBLOCK)
+                .open(&p)?;
+            let opened = f.metadata()?;
+            control(&opened)?;
+            check(same_meta(&opened, &m), "admission gate changed")?;
             Ok(f)
         };
         let (f, created) = if initialize {
@@ -824,8 +908,13 @@ impl Pool {
         let p = self.root.join("ledger");
         let m = fs::symlink_metadata(&p)?;
         control(&m)?;
-        let f = File::open(&p)?;
-        check(id(&f.metadata()?) == id(&m), "ledger changed")?;
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(no_follow()? | O_NONBLOCK)
+            .open(&p)?;
+        let opened = f.metadata()?;
+        control(&opened)?;
+        check(same_meta(&opened, &m), "ledger changed")?;
         let mut text = String::new();
         f.take(MAX_LEDGER + 1).read_to_string(&mut text)?;
         check(
@@ -868,7 +957,16 @@ impl Pool {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             fs::rename(&temp, self.root.join("ledger"))?;
-            File::open(&self.root)?.sync_all()?;
+            let (pinned, meta) = checked_pin(&self.root, Some(self.identity))?;
+            check(meta.is_dir(), "admission root not a directory")?;
+            // Reopen only the already-pinned directory, never a pathname
+            // which could have been replaced by a FIFO/device.
+            let directory = File::open(descriptor(&pinned))?;
+            check(
+                same_meta(&directory.metadata()?, &meta),
+                "admission directory changed opening for sync",
+            )?;
+            directory.sync_all()?;
             Ok(())
         })();
         if result.is_err() {

@@ -491,13 +491,22 @@ fn ledger_ancestor_and_mount_alias_checks_fail_closed() {
     // A real different mount, when present, cannot be declared as an
     // independent resource even if its owner/permissions are otherwise safe.
     let temp = std::env::temp_dir().canonicalize().unwrap();
-    if mount_id(&temp).unwrap() != p.mount {
+    if fd_mount_id(&pin_path(&temp).unwrap()).unwrap() != p.mount {
         let external = temp.join(format!("watt-admission-external-{}", std::process::id()));
         let mut dir = fs::DirBuilder::new();
         use std::os::unix::fs::DirBuilderExt;
         dir.mode(0o700);
         dir.create(&external).unwrap();
-        let result = p.submit(f.heavy("other-mount", &external, &[1], 5, 5));
+        let result = Claim::mutating(
+            cpu(&[1]),
+            5,
+            5,
+            &[],
+            &[&external],
+            &f.dir("other-scratch"),
+            &f.dir("other-profiles"),
+        )
+        .and_then(|claim| p.submit(claim));
         fs::remove_dir(&external).unwrap();
         assert!(result.is_err());
     }
@@ -519,4 +528,104 @@ fn busy_short_ledger_lock_has_bounded_wait_and_no_mutation() {
     let t = p.submit(claim).unwrap();
     assert_eq!(t.number, 1);
     p.cancel(t).unwrap();
+}
+
+#[test]
+fn untrusted_ancestor_and_replaced_resource_fail_before_mount_admission() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let parent = f.dir("resource-parent");
+    let artifact = parent.join("artifact");
+    fs::write(&artifact, b"sealed").unwrap();
+    fs::set_permissions(&artifact, fs::Permissions::from_mode(0o400)).unwrap();
+    let t = p.submit(f.light("short", &artifact, &[2], 5, 5)).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    let err = p
+        .try_start(t, &free())
+        .err()
+        .expect("untrusted ancestor must fail");
+    assert!(err.to_string().contains("untrusted admission ancestor"));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let old = parent.join("prior");
+    let prior_id = id(&fs::metadata(&artifact).unwrap());
+    fs::rename(&artifact, &old).unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&artifact)
+        .status()
+        .unwrap()
+        .success());
+    assert!(p.try_start(t, &free()).is_err());
+    assert!(mount_probe(&artifact, prior_id).is_err());
+    p.cancel(t).unwrap();
+    fs::remove_file(&artifact).unwrap();
+    fs::write(&artifact, b"new").unwrap();
+    fs::set_permissions(&artifact, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(mount_probe(&artifact, prior_id).is_err());
+}
+
+#[test]
+fn fifo_pin_worker() {
+    let Some(path) = std::env::var_os("WATT_ADMISSION_FIFO_CHILD") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    use std::os::unix::fs::FileTypeExt;
+    // O_PATH must pin even a FIFO for metadata only without a writer. Actual
+    // admission rejects its kind, and no-follow pins a symlink as a link.
+    let pinned = pin_path(&path).unwrap();
+    assert!(pinned.metadata().unwrap().file_type().is_fifo());
+    assert!(checked_pin(&path, None).is_err());
+    let link = path.with_file_name("fifo-link");
+    let pinned = pin_path(&link).unwrap();
+    assert!(pinned.metadata().unwrap().file_type().is_symlink());
+    assert!(checked_pin(&link, None).is_err());
+}
+
+#[test]
+fn pinned_fifo_and_symlink_probe_is_bounded_without_io() {
+    let f = Fixture::new();
+    let fifo = f.0.join("fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    std::os::unix::fs::symlink(&fifo, f.0.join("fifo-link")).unwrap();
+    let name = format!(
+        "{}::fifo_pin_worker",
+        module_path!().split_once("::").unwrap().1
+    );
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.env_clear()
+        .env("HOME", std::env::var_os("HOME").unwrap())
+        .env("WATT_ADMISSION_FIFO_CHILD", &fifo)
+        .args([name.as_str(), "--exact"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("FIFO mount probe blocked: {result:?}");
+            }
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
 }

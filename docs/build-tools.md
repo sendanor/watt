@@ -235,7 +235,10 @@ capacity are host inputs, not public job parameters. Resource overlap includes
 canonical ancestry and inode identity; incompatible seals cannot share a root.
 The local primitive requires the same actual kernel mount ID and mount namespace
 for ledger and resource roots, rejects nested mounts and untrusted ancestors,
-and revalidates every active root before further admission. Cross-mount and
+and revalidates every active root before further admission. Ancestor trust is
+checked before and after each probe; the mount ID and mode are obtained from
+an inode-checked, no-follow O_PATH descriptor, never by opening a resource
+for I/O. Cross-mount and
 cross-namespace resources require a future physical-host coordinator, not a
 lexical alias exception. The short ledger lock serializes only state transactions;
 contention retries are bounded at 250 ms, then the caller may reschedule. A compatible light
