@@ -140,6 +140,13 @@ A wrapping `i32.add` to compute the address could change which accesses
 trap. Check [the scalar example](../tests/simd-reads.wat.txt) with aligned,
 unaligned and end-of-memory addresses.
 
+`SIMD_I32_STORE_QUAD` requires four consecutive stores of independent i32
+parameters in one unshared memory32. The constant base and all four offsets
+must fit in the initial allocation. The [example](../tests/simd-writes.wat.txt)
+fills the last 16 bytes of a page. Shifting the base one byte higher makes
+the fourth store trap after the first three have changed memory. A single
+`v128.store` would trap before writing anything, so the linter skips that case.
+
 The native linter checks its source snapshot first and passes the same
 bytes to the bundled source tool. Its private `simd-hints` record contains
 only the suggestions. WATTLE and Studio use the same detector when rendering

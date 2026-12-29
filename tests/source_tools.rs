@@ -111,6 +111,35 @@ fn contiguous_load_hints_require_the_exact_address_sequence() {
     }
 }
 
+#[test]
+fn store_advice_requires_every_byte_to_fit_on_the_first_call() {
+    let p = Project::new("simd-writes");
+    let file = "writes.wat";
+    let source = include_str!("simd-writes.wat.txt");
+    let args = ["lint", file, "--strict", "--json", "--simd-hints"];
+    p.put(file, source);
+    let plain = parse(&p.cli(&args[..4], 0));
+    let mut report = parse(&p.cli(&args, 0));
+    let hints = report.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(report, plain);
+    assert_eq!(hints.as_array().unwrap().len(), 1);
+    assert_eq!(hints[0]["code"], "SIMD_I32_STORE_QUAD");
+    assert_eq!(hints[0]["op"], "i32.store");
+    assert_eq!(
+        hints[0]["span"]["start"],
+        source.find("(i32.store").unwrap()
+    );
+    assert_eq!(hints[0]["span"]["end"], source.trim_end().len() - 2);
+    for changed in [
+        source.replace("65520", "65521"),
+        source.replace("offset=12", "offset=10"),
+    ] {
+        p.put(file, &changed);
+        assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
+        assert_eq!(p.read(file), changed.as_bytes());
+    }
+}
+
 fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
     json!({"revision":revision,"edits":[{"id":id,"old":old,"value":value}]})
 }

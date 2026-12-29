@@ -2908,6 +2908,23 @@ test("SIMD suggestions retain checked file positions and leave strict lint read-
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
+test("SIMD write advice excludes even a single byte outside the initial memory", async () => {
+  const owner = "simd-writes";
+  const source = read("tests/simd-writes.wat.txt", "utf8");
+  const entries = [["fits.wat", source], ["partial.wat", source.replaceAll("65520", "65521")]];
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const before = await snapshot(env.DB, owner);
+  const codes = async file => {
+    const raw = `lint ${file} --strict --simd-hints --json`;
+    const reply = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.ok(reply.output, reply.error);
+    return JSON.parse(reply.output).hints.map(item => item.code);
+  };
+  assert.deepEqual(await codes("fits.wat"), ["SIMD_I32_STORE_QUAD"]);
+  assert.deepEqual(await codes("partial.wat"), []);
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+});
+
 test("source-only review needs no implementation or publication", async () => {
   const user = "unlinked";
   const source = '(module\n  ;; TODO Finish integration\n  (func (export "probe") (result i32) call $missing))\n';

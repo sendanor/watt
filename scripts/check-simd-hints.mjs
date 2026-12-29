@@ -250,6 +250,7 @@ try {
     `(module (memory (export "memory") ${limit})\n  (func (export "store") ${storeParams}\n    ${body.join("\n    ")}))`
   const storeBody = stores(65520)
   const storeSource = storeFixture(storeBody)
+  assert.equal(readFileSync(new URL("../tests/simd-writes.wat.txt", import.meta.url), "utf8"), storeSource + "\n")
   const storeDefault = report(storeSource, ["--strict"])
   const { hints: storeHints, ...withoutStoreHints } = report(storeSource, ["--simd-hints", "--strict"])
   assert.deepEqual(withoutStoreHints, storeDefault)
