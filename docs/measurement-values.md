@@ -52,4 +52,4 @@ Each argument and result is the exact bit pattern written as lowercase hexadecim
 
 The host binds the arguments once and allocates output slots before each timed interval. The production, instrumented and optional sampled runs start on independent instances. A result difference, including a change to any float bit, fails the profile. The production binary stays untouched. The [pprof export](../bootstrap/measure.md#export-a-counter-profile) contains counters and stacks. Save the JSON report alongside it for the signature, arguments and results.
 
-These examples use the native host. A separately deployed WATT Studio can support a different set of profile signatures. The benchmark format and input generator are unchanged.
+WATT Studio can profile a numeric export with no arguments, including an empty or multi-value result. Its shell can carry ordered operands, but the interpreter in this checkout rejects `--arg` before invoking the target. Use the native CLI or local WATTLE for the examples above. The benchmark format and input generator are unchanged.
