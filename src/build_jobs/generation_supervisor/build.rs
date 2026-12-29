@@ -1488,7 +1488,6 @@ mod tests {
         monitor.reserve_products(0, 0)?;
         monitor.reserve_products(65536, 0)?;
         monitor.reserve_products(1, 12288)?;
-        assert!(monitor.reserve_products(1, cap).is_err());
         assert!(monitor.reserve_products(cap, 0).is_err());
         assert!(monitor.reserve_products(u64::MAX, 0).is_err());
         let output = work.join("result.wasm");
@@ -1504,6 +1503,7 @@ mod tests {
             fs::write(path, &bytes)?;
             File::open(path)?.sync_all()?;
         }
+        assert!(monitor.reserve_products(1, cap).is_err());
         let allocated = |paths: &[&Path]| -> Result<u64> {
             paths
                 .iter()
