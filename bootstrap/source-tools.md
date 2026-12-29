@@ -166,6 +166,18 @@ the scalar stores' modulo truncation. Saturating narrowing changes bytes for
 some inputs. Keep the original base and first offset in `v128.store`, and
 include packing when measuring the cost.
 
+`SIMD_I32_ARRAY_ADD` recognizes a folded in-place i32 update loop at
+function entry. The function initializes one named i32 local with a
+four-byte-aligned literal address. The loop loads and stores that address,
+adds one nonzero i32 literal with wrapping arithmetic, and advances the
+cursor by four. The only branch compares the updated cursor to a literal
+exclusive end with `i32.lt_u` and repeats the same loop. The matching loop name
+or numeric depth zero resolves the branch. The nonempty range must
+fit in one unshared memory32's initial allocation and have no partial
+16-byte group. The optional final read returns the cursor. Keep this final
+value and the byte range if using `v128.load`, `i32x4.add` with a splatted
+increment, and `v128.store`. Measure the whole loop with the same input.
+
 The native linter checks its source snapshot first and passes the same
 bytes to the bundled source tool. Its private `simd-hints` record contains
 only the suggestions. WATTLE and Studio use the same detector when rendering

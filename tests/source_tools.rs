@@ -418,6 +418,120 @@ fn narrow_store_advice_requires_exact_ranges_and_modular_lanes() {
     }
 }
 
+#[test]
+fn array_update_advice_requires_an_exact_in_bounds_loop() {
+    let p = Project::new("simd-array-update");
+    let file = "array.wat";
+    let source = r#"(module (memory 1 1)
+  (func (result i32) (local $p i32)
+    (local.set $p (i32.const 16))
+    (; λ ;) (loop $again
+      (i32.store (local.get $p) (i32.add (i32.load (local.get $p)) (i32.const -3)))
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br_if $again (i32.lt_u (local.get $p) (i32.const 64))))
+    local.get $p))"#
+        .replace('\n', "\r\n");
+    let anonymous = source
+        .replace("(loop $again", "(loop")
+        .replace("br_if $again", "br_if 0");
+    let no_result = anonymous
+        .replace(" (result i32)", "")
+        .replace("\r\n    local.get $p", "");
+    let cases = [
+        ("anonymous.wat", anonymous),
+        ("void.wat", no_result.clone()),
+        ("exit.wat", no_result.replace("br_if 0", "br_if 1")),
+        ("tail.wat", source.replace("i32.const 64", "i32.const 60")),
+        ("empty.wat", source.replace("i32.const 64", "i32.const 16")),
+        (
+            "out-of-bounds.wat",
+            source.replace("i32.const 64", "i32.const 65552"),
+        ),
+        (
+            "wrap.wat",
+            source
+                .replace("i32.const 16", "i32.const 0xfffffff0")
+                .replace("i32.const 64", "i32.const 0"),
+        ),
+        (
+            "other-base.wat",
+            source
+                .replace("(local $p i32)", "(local $p i32) (local $other i32)")
+                .replace("i32.load (local.get $p)", "i32.load (local.get $other)"),
+        ),
+        (
+            "memarg.wat",
+            source.replace("i32.load (local.get $p)", "i32.load offset=4 (local.get $p)"),
+        ),
+        ("stride.wat", source.replace("i32.const 4", "i32.const 8")),
+        ("signed.wat", source.replace("i32.lt_u", "i32.lt_s")),
+        ("identity.wat", source.replace("i32.const -3", "i32.const 0")),
+        (
+            "effect.wat",
+            source.replace(
+                "(br_if $again",
+                "(i32.store8 (i32.const 0) (i32.const 1)) (br_if $again",
+            ),
+        ),
+        (
+            "multiple.wat",
+            source.replace("(memory 1 1)", "(memory 1 1) (memory 1 1)"),
+        ),
+    ];
+    p.put(file, &source);
+    let mut files = vec![file];
+    for (name, changed) in &cases {
+        p.put(name, changed);
+        files.push(*name);
+    }
+    let plain = parse(&p.cli(&["lint", file, "--json", "--strict"], 0));
+    let mut reports = lint_simd_batch(&p, &files);
+    let mut report = reports.remove(0);
+    let hints = report.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(report, plain);
+    assert!(plain.get("hints").is_none());
+    assert_eq!(hints.as_array().unwrap().len(), 1);
+    let hint = &hints[0];
+    assert_eq!(hint["file"], file);
+    assert_eq!(hint["code"], "SIMD_I32_ARRAY_ADD");
+    assert_eq!(hint["op"], "i32.add");
+    assert_eq!(hint["lanes"], 4);
+    assert_eq!(
+        hint["span"],
+        json!({
+            "line":4,
+            "column":13,
+            "start":source.find("(loop $again").unwrap(),
+            "end":source.find("\r\n    local.get $p").unwrap()
+        })
+    );
+    let message = hint["message"].as_str().unwrap();
+    for term in [
+        "whole vectors",
+        "v128.load",
+        "i32x4.add",
+        "v128.store",
+        "wrapping arithmetic",
+        "final cursor",
+        "Measure",
+    ] {
+        assert!(message.contains(term), "{message}");
+    }
+    assert_eq!(
+        p.cli(&["lint", file, "--simd-hints", "--strict"], 0),
+        format!("{file}:4:13 SIMD_I32_ARRAY_ADD {message}\n")
+    );
+    assert_eq!(p.read(file), source.as_bytes());
+    for item in &reports[..2] {
+        assert_eq!(item["hints"].as_array().unwrap().len(), 1);
+        assert_eq!(item["hints"][0]["code"], "SIMD_I32_ARRAY_ADD");
+    }
+    for (item, (path, changed)) in reports[2..].iter().zip(&cases[2..]) {
+        assert_eq!(item["hints"], json!([]), "{path}: {changed}");
+        assert_eq!(p.read(path), changed.as_bytes());
+    }
+}
+
 fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
     json!({"revision":revision,"edits":[{"id":id,"old":old,"value":value}]})
 }

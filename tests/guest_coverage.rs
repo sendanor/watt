@@ -2124,6 +2124,43 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(hints, json!([]));
     }
+    let loop_add = r#"(module (memory 1)
+  (func (result i32) (local $p i32)
+    (local.set $p (i32.const 16))
+    (loop $next
+      (i32.store (local.get $p) (i32.add (i32.load (local.get $p)) (i32.const -3)))
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br_if $next (i32.lt_u (local.get $p) (i32.const 64))))
+    (local.get $p)))"#;
+    let anonymous = loop_add
+        .replace("(loop $next", "(loop")
+        .replace("br_if $next", "br_if 0")
+        .replace("i32.const -3", "i32.const 1");
+    for source in [loop_add, &anonymous] {
+        fs::write(&file, source)?;
+        let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+        assert_eq!(hints.as_array().unwrap().len(), 1);
+        assert_eq!(hints[0]["code"], "SIMD_I32_ARRAY_ADD");
+        assert_eq!(hints[0]["span"]["start"], source.find("(loop").unwrap());
+    }
+    let text = run(
+        &["lint", "simd-probe.wat", "--simd-hints", "--strict"],
+        "",
+        0,
+    )?;
+    assert!(std::str::from_utf8(&text)?.contains("v128.store"));
+    for source in [
+        loop_add.replace("i32.load (local.get $p)", "i32.load offset=4 (local.get $p)"),
+        loop_add.replace("i32.load (local.get $p)", "i32.load (i32.const 16)"),
+        loop_add.replace("(local.set $p (i32.add", "(local.set $q (i32.add"),
+        loop_add.replace("i32.const -3", "i32.const -2147483649"),
+        loop_add.replace("i32.const -3", "i32.const -3 0"),
+        loop_add.replace("i32.const 64", "i32.const 60"),
+    ] {
+        fs::write(&file, &source)?;
+        let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+        assert_eq!(hints, json!([]), "{source}");
+    }
     assert!(run(
         &["lint", "simd-probe.wat", "--simd-hints", "--style"],
         "",
