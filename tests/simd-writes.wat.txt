@@ -1,0 +1,6 @@
+(module (memory (export "memory") 1 1)
+  (func (export "store") (param $a i32) (param $b i32) (param $c i32) (param $d i32)
+    (i32.store (i32.const 65520) (local.get $a))
+    (i32.store offset=4 (i32.const 65520) (local.get $b))
+    (i32.store offset=8 (i32.const 65520) (local.get $c))
+    (i32.store offset=12 (i32.const 65520) (local.get $d))))

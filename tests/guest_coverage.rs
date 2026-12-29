@@ -1635,6 +1635,168 @@ fn private_indices(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     Ok(())
 }
 
+fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
+    use serde_json::{json, Value};
+
+    let file = dir.0.join("simd-probe.wat");
+    let add = r#"(module
+  (func $sum (param $v i32)
+    (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+    (local.set $a (i32.add (local.get $v) (local.get $v)))
+    (local.set $b (i32.add (local.get $v) (local.get $v)))
+    (local.set $c (i32.add (local.get $v) (local.get $v)))
+    (local.set $d (i32.add (local.get $v) (local.get $v)))))"#;
+    let loads = include_str!("simd-reads.wat.txt");
+    let stores = include_str!("simd-writes.wat.txt");
+    let mut expected = Vec::new();
+    for (source, code, op, advice) in [
+        (add, "SIMD_I32_QUAD", "i32.add", "i32x4.add"),
+        (loads, "SIMD_I32_LOAD_QUAD", "i32.load", "v128.load"),
+        (stores, "SIMD_I32_STORE_QUAD", "i32.store", "v128.store"),
+    ] {
+        fs::write(&file, source)?;
+        let plain: Value =
+            serde_json::from_slice(&run(&["lint", "simd-probe.wat", "--json"], "", 0)?)?;
+        let mut view: Value = serde_json::from_slice(&run(
+            &[
+                "lint",
+                "simd-probe.wat",
+                "--simd-hints",
+                "--json",
+                "--strict",
+            ],
+            "",
+            0,
+        )?)?;
+        let hints = view.as_object_mut().unwrap().remove("hints").unwrap();
+        assert_eq!(view, plain);
+        assert_eq!(hints.as_array().unwrap().len(), 1);
+        assert_eq!(hints[0]["code"], code);
+        assert_eq!(hints[0]["op"], op);
+        assert_eq!(hints[0]["lanes"], 4);
+        assert!(hints[0]["message"].as_str().unwrap().contains(advice));
+        let text = run(
+            &["lint", "simd-probe.wat", "--simd-hints", "--strict"],
+            "",
+            0,
+        )?;
+        assert!(std::str::from_utf8(&text)?.contains(advice));
+        assert_eq!(fs::read_to_string(&file)?, source);
+        expected.push(hints);
+    }
+
+    let stores_function = stores.trim_end().split_once("(func").unwrap().1;
+    let mixed = format!(
+        "{}\n  (func{stores_function}",
+        loads.trim_end().strip_suffix(')').unwrap()
+    );
+    fs::write(&file, &mixed)?;
+    let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+    assert_eq!(hints[0], expected[1][0]);
+    assert_eq!(hints[1]["code"], "SIMD_I32_STORE_QUAD");
+    assert!(hints[0]["span"]["start"].as_u64() < hints[1]["span"]["start"].as_u64());
+    assert_eq!(hints.as_array().unwrap().len(), 2);
+
+    let warning = format!(
+        "{} i32.const 1 i32.const 0 i32.add drop))",
+        add.strip_suffix("))").unwrap()
+    );
+    fs::write(&file, warning)?;
+    let report: Value = serde_json::from_slice(&run(
+        &[
+            "lint",
+            "simd-probe.wat",
+            "--simd-hints",
+            "--json",
+            "--strict",
+        ],
+        "",
+        1,
+    )?)?;
+    assert_eq!(report["hints"], expected[0]);
+    assert_eq!(report["diagnostics"][0]["code"], "REDUNDANT_ADD_ZERO");
+    let failure: Value = serde_json::from_slice(&run(
+        &[
+            "checked-query",
+            "simd-probe.wat",
+            "type mismatch",
+            "lint",
+            "--simd-hints",
+            "--json",
+        ],
+        "",
+        1,
+    )?)?;
+    assert_eq!(failure["hints"], json!([]));
+    assert!(failure["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|issue| issue["code"] == "INVALID_SOURCE"));
+
+    // The private analysis receives immutable source after the host check.
+    // Probe malformed drafts here as well so skipped shapes stay inert.
+    for source in [
+        add.replace("(param $v i32)", "(param $\"v\" i32)"),
+        add.replace("(param $v i32)", "(param $v)"),
+        add.replace("(param $v i32)", "(param $v i64)"),
+        add.replace("(param $v i32)", "(type 0) (param $v i32)"),
+        add.replacen("(local.get $v)", "(local.get 0)", 1),
+        add.replacen("(local.get $v)", "(local.get $a)", 1),
+        add.replacen("(local.get $v)", "(local.get)", 1),
+        add.replace("(local.set $d", "(local.set $c"),
+        add.replacen(
+            "(i32.add (local.get $v) (local.get $v))",
+            "(i32.add (local.get $v))",
+            1,
+        ),
+        loads.replace("1 1)", "1 1) (memory $other 1)"),
+        loads.replace(
+            "(memory $m (export \"memory\") 1 1)",
+            "(import \"env\" \"memory\" (memory 1))",
+        ),
+        loads.replace("1 1)", "1 1 shared)"),
+        loads.replace("1 1)", "i64 1)"),
+        loads.replace("offset=8", "offset=6"),
+        loads.replace("offset=8", "align=1"),
+        loads.replace("offset=8", "offset=bad"),
+        // A type use can supply bindings outside the function header.
+        // Keep the four stores unchanged and require a conservative result.
+        stores
+            .replace(
+                "(module",
+                "(module (type $sig (func (param i32 i32 i32 i32)))",
+            )
+            .replace("(param $a i32)", "(type $sig) (param $a i32)"),
+        stores.replace("65520", "65521"),
+        stores.replace("offset=12", "offset=8"),
+        stores.replace("(i32.const 65520)", "(local.get $a)"),
+        stores.replace("(local.get $d)", "(i32.load (i32.const 65520))"),
+    ] {
+        fs::write(&file, &source)?;
+        let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+        assert_eq!(hints, json!([]), "{source}");
+    }
+
+    fs::write(&file, loads.replace("1 1)", "1)"))?;
+    let implicit_maximum: Value =
+        serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+    assert_eq!(implicit_maximum[0]["code"], "SIMD_I32_LOAD_QUAD");
+    assert!(run(
+        &["lint", "simd-probe.wat", "--simd-hints", "--style"],
+        "",
+        2
+    )?
+    .is_empty());
+    assert!(run(
+        &["lint", "simd-probe.wat", "--simd-hints", "--simd-hints"],
+        "",
+        2
+    )?
+    .is_empty());
+    Ok(())
+}
+
 #[test]
 fn shell_and_tools_source_lines() -> Result<()> {
     use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -1933,6 +2095,15 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["ls"], "", 0)?;
             let help = run(&["help"], "", 0)?;
             assert!(help.starts_with(b"WATT shell") && help.ends_with(b"disk changes.\n"));
+            assert!(std::str::from_utf8(&help)?.contains("--simd-hints"));
+            let lint_help = run(&["help", "lint"], "", 0)?;
+            assert!(std::str::from_utf8(&lint_help)?.contains("--simd-hints"));
+            run(
+                &["lint", "src", "--simd-hints", "--strict", "--json"],
+                "",
+                0,
+            )?;
+            run(&["lint", "src", "--simd-hints", "--source-only"], "", 2)?;
             assert_eq!(help, run(&["--help"], "", 0)?);
             assert_eq!(help, run(&["-h"], "", 0)?);
             assert_eq!(help, run(&["watt"], "", 0)?);
@@ -2224,6 +2395,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
             diagnostic_locations(&dir, &mut run)?;
             duplicate_regions(&dir, &mut run)?;
             private_indices(&dir, &mut run)?;
+            simd_hint_lines(&dir, &mut run)?;
             let patch = include_str!("fields.patch.json");
             let request = dir.0.join("edit");
             fs::write(&file, include_str!("../examples/source/docs.watt"))?;

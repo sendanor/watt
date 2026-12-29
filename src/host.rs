@@ -24,7 +24,7 @@ pub(crate) mod type_query;
 use cache::load;
 mod loader;
 mod policy;
-pub(crate) use loader::Rejection;
+pub(crate) use loader::{simd_hint_record, Rejection};
 pub(crate) use policy::{metadata, saved_target};
 
 #[derive(Clone, Copy, PartialEq)]

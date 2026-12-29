@@ -6799,3 +6799,37 @@ fn vectors_keep_scalar_suite_bindings_and_disk_results() {
         assert_eq!(snapshot(), saved);
     }
 }
+
+#[test]
+fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
+    let p = workspace("simd-lint-session", false);
+    let source = include_str!("simd-writes.wat.txt");
+    put(&p, "fits.wat", source);
+    put(&p, "tail.wat", &source.replace("65520", "65521"));
+    p.put("fits.wat", source);
+    let before = p.read("dev");
+    let native: serde_json::Value = serde_json::from_str(&p.cli(
+        &["lint", "fits.wat", "--simd-hints", "--json", "--strict"],
+        0,
+    ))
+    .unwrap();
+    let log = script(
+        &p,
+        "lint fits.wat --strict --simd-hints --json\n\
+         lint fits.wat --strict --json\n\
+         lint tail.wat --strict --simd-hints --json\n",
+        0,
+    );
+    let reports: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(reports.len(), 3);
+    assert_eq!(reports[0], native);
+    let mut plain = native;
+    let hints = plain.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(hints[0]["code"], "SIMD_I32_STORE_QUAD");
+    assert_eq!(reports[1], plain);
+    assert_eq!(reports[2]["hints"], serde_json::json!([]));
+    assert_eq!(p.read("dev"), before);
+}
