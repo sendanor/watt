@@ -15,6 +15,9 @@ use std::sync::atomic::AtomicBool;
 #[path = "wire_fixture.rs"]
 pub mod wire_fixture;
 
+#[path = "service_cases.rs"]
+mod service_cases;
+
 fn tool(name: &str) -> Result<Tool> {
     let path = PathBuf::from(env::var(name)?);
     let digest = env::var(format!("{name}_SHA256"))?;
@@ -221,6 +224,10 @@ fn broker_coverage_needs_separate_operator_approval() -> Result<()> {
                 "restart" => restart(true),
                 "producer" => produce_approved(true),
                 "gate" => exercise_gate(),
+                "withdraw" | "abandon" | "recover" => {
+                    service_cases::authorize()?;
+                    exercise_role(None, Some(&role))
+                }
                 _ => anyhow::bail!("unknown broker coverage role"),
             }
         }
@@ -534,6 +541,10 @@ fn restart(coverage: bool) -> Result<()> {
 }
 
 fn exercise(prior: Option<Evidence>) -> Result<()> {
+    exercise_role(prior, None)
+}
+
+fn exercise_role(prior: Option<Evidence>, role: Option<&str>) -> Result<()> {
     let module_pin = env::var("WATT_BROKER_MODULE_SHA256")?;
     ensure!(
         module_pin.len() == 64
@@ -581,13 +592,20 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
         )?)?
         .enforce()?;
     let products = PathBuf::from(env::var("WATT_BROKER_PRODUCTS")?);
-    let policy = if prior.is_some() {
+    let policy = if prior.is_some() || matches!(role, Some("abandon" | "recover")) {
         policy.open_retained_products(products)?
     } else {
         policy.retained_products(products)?
     };
-    let scratch = claim_scratch(&config.scratch)?;
-    let profiles = claim_scratch(&config.profiles)?;
+    let claim = |path: &Path| {
+        if role == Some("recover") {
+            service_cases::claim_unsettled(path)
+        } else {
+            claim_scratch(path)
+        }
+    };
+    let scratch = claim(&config.scratch)?;
+    let profiles = claim(&config.profiles)?;
     let make = || {
         Project::open_reserved(
             config.project.clone(),
@@ -670,6 +688,32 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
         bytes: 131072,
         jobs: 3,
     };
+    if let Some(role) = role {
+        let limits = manager::Limits {
+            cpu_percent: 50,
+            memory_bytes: worker_policy.memory_bytes,
+            tasks: host.tasks,
+            runtime: Duration::from_secs(60),
+            stop: Duration::from_millis(1500),
+        };
+        let case = service_cases::Case {
+            config: &config,
+            policy: &policy,
+            worker: &worker,
+            gate: &gate,
+            limits,
+            journal: &journal_root,
+            capacity: limit,
+            reference: &module_pin,
+            verify: &verify,
+            budget: &budget,
+        };
+        case.run(role, project)?;
+        verify()?;
+        check_empty(&scratch, &config.scratch)?;
+        check_empty(&profiles, &config.profiles)?;
+        return Ok(());
+    }
     let config_hash: [u8; 32] = Sha256::digest(&original).into();
     let (observed, old) = if let Some(prior) = prior {
         ensure!(

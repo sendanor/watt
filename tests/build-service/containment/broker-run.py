@@ -116,7 +116,7 @@ def retention_reserve(lengths):
     return total
 
 
-def ledger(root, plan, ticket):
+def ledger(root, plan, ticket, *, loss=False):
     # No pending or active jobs. Enrollment replaces the v3 header and
     # leaves exactly the authenticated store and its retained charge.
     path = root / "ledger"
@@ -141,6 +141,10 @@ def ledger(root, plan, ticket):
         total = 0
         for record in journal["records"]:
             state = record["state"]
+            if loss and state["state"] == "WorkerLost":
+                require(journal["generation"] == 2 and ticket == 3 and bytes(state["archive"]).hex() ==
+                        digest(root / "loss-archive" / "manifest.json"), "wrong loss archive")
+                continue
             if state["state"] in ("Terminal", "WorkerCancelled"):
                 continue
             require(state["state"] == "WorkerTerminal", "uncertain retirement")
@@ -321,7 +325,11 @@ def controller(root, request):
     require(unit.name == request["unit"], "wrong controller unit")
     controls = {k: (unit / k).read_text().strip() for k in
                 ("cpu.max", "memory.max", "memory.swap.max", "pids.max")}
-    require(controls == {"cpu.max": "50000 100000", "memory.max": str(MEMORY),
+    targeted = request.get("service_cases") == "withdraw-loss-recover"
+    if targeted:
+        require(cpu == 4, "service case reservation must be CPU4")
+    quota_us = 100000 if targeted else 50000
+    require(controls == {"cpu.max": f"{quota_us} 100000", "memory.max": str(MEMORY),
                          "memory.swap.max": "0", "pids.max": str(TASKS)}, "wrong live ceilings")
     save(root / "controller.json", dict(unit=str(unit), identity=identity(unit), cpu=cpu,
          values=controls, free=capacity(root, floor), namespace=identity(Path("/proc/self/ns/mnt")),
@@ -336,6 +344,12 @@ def controller(root, request):
     env = dict(pins, HOME=str(root), TMPDIR=str(root / "tmp"), RAYON_NUM_THREADS="1",
                WATT_BROKER_PROOF="1", WATT_BROKER_JOURNAL=str(root / "journal"),
                WATT_BROKER_PRODUCTS=str(root / "products"))
+
+    if targeted:
+        require(request.get("coverage") is True and pins["WATT_GATE"] == pins["WATT_BUILD_CLI"],
+                "expected dedicated unit and sealed CLI")
+        env.update(WATT_BROKER_SERVICE_CASES=request["service_cases"], WATT_BROKER_PARENT=str(os.getpid()))
+        (root / "interrupted-raw").mkdir(mode=0o700)
 
     def run(label, argv, cwd=root, exchange=None):
         start = time.monotonic_ns()
@@ -353,7 +367,8 @@ def controller(root, request):
         if label == "restart":
             sys.stdout.buffer.write(out)
             sys.stdout.flush()
-        require(proc.returncode == 0, f"{label} exited {proc.returncode}, see retained logs")
+        expected = 76 if targeted and label == "abandon" else 0
+        require(proc.returncode == expected, f"{label} exited {proc.returncode}, see retained logs")
         return out, err, proc.pid
 
     proof = pins["BROKER_PROOF"]
@@ -389,6 +404,8 @@ def controller(root, request):
         return out, pid
 
     config = configuration(root, pins, cpu, unit, floor)
+    if targeted:
+        config["admission"]["host"]["service_unit"]["cpu_quota_us"] = quota_us
     save(root / "plan.json", config)
     env["WATT_BROKER_PLAN"] = str(root / "plan.json")
     execute("provision", [PROVISION])
@@ -406,6 +423,55 @@ def controller(root, request):
     require(out == b"42\n" and not err, "reference module did not return 42")
     module = (reference / "reference.wasm").read_bytes()
     env.update(WATT_BROKER_CONFIG=str(policy), WATT_BROKER_MODULE_SHA256=hashlib.sha256(module).hexdigest())
+    if targeted:
+        require(module.startswith(b"\x00asm\x01\x00\x00\x00"), "invalid normal reference")
+        out, first = execute("withdraw", [COVERAGE_CASE])
+        require(out.count(b"WATT_CASE_CANCELLED ") == 1, "missing active withdrawal")
+        require(ledger(root, config, 2) == config["admission"]["epoch"], "withdrawal changed epoch")
+        witness = json.loads((root / "withdraw-witness.json").read_bytes())
+        require(witness[0] == first and witness[1]["generation"] == 1
+                and witness[2] == hashlib.sha256(module).hexdigest(),
+                "invalid cancellation witness")
+        capacity(root, floor)
+        env.update(WATT_BROKER_COVERAGE_ROLE="abandon",
+                   LLVM_PROFILE_FILE=str(root / "interrupted-raw" / "%m-%p.profraw"))
+        # This deliberately lost child never earns profile or test credit.
+        out, err, owner = run("abandon", [proof, "--exact", COVERAGE_CASE, "--nocapture", "--test-threads=1"])
+        lost = json.loads((root / "owner.json").read_bytes())
+        require(not err and b"test result:" not in out and lost[0] == owner and lost[2] == witness[2]
+                and lost[1]["generation"] == 2
+                and lost[1]["job"] != witness[1]["job"] and not Path(f"/proc/{owner}").exists(),
+                "missing separate, reaped loss owner")
+        env.update(WATT_BROKER_LOSS_PID=str(owner))
+        out, recovered = execute("recover", [COVERAGE_CASE])
+        require(len({first, owner, recovered}) == 3 and out.count(b"WATT_CASE_RECOVERED ") == 1
+                and out.count(b"WATT_CASE_RESTORED ") == 2, "wrong generation readback")
+        terminal = [json.loads(row.split(" ", 1)[1]) for row in out.decode().splitlines()
+                    if row.startswith("WATT_CASE_RESTORED ")]
+        require(len(terminal) == 2 and terminal[0]["identity"] == witness[1] and terminal[1]["identity"] == lost[1]
+                and terminal[0]["status"] == "Cancelled" and "queued_for" in terminal[0]
+                and terminal[1]["status"] == "Failed" and "queued_for" not in terminal[1]
+                and all(row["exit_code"] is None for row in terminal), "wrong restored command or timing")
+        require(ledger(root, config, 3, loss=True) == config["admission"]["epoch"], "wrong final ledger")
+        for name in ("output", "scratch", "profiles", "products"):
+            require(not any((root / name).iterdir()), f"nonempty {name} after loss")
+        verify_tools(pins, root)
+        credited = {}
+        for role in ("provision", "withdraw", "recover"):
+            record = json.loads((root / f"{role}.json").read_bytes())
+            pid = record["pid"]
+            matches = list((root / "raw").glob(f"*-{pid}.profraw"))
+            require(len(matches) == 1 and not matches[0].is_symlink() and matches[0].stat().st_size > 0
+                    and record["status"] == 0 and not Path(f"/proc/{pid}").exists(),
+                    "wrong targeted producer")
+            credited[matches[0].name] = dict(role=role, pid=pid, sha256=digest(matches[0]))
+        require(len(credited) == 3 and set(credited) == {x.name for x in (root / "raw").iterdir()},
+                "unattributed profile")
+        save(root / "case-producers.json", credited)
+        save(root / "verified.json", dict(event="service-cases", free=capacity(root, floor),
+             owner=owner, reader=recovered, module=witness[2], output_sha256=hashlib.sha256(out).hexdigest(),
+             archive=digest(root / "loss-archive/manifest.json"), producers=digest(root / "case-producers.json")))
+        return
     out, pid = execute("restart", [RESTART, PRODUCE])
     require(ledger(root, config, 4) == config["admission"]["epoch"], "changed epoch")
     witnesses(out, policy, module, pid)
@@ -419,7 +485,7 @@ def controller(root, request):
          module=env["WATT_BROKER_MODULE_SHA256"], output_sha256=hashlib.sha256(out).hexdigest()))
 
 
-def launch(root, *, coverage=False):
+def launch(root, *, coverage=False, service_cases=False):
     require(os.environ.get("WATT_BROKER_PROOF") == "1"
             and os.environ.get("WATT_BROKER_STORAGE") == "trusted-cooperative",
             "explicit cooperative worker and storage approval required")
@@ -436,11 +502,16 @@ def launch(root, *, coverage=False):
     request = dict(root=identity(root), unit=unit, pins=pins, cpu=cpu, floor=floor)
     if coverage:
         request["coverage"] = True
+    if service_cases:
+        require(cpu == 4 and coverage and os.environ.get("WATT_BROKER_SERVICE_CASES") == "withdraw-loss-recover",
+                "missing explicit disposable service case approval")
+        request["service_cases"] = os.environ["WATT_BROKER_SERVICE_CASES"]
     file = root / "request.json"
     save(file, request)
     props = ["Restart=no", "UMask=0077", "ExitType=cgroup", "KillMode=control-group",
              "Delegate=no", "NoNewPrivileges=yes", "SendSIGKILL=yes", "TimeoutStopSec=1500ms",
-             "RuntimeMaxSec=360s", "Nice=10", "CPUQuota=50%", "CPUQuotaPeriodSec=100ms",
+             "RuntimeMaxSec=360s", "Nice=10", "CPUQuota=100%" if service_cases else "CPUQuota=50%",
+             "CPUQuotaPeriodSec=100ms",
              f"CPUAffinity={cpu}", f"MemoryMax={MEMORY}", "MemorySwapMax=0", f"TasksMax={TASKS}"]
     command = [pins["WATT_SYSTEMD_RUN"], "--user", "--pipe", "--wait", "--collect", "--quiet",
                "--expand-environment=no", "--no-ask-password", "--service-type=exec",
@@ -448,11 +519,19 @@ def launch(root, *, coverage=False):
                str(Path("/proc/self/exe").resolve()), "-IB", str(Path(__file__).resolve()),
                "--controller", str(root), digest(file)]
     save(root / "launch.json", command)
-    done = subprocess.run(command, stdin=subprocess.DEVNULL, pass_fds=(9,) if coverage else (),
+    done = subprocess.run(command, stdin=subprocess.DEVNULL, pass_fds=(9,) if coverage or service_cases else (),
                           env={"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
     save(root / "launch-status.json", done.returncode)
     done.check_returncode()
     result = json.loads((root / "verified.json").read_bytes())
+    if service_cases:
+        require((root / "ledger-3.tsv").is_file() and result["event"] == "service-cases"
+                and digest(root / "recover.stdout") == result["output_sha256"]
+                and digest(root / "loss-archive/manifest.json") == result["archive"]
+                and digest(root / "case-producers.json") == result["producers"],
+                "incomplete service case evidence")
+        print(json.dumps(result), flush=True)
+        return
     require((root / "ledger-4.tsv").is_file() and result["event"] == "verified"
             and digest(root / "restart.stdout") == result["output_sha256"],
             "missing or changed final broker evidence")
@@ -466,6 +545,8 @@ if __name__ == "__main__":
         payload = (folder / "request.json").read_bytes()
         require(hashlib.sha256(payload).hexdigest() == sys.argv[3], "changed proof request")
         controller(folder, json.loads(payload))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--service-cases":
+        launch(Path(sys.argv[2]), coverage=True, service_cases=True)
     elif len(sys.argv) == 2:
         launch(Path(sys.argv[1]))
     else:
