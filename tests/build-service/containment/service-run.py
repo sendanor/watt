@@ -3,14 +3,19 @@
 Use broker-run.py's approval and pinned tools. WATT_BUILD_CLI is the gate.
 Only the named provision test creates a fresh ledger. All service operations
 go through the sealed executable, including the independent reader restart.
+
+Pass --cancel or --eof before a new directory to exercise only that one
+withdrawal after observing a real compiler process under its bound gate.
+These variants also use the adjacent scheduler/long project and manifest.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import stat
 import subprocess
 import sys
@@ -98,8 +103,9 @@ class Proof:
                 yield proc.pid
                 require(proc.poll() is None, f"{name} exited before EOF")
             finally:
-                self.event("supervisor-eof", pid=proc.pid)
+                start = now()
                 proc.stdin.close()
+                self.event("supervisor-eof", pid=proc.pid, start=start)
                 self.event("reaped", status=proc.wait(), pid=proc.pid)
         require(proc.returncode == 0 and not os.path.lexists(self.socket)
                 and Path(out.name).stat().st_size == Path(err.name).stat().st_size == 0,
@@ -256,12 +262,17 @@ def controller(root, request):
     broker.verify_tools(pins, root)
     for name in ("journal", "products", "source", "scratch", "profiles", "output", "reference", "tmp"):
         (root / name).mkdir(mode=0o700)
-    for name, data in [("accept.watt", broker.ACCEPT), ("reject.watt", broker.REJECT)]:
-        path = root / "source" / name
-        save(path, data)
-        path.chmod(0o400)
     proof = Proof(root, pins)
     config = broker.configuration(root, pins, cpu, unit, floor)
+    trial = request["trial"]
+    require(trial in ("history", "cancel", "eof"), "unknown service proof")
+    if trial == "history":
+        for name, data in [("accept.watt", broker.ACCEPT), ("reject.watt", broker.REJECT)]:
+            path = root / "source" / name
+            save(path, data)
+            path.chmod(0o400)
+    else:
+        install_long(root, config)
     # Verify the exact provisioning case before launching it. No test
     # harness or inherited proof capabilities participate in the service.
     helper = pins["BROKER_PROOF"]
@@ -284,7 +295,22 @@ def controller(root, request):
         systemctl=dict(path=pins["WATT_SYSTEMCTL"], sha256=pins["WATT_SYSTEMCTL_SHA256"]),
         systemd_run=dict(path=pins["WATT_SYSTEMD_RUN"], sha256=pins["WATT_SYSTEMD_RUN_SHA256"]))
 
-    cli = proof.cli
+    if trial == "history":
+        result = history_trial(proof, config, epoch)
+        ledger = root / "ledger-3.tsv"
+    else:
+        result = withdrawal_trial(proof, config, epoch, trial)
+        ledger = root / "ledger-2.tsv"
+    check_inputs(request)
+    broker.verify_tools(pins, root)
+    proof.event("verified", trial=trial, **result)
+    save(root / "verified.json", dict(event="verified", free=broker.capacity(root, floor),
+         trial=trial, **result, journal=digest(root / "journal" / "journal"),
+         events=digest(root / "events.jsonl"), ledger=digest(ledger)))
+
+
+def history_trial(proof, config, epoch):
+    root, cli = proof.root, proof.cli
     reference = root / "reference"
     save(reference / "accept.watt", broker.ACCEPT)
     out, err = proof.run([cli, "build", "./accept.watt", "--root", ".", "--no-cache",
@@ -333,15 +359,216 @@ def controller(root, request):
     require((broker.identity(journal), digest(journal)) == seal
             and (root / "ledger" / "ledger").read_bytes() == (root / "ledger-3.tsv").read_bytes(),
             "reader changed journal or reservations")
-    check_inputs(request)
-    broker.verify_tools(pins, root)
-    proof.event("verified", jobs=jobs, writer=writer, reader=fresh)
-    save(root / "verified.json", dict(event="verified", free=broker.capacity(root, floor),
-         jobs=jobs, module=hashlib.sha256(module).hexdigest(), journal=seal[1],
-         events=digest(root / "events.jsonl"), ledger=digest(root / "ledger-3.tsv")))
+    return dict(jobs=jobs, writer=writer, reader=fresh, module=hashlib.sha256(module).hexdigest())
 
 
-def launch(root):
+LONG = "65bbb897716dd2bd78da3c57b70f3b466d947b6a1cb6dc2fcfc40a41783a95f2"
+
+
+def install_long(root, config):
+    # Reuse the scheduler's real compiler workload, without signals or
+    # artificial pauses. Leave the launch and worker deadlines unchanged.
+    scheduler = HERE.parent.parent / "scheduler"
+    plan = json.loads((scheduler / "manifest.json").read_bytes())["projects"]["long"]
+    require(plan["snapshot"] == LONG and plan["entry"] == "main.watt"
+            and [f["name"] for f in plan["files"]] == ["lib/work.watt", "main.watt"],
+            "unexpected scheduler project")
+    (root / "source" / "lib").mkdir(mode=0o700)
+    for info in plan["files"]:
+        target = root / "source" / info["name"]
+        save(target, (scheduler / "long" / info["name"]).read_bytes())
+        target.chmod(0o400)
+        require(digest(target) == info["sha256"] and target.stat().st_size == info["bytes"],
+                "changed scheduler input")
+    config["limits"]["input_bytes"] = sum(f["bytes"] for f in plan["files"])
+    save(root / "input.json", plan)
+
+
+def record(root, item):
+    raw = (root / "journal" / "journal").read_bytes()
+    header, data = raw.split(b"\n", 1)
+    require(header == b"WATT build journal v2" and hashlib.sha256(data[32:]).digest() == data[:32],
+            "incorrect journal checksum")
+    journal = json.loads(data[32:])
+    row, = journal["records"]
+    require(journal["generation"] == row["binding"]["generation"] == item["generation"] == 1
+            and row["job"] == item["job"], "different submitted generation")
+    return raw, row["state"]
+
+
+def observe_compiler(proof, item, config, stack):
+    # Running means admitted. Bound means the gate may receive GO. Require
+    # a post-exec compiler child of that exact gate before withdrawing.
+    job = item["job"]
+    root = proof.root
+    end = now() + config["limits"]["time_ms"] * 1_000_000
+    while True:
+        raw, state = record(root, item)
+        if state["state"] == "Bound":
+            break
+        require(now() < end and state["state"] in ("Queued", "Admitting", "Running", "Starting"),
+                "no bound generation observed")
+        time.sleep(0.01)
+    save(root / "bound.journal", raw)
+    leaf = state["leaf"]
+    gate = leaf["main_pid"]
+    unit = Path(leaf["cgroup"])
+    require(unit.is_relative_to(broker.CGROUP) and unit.name == leaf["unit"]
+            and unit.resolve(strict=True) == unit
+            and broker.identity(unit) == [leaf["device"], leaf["inode"]]
+            and broker.mount(unit) == leaf["mount"]
+            and json.loads(bytes(state["worker"]["identity"])) == item,
+            "wrong authenticated generation")
+    held = os.open(unit, os.O_DIRECTORY | os.O_PATH | os.O_NOFOLLOW)
+    stack.callback(os.close, held)
+    poll = select.poll()
+
+    def pin(pid):
+        fd = os.pidfd_open(pid)
+        stack.callback(os.close, fd)
+        poll.register(fd, select.POLLIN)
+        return fd
+
+    gate_fd = pin(gate)
+    work = root / "scratch" / job
+    gate_proc = Path(f"/proc/{gate}")
+    cli_id = broker.identity(Path(proof.cli))
+    require(broker.identity(gate_proc / "exe") == cli_id and (gate_proc / "cwd").readlink() == work
+            and proof.status(job)["status"] == "Running", "wrong gate or admission state")
+    live = (root / "ledger" / "ledger").read_bytes()
+    save(root / "active.tsv", live)
+    header, store, claim = live.decode().splitlines()
+    worker = config["admission"]["worker"]
+    require(header.startswith("watt-admission-v4\t") and header.endswith("\t2")
+            and store.startswith("store\t") and store.endswith("\t0")
+            and claim.split("\t")[:6] == ["1", "1", str(worker["cpus"][0]),
+                str(worker["memory_bytes"]), str(worker["disk_bytes"]),
+                str(config["admission"]["host"]["tasks"])], "unexpected active lease")
+    limits = {key: (unit / key).read_text().strip() for key in
+              ("cpu.max", "memory.max", "memory.swap.max", "pids.max")}
+    quota, period = map(int, limits["cpu.max"].split())
+    require(0 < quota * 100 <= period * config["durable"]["cpu_percent"]
+            and 0 < int(limits["memory.max"]) <= worker["memory_bytes"]
+            and int(limits["memory.swap.max"]) == 0
+            and 0 < int(limits["pids.max"]) <= config["admission"]["host"]["tasks"],
+            "worker limit outside reservation")
+    argv = [proof.cli, "build", "./main.watt", "--root", ".", "--no-cache", "-o", "../result.wasm"]
+    expected = b"\0".join(map(os.fsencode, argv)) + b"\0"
+    while True:
+        require(not poll.poll(0) and now() < end, "inconclusive: no live compiler child")
+        # Inspect only the designated unit. A fork alone is insufficient.
+        pids = set(map(int, (unit / "cgroup.procs").read_text().split()))
+        require(gate in pids and len(pids) <= 2, "unexpected generation process set")
+        children = pids - {gate}
+        if children:
+            pid, = children
+            proc = Path(f"/proc/{pid}")
+            if (proc / "cmdline").read_bytes() == expected:
+                break
+        time.sleep(0.003)
+    child_fd = pin(pid)
+    stat_fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    require(stat_fields[0] not in "TtZXx" and int(stat_fields[1]) == gate
+            and broker.identity(proc / "exe") == cli_id and (proc / "cmdline").read_bytes() == expected
+            and (proc / "cwd").readlink() == work / "input"
+            and sorted(os.sched_getaffinity(pid)) == worker["cpus"]
+            and set(map(int, (unit / "cgroup.procs").read_text().split())) == pids,
+            "wrong compiler, parent, placement or argv")
+    proof.event("live-compiler", job=job, gate=gate, pid=pid, ticks=int(stat_fields[19]),
+                state=stat_fields[0], argv=argv, leaf=leaf, limits=limits)
+    require(not poll.poll(0) and not os.path.lexists(work / "result.wasm"),
+            "inconclusive: compiler completed before withdrawal")
+    return state, held, poll, {gate_fd, child_fd}, now(), pid
+
+
+def check_retired(proof, item, observation):
+    bound, held, poll, descriptors, requested, pid = observation
+    leaf = bound["leaf"]
+    unit = Path(leaf["cgroup"])
+    require({fd for fd, mask in poll.poll(0) if mask & select.POLLIN} == descriptors,
+            "compiler or gate still alive after retirement")
+    pinned = Path(f"/proc/self/fd/{held}")
+    if unit.exists():
+        require(broker.identity(unit) == broker.identity(pinned)
+                and "populated 0" in (unit / "cgroup.events").read_text().splitlines()
+                and not (unit / "cgroup.procs").read_text().strip(), "generation still populated")
+    else:
+        require(str(pinned.readlink()) == str(unit) + " (deleted)", "generation moved")
+    _, state = record(proof.root, item)
+    require(state["state"] == "WorkerCancelled" and state["leaf"] == leaf
+            and state["evidence"]["worker"] == bound["worker"]
+            and state["evidence"]["cancelled"] is True and state["evidence"]["captured"] is None
+            and not any((proof.root / "products").iterdir()), "uncertain or late withdrawal")
+    receipt, tag, observed = json.loads(bytes(state["envelope"]))
+    require(tag == "supervised-cancel-v1" and observed == leaf and receipt["identity"] == item
+            and receipt["status"] == "Cancelled" and receipt["exit_code"] is None
+            and receipt["error"] is None, "unexpected withdrawal receipt")
+    elapsed = now() - requested
+    proof.event("worker-retired", gate=leaf["main_pid"], pid=pid, job=item["job"], elapsed_ns=elapsed)
+    return receipt
+
+
+def check_cancelled(proof, receipt):
+    job = receipt["identity"]["job"]
+    result = dict(op="result", receipt=receipt)
+    status = proof.status(job)
+    require(status["status"] == "Cancelled" and status["queued_for"] == receipt["queued_for"]
+            and proof.call("result", "--job", job, code=1) == result
+            and proof.call("artifact", "list", "--job", job) == [], "changed cancellation")
+    checks = [("build_result", dict(job=job), result),
+              ("build_artifact_list", dict(job=job), dict(op="list", job=job, artifacts=[]))]
+    for name in ("module.wasm", "stdout", "stderr"):
+        proof.call("artifact", "get", "--job", job, "--artifact", name, denied=True)
+        checks.append(("build_artifact_get", dict(job=job, artifact=name), None))
+    proof.mcp(checks)
+
+
+def withdrawal_trial(proof, config, epoch, trial):
+    root = proof.root
+    with ExitStack() as stack:
+        with proof.serving("writer", config) as writer:
+            row = proof.call("submit", "--source", "main.watt", "--recipe", "build")
+            item = row["identity"]
+            job = item["job"]
+            require(row["op"] == "submit" and job and job == Path(job).name
+                    and item["recipe"] == "Build" and item["entry"] == "main.watt"
+                    and item["project"] == config["project"] and item["snapshot"] == LONG
+                    and item["compiler_sha256"] == config["compiler_sha256"], "unexpected submit")
+            observation = observe_compiler(proof, item, config, stack)
+            if trial == "cancel":
+                out, err = proof.run([proof.cli, "build", "cancel", "--job", job, "--json"],
+                                     WATT_BUILD_SOCKET=str(proof.socket), code=1)
+                require(not out and err == (
+                    b"error: Cancellation outcome uncertain. Host reservation release unconfirmed. Check job status.\n"
+                    b"Cancellation unconfirmed. Check the job with 'watt build status --job ID'.\n"
+                ), "cancel must await positive retirement")
+                while proof.status(job)["status"] == "Running":
+                    time.sleep(0.02)
+                receipt = check_retired(proof, item, observation)
+                check_cancelled(proof, receipt)
+            # In the EOF trial the context closes the supervisor pipe
+            # immediately after the live observation, without any cancel RPC.
+        if trial == "eof":
+            receipt = check_retired(proof, item, observation)
+    require(broker.ledger(root, config, 2) == epoch, "unexpected reservation after withdrawal")
+    journal = root / "journal" / "journal"
+    seal = (broker.identity(journal), digest(journal))
+    reader = deepcopy(config)
+    reader["durable"]["action"] = "open"
+    reader["grants"].update(build=False, cancel=False)
+    with proof.serving("reader", reader) as fresh:
+        require(fresh != writer, "reader must be a fresh process")
+        proof.call("submit", "--source", "main.watt", "--recipe", "build", denied=True)
+        proof.call("cancel", "--job", job, denied=True)
+        proof.mcp([("build_submit", dict(source="main.watt", recipe="build"), None)])
+        check_cancelled(proof, receipt)
+    require((broker.identity(journal), digest(journal)) == seal
+            and (root / "ledger" / "ledger").read_bytes() == (root / "ledger-2.tsv").read_bytes()
+            and not any((root / "products").iterdir()), "reader changed cancelled generation")
+    return dict(jobs=[job], writer=writer, reader=fresh, compiler_pid=observation[-1])
+
+
+def launch(root, trial):
     require(os.environ.get("WATT_BROKER_PROOF") == "1"
             and os.environ.get("WATT_BROKER_STORAGE") == "trusted-cooperative",
             "explicit cooperative worker and storage approval required")
@@ -357,7 +584,7 @@ def launch(root):
     broker.verify_tools(pins, root.parent)
     root.mkdir(mode=0o700)
     unit = f"watt-service-{uuid.uuid4().hex}.service"
-    request = dict(root=broker.identity(root), unit=unit, pins=pins, cpu=cpu, floor=floor,
+    request = dict(root=broker.identity(root), unit=unit, pins=pins, cpu=cpu, floor=floor, trial=trial,
                    script=digest(HERE), helper=digest(HELPER))
     file = root / "request.json"
     save(file, request)
@@ -376,8 +603,9 @@ def launch(root):
     done.check_returncode()
     result = json.loads((root / "verified.json").read_bytes())
     check_inputs(request)
-    require(result["event"] == "verified" and digest(root / "events.jsonl") == result["events"]
-            and digest(root / "ledger-3.tsv") == result["ledger"]
+    require(result["event"] == "verified" and result["trial"] == trial
+            and digest(root / "events.jsonl") == result["events"]
+            and digest(root / ("ledger-3.tsv" if trial == "history" else "ledger-2.tsv")) == result["ledger"]
             and digest(root / "journal" / "journal") == result["journal"],
             "missing or changed final service evidence")
     print(json.dumps(result), flush=True)
@@ -391,6 +619,8 @@ if __name__ == "__main__":
         require(hashlib.sha256(payload).hexdigest() == sys.argv[3], "changed proof request")
         controller(folder, json.loads(payload))
     elif len(sys.argv) == 2:
-        launch(Path(sys.argv[1]))
+        launch(Path(sys.argv[1]), "history")
+    elif len(sys.argv) == 3 and sys.argv[1] in ("--cancel", "--eof"):
+        launch(Path(sys.argv[2]), sys.argv[1][2:])
     else:
-        sys.exit("usage: service-run.py NEW_PRIVATE_DIRECTORY")
+        sys.exit("usage: service-run.py [--cancel | --eof] NEW_PRIVATE_DIRECTORY")
