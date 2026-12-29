@@ -9,7 +9,7 @@ struct Case {
 }
 
 struct Workload {
-    store: Store<wasmi::StoreLimits>,
+    store: Store<ProgramLimits>,
     calls: Vec<wasmi::TypedFunc<i32, i32>>,
     selected: usize,
 }

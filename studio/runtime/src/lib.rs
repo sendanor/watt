@@ -228,11 +228,10 @@ pub extern "C" fn output() -> *const u8 {
     OUTPUT.with_borrow(|out| out.as_ptr())
 }
 
-type Session = (
-    Store<wasmi::StoreLimits>,
-    wasmi::Instance,
-    Linker<wasmi::StoreLimits>,
-);
+mod program;
+use program::ProgramLimits;
+
+type Session = (Store<ProgramLimits>, wasmi::Instance, Linker<ProgramLimits>);
 
 fn fresh(
     engine: &Engine,
@@ -261,14 +260,8 @@ fn instantiate(
     fuel: u64,
     trace: bool,
 ) -> Result<Session, Box<dyn std::error::Error>> {
-    let limits = StoreLimitsBuilder::new()
-        // TODO WATT-070 Verify the program limit separately from tool memory and gate any override on a host grant.
-        .memory_size(8 << 20)
-        .table_elements(4096)
-        .instances(2)
-        .memories(2)
-        .tables(2)
-        .build();
+    // TODO WATT-070 Verify the program limit separately from tool memory and gate any override on a host grant.
+    let limits = ProgramLimits::new(8 << 20);
     let mut store = Store::new(engine, limits);
     store.limiter(|limits| limits);
     store.set_fuel(fuel)?;
@@ -297,7 +290,7 @@ enum ProfileCalls {
 }
 
 struct Profile {
-    store: Store<wasmi::StoreLimits>,
+    store: Store<ProgramLimits>,
     instance: wasmi::Instance,
     module: Module,
     calls: ProfileCalls,

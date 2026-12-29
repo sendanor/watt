@@ -625,11 +625,6 @@ fn wasi_status_streams_and_limits() {
             "unsupported command import",
         ),
         (
-            r#"(memory (export "memory") 257) (func (export "_start"))"#,
-            2,
-            "memory",
-        ),
-        (
             r#"(memory (export "memory") 1) (func (export "_start") (loop br 0))"#,
             2,
             "fuel",
@@ -644,6 +639,38 @@ fn wasi_status_streams_and_limits() {
         p.cli(&["build", "command.wat", "-o", "command.wasm"], 0);
         let log = p.cli(&["run", "--wasi", "command.wasm"], code);
         assert!(log.contains(reason), "{log}");
+    }
+
+    // The local host applies the historical 16 MiB ceiling only on request.
+    // Run the same command with no ceiling and just below and at its minimum.
+    p.put(
+        "command.wat",
+        r#"(module (memory (export "memory") 257) (func (export "_start")))"#,
+    );
+    p.cli(&["build", "command.wat", "-o", "command.wasm"], 0);
+    let minimum = 257 * 65536;
+    for (bytes, code) in [
+        (None, 0),
+        (Some(16 << 20), 2),
+        (Some(minimum - 1), 2),
+        (Some(minimum), 0),
+    ] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_watt"));
+        cmd.current_dir(&p.0)
+            .args(["run", "--wasi", "command.wasm"])
+            .env_remove("WATT_MEMORY_BYTES");
+        if let Some(cap) = bytes {
+            cmd.env("WATT_MEMORY_BYTES", cap.to_string());
+        }
+        let result = cmd.output().unwrap();
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(code), "{bytes:?}: {error}");
+        assert!(result.stdout.is_empty());
+        if code == 2 {
+            assert!(error.contains("memory"), "{error}");
+        } else {
+            assert!(error.is_empty(), "{error}");
+        }
     }
 }
 

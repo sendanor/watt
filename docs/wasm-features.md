@@ -1,6 +1,8 @@
 # WebAssembly feature acceptance
 
 Read the [shared profile](../bootstrap/compatibility.md) for what works today.
+The [standard WAT matrix](wat-conformance.md) separates text compilation,
+binary validation, runtime results and tooling gaps for each feature.
 The [plan](../PLAN.md) orders accepted work. WATT-057 covers the low-level
 [WebAssembly text instructions](https://webassembly.github.io/spec/core/text/instructions.html)
 for fixed-width SIMD only. Keep the existing scalar ABI for command invocations
@@ -41,6 +43,13 @@ SIMD revision below do not implement the other profiles.
   Never execute or interpret unknown payloads. Byte preservation alone
   cannot establish that an unknown offset still has its original meaning.
   Removing user metadata requires an explicit setting.
+  A user section named `watt.tests.v1` follows the same preservation
+  rule. Its name confers no authority. A tool that needs internal metadata
+  must establish the artifact's origin and the intended role. If those
+  cannot be distinguished from an opaque user section, reject only that
+  operation, identify the conflict and keep the previous output intact.
+  Ordinary compilation and execution must preserve the user's data and
+  must never interpret it based on its name.
 - **WATT-060.** On Wasmtime 25.0.3 the crate feature `gc` may supply the
   representation for `externref`. Keep the GC proposal and typed function
   references disabled in both the module validator and the execution

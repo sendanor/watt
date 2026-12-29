@@ -1,10 +1,13 @@
 //! Boundary between numeric measurements and Wasmtime. The signature is
 //! obtained from the selected export before any module code can run.
 use super::abi::{self, NumericType, Signature, Value};
-use crate::{host::Rejection, output::single_line};
+use crate::{
+    host::{Rejection, StoreLimits},
+    output::single_line,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value as Json};
-use wasmtime::{Func, Instance, Module, Store, StoreLimits, TypedFunc, Val};
+use wasmtime::{Func, Instance, Module, Store, TypedFunc, Val};
 
 // Translate the validated engine type back to the type used by the
 // compiler. Do not assign a numeric representation to a reference.

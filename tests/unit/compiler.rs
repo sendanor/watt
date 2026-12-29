@@ -250,3 +250,163 @@ fn an_unmapped_precondition_failure_retains_the_binary_call_offset() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn reencoder_declares_the_remapped_private_library_reference_once() -> Result<()> {
+    use wasmparser::{ElementItems, ElementKind, Operator};
+
+    // The library export is the only declaration of $answer before linking.
+    // The entry's host function takes index zero when the export disappears.
+    let library = source::parse(
+        r#"(module
+        (func $answer (export "answer") (result i32) i32.const 42)
+        (func (export "get") (result funcref) ref.func $answer drop ref.func $answer))"#,
+    )?;
+    let entry = source::parse(
+        r#"(module
+        (import-source "lib.watt" "get" (func $get (result funcref)))
+        (import "host" "fallback" (func $fallback (result i32)))
+        (elem $seed func $fallback)
+        (func (export "value") (result funcref) call $get))"#,
+    )?;
+    let mut linker = Linker::default();
+    let mut lib_map = Indices {
+        type_base: 0,
+        functions: vec![1, 2],
+    };
+    assert!(linker
+        .encode(&library.wasm, &library.imports, &mut lib_map, false)?
+        .is_empty());
+    let mut entry_map = Indices {
+        type_base: linker.types.len(),
+        functions: vec![2, 0, 3],
+    };
+    let bytes = linker.encode(&entry.wasm, &entry.imports, &mut entry_map, true)?;
+    validate(&bytes)?;
+
+    let mut targets = Vec::new();
+    let mut segments = Vec::new();
+    for section in Parser::new(0).parse_all(&bytes) {
+        match section? {
+            Payload::CodeSectionEntry(body) => {
+                for op in body.get_operators_reader()? {
+                    if let Operator::RefFunc { function_index } = op? {
+                        targets.push(function_index);
+                    }
+                }
+            }
+            Payload::ElementSection(elements) => {
+                for element in elements {
+                    let element = element?;
+                    let kind = match element.kind {
+                        ElementKind::Passive => "passive",
+                        ElementKind::Declared => "declared",
+                        ElementKind::Active { .. } => bail!("unexpected active segment"),
+                    };
+                    let ElementItems::Functions(indices) = element.items else {
+                        bail!("expected a function index segment");
+                    };
+                    segments.push((kind, indices.into_iter().collect::<Result<Vec<_>, _>>()?));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(targets, [1, 1]);
+    assert_eq!(segments, [("passive", vec![0]), ("declared", vec![1])]);
+    Ok(())
+}
+
+#[test]
+fn binary_locations_follow_section_items_and_offset_instructions() -> Result<()> {
+    // Core Wasm accepts the tag. C0 stops there, so inspect later sections
+    // directly as well. The expressions use distinct operators in both forms.
+    let raw = r#"(module
+        (; λ 🌊 ;) (type $init (func))
+        (import "env" "base" (global $base i64))
+        (import "env" "signal" (tag $signal (type $init)))
+        (memory $mem 1) (table $tab 1 funcref)
+        (tag $local (type $init))
+        (global $n i32 (i32.add (i32.const 40) (i32.const 2)))
+        (func $boot (export "entry") (type $init) nop)
+        (start $boot)
+        (export "store" (memory $mem))
+        (data $cold "a")
+        (data (memory $mem) (offset i32.const 5 i32.const 2 i32.sub) "b")
+        (elem $refs func $boot)
+        (elem (table $tab) (i32.mul (i32.const 0) (i32.const 2)) func $boot))"#;
+    let bytes = wat::parse_str(raw)?;
+    wasmparser::validate(&bytes)?;
+    let mut checked = 0;
+    let mut check = |at, needle: &str| {
+        let start = raw.find(needle).unwrap();
+        assert_eq!(
+            source::binary_location(raw, &bytes, at),
+            Some(start),
+            "{needle} at binary byte {at}"
+        );
+        checked += 1;
+    };
+    let third = |expr: wasmparser::ConstExpr<'_>| -> Result<usize> {
+        Ok(expr
+            .get_operators_reader()
+            .into_iter_with_offsets()
+            .nth(2)
+            .context("missing arithmetic instruction")??
+            .1)
+    };
+    for section in Parser::new(0).parse_all(&bytes) {
+        match section? {
+            Payload::TypeSection(s) => check(s.original_position(), "(type $init (func)"),
+            Payload::ImportSection(s) => {
+                let mut imports = s.into_iter_with_offsets();
+                check(imports.next().unwrap()?.0, "i64");
+                check(imports.next().unwrap()?.0, "(tag $signal");
+            }
+            Payload::MemorySection(s) => check(s.original_position(), "(memory $mem 1"),
+            Payload::TableSection(s) => check(s.original_position(), "(table $tab 1"),
+            Payload::TagSection(s) => check(s.range().start, "(tag $local"),
+            Payload::StartSection { range, .. } => check(range.start, "(start $boot"),
+            Payload::GlobalSection(s) => {
+                check(third(s.into_iter().next().unwrap()?.init_expr)?, "i32.add");
+            }
+            Payload::DataSection(s) => {
+                for item in s.into_iter_with_offsets() {
+                    let (at, data) = item?;
+                    match data.kind {
+                        wasmparser::DataKind::Passive => check(at, "(data $cold"),
+                        wasmparser::DataKind::Active { offset_expr, .. } => {
+                            check(third(offset_expr)?, "i32.sub")
+                        }
+                    }
+                }
+            }
+            Payload::ElementSection(s) => {
+                for item in s.into_iter_with_offsets() {
+                    let (at, elem) = item?;
+                    match elem.kind {
+                        wasmparser::ElementKind::Passive => check(at, "(elem $refs"),
+                        wasmparser::ElementKind::Active { offset_expr, .. } => {
+                            check(third(offset_expr)?, "i32.mul")
+                        }
+                        wasmparser::ElementKind::Declared => {
+                            panic!("unexpected declarative element")
+                        }
+                    }
+                }
+            }
+            Payload::ExportSection(s) => {
+                let mut exports = s.into_iter_with_offsets();
+                check(exports.next().unwrap()?.0, r#"(export "entry""#);
+                check(exports.next().unwrap()?.0, r#"(export "store""#);
+            }
+            Payload::CodeSectionEntry(body) => {
+                check(body.get_operators_reader()?.original_position(), "nop")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(checked, 15);
+    assert_eq!(source::binary_location(raw, &bytes, 0), None);
+    Ok(())
+}
