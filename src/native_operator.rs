@@ -57,6 +57,14 @@ fn execute(args: &[String]) -> Result<u8> {
         "expected a native run with an explicit operator profile"
     );
     let path = Path::new(file);
+    // Duplicate request selection is always a conflict, not a fallback.
+    // The --invoke operand and arguments after WASI's -- remain data.
+    ensure!(
+        !rest.first().is_some_and(|flag| flag == "--wasm-profile")
+            && !matches!(rest, [flag, _, next, ..] if flag == "--invoke" && next == "--wasm-profile")
+            && !matches!(rest, [flag, next, ..] if flag == "--wasi" && next == "--wasm-profile"),
+        "duplicate argument --wasm-profile"
+    );
     let profile = match RequestedWasmProfile::parse(requested)? {
         RequestedWasmProfile::RelaxedSimd => {
             ensure!(
