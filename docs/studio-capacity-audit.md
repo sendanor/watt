@@ -103,9 +103,9 @@ The private interpreter's transfer counter does not cover this path.
 ## Evidence still needed
 
 Start with the existing [quota](../studio/test.mjs#L504),
-[storage](../studio/test.mjs#L4637), [mount](../studio/test.mjs#L1317),
+[storage](../studio/test.mjs#L4672), [mount](../studio/test.mjs#L1317),
 [EOF accounting](../studio/runtime/src/tests.rs#L582),
-[editor](../studio/test.mjs#L5066) and [profile](../studio/test.mjs#L1926)
+[editor](../studio/test.mjs#L5101) and [profile](../studio/test.mjs#L1926)
 fixtures. These are starting points for the following checks, which this
 source review did not run.
 
