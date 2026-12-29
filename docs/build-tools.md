@@ -668,7 +668,14 @@ arbitrary extra profiles. Distinct slots may legitimately have identical
 bytes, but cannot share a physical file identity or logical slot ID.
 
 The adapter provides actual observed job, process, slot, object, format,
-file identity, profile length and digest and freshly parsed case outcomes.
+file identity, profile length and digest, independently observed normal
+process exit/reap and output closure, and freshly parsed case outcomes.
+A PASS line or raw profile followed by a failed exit cannot authorize a
+successful manifest. Execution and discovery owners require exit zero.
+An independently registered negative support command can require its exact
+nonzero normal exit without owning a test result; signalled or unresolved
+processes cannot supply fresh coverage. Every output slot of one logical
+process must agree on its independently expected exit.
 The verifier rejects incomplete, duplicated, mismatched, failed, cancelled
 or skipped inventories before opening profiles. Its private directory reader
 uses generated slot names (not case or project names), a pinned directory

@@ -106,6 +106,10 @@ pub struct Producer {
     pub object: Pin,
     pub role: Role,
     pub format: Format,
+    /// A result/discovery owner must exit zero. An explicitly registered
+    /// support child may expect a particular nonzero normal exit, but a
+    /// signal, unknown or unreaped process never supplies fresh coverage.
+    pub expected_exit: i32,
     pub cases: Vec<Case>,
 }
 
@@ -147,21 +151,27 @@ impl Expected {
         )?;
         let mut assigned = BTreeSet::new();
         let mut by_id = BTreeMap::new();
-        let mut processes = BTreeMap::<Pin, (Pin, Option<Role>)>::new();
+        let mut processes = BTreeMap::<Pin, (Pin, i32, Option<Role>)>::new();
         for mut producer in producers {
-            let process = processes
-                .entry(producer.process)
-                .or_insert((producer.object, None));
+            let process = processes.entry(producer.process).or_insert((
+                producer.object,
+                producer.expected_exit,
+                None,
+            ));
             require(
-                process.0 == producer.object,
+                process.0 == producer.object && process.1 == producer.expected_exit,
                 "one logical process has conflicting object identities",
             )?;
             if producer.role != Role::Support {
                 require(
-                    process.1.is_none(),
+                    process.2.is_none(),
                     "one logical process has multiple case or discovery owners",
                 )?;
-                process.1 = Some(producer.role);
+                process.2 = Some(producer.role);
+                require(
+                    producer.expected_exit == 0,
+                    "result/discovery owner must exit zero",
+                )?;
             }
             let group = unique_cases(&producer.cases)?;
             require(
@@ -243,6 +253,15 @@ impl Expected {
                 !actual.contains_key(&record.producer) && files.insert(record.file),
                 "duplicate producer or physical output",
             )?;
+            require(
+                record.completion
+                    == Completion::Exited {
+                        code: producer.expected_exit,
+                        reaped: true,
+                        output_closed: true,
+                    },
+                "coverage producer exit, reap or output closure unconfirmed",
+            )?;
             require(record.length > 0, "empty coverage output")?;
             total = total
                 .checked_add(record.length)
@@ -313,6 +332,19 @@ pub struct FileId {
     pub inode: u64,
 }
 
+/// Independently observed process wait and output closure, not a result
+/// line or raw-profile file. Only exact normal completed exits count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum Completion {
+    Exited {
+        code: i32,
+        reaped: bool,
+        output_closed: bool,
+    },
+    Signalled,
+    Unconfirmed,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Observed {
     pub job: Job,
@@ -321,6 +353,7 @@ pub struct Observed {
     pub object: Pin,
     pub role: Role,
     pub format: Format,
+    pub completion: Completion,
     pub file: FileId,
     pub length: u64,
     pub sha256: Pin,

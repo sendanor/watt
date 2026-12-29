@@ -38,6 +38,7 @@ fn fixtures() -> (Vec<Case>, Vec<Producer>, Vec<Observed>) {
             object: [21; 32],
             role: Role::Discovery,
             format: Format::LlvmRaw,
+            expected_exit: 0,
             cases: vec![],
         },
         Producer {
@@ -46,6 +47,7 @@ fn fixtures() -> (Vec<Case>, Vec<Producer>, Vec<Observed>) {
             object: [21; 32],
             role: Role::Execution,
             format: Format::LlvmRaw,
+            expected_exit: 0,
             cases: cases[..2].to_vec(),
         },
         Producer {
@@ -54,6 +56,7 @@ fn fixtures() -> (Vec<Case>, Vec<Producer>, Vec<Observed>) {
             object: [22; 32],
             role: Role::Execution,
             format: Format::WattCoverage,
+            expected_exit: 0,
             cases: cases[2..3].to_vec(),
         },
         Producer {
@@ -62,6 +65,7 @@ fn fixtures() -> (Vec<Case>, Vec<Producer>, Vec<Observed>) {
             object: [21; 32],
             role: Role::Support,
             format: Format::LlvmRaw,
+            expected_exit: 0,
             cases: vec![],
         },
         Producer {
@@ -70,6 +74,7 @@ fn fixtures() -> (Vec<Case>, Vec<Producer>, Vec<Observed>) {
             object: [23; 32],
             role: Role::Execution,
             format: Format::LlvmRaw,
+            expected_exit: 0,
             cases: cases[3..4].to_vec(),
         },
         Producer {
@@ -78,6 +83,7 @@ fn fixtures() -> (Vec<Case>, Vec<Producer>, Vec<Observed>) {
             object: [24; 32],
             role: Role::Execution,
             format: Format::WattCoverage,
+            expected_exit: 0,
             cases: cases[4..5].to_vec(),
         },
         Producer {
@@ -86,6 +92,7 @@ fn fixtures() -> (Vec<Case>, Vec<Producer>, Vec<Observed>) {
             object: [25; 32],
             role: Role::Execution,
             format: Format::WattCoverage,
+            expected_exit: 0,
             cases: cases[5..].to_vec(),
         },
     ];
@@ -100,6 +107,11 @@ fn fixtures() -> (Vec<Case>, Vec<Producer>, Vec<Observed>) {
             object: p.object,
             role: p.role,
             format: p.format,
+            completion: Completion::Exited {
+                code: p.expected_exit,
+                reaped: true,
+                output_closed: true,
+            },
             file: FileId {
                 device: 1,
                 inode: i as u64 + 1,
@@ -380,4 +392,57 @@ fn invalid_target_and_job_names_are_not_paths() {
     let mut bad = cases.clone();
     bad[0].name = "bad\0name".into();
     assert!(Expected::new(job(), &bad, producers, 4096).is_err());
+}
+
+#[test]
+fn final_pass_and_raw_output_cannot_hide_a_later_failed_or_unknown_exit() -> Result<()> {
+    let (cases, producers, observed) = fixtures();
+    let expected = Expected::new(job(), &cases, producers.clone(), 4096)?;
+    for completion in [
+        Completion::Exited {
+            code: 1,
+            reaped: true,
+            output_closed: true,
+        },
+        Completion::Exited {
+            code: 0,
+            reaped: false,
+            output_closed: true,
+        },
+        Completion::Exited {
+            code: 0,
+            reaped: true,
+            output_closed: false,
+        },
+        Completion::Signalled,
+        Completion::Unconfirmed,
+    ] {
+        let mut bad = observed.clone();
+        bad[1].completion = completion;
+        assert!(expected
+            .verify_successful::<Cursor<Vec<u8>>>(bad, |_| panic!(
+                "failed producer opened profiles"
+            ))
+            .is_err());
+    }
+    let mut bad = producers.clone();
+    bad[1].expected_exit = 1;
+    bad[3].expected_exit = 1;
+    assert!(Expected::new(job(), &cases, bad, 4096).is_err());
+    // A distinct, explicitly expected negative support command may yield
+    // real fresh coverage after exact normal exit, but owns no test PASS.
+    let mut support = producers;
+    support[3].process = [88; 32];
+    support[3].expected_exit = 2;
+    let expected = Expected::new(job(), &cases, support, 4096)?;
+    let mut negative = observed;
+    negative[3].process = [88; 32];
+    assert!(expected.verify_successful(negative.clone(), read).is_err());
+    negative[3].completion = Completion::Exited {
+        code: 2,
+        reaped: true,
+        output_closed: true,
+    };
+    assert!(expected.verify_successful(negative, read).is_ok());
+    Ok(())
 }
