@@ -168,6 +168,10 @@ pub fn provision() -> Result<()> {
 }
 
 pub fn produce() -> Result<()> {
+    produce_approved(false)
+}
+
+fn produce_approved(coverage: bool) -> Result<()> {
     opt_in()?;
     let parent = env::var("WATT_BROKER_PARENT")?.parse::<u32>()?.to_string();
     let status = fs::read_to_string("/proc/self/status")?;
@@ -177,6 +181,9 @@ pub fn produce() -> Result<()> {
             .is_some_and(|p| p.trim() == parent)),
         "producer requires the exact parent proof process"
     );
+    if coverage {
+        readonly_activation()?;
+    }
     exercise(None)
 }
 
@@ -209,7 +216,7 @@ fn broker_coverage_needs_separate_operator_approval() -> Result<()> {
             match role.as_str() {
                 "provision" => provision(),
                 "restart" => restart(true),
-                "producer" => produce(),
+                "producer" => produce_approved(true),
                 "gate" => exercise_gate(),
                 _ => anyhow::bail!("unknown broker coverage role"),
             }
@@ -243,12 +250,228 @@ pub fn run() -> Result<()> {
     restart(false)
 }
 
+// Startup reopens the current executable as a sealed project compiler even
+// for a read-only service. Never chmod a Cargo object, run a test image as
+// a worker, or change the separately approved worker and gate pins.
+fn sealed_reader() -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let root = env::current_dir()?.join("reader");
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let service = config(Path::new(&env::var("WATT_BROKER_CONFIG")?))?;
+    let admission = &service.admission;
+    let floor = admission
+        .host
+        .service_unit
+        .as_ref()
+        .and_then(|unit| unit.free_floor_bytes)
+        .context("missing cooperative floor")?;
+    let reserve = floor
+        .checked_add(admission.budget.disk_bytes)
+        .context("disk reserve overflow")?;
+    let mut source = File::open("/proc/self/exe")?;
+    let size = source.metadata()?.len();
+    let check = |extra| -> Result<()> {
+        let volume = rustix::fs::fstatvfs(File::open(&root)?)?;
+        ensure!(
+            volume
+                .f_bavail
+                .checked_mul(volume.f_frsize)
+                .context("free space overflow")?
+                >= reserve.checked_add(extra).context("image size overflow")?,
+            "sealed reader would consume reserved space"
+        );
+        Ok(())
+    };
+    check(size)?;
+    let image = root.join("unit");
+    let mut copy = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&image)?;
+    ensure!(
+        io::copy(&mut source, &mut copy)? == size,
+        "short reader image"
+    );
+    copy.set_permissions(fs::Permissions::from_mode(0o500))?;
+    copy.sync_all()?;
+    drop(copy);
+    ensure!(
+        crate::build_jobs::digest(&image)? == env::var("BROKER_PROOF_SHA256")?,
+        "reader differs from the approved Cargo object"
+    );
+    check(0)?;
+    Ok(image)
+}
+
+// Exercise production bootstrap and EOF without a manager or any job.
+// This separate empty epoch permits no submissions. The live proof below
+// retains its original ledger and the operator's ordinary CLI exclusively.
+fn readonly_activation() -> Result<()> {
+    use serde_json::{json, Value};
+    use std::os::unix::fs::DirBuilderExt;
+    let root = env::current_dir()?.join("reader");
+    let compiler = env::current_exe()?;
+    ensure!(compiler == root.join("unit"), "unexpected reader image");
+    let path = root.join("config.json");
+    let service = PathBuf::from(env::var("WATT_BROKER_CONFIG")?);
+    let mut input: Value = serde_json::from_slice(&private_config_bytes(&service)?)?;
+    let original = config(&service)?;
+    let (_, budget) = original.admission.policy(&original.profiles)?;
+    let base = root.join("ledger");
+    let pool = Pool::initialize_new(&base, budget)?;
+    let ledger = base.join("ledger");
+    let initial = fs::read_to_string(&ledger)?;
+    let epoch = initial.split('\t').nth(3).context("missing reader epoch")?;
+    pool.check_epoch(epoch)?;
+    drop(pool);
+    for name in [
+        "source", "scratch", "profiles", "output", "products", "journal",
+    ] {
+        fs::DirBuilder::new().mode(0o700).create(root.join(name))?;
+    }
+    let entry = root.join("source/accept.watt");
+    fs::copy(original.source.join("accept.watt"), &entry)?;
+    for name in ["source", "scratch", "profiles", "output", "socket"] {
+        input[name] = json!(root.join(name));
+    }
+    input["project"] = json!("reader");
+    input["compiler_sha256"] = json!(env::var("BROKER_PROOF_SHA256")?);
+    input["admission"]["ledger"] = json!(base);
+    input["admission"]["epoch"] = json!(epoch);
+    input["grants"] =
+        json!({"read":true, "build":false, "cancel":false, "test":false, "pull":false});
+    let journal = root.join("journal");
+    let products = root.join("products");
+    input["durable"] = json!({
+        "action":"open", "journal":journal, "journal_bytes":131072, "products":products,
+        "systemctl":{"path":env::var("WATT_SYSTEMCTL")?, "sha256":env::var("WATT_SYSTEMCTL_SHA256")?},
+        "systemd_run":{"path":env::var("WATT_SYSTEMD_RUN")?, "sha256":env::var("WATT_SYSTEMD_RUN_SHA256")?},
+        "cpu_percent":50, "control_ms":6000, "stop_ms":1500, "trust":"cooperative-user-manager"
+    });
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    serde_json::to_writer(&mut file, &input)?;
+    file.sync_all()?;
+    drop(file);
+    let config = config(&path)?;
+    // Enroll once under the original caps and canonical settings. The
+    // service must only reopen this exact binding and zero-byte charge.
+    {
+        let (policy, budget) = config.admission.policy(&config.profiles)?;
+        let host = &config.admission.host;
+        let unit = host
+            .service_unit
+            .as_ref()
+            .context("missing reader controller")?;
+        let settings = config.durable.as_ref().context("missing durable grant")?;
+        let digest = Sha256::new_with_prefix(b"watt-local-generation-gate-v1\0")
+            .chain_update(serde_json::to_vec(settings)?)
+            .finalize();
+        let policy = policy
+            .service_unit(unit.capture(
+                host,
+                &config.admission.worker,
+                &config.scratch,
+                &config.profiles,
+                &budget,
+            )?)?
+            .enforce()?
+            .retained_products(products.clone())?
+            .bind_activation(digest.into())?;
+        let mut project = config.project(compiler)?;
+        let store = Journal::initialize(
+            &journal,
+            policy.journal_binding(&project)?,
+            journal::Budget {
+                bytes: 131072,
+                jobs: config.limits.jobs,
+            },
+        )?;
+        project.attach_durable_queue(&policy, store)?;
+        project.restore_durable_history(&policy)?;
+    }
+    let record = journal.join("journal");
+    let history = fs::read(&record)?;
+    let enrolled = fs::read(&ledger)?;
+    ensure!(
+        enrolled.starts_with(b"watt-admission-v4\t") && enrolled.ends_with(b"\t0\n"),
+        "reader store was not enrolled empty"
+    );
+    super::serve(&path)?;
+    ensure!(
+        fs::read(&record)? == history
+            && fs::read(&ledger)? == enrolled
+            && fs::read_dir(products)?.next().is_none()
+            && !config.socket.try_exists()?,
+        "read-only recovery changed durable state"
+    );
+    std::println!(
+        "\n{}",
+        json!({"event":"reader-clean-eof", "pid":std::process::id(),
+        "sha256":config.compiler_sha256, "ledger":crate::build_jobs::digest(&ledger)?,
+        "journal":crate::build_jobs::digest(&record)?})
+    );
+    Ok(())
+}
+
+fn probe_reader(child: &mut std::process::Child) -> Result<()> {
+    use crate::build_jobs::local::Connection;
+    let root = env::current_dir()?.join("reader");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let config = loop {
+        ensure!(
+            child.try_wait()?.is_none(),
+            "reader exited before activation"
+        );
+        ensure!(Instant::now() < deadline, "reader activation timed out");
+        if fs::symlink_metadata(root.join("socket"))
+            .is_ok_and(|m| m.file_type().is_socket() && m.mode() & 0o777 == 0o600)
+        {
+            break config(&root.join("config.json"))?;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    ensure!(
+        !config.grants.build && config.grants.read && config.socket == root.join("socket"),
+        "wrong reader authority"
+    );
+    let client = Connection::open(&config.socket, config.settings())?;
+    let error = client
+        .send(Request::Submit {
+            recipe: Recipe::Build,
+            entry: "accept.watt".into(),
+        })
+        .err()
+        .context("read-only activation granted a build")?;
+    ensure!(
+        error.to_string() == "build operation declined",
+        "wrong read-only refusal: {error}"
+    );
+    std::println!(
+        "\n{}",
+        serde_json::json!({
+            "event":"reader-declined-build", "pid":child.id(), "reader":std::process::id()
+        })
+    );
+    Ok(())
+}
+
 fn restart(coverage: bool) -> Result<()> {
     use std::process::{Command, Stdio};
     opt_in()?;
-    // Exec this same trusted test image. The producer owns the only live
-    // broker and has exited before this process opens any service root.
-    let mut command = Command::new("/proc/self/exe");
+    // The producer first serves only the isolated empty reader in joint
+    // coverage. It owns the only live job broker and exits before this
+    // process opens the job journal or retained products.
+    let image = coverage.then(sealed_reader).transpose()?;
+    let mut command = Command::new(
+        image
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/proc/self/exe")),
+    );
     if coverage {
         command
             .args(["--exact", COVERAGE_CASE])
@@ -260,13 +483,19 @@ fn restart(coverage: bool) -> Result<()> {
             "supervised_build_producer_on_verified_volume",
         ]);
     }
-    let child = command
+    let mut child = command
         .args(["--nocapture", "--test-threads=1"])
         .env("WATT_BROKER_PARENT", std::process::id().to_string())
-        .stdin(Stdio::null())
+        .stdin(if coverage {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .spawn()?;
     let pid = child.id();
+    let probe = coverage.then(|| probe_reader(&mut child)).transpose();
+    drop(child.stdin.take());
     let output = child.wait_with_output()?;
     let stdout = std::str::from_utf8(&output.stdout)?;
     std::println!("{stdout}");
@@ -274,6 +503,14 @@ fn restart(coverage: bool) -> Result<()> {
         output.status.success() && pid != std::process::id(),
         "broker producer failed"
     );
+    probe?;
+    if let Some(image) = image {
+        ensure!(
+            crate::build_jobs::digest(&image)? == env::var("BROKER_PROOF_SHA256")?,
+            "sealed reader changed"
+        );
+        fs::remove_file(image)?;
+    }
     let mut lines = stdout.lines().filter_map(|row| row.strip_prefix(WITNESS));
     let live: Evidence = serde_json::from_str(lines.next().context("missing live evidence")?)?;
     ensure!(
@@ -339,8 +576,13 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
             &config.profiles,
             &budget,
         )?)?
-        .enforce()?
-        .retained_products(PathBuf::from(env::var("WATT_BROKER_PRODUCTS")?))?;
+        .enforce()?;
+    let products = PathBuf::from(env::var("WATT_BROKER_PRODUCTS")?);
+    let policy = if prior.is_some() {
+        policy.open_retained_products(products)?
+    } else {
+        policy.retained_products(products)?
+    };
     let scratch = claim_scratch(&config.scratch)?;
     let profiles = claim_scratch(&config.profiles)?;
     let make = || {
