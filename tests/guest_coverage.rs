@@ -78,6 +78,77 @@ enum Host {
     WriteError,
 }
 
+fn compiler_annotation_lines(
+    output: &std::path::Path,
+    run: &mut impl FnMut(&str, &[&str], i32, Host) -> Result<()>,
+) -> Result<()> {
+    let build = ["build", "input.watt", "-o", "output.wasm"];
+    let plain = r#"(module
+      (@custom "name" "\00\02\01N")
+      (func $private (export "main") (result i32)
+        i32.const 1 (@metadata.code.branch_hint "\01")
+        if (result i32) i32.const 42 else i32.const 7 end))"#;
+    run(plain, &build, 0, Host::Normal)?;
+    let reference = fs::read(output)?;
+    // Unknown annotations may contain directives, reserved forms and
+    // unbalanced string contents. None can alter the surrounding module.
+    let note = r#"(@"λ\0a" (import-source "absent.watt") (@nested "x)" "\ff")
+        (@custom "hidden") (@metadata.code.branch_hint "\02") (; (; ) ;) ;)
+        ;; @coverage lines >= 999%
+      )"#
+    .replace('\n', "\r\n");
+    let annotated = plain
+        .replace("@custom", r#"@"cus\74om" (@name "secret")"#)
+        .replace(
+            "@metadata.code.branch_hint",
+            r#"@"metadata.code.branch_\68int""#,
+        )
+        .replace("if (result", &format!("{note}if (result"));
+    run(&annotated, &build, 0, Host::Normal)?;
+    assert_eq!(fs::read(output)?, reference);
+
+    // Before the if, locals occupy one byte, the block and its end three,
+    // and the two calls, br_if and return_call two each. Coverage inserts
+    // probes, so the hint at offset 12 must follow the actual opcode.
+    let cover = ["cover", "input.watt", "-o", "output.wasm"];
+    let inline = r#"(module
+      (func $predicate (result i32) i32.const 1)
+      (func (result i32)
+        block
+          call $predicate
+          br_if 0
+          return_call $predicate
+        end
+        call $predicate
+        (@metadata.code.branch_hint "\01") if (result i32)
+          i32.const 42 else i32.const 0 end))"#;
+    let raw = inline
+        .replace(r#"(@metadata.code.branch_hint "\01")"#, "")
+        .replacen(
+            "(module",
+            r#"(module (@custom "metadata.code.branch_hint" (before code) "\01\01\01\0c\01\01")"#,
+            1,
+        );
+    run(inline, &cover, 0, Host::Normal)?;
+    let expected = fs::read(output)?;
+    run(&raw, &cover, 0, Host::Normal)?;
+    assert_eq!(fs::read(output)?, expected);
+    run(&raw.replace(r"\0c", r"\0b"), &cover, 2, Host::Normal)?;
+
+    for bad in [
+        "(module ( @note))",
+        "(module (@))",
+        "(module) (@unfinished",
+        r#"(module (@note"adjacent"))"#,
+        r#"(module (@"\ff"))"#,
+        r#"(module (@note "bad\zz"))"#,
+        r#"(module (@"cus\74om"))"#,
+    ] {
+        run(bad, &build, 2, Host::Normal)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn compiler_source_lines() -> Result<()> {
     let (bytes, base, lines) = instrument(SOURCE)?;
@@ -176,6 +247,7 @@ fn compiler_source_lines() -> Result<()> {
         missing.retain(|line| memory.data(&store)[base + line] == 0);
         Ok(())
     };
+    compiler_annotation_lines(&output, &mut run)?;
     let build = ["build", "input.watt", "-o", "output.wasm"];
     // Exercise byte diagnostics with raw control characters and with
     // decoded control bytes that occur in a missing identifier.
@@ -1142,7 +1214,168 @@ fn compiler_source_lines() -> Result<()> {
         2,
         Host::Normal,
     )?;
+    compiler_section_lines(&dir, &mut run)?;
     report("compiler.watt", SOURCE, &missing, lines.len());
+    Ok(())
+}
+
+fn compiler_section_lines(
+    dir: &Scratch,
+    run: &mut impl FnMut(&str, &[&str], i32, Host) -> Result<()>,
+) -> Result<()> {
+    // Follow the same section order, payload and relocation oracles as
+    // branch-hints.mjs on the instrumented compiler's actual Wasm output.
+    type Section<'a> = (u8, &'a str, &'a [u8]);
+    fn sections(bytes: &[u8]) -> Result<Vec<Section<'_>>> {
+        let mut rows: Vec<Section<'_>> = Vec::new();
+        for item in wasmparser::Parser::new(0).parse_all(bytes) {
+            let item = item?;
+            if let wasmparser::Payload::CustomSection(custom) = item {
+                rows.push((0, custom.name(), custom.data()));
+            } else if let Some((id, _)) = item.as_section() {
+                rows.push((id, "", &[]));
+            }
+        }
+        Ok(rows)
+    }
+
+    const HINT: &str = "metadata.code.branch_hint";
+    let build = ["build", "input.watt", "-o", "output.wasm"];
+    let output = dir.0.join("output.wasm");
+    run(
+        include_str!("custom-sections.wat.txt"),
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    let expected: &[Section<'_>] = &[
+        (0, "edge", b"start"),
+        (0, "type-note", b"T"),
+        (1, "", b""),
+        (3, "", b""),
+        (7, "", b""),
+        (0, "item", b"A"),
+        (0, "item", b"\xff\0\x80"),
+        (0, "item", b""),
+        (10, "", b""),
+        (0, "metadata.code.vendor", b"\x80"),
+        (0, "edge", b"\0\xfe"),
+        (0, "mλ", b"end"),
+        (0, "name", b"\0\x02\x01N"),
+    ];
+    assert_eq!(sections(&fs::read(&output)?)?, expected);
+
+    let annotated = include_str!("branch-hints.wat.txt");
+    run(annotated, &build, 0, Host::Normal)?;
+    let direct = fs::read(&output)?;
+    let expected: &[Section<'_>] = &[
+        (1, "", b""),
+        (3, "", b""),
+        (7, "", b""),
+        (0, HINT, &[1, 0, 2, 11, 1, 0, 20, 1, 1]),
+        (10, "", b""),
+    ];
+    assert_eq!(sections(&direct)?, expected);
+
+    // The row count uses all five u32 bytes. A padded site length spans
+    // two strings, and neither empty chunk may consume a payload byte.
+    let raw = annotated
+        .replace(r#"(@metadata.code.branch_hint "\00")"#, "")
+        .replace(r#"(@metadata.code.branch_hint "\01")"#, "")
+        .replacen(
+            "(module",
+            r#"(module (@custom "metadata.code.branch_hint" (before code)
+            "\81\80\80\80\00\00" "" "\02\0b\81" "\00\00\14\01\01" "")"#,
+            1,
+        );
+    run(&raw, &build, 0, Host::Normal)?;
+    assert_eq!(fs::read(&output)?, direct);
+
+    // Data-count anchors follow binary order. The empty first row must
+    // not consume the next function's first hint.
+    run(
+        r#"(module (memory 1) (data "x") (func data.drop 0) (func i32.const 1 if end)
+        (@custom "a" (before code)) (@custom "b" (after datacount))
+        (@custom "c" (before datacount))
+        (@custom "metadata.code.branch_hint" (before code) "\02\00\00\01\01\03\01\01"))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    let counted = fs::read(&output)?;
+    let expected: &[Section<'_>] = &[
+        (1, "", b""),
+        (3, "", b""),
+        (5, "", b""),
+        (0, "c", b""),
+        (12, "", b""),
+        (0, "b", b""),
+        (0, "a", b""),
+        (0, HINT, &[2, 0, 0, 1, 1, 3, 1, 1]),
+        (10, "", b""),
+        (11, "", b""),
+    ];
+    assert_eq!(sections(&counted)?, expected);
+
+    // Linking widens ref.func and the signed block type by a byte each.
+    // The branch originally at 11 in function 1 moves to 13 in function 129.
+    fs::write(
+        dir.0.join("hint-leaf.wat"),
+        format!(
+            r#"(module {} (func (export "f")) (@custom "lib" (after export) "x"))"#,
+            "(func)".repeat(128)
+        ),
+    )?;
+    run(
+        r#"(module (import-source "hint-leaf.wat" "f" (func $f))
+        (export "f" (func $f))
+        (@custom "metadata.code.branch_hint" (before code) "\01\01\01\0b\01\01")
+        (func (export "main") ref.func $f drop
+          block (result i32 i32) i32.const 0 i32.const 1 end if end drop))"#,
+        &build,
+        0,
+        Host::Normal,
+    )?;
+    let linked = fs::read(&output)?;
+    let expected: &[Section<'_>] = &[
+        (1, "", b""),
+        (3, "", b""),
+        (7, "", b""),
+        (0, "lib", b"x"),
+        (0, HINT, &[1, 0x81, 1, 1, 13, 1, 1]),
+        (10, "", b""),
+    ];
+    assert_eq!(sections(&linked)?, expected);
+
+    // The harness clears output.wasm on every call. Keep an independently
+    // named real module to detect even a truncated write on rejection.
+    let previous = dir.0.join("previous-hints.wasm");
+    fs::write(&previous, &direct)?;
+    for (command, bad) in [
+        ("build", r#"(module (@custom "x" (before unknown)))"#),
+        ("build", r#"(module (@custom "x" (after memory)))"#),
+        (
+            "target",
+            r#"(module (@custom "watt.tests.v1" "{}") (func (export "main")))"#,
+        ),
+        (
+            "build",
+            r#"(module (@custom "metadata.code.branch_hint" (before code) "\80\80\80\80\10") (func))"#,
+        ),
+        // Offset 2 is the immediate byte of i32.const, not the if at 3.
+        (
+            "build",
+            r#"(module (@custom "metadata.code.branch_hint" (before code) "\01\00\01\02\01\00") (func i32.const 4 if end))"#,
+        ),
+    ] {
+        run(
+            bad,
+            &[command, "input.watt", "-o", "previous-hints.wasm"],
+            2,
+            Host::Normal,
+        )?;
+        assert_eq!(fs::read(&previous)?, direct, "{bad}");
+    }
     Ok(())
 }
 
@@ -1635,6 +1868,168 @@ fn private_indices(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     Ok(())
 }
 
+fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
+    use serde_json::{json, Value};
+
+    let file = dir.0.join("simd-probe.wat");
+    let add = r#"(module
+  (func $sum (param $v i32)
+    (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+    (local.set $a (i32.add (local.get $v) (local.get $v)))
+    (local.set $b (i32.add (local.get $v) (local.get $v)))
+    (local.set $c (i32.add (local.get $v) (local.get $v)))
+    (local.set $d (i32.add (local.get $v) (local.get $v)))))"#;
+    let loads = include_str!("simd-reads.wat.txt");
+    let stores = include_str!("simd-writes.wat.txt");
+    let mut expected = Vec::new();
+    for (source, code, op, advice) in [
+        (add, "SIMD_I32_QUAD", "i32.add", "i32x4.add"),
+        (loads, "SIMD_I32_LOAD_QUAD", "i32.load", "v128.load"),
+        (stores, "SIMD_I32_STORE_QUAD", "i32.store", "v128.store"),
+    ] {
+        fs::write(&file, source)?;
+        let plain: Value =
+            serde_json::from_slice(&run(&["lint", "simd-probe.wat", "--json"], "", 0)?)?;
+        let mut view: Value = serde_json::from_slice(&run(
+            &[
+                "lint",
+                "simd-probe.wat",
+                "--simd-hints",
+                "--json",
+                "--strict",
+            ],
+            "",
+            0,
+        )?)?;
+        let hints = view.as_object_mut().unwrap().remove("hints").unwrap();
+        assert_eq!(view, plain);
+        assert_eq!(hints.as_array().unwrap().len(), 1);
+        assert_eq!(hints[0]["code"], code);
+        assert_eq!(hints[0]["op"], op);
+        assert_eq!(hints[0]["lanes"], 4);
+        assert!(hints[0]["message"].as_str().unwrap().contains(advice));
+        let text = run(
+            &["lint", "simd-probe.wat", "--simd-hints", "--strict"],
+            "",
+            0,
+        )?;
+        assert!(std::str::from_utf8(&text)?.contains(advice));
+        assert_eq!(fs::read_to_string(&file)?, source);
+        expected.push(hints);
+    }
+
+    let stores_function = stores.trim_end().split_once("(func").unwrap().1;
+    let mixed = format!(
+        "{}\n  (func{stores_function}",
+        loads.trim_end().strip_suffix(')').unwrap()
+    );
+    fs::write(&file, &mixed)?;
+    let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+    assert_eq!(hints[0], expected[1][0]);
+    assert_eq!(hints[1]["code"], "SIMD_I32_STORE_QUAD");
+    assert!(hints[0]["span"]["start"].as_u64() < hints[1]["span"]["start"].as_u64());
+    assert_eq!(hints.as_array().unwrap().len(), 2);
+
+    let warning = format!(
+        "{} i32.const 1 i32.const 0 i32.add drop))",
+        add.strip_suffix("))").unwrap()
+    );
+    fs::write(&file, warning)?;
+    let report: Value = serde_json::from_slice(&run(
+        &[
+            "lint",
+            "simd-probe.wat",
+            "--simd-hints",
+            "--json",
+            "--strict",
+        ],
+        "",
+        1,
+    )?)?;
+    assert_eq!(report["hints"], expected[0]);
+    assert_eq!(report["diagnostics"][0]["code"], "REDUNDANT_ADD_ZERO");
+    let failure: Value = serde_json::from_slice(&run(
+        &[
+            "checked-query",
+            "simd-probe.wat",
+            "type mismatch",
+            "lint",
+            "--simd-hints",
+            "--json",
+        ],
+        "",
+        1,
+    )?)?;
+    assert_eq!(failure["hints"], json!([]));
+    assert!(failure["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|issue| issue["code"] == "INVALID_SOURCE"));
+
+    // The private analysis receives immutable source after the host check.
+    // Probe malformed drafts here as well so skipped shapes stay inert.
+    for source in [
+        add.replace("(param $v i32)", "(param $\"v\" i32)"),
+        add.replace("(param $v i32)", "(param $v)"),
+        add.replace("(param $v i32)", "(param $v i64)"),
+        add.replace("(param $v i32)", "(type 0) (param $v i32)"),
+        add.replacen("(local.get $v)", "(local.get 0)", 1),
+        add.replacen("(local.get $v)", "(local.get $a)", 1),
+        add.replacen("(local.get $v)", "(local.get)", 1),
+        add.replace("(local.set $d", "(local.set $c"),
+        add.replacen(
+            "(i32.add (local.get $v) (local.get $v))",
+            "(i32.add (local.get $v))",
+            1,
+        ),
+        loads.replace("1 1)", "1 1) (memory $other 1)"),
+        loads.replace(
+            "(memory $m (export \"memory\") 1 1)",
+            "(import \"env\" \"memory\" (memory 1))",
+        ),
+        loads.replace("1 1)", "1 1 shared)"),
+        loads.replace("1 1)", "i64 1)"),
+        loads.replace("offset=8", "offset=6"),
+        loads.replace("offset=8", "align=1"),
+        loads.replace("offset=8", "offset=bad"),
+        // A type use can supply bindings outside the function header.
+        // Keep the four stores unchanged and require a conservative result.
+        stores
+            .replace(
+                "(module",
+                "(module (type $sig (func (param i32 i32 i32 i32)))",
+            )
+            .replace("(param $a i32)", "(type $sig) (param $a i32)"),
+        stores.replace("65520", "65521"),
+        stores.replace("offset=12", "offset=8"),
+        stores.replace("(i32.const 65520)", "(local.get $a)"),
+        stores.replace("(local.get $d)", "(i32.load (i32.const 65520))"),
+    ] {
+        fs::write(&file, &source)?;
+        let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+        assert_eq!(hints, json!([]), "{source}");
+    }
+
+    fs::write(&file, loads.replace("1 1)", "1)"))?;
+    let implicit_maximum: Value =
+        serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+    assert_eq!(implicit_maximum[0]["code"], "SIMD_I32_LOAD_QUAD");
+    assert!(run(
+        &["lint", "simd-probe.wat", "--simd-hints", "--style"],
+        "",
+        2
+    )?
+    .is_empty());
+    assert!(run(
+        &["lint", "simd-probe.wat", "--simd-hints", "--simd-hints"],
+        "",
+        2
+    )?
+    .is_empty());
+    Ok(())
+}
+
 #[test]
 fn shell_and_tools_source_lines() -> Result<()> {
     use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -1991,6 +2386,15 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["ls"], "", 0)?;
             let help = run(&["help"], "", 0)?;
             assert!(help.starts_with(b"WATT shell") && help.ends_with(b"disk changes.\n"));
+            assert!(std::str::from_utf8(&help)?.contains("--simd-hints"));
+            let lint_help = run(&["help", "lint"], "", 0)?;
+            assert!(std::str::from_utf8(&lint_help)?.contains("--simd-hints"));
+            run(
+                &["lint", "src", "--simd-hints", "--strict", "--json"],
+                "",
+                0,
+            )?;
+            run(&["lint", "src", "--simd-hints", "--source-only"], "", 2)?;
             assert_eq!(help, run(&["--help"], "", 0)?);
             assert_eq!(help, run(&["-h"], "", 0)?);
             assert_eq!(help, run(&["watt"], "", 0)?);
@@ -2282,6 +2686,7 @@ fn shell_and_tools_source_lines() -> Result<()> {
             diagnostic_locations(&dir, &mut run)?;
             duplicate_regions(&dir, &mut run)?;
             private_indices(&dir, &mut run)?;
+            simd_hint_lines(&dir, &mut run)?;
             let patch = include_str!("fields.patch.json");
             let request = dir.0.join("edit");
             fs::write(&file, include_str!("../examples/source/docs.watt"))?;
@@ -3920,6 +4325,119 @@ fn editor_source_lines() -> Result<()> {
     Ok(())
 }
 
+// Use the linked-source fixture's instruction bytes. Insert the raw metadata
+// ourselves so malformed sections reach the same instrumented driver.
+fn check_profile_hints(store: &mut Store<()>, driver: &wasmtime::Instance) -> Result<()> {
+    use wasm_encoder::{CustomSection, Section};
+    use wasmparser::{Parser, Payload};
+
+    const HINT: &str = "metadata.code.branch_hint";
+    const OUTPUT: usize = 2_097_152;
+    let core = wat::parse_str(
+        include_str!("branch-hints.wat.txt")
+            .replace(r#"(@metadata.code.branch_hint "\00")"#, "")
+            .replace(r#"(@metadata.code.branch_hint "\01")"#, "")
+            .replacen(
+                "(module",
+                r#"(module (func) (@custom "metadata.code.branch_Hint" "\ff")"#,
+                1,
+            ),
+    )?;
+    let insert = |bytes: &[u8], at: usize, data: &[u8]| {
+        let mut input = bytes[..at].to_vec();
+        CustomSection {
+            name: HINT.into(),
+            data: data.into(),
+        }
+        .append_to(&mut input);
+        let offset = input.len() - data.len();
+        input.extend_from_slice(&bytes[at..]);
+        (input, offset)
+    };
+    let early = |data: &[u8]| insert(&core, 8, data);
+    // Empty function 0, then br_if and if in classify. Pad the first length.
+    let hints = [2, 0, 0, 1, 2, 11, 0x81, 0x80, 0x80, 0x80, 0, 0, 20, 1, 1];
+    let (input, offset) = early(&hints);
+    let mut body = 0;
+    for payload in Parser::new(0).parse_all(&input) {
+        if let Payload::CodeSectionEntry(code) = payload? {
+            body = code.range().start;
+        }
+    }
+    let arena = driver.get_memory(&mut *store, "memory").unwrap();
+    let words = |store: &Store<()>, at: usize| {
+        let bytes = &arena.data(store)[at..at + 16];
+        std::array::from_fn::<_, 4, _>(|i| {
+            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+        })
+    };
+    for (mode, shift, branch, condition) in [("instrument", 0, 46, 83), ("trace", 1, 41, 74)] {
+        let rewrite = driver.get_typed_func::<u32, u32>(&mut *store, mode)?;
+        arena.write(&mut *store, 0, &input)?;
+        let n = rewrite.call(&mut *store, input.len() as u32)? as usize;
+        let saved = arena.data(&*store)[OUTPUT..OUTPUT + n].to_vec();
+        Validator::new().validate_all(&saved)?;
+        assert_eq!(&arena.data(&*store)[..input.len()], input);
+        assert_eq!(words(store, 4_001_200), [13, 6, 13, 0]);
+        // The private tick import changes only the emitted function index.
+        for (site, at) in [(4, 11), (8, 20)] {
+            assert_eq!(
+                words(store, 1_048_576 + 16 * site),
+                [1, (body + at) as u32, site as u32, 0]
+            );
+        }
+        let custom = Parser::new(0)
+            .parse_all(&saved)
+            .filter_map(|p| match p.unwrap() {
+                Payload::CustomSection(c) if c.name() != "name" => Some((c.name(), c.data())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let expected = [2, shift, 0, 1 + shift, 2, branch, 1, 0, condition, 1, 1];
+        assert_eq!(
+            custom,
+            [
+                (HINT, expected.as_slice()),
+                ("metadata.code.branch_Hint", &b"\xff"[..])
+            ]
+        );
+
+        for (bad, at) in [
+            early(&[]),
+            early(&[0, 0]), // trailing bytes
+            early(&[1, 1, 1, 11, 0x81, 0x80, 0x80, 0x80, 16, 0]),
+            early(&[1, 1, 1, 11, 2, 0, 1]),
+            early(&[1, 1, 1, 11, 1, 2]),
+            early(&[1, 1, 1, 3, 1, 0]), // i32.const
+            early(&[1, 1, 1, 4, 1, 1]), // its immediate resembles if
+            early(&[1, 1, 2, 11, 1, 0, 11, 1, 1]),
+            early(&[1, 2, 0]), // nonexistent function
+            insert(&input, offset + hints.len(), &hints),
+            insert(&core, core.len(), &hints),
+        ] {
+            arena.write(&mut *store, 0, &bad)?;
+            let err = rewrite.call(&mut *store, bad.len() as u32).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<wasmtime::Trap>(),
+                Some(&wasmtime::Trap::UnreachableCodeReached)
+            );
+            assert_eq!(words(store, 4_001_200), [0, 0, 0, at as u32]);
+            assert_eq!(&arena.data(&*store)[..bad.len()], bad);
+            assert_eq!(&arena.data(&*store)[OUTPUT..OUTPUT + n], saved);
+        }
+        // A non-hint trap and a successful retry must both clear the diagnostic.
+        if mode == "trace" {
+            assert!(rewrite.call(&mut *store, 1_048_577).is_err());
+            assert_eq!(words(store, 4_001_200), [0; 4]);
+        }
+        arena.write(&mut *store, 0, &input)?;
+        assert_eq!(rewrite.call(&mut *store, input.len() as u32)? as usize, n);
+        assert_eq!(words(store, 4_001_200), [13, 6, 13, 0]);
+        assert_eq!(&arena.data(&*store)[OUTPUT..OUTPUT + n], saved);
+    }
+    Ok(())
+}
+
 #[test]
 fn measurement_driver_source_lines() -> Result<()> {
     let source = include_str!("../bootstrap/measure.watt");
@@ -4113,6 +4631,7 @@ fn measurement_driver_source_lines() -> Result<()> {
         assert_eq!(capture.call(&mut store, (32768, 1))?, 0);
     }
     assert_eq!(capture.call(&mut store, (3, 1))?, 1);
+    check_profile_hints(&mut store, &driver)?;
     let trace = driver.get_typed_func::<u32, u32>(&mut store, "trace")?;
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
     let recursive = wat::parse_str(
