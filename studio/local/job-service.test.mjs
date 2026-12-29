@@ -5,6 +5,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initialize, listener, openState } from "./server.mjs";
+import { supervisedAdapter } from "./supervisor.mjs";
 
 const tool = "fixture_local_job";
 
@@ -24,10 +25,12 @@ async function fixture(t, jobAdapter) {
   const statePath = join(root, "state");
   const ownerToken = initialize(statePath);
   const state = openState(statePath);
-  const server = listener({ ...state, modules: {}, publicRoot: root, jobAdapter });
+  const owned = jobAdapter && supervisedAdapter(jobAdapter);
+  const server = listener({ ...state, modules: {}, publicRoot: root, jobAdapter: owned });
   t.after(async () => {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
+    if (owned) assert.equal(await owned.shutdown(), true);
     state.database.close();
     rmSync(root, { force: true, recursive: true });
   });
@@ -60,7 +63,7 @@ async function fixture(t, jobAdapter) {
   const rpc = (params, key, headers = {}) => send("/api/mcp", {
     jsonrpc: "2.0", id: 1, method: "tools/call", params,
   }, { Authorization: "Bearer " + key.token, ...headers });
-  return { ui, rpc, session, grant, send, browser };
+  return { ui, rpc, session, grant, send, browser, owned };
 }
 
 test("loopback fixture jobs use the initiating session or grant and current snapshot", { timeout: 10000 }, async t => {
@@ -147,6 +150,46 @@ test("loopback fixture jobs use the initiating session or grant and current snap
   assert.deepEqual((await ui({ action: "workspace" })).body.artifacts, {});
   const unknownEndpoint = await send("/api/local/jobs", { action: tool, operation: start(1) }, browser);
   assert.equal(unknownEndpoint.status, 404);
+});
+
+test("loopback shutdown fences starts and keeps both callers on one terminal receipt per job", {
+  timeout: 10000,
+}, async t => {
+  const reaping = Promise.withResolvers();
+  const stopped = [];
+  const { ui, rpc, grant, owned } = await fixture(t, {
+    select,
+    start(scope, request, revision) {
+      return scope.start(request, { revision, writesWorkspace: false, stopAndReap(id) {
+        stopped.push(id);
+        return reaping.promise;
+      } });
+    },
+  });
+  const reader = await grant(false);
+  const editor = operation => ui({ action: tool, operation });
+  const mcp = operation => rpc({ name: tool, arguments: operation }, reader);
+  const start = { kind: "start", revision: 0 };
+  const editorId = (await editor(start)).body.jobId;
+  const mcpId = (await mcp(start)).body.result.structuredContent.jobId;
+  const draining = owned.shutdown();
+  try {
+    assert.equal(owned.shutdown(), draining);
+    assert.equal((await editor(start)).status, 404);
+    assert.equal((await mcp(start)).body.error.code, -32001);
+    assert.equal((await editor({ kind: "status", jobId: editorId })).body.status, "cancelling");
+    const waiting = await mcp({ kind: "status", jobId: mcpId });
+    assert.equal(waiting.body.result.structuredContent.status, "cancelling");
+  } finally {
+    reaping.resolve(true);
+  }
+  assert.equal(await draining, true);
+  assert.deepEqual((await editor({ kind: "cancel", jobId: editorId })).body,
+    { jobId: editorId, status: "cancelled" });
+  assert.deepEqual((await mcp({ kind: "cancel", jobId: mcpId })).body.result.structuredContent,
+    { jobId: mcpId, status: "cancelled" });
+  assert.deepEqual(stopped.sort(), [editorId, mcpId].sort());
+  assert.equal((await ui({ action: "workspace" })).body.revision, 0);
 });
 
 test("ordinary local listeners do not recognize fixture job operations", { timeout: 10000 }, async t => {

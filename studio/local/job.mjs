@@ -45,10 +45,11 @@ export function nativeJob(jobId, stopAndReap, canPublish) {
     // Use this only for the shared workspace commit batch after the
     // supervisor has reaped a successful worker and checked its output.
     // The first SQL result is the guarded one-row workspace head update.
-    publishWorkspace(revision, transact) {
+    publishWorkspace(revision, transact, authorize) {
       controller.signal.throwIfAborted();
       if (terminal) throw Error("Native job already finished");
       if (canPublish?.() !== true) throw Error("Native result is not ready");
+      authorize?.();
       controller.signal.throwIfAborted();
       try {
         const batch = transact();

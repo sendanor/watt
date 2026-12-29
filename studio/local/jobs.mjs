@@ -76,6 +76,42 @@ export function localJobs({ origin, auth, database, env: { DB } }) {
     return record && sameActor(record.start, current, record.writesWorkspace) ? record : null;
   }
 
+  function publicationError(record) {
+    const { job, start, initiatingSignal } = record;
+    if (initiatingSignal?.aborted) {
+      job.cancel();
+      return new DOMException("Starting job request disconnected", "AbortError");
+    }
+    try {
+      if (!credentialIsLive(start, true)) {
+        job.fail("authorization_changed");
+        return Error("Starting job credential is no longer authorized");
+      }
+      if (!matchesHead(record)) {
+        job.fail("stale_workspace");
+        return Error("Workspace snapshot changed before publication");
+      }
+    } catch (error) {
+      job.fail("workspace_write_failed");
+      return error;
+    }
+    return null;
+  }
+
+  function publicationFor(record) {
+    const { snapshot, job } = record;
+    if (publicationError(record)) return null;
+    return Object.freeze({
+      snapshot,
+      signal: job.signal,
+      // Recheck after asynchronous staging, immediately before SQLite.
+      publish: transact => job.publishWorkspace(snapshot.revision, transact, () => {
+        const error = publicationError(record);
+        if (error) throw error;
+      }),
+    });
+  }
+
   return {
     async start(request, { revision, writesWorkspace = false, stopAndReap, canPublish }) {
       const start = await actor(request);
@@ -86,8 +122,9 @@ export function localJobs({ origin, auth, database, env: { DB } }) {
       do { jobId = randomBytes(32).toString("hex"); } while (jobs.has(jobId));
       if (writesWorkspace && typeof canPublish !== "function") throw Error("Missing native publication guard");
       const job = nativeJob(jobId, stopAndReap, canPublish);
-      const record = { start, snapshot, writesWorkspace, job };
+      const record = { start, snapshot, writesWorkspace, job, initiatingSignal: request.signal };
       jobs.set(jobId, record);
+      void job.result.then(() => { record.initiatingSignal = undefined; });
       // Only the trusted caller receives these control handles. Public
       // cancellation still goes through authorized() for this exact actor.
       function completeResult(output) {
@@ -96,8 +133,26 @@ export function localJobs({ origin, auth, database, env: { DB } }) {
         if (!matchesHead(record)) return job.fail("stale_workspace");
         return job.completeResult(snapshot.revision, output);
       }
+      let publishing = false;
+      async function publishWorkspace(write) {
+        if (publishing || job.status().status !== "pending") return job.result;
+        publishing = true;
+        try {
+          const publication = publicationFor(record);
+          if (publication) await write(publication);
+        } catch {
+          // The receipt carries the error. A failure after SQLite committed
+          // cannot replace an already successful result.
+        }
+        if (job.status().status === "pending") {
+          if (record.initiatingSignal?.aborted) job.cancel();
+          else job.fail("workspace_write_failed");
+        }
+        return job.result;
+      }
       return Object.freeze({ jobId, owner: start.owner, snapshot, signal: job.signal, result: job.result,
-        cancel: job.cancel, fail: job.fail, completeResult: writesWorkspace ? undefined : completeResult });
+        cancel: job.cancel, fail: job.fail, completeResult: writesWorkspace ? undefined : completeResult,
+        publishWorkspace: writesWorkspace ? publishWorkspace : undefined });
     },
     async status(request, id) {
       return (await authorized(request, id))?.job.status() ?? null;
@@ -107,20 +162,7 @@ export function localJobs({ origin, auth, database, env: { DB } }) {
     },
     async publication(request, id) {
       const record = await authorized(request, id);
-      if (!record?.writesWorkspace) return null;
-      const { snapshot, job, start } = record;
-      if (!matchesHead(record)) return null;
-      return Object.freeze({
-        snapshot,
-        signal: job.signal,
-        // The D1 adapter calls this guard immediately before synchronous
-        // SQLite publication, after any asynchronous staging or authorization.
-        publish: transact => job.publishWorkspace(snapshot.revision, () => {
-          if (!credentialIsLive(start, true)) throw Error("Starting job credential is no longer authorized");
-          if (!matchesHead(record)) throw Error("Workspace snapshot changed before publication");
-          return transact();
-        }),
-      });
+      return record?.writesWorkspace ? publicationFor(record) : null;
     },
   };
 }

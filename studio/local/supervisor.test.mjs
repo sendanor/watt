@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { localSupervisor } from "./supervisor.mjs";
+import { localSupervisor, supervisedAdapter } from "./supervisor.mjs";
 import { nativeJob } from "./job.mjs";
 import { localJobs } from "./jobs.mjs";
 import { d1, openDatabase } from "./database.mjs";
@@ -268,4 +268,107 @@ test("result-only jobs recheck the grant and snapshot after accepted native outp
     assert.equal(await jobs.status(mcp, job.jobId), failure === "revoke" ? null : receipt);
     assert.equal(await jobs.cancel(mcp, job.jobId), failure === "revoke" ? null : receipt);
   }
+});
+
+test("shutdown joins concurrent cancellation and drains only its own jobs", { timeout: 8000 }, async t => {
+  const { jobs, start, ui, mcp, rows } = await fixture(t, false);
+  const before = rows();
+  let ticket = 2;
+  const adapter = supervisedAdapter({
+    select(path, data) { return path === "/api/mcp" ? data : null; },
+    start: (...args) => localSupervisor({ ...leaf, ticket, writesWorkspace: false })(...args),
+  });
+  const done = await adapter.start(jobs, mcp, 1);
+  const success = await done.result;
+  assert.equal(success.output, "42");
+  ticket = 1;
+
+  // Separate OS reaping from the registry's final acknowledgement. Release
+  // the barrier explicitly so shutdown cannot pass on a pipe closure alone.
+  const reaped = Promise.withResolvers(), release = Promise.withResolvers();
+  let stops = 0;
+  const delayed = {
+    start: (request, options) => jobs.start(request, { ...options, async stopAndReap(id) {
+      stops++;
+      const confirmed = await options.stopAndReap(id);
+      reaped.resolve(confirmed);
+      await release.promise;
+      return confirmed;
+    } }),
+  };
+  const one = await adapter.start(delayed, mcp, 1);
+  const two = await adapter.start(jobs, ui, 1);
+  const peer = await start(ui, { writesWorkspace: false });
+  for (const job of [one, two, peer]) assert.equal(await job.progress, true);
+  assert.equal(await jobs.cancel(ui, one.jobId), null);
+  const cancel = jobs.cancel(mcp, one.jobId);
+  const drain = adapter.shutdown();
+  try {
+    assert.equal(adapter.shutdown(), drain);
+    assert.ok(one.signal.aborted && two.signal.aborted);
+    assert.equal(await adapter.start(jobs, ui, 1), null);
+    assert.equal(await reaped.promise, true);
+    assert.equal(await Promise.race([drain, Promise.resolve("pending")]), "pending");
+    assert.equal((await jobs.status(mcp, one.jobId)).status, "cancelling");
+  } finally { release.resolve(); }
+  assert.equal(await drain, true);
+  assert.equal(stops, 1);
+  assert.equal(await cancel, await stopped(t, one, { status: "cancelled" }));
+  assert.equal(await jobs.cancel(ui, two.jobId), await stopped(t, two, { status: "cancelled" }));
+  assert.equal((await jobs.status(ui, peer.jobId)).status, "pending");
+  assert.equal(peer.signal.aborted, false);
+  await jobs.cancel(ui, peer.jobId);
+  await stopped(t, peer, { status: "cancelled" });
+  assert.equal(await adapter.start(jobs, ui, 1), null);
+  assert.equal(adapter.select("/api/mcp", "status"), "status");
+  assert.equal(await jobs.status(mcp, done.jobId), success);
+  assert.equal(await jobs.cancel(mcp, done.jobId), success);
+  assert.deepEqual(rows(), before);
+});
+
+test("shutdown fences admission before spawn and after verified exit before commit", async t => {
+  const { jobs, ui, rows, publish } = await fixture(t);
+  const before = rows();
+  const adapter = supervisedAdapter({ start: localSupervisor({ ...leaf, ticket: 2 }) });
+  const ready = await adapter.start(jobs, ui, 1);
+  assert.equal(await ready.ready, true);
+  const gate = await jobs.publication(ui, ready.jobId);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const pending = adapter.start({
+    async start(request, options) {
+      const job = await jobs.start(request, options);
+      entered.resolve();
+      await release.promise;
+      return job;
+    },
+  }, ui, 1);
+  await entered.promise;
+  const drain = adapter.shutdown();
+  assert.equal(ready.signal.aborted, true);
+  try {
+    await assert.rejects(publish(gate), { name: "AbortError" });
+    assert.equal(await Promise.race([drain, Promise.resolve("pending")]), "pending");
+  } finally { release.resolve(); }
+  const late = await pending;
+  assert.equal(late.pid, null);
+  assert.equal(await drain, true);
+  await stopped(t, late, { status: "cancelled" });
+  assert.deepEqual(await ready.result, { jobId: ready.jobId, status: "cancelled" });
+  assert.deepEqual(rows(), before);
+});
+
+test("shutdown never reports an unconfirmed teardown as clean", async t => {
+  const { jobs, ui } = await fixture(t);
+  const adapter = supervisedAdapter({ start: localSupervisor(leaf) });
+  const job = await adapter.start({
+    start: (request, options) => jobs.start(request, { ...options, async stopAndReap(id) {
+      await options.stopAndReap(id);
+      return false;
+    } }),
+  }, ui, 1);
+  assert.equal(await job.progress, true);
+  await jobs.cancel(ui, job.jobId);
+  await stopped(t, job, { status: "failed", reason: "teardown_unconfirmed" });
+  assert.equal(await adapter.shutdown(), false);
+  assert.equal(await adapter.shutdown(), false);
 });

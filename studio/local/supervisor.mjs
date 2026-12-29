@@ -21,6 +21,57 @@ function hostLimits() {
   return env;
 }
 
+// Wrap the host's fixture adapter once, including runners that construct a
+// fresh supervisor for each private directory. No credential or PID lookup
+// is needed to stop only this adapter's own admitted jobs. Await shutdown
+// before closing the registry's database. False means teardown was uncertain.
+export function supervisedAdapter(adapter) {
+  const active = new Set();
+  let starting = 0, draining, confirmed = true;
+
+  function settled() {
+    if (draining && starting === 0 && active.size === 0) draining.resolve(confirmed);
+  }
+
+  // Count both launch preparation and in-flight authorization. The latter
+  // may settle even after an adapter error has unwound its start call.
+  async function enter(action) {
+    if (draining) return null;
+    starting++;
+    try { return await action(); }
+    finally { starting--; settled(); }
+  }
+
+  return Object.freeze({
+    select: (path, body) => adapter.select(path, body),
+    start(scope, request, revision) {
+      const owned = {
+        start: (candidate, options) => enter(async () => {
+          const job = await scope.start(candidate, options);
+          if (!job) return null;
+          active.add(job);
+          job.result.then(receipt => {
+            if (receipt.reason === "teardown_unconfirmed") confirmed = false;
+            active.delete(job);
+            settled();
+          });
+          if (draining) job.cancel();
+          return job;
+        }),
+      };
+      return enter(() => adapter.start(owned, request, revision));
+    },
+    shutdown() {
+      if (!draining) {
+        draining = Promise.withResolvers();
+        for (const job of active) job.cancel();
+        settled();
+      }
+      return draining.promise;
+    },
+  });
+}
+
 // The one-byte ticket selects a built-in fixture on the trusted leaf.
 // A fixed, result-only C0 run instead needs its private cwd and no stdin.
 // Its private control pipe stays open through execution. No new public ABI.
@@ -90,7 +141,7 @@ export function localSupervisor({ executable, args, ticket, cwd, timeoutMs, outp
     }
 
     request.signal.addEventListener("abort", disconnect, { once: true });
-    if (request.signal.aborted) {
+    if (request.signal.aborted || job.signal.aborted) {
       disconnect();
       noChild();
     } else if (!arm()) {
