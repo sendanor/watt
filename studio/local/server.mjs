@@ -12,6 +12,7 @@ import { d1, openDatabase } from "./database.mjs";
 import { initOwner, localAuth } from "./auth.mjs";
 import { localHandler } from "./handler.mjs";
 import { localJobService } from "./job-service.mjs";
+import { readNativeConfig } from "./native-config.mjs";
 import { nativeService } from "./native-service.mjs";
 import { privateDirectory, privateFile, readPrivateFile, secureAncestors } from "./ui/paths.mjs";
 import { checkInputs, inventory, sameInventory, sha, stageFile } from "./ui/integrity.mjs";
@@ -166,14 +167,18 @@ export function listener(context) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   process.umask(0o077);
-  const [command, statePath, stagePath, rawPort = "8787"] = process.argv.slice(2);
-  if (command === "init" && statePath && !stagePath) {
+  const args = process.argv.slice(2);
+  const [command, statePath, stagePath, rawPort = "8787", option, file] = args;
+  const native = args.length === 6 && option === "--native-config" && file;
+  if (command === "init" && statePath && args.length === 2) {
     // The operator owns this terminal. This one-time value is not a server
     // log, URL, environment variable or stored plaintext credential.
     console.log("Save this local sign-in token in your password manager:");
     console.log(initialize(statePath));
-  } else if (command === "serve" && statePath && stagePath && /^[0-9]+$/.test(rawPort) &&
+  } else if (command === "serve" && statePath && stagePath && (args.length <= 4 || native) &&
+             /^[0-9]+$/.test(rawPort) &&
              Number(rawPort) >= 1024 && Number(rawPort) <= 65535) {
+    const nativeConfig = native ? readNativeConfig(file) : undefined;
     const revision = cleanCheckout(root);
     const staged = loadStage(stagePath, revision);
     const dir = privateDirectory(resolve(statePath));
@@ -182,13 +187,31 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (revision !== cleanCheckout(root)) throw Error("Local source changed during startup");
     const state = openState(dir);
     try {
-      const server = listener({ ...state, ...staged });
-      server.on("close", () => state.database.close());
-      for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => server.close());
+      const server = listener({ ...state, ...staged, nativeConfig });
+      // Stop new admission and interrupt owned work immediately. The
+      // socket may close before the supervisor sees exit and pipe EOF.
+      let draining;
+      const drain = () => draining ??= server.shutdownJobs();
+      const stop = () => {
+        if (draining) return;
+        drain();
+        server.close();
+      };
+      server.once("close", async () => {
+        try {
+          if (!await drain()) throw Error();
+        } catch {
+          console.error("Could not confirm local job teardown");
+          process.exitCode = 1;
+        } finally {
+          state.database.close();
+        }
+      });
+      for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, stop);
       server.listen(Number(rawPort), "127.0.0.1", () => console.log("WATT Studio listening on http://127.0.0.1:" + rawPort));
     } catch (error) {
       state.database.close();
       throw error;
     }
-  } else throw Error("Usage: node studio/local/server.mjs init STATE_DIR | serve STATE_DIR LOCAL_STAGE [PORT]");
+  } else throw Error("Usage: node studio/local/server.mjs init STATE_DIR | serve STATE_DIR LOCAL_STAGE [PORT [--native-config FILE]]");
 }

@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { allowed, digest } from "../site/worker/access.mjs";
+import { commit } from "../site/worker/disk.mjs";
+import { initialize, listener, loadStage, openState } from "./server.mjs";
+import { readPrivateFile } from "./ui/paths.mjs";
+
+const { WATT_NATIVE_TEST_STAGE: stage, WATT_NATIVE_TEST_STAGE_SHA256: stagePin,
+  WATT_NATIVE_TEST_EXECUTABLE: executable, WATT_NATIVE_TEST_SHA256: sha256 } = process.env;
+
+test("session MCP checks the live head after native exit and shares the UI compute quota", {
+  skip: ![stage, stagePin, executable, sha256].some(Boolean) && "Set the four native test pins",
+  timeout: 20_000,
+}, async t => {
+  assert.ok(stage && stagePin && executable && sha256);
+  const manifest = readPrivateFile(join(stage, "local-stage.json"));
+  assert.equal(createHash("sha256").update(manifest).digest("hex"), stagePin);
+  const sealed = loadStage(stage);
+  assert.equal(sealed.wattSha256, sha256);
+
+  const root = mkdtempSync(join(tmpdir(), "watt-native-session-"));
+  const statePath = join(root, "state"), scratch = join(root, "run");
+  let state, server;
+  t.after(async () => {
+    try {
+      if (server?.listening) {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+      }
+      if (server) assert.equal(await server.shutdownJobs(), true);
+    } finally {
+      state?.database.close();
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+  mkdirSync(scratch, { mode: 0o700 });
+  const token = initialize(statePath);
+  state = openState(statePath);
+  const { database, env: { DB } } = state;
+  const owner = database.prepare("SELECT id FROM watt_local_owner").get().id;
+  const path = "signed.watt";
+  const disk = (revision, value) => ({ revision, directories: [], artifacts: {},
+    files: { [path]: '(module (func (export "main") (result i32) i32.const ' + value + '))' } });
+  const snapshot = () => ({
+    head: database.prepare("SELECT revision,files FROM disks WHERE owner=?").get(owner),
+    rows: database.prepare("SELECT path,body FROM disk_parts WHERE owner=? ORDER BY path").all(owner),
+  });
+  assert.deepEqual(await commit(DB, owner, disk(0, -123)), { revision: 1 });
+  const initial = snapshot();
+  const fuel = 1_000;
+  const executionProfile = { engine: "Wasmtime", version: "48.0.12", fuel, unit: "Wasmtime fuel" };
+  server = listener({ ...state, ...sealed, nativeConfig: {
+    enabled: true, executable, sha256, scratch, inputBytes: 65536, outputBytes: 4096,
+    timeoutMs: 2000, fuel, active: 1, retained: 2,
+  } });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const post = (route, body, headers = {}) => fetch(origin + route, {
+    method: "POST", redirect: "error", signal: t.signal,
+    headers: { Origin: origin, "Content-Type": "application/json", Connection: "close", ...headers },
+    body: JSON.stringify(body),
+  });
+  const login = await post("/api/local/sign-in", { token });
+  assert.equal(login.status, 200);
+  await login.json();
+  const auth = { Cookie: login.headers.get("set-cookie").split(";")[0],
+    "X-Watt-Studio": "1", "X-Watt-Profile": await digest("profile:" + owner) };
+  const rpc = (args, headers = auth) => post("/mcp", {
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "run", arguments: args },
+  }, headers);
+  const identity = await digest("limits:" + owner);
+  const buckets = ["minute", "day"].flatMap(period =>
+    ["user:" + identity, "site"].map(scope => "compute:" + period + ":" + scope));
+  const quota = database.prepare("SELECT until,used FROM limits WHERE bucket=?");
+  const counts = () => buckets.map(bucket => quota.get(bucket));
+
+  // Observe the actual executable and stream closure. Never synthesize a reply.
+  const events = [];
+  let atSpawn;
+  const spawn = ChildProcess.prototype.spawn;
+  t.mock.method(ChildProcess.prototype, "spawn", function(options) {
+    const rc = spawn.call(this, options);
+    if (options.file === executable) {
+      const action = atSpawn;
+      atSpawn = undefined;
+      this.once("spawn", () => { events.push("spawn"); action?.(); });
+      this.once("exit", (code, signal) => events.push(["exit", code, signal]));
+      this.once("close", () => events.push("close"));
+    }
+    return rc;
+  });
+  const before = counts();
+  const missing = await rpc({ path }, {});
+  assert.equal(missing.status, 401);
+  await missing.json();
+  assert.equal((await (await rpc({ path, revision: 1 })).json()).error.code, -32602);
+  assert.deepEqual(counts(), before);
+  assert.deepEqual(events, []);
+
+  async function check(revision, expected, steps) {
+    const prior = counts();
+    const response = await rpc({ path });
+    assert.equal(response.status, 200);
+    const { result } = await response.json();
+    assert.equal(result.isError, !expected.passed);
+    assert.deepEqual(result.structuredContent, { revision, path, executionProfile, ...expected });
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+    for (const [i, row] of counts().entries()) {
+      assert.equal(row.used, row.until === prior[i]?.until ? prior[i].used + 1 : 1);
+    }
+    assert.deepEqual(events.splice(0), steps);
+    assert.deepEqual(readdirSync(scratch), []);
+  }
+  const ordinary = ["spawn", ["exit", 0, null], "close"];
+  await check(1, { passed: true, output: "-123" }, ordinary);
+  assert.deepEqual(snapshot(), initial);
+
+  // Prepare an independent write. Release its real synchronous SQLite batch
+  // on the child's spawn event, before the service can observe its exit.
+  const ready = Promise.withResolvers();
+  let changed;
+  const edit = commit({ ...DB, batch(statements) {
+    const done = Promise.withResolvers();
+    ready.resolve(() => {
+      assert.deepEqual(snapshot(), initial);
+      done.resolve(DB.batch(statements));
+      changed = snapshot();
+      assert.equal(changed.head.revision, 2);
+      events.push("commit");
+    });
+    return done.promise;
+  } }, owner, disk(1, -124));
+  atSpawn = await Promise.race([ready.promise, edit.then(() => assert.fail("Missing SQL batch"))]);
+  await check(1, { passed: false, errorCode: "host_error", output: "Error: Native execution failed" },
+    ["spawn", "commit", ["exit", 0, null], "close"]);
+  assert.deepEqual(await edit, { revision: 2 });
+  assert.deepEqual(snapshot(), changed);
+  assert.equal(changed.rows.length, 1);
+  assert.equal(changed.rows[0].body, disk(1, -124).files[path]);
+  await check(2, { passed: true, output: "-124" }, ordinary);
+
+  // Hold just the quota clock inside this window while reserving real slots.
+  // Leave the actual process supervisor and its monotonic deadlines untouched.
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let reserved = 0;
+  while (await allowed(DB, owner, "compute")) assert.ok(++reserved <= 20);
+  const full = counts();
+  assert.equal(full[0].used, 20);
+  assert.equal((await (await rpc({ path })).json()).error.code, -32029);
+  assert.deepEqual(counts(), full);
+  const denied = await post("/api/studio", { action: "shell", raw: "run " + path, revision: 2 }, auth);
+  assert.equal(denied.status, 400);
+  assert.equal((await denied.json()).error, "Compute limit reached.");
+  assert.deepEqual(counts(), full);
+  assert.deepEqual(events, []);
+  assert.deepEqual(snapshot(), changed);
+  assert.deepEqual(readdirSync(scratch), []);
+});

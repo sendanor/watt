@@ -34,11 +34,10 @@ production prerequisite.
 
 No Cloudflare account, Wrangler, Sites manifest, OAuth callbacks, or
 Cloudflare runtime is needed by this local path. Dependencies of the local
-UI have their own [pinned lockfile](ui/package-lock.json). The local route
-does not include a native Wasmtime runner: WATT-064's fixed shared-memory,
-bounded and cancellable child execution, and any remote runner, require
-their separate accepted implementation and tests. The default here is
-the existing internal Wasmi interpreter.
+UI have their own [pinned lockfile](ui/package-lock.json). The default
+local runtime remains Wasmi. The optional supervised native adapter
+accepts only closed, memoryless modules. Fixed shared memory requires
+WATT-064 and a separate acceptance decision.
 
 ## Set up from a matching source revision
 
@@ -140,6 +139,46 @@ bearer grants expire after 24 hours and remain independent of browser
 sessions. The local server has no OAuth discovery or callbacks for cloud
 clients. Do not forward the local port to the Internet.
 
+### Opt in to supervised local runs
+
+The default server uses Wasmi 0.46.0. An operator can select the native
+adapter for a [limited set of pure runs](NATIVE-RUN-ACCEPTANCE.md).
+Use the verified non-spawning WATT binary from the same sealed stage.
+Keep that installation immutable. Create an empty, owner-only scratch
+directory separate from the installation, server state and stage.
+
+Pass the port and an owner-only JSON file to the server at startup.
+
+```sh
+node studio/local/server.mjs serve "$HOME/.watt-studio-local" target/studio-local 8787 --native-config "$HOME/.watt-studio-native.json"
+```
+
+All nine settings are required. The file must have a single hard link,
+no symlink components and mode `0600` or stricter. Use absolute paths.
+Choose positive integer limits for your host. These settings apply to
+the entire local listener. A missing, invalid or mismatched configuration
+supplied with the flag prevents startup.
+
+| Key | Meaning |
+| --- | --- |
+| `executable` | Path to the pinned WATT CLI |
+| `sha256` | Lowercase SHA-256 of that file, equal to `watt_sha256` in the stage |
+| `scratch` | Private directory for per-run input |
+| `inputBytes` | Maximum module size, also subject to the existing invocation limit |
+| `outputBytes` | Combined stdout and stderr budget in bytes |
+| `timeoutMs` | Deadline in milliseconds, at most 2,147,483,647 |
+| `fuel` | Wasmtime 48.0.12 fuel, at most 1,000,000 |
+| `active` | Concurrent native admissions across all clients |
+| `retained` | Completed receipts to retain in memory, oldest evicted first |
+
+For a selected `main() -> i32` run, both the UI response and MCP result
+include `executionProfile` with the engine, version, effective fuel and
+unit. A lower host limit wins. The two engines count work differently.
+Wasmi retains 2,000,000 of its own fuel units. A native refusal, timeout,
+trap or fuel error ends the request. The server never retries it with
+another engine. Unsupported modules keep the ordinary interpreter path.
+No shared memory or remote execution is enabled.
+
 ### Cancellation boundary
 
 The local listener discards a pending UI or MCP workspace batch if it
@@ -149,9 +188,10 @@ workspace revision before retrying an interrupted write. A completed
 save, a separate statement or an earlier quota charge is outside this guard.
 
 Wasmi 0.46.0 executes synchronously. A guest may finish before Node observes
-the disconnect. The listener cannot stop a running guest. WATT-133 requires
-a supervised native process with cancellation during execution, a deadline,
-reaping and recovery without publishing a cancelled job's results. The
+the disconnect. A selected native run uses a supervised child.
+A disconnect or server shutdown requests cancellation. A terminal
+cancellation requires confirmed child exit and pipe closure. The run
+does not publish workspace changes or artifacts. The
 local [native job commit guard](job.mjs) records one terminal receipt per
 job. A cancellation waits for the supervisor to confirm teardown. SQLite
 publication and the success receipt occur in one synchronous turn. The
@@ -163,8 +203,10 @@ ID to the initiating owner, credential and workspace. Status, cancellation
 and publication checks require the original owner and starting session or
 bearer grant to remain authorized. Publication also requires the pinned
 workspace head. An authorized client may still cancel a stale job. The
-registry is process-local. Only the [loopback test adapter](job-service.mjs)
-uses it on the existing local UI and MCP paths. No public method is enabled.
+registry is process-local. The [native service](native-service.mjs) uses it on
+the existing authenticated UI and MCP routes. Job identifiers stay on
+the server. The [test adapter](job-service.mjs) exercises explicit
+status and cancellation without adding a public method.
 
 The trusted writer checks the original grant and workspace before staging
 and again before the SQLite transaction. Losing authorization, a stale
@@ -186,7 +228,7 @@ without opening a listener. The proof does not provide a sandbox for
 arbitrary executables, support orphaned descendants or enable native
 execution in the service.
 
-The [native fixture](native.mjs) also exercises an operator-pinned WATT
+The [native runner](native.mjs) uses an operator-pinned WATT
 executable with a closed, memoryless module and a single `main` export.
 Only verified result text leaves its private directory. The request cannot
 choose executable paths, arguments or module bytes. The operator must keep
