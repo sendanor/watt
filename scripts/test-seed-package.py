@@ -13,6 +13,9 @@ here = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("seed", here / "seed-package.py")
 seed = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(seed)
+runner = importlib.util.spec_from_file_location("offline", here / "seed-offline.py")
+offline = importlib.util.module_from_spec(runner)
+runner.loader.exec_module(offline)
 
 CARGO = b"""[package]
 name = "watt"
@@ -137,6 +140,77 @@ class ManifestTests(unittest.TestCase):
             (root / "main.rs").chmod(0o600)
             with self.assertRaisesRegex(ValueError, "extracted tree differs"):
                 seed.check_extraction(root, expected)
+
+    def test_digest_tree_and_reviewed_targets_match_cargo(self):
+        names = {"watt": ["unit::works"], "suite": ["integration"]}
+        inventory = {"tree": "tree", "total": 2, "targets": names}
+        selected = {"tests/suite.rs", "tests/native_operator_profile.rs", "tests/helpers/sample.rs"}
+        data = json.dumps(inventory).encode()
+        self.assertEqual(seed.reviewed_inventory(data, seed.sha(data), "tree", selected), names)
+        with self.assertRaisesRegex(ValueError, "digest differs"):
+            seed.reviewed_inventory(data, "0" * 64, "tree", selected)
+        for change in ({"tree": "wrong"}, {"total": 0}, {"targets": {"watt": ["unit::works"]}},
+                       {"targets": names | {"suite": []}},
+                       {"targets": names | {"suite": ["x", "x"]}},
+                       {"targets": names | {"suite": ["x", "--ignored"]}}):
+            altered = json.dumps(inventory | change).encode()
+            with self.assertRaises(ValueError):
+                seed.reviewed_inventory(altered, seed.sha(altered), "tree", selected)
+
+    def test_private_environment_starts_empty_and_excludes_host_settings(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as work, patch.dict(seed.os.environ, {
+            "PATH": "/bin", "CARGO_HOME": "/stale", "CARGO_TARGET_DIR": "/old",
+            "CARGO_BUILD_JOBS": "1", "RUST_TEST_THREADS": "1", "RAYON_NUM_THREADS": "1",
+            "RUSTC_WRAPPER": "bad", "HTTPS_PROXY": "bad", "WATT_TEST_CACHE_DIR": "bad",
+            "WATT_BUILD_CACHE_DIR": "bad", "SSH_AUTH_SOCK": "bad", "TOKEN": "bad",
+        }, clear=True):
+            env = seed.isolated_environment(Path(work))
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            self.assertNotIn("bad", env.values())
+            directories = [Path(env[key]) for key in
+                           ("HOME", "CARGO_HOME", "CARGO_TARGET_DIR", "TMPDIR", "XDG_CACHE_HOME")]
+            self.assertEqual(len(set(directories)), 5)
+            self.assertTrue(all(path.parent == Path(work) and not any(path.iterdir()) for path in directories))
+            with self.assertRaises(FileExistsError):
+                seed.isolated_environment(Path(work))
+
+    def test_discovery_and_the_terminal_result_are_both_required(self):
+        names = ["accept", "reject"]
+        offline.listed("reject: test\naccept: test", names)
+        for lines in ("", "reject: test", "reject: test\nreject: test",
+                      "accept: test\nreject: test\nother: test", "accept: benchmark\nreject: test"):
+            with self.assertRaises(ValueError):
+                offline.listed(lines, names)
+        good = (b"test accept ... ok\ntest reject - should panic ... ok\n"
+                b"test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n")
+        offline.passed(good, names)
+        for changed in (b"", good + good, good.replace(b"0 ignored", b"1 ignored"),
+                        good.replace(b"2 passed", b"0 passed"), good.replace(b"0 filtered", b"1 filtered"),
+                        good.replace(b"test accept", b"test reject")):
+            with self.assertRaises(ValueError):
+                offline.passed(changed, names)
+
+    def test_network_fails_closed_before_cargo(self):
+        with patch.object(offline.os, "readlink", return_value="inside"), \
+                patch.object(offline.os, "getuid", return_value=1000), \
+                patch.object(offline.os, "getgid", return_value=1000), \
+                patch.object(Path, "read_text", side_effect=lambda: next(records)), \
+                patch.object(offline.socket, "if_nameindex") as links, \
+                patch.object(offline, "output") as output:
+            plan = {"outer_net": "outside", "uid": 1000, "gid": 1000}
+            for outer, cap, interfaces, route in [
+                ("inside", 0, ["lo"], ""), ("outside", 1, ["lo"], ""),
+                ("outside", 0, ["lo", "extra"], ""), ("outside", 0, ["lo"], "default"),
+                ("outside", 0, ["lo"], "")
+            ]:
+                records = iter(["1000 0 1", "1000 0 1", f"CapEff: {cap}\n"])
+                links.return_value = list(enumerate(interfaces))
+                output.return_value = route
+                if outer == "outside" and cap == 0 and interfaces == ["lo"] and not route:
+                    self.assertFalse(offline.network(plan)["external_routes"])
+                else:
+                    with self.assertRaises(ValueError):
+                        offline.network(plan | {"outer_net": outer})
 
     def test_vendor_uses_only_locked_archives_and_fresh_source(self):
         for name, path in (("x", "1/x"), ("cc", "2/cc"), ("syn", "3/s/syn"), ("wasm", "wa/sm/wasm")):
@@ -278,5 +352,28 @@ class ManifestTests(unittest.TestCase):
                 seed.file_inventory(root)
 
 
+def smoke(scratch):
+    """Optional Linux check of the actual namespace and Cargo runner, without WATT."""
+    seed.store_root(scratch, here.parent)
+    with seed.retained_work(scratch) as fresh:
+        fixture = fresh / "fixture"
+        seed.write(fixture, "Cargo.toml", b'[package]\nname="seed-smoke"\nversion="0.0.1"\nedition="2021"\n')
+        seed.write(fixture, "Cargo.lock", b'version=4\n[[package]]\nname="seed-smoke"\nversion="0.0.1"\n')
+        seed.write(fixture, "src/main.rs", b"fn main() {}\n#[test] fn unit_probe() {}\n")
+        seed.write(fixture, "tests/named-case.rs",
+                   b'#[test] #[should_panic] fn rejection_probe() { panic!("intentional"); }\n')
+        for name in ("scripts/vendor.toml", "scripts/seed-offline.py", "rust-toolchain.toml"):
+            seed.write(fixture, name, (here.parent / name).read_bytes())
+        (fixture / "vendor").mkdir()
+        tests = {"ordinary": {"seed_smoke": ["unit_probe"], "named_case": ["rejection_probe"]}}
+        result = seed.run_frozen(fresh, fixture, seed.frozen_commands([]), tests)
+        print((result / "platform.json").read_text())
+        print((result / "ordinary.log").read_text())
+        print("PASS isolated dependency-free Cargo smoke (2 probes only)")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--smoke":
+        smoke(Path(sys.argv[2]))
+    else:
+        unittest.main()
