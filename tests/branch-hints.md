@@ -37,8 +37,7 @@ including the growth flag. It disassembles both copies, checks the empty
 row, opaque sections and export names, exercises both outcomes, then checks
 rejection and recovery on the same driver instance.
 
-The full suite also specifies pending unknown-annotation behavior.
-It needs Node.js 24 and WABT
+The full suite needs Node.js 24 and WABT
 1.0.41 (`wat2wasm` and `wasm-objdump`). The first command checks the reference
 fixtures alone. The second runs them and checks C0, C1 and C3 from a matching
 checkout.
@@ -77,6 +76,18 @@ It disables WABT's code metadata option for this step because that option
 drops `metadata.code.vendor`. Swapping, dropping and duplicating sections
 must fail the checker.
 
+The [lexical rules](https://webassembly.github.io/spec/core/text/lexical.html#annotations)
+require an adjacent `(@` opener and a nonempty bare ID or a quoted
+[name](https://webassembly.github.io/spec/core/text/values.html#names).
+The pinned `wast` 217.0.1 lexer exposes `@""` as an annotation token but
+`Token::annotation` rejects the empty name. C0 accepts this specific quoted
+spelling as an unknown annotation. Bare `(@)` remains invalid. Both
+compilers ignore nested imports, tests, custom declarations and coverage
+directives inside unknown annotations. The tests compare the production
+bytes with the plain program, including a real user `name` section and a
+recognized branch hint. They also check the original UTF-8 byte position
+of a rejected hint after multiline annotations.
+
 ## Integration points
 
 The baseline was `390fb86c7f1395d2ab7776cddd5a609cf9648075f2db8e66d6344da77621bc2c`.
@@ -85,15 +96,13 @@ cover native hints. The [custom section adapter](../src/source/custom.rs)
 retains declarations in the native ordinary WAT path. The guest collects
 explicit sections at their original placement, then emits them into the
 module buffer. The guest also resolves instruction hints as each branch is
-emitted. Unknown annotations still need separate support.
+emitted.
 
-* [Source parsing](../src/source.rs#L235) rejects other annotations. Check the
-  [lexical rules](https://webassembly.github.io/spec/core/text/lexical.html#annotations)
-  before discarding trivia. Require adjacent `(@` and balance unknown
-  annotations before inspecting imports and tests. Preserve original spans
-  in both parsing modes. Collect explicit module-level `@custom` records in
-  [source order](../src/source.rs#L761) with placement, UTF-8 name and raw
-  byte chunks. Keep their origin separate from generated debug information.
+* [Native lexing](../src/source/hints.rs) retains each unknown annotation
+  as one span of whitespace. The formatter copies that span verbatim.
+  [The encoder input](../src/source.rs) replaces it with spaces at the same
+  byte positions while keeping CR and LF. Explicit user sections stay
+  separate from generated debug information.
 * [Native linking](../src/compiler.rs#L1377) recognizes the hint section.
   Collect each runtime dependency once. Validate raw hints against each
   unlinked body. Use the actual emitted function index, `native_count +
@@ -101,23 +110,24 @@ emitted. Unknown annotations still need separate support.
   to a different index. In ordinary and [coverage](../src/source/coverage.rs#L107)
   paths, pair `reader.original_position() - body.range().start` before decoding
   with `function.byte_len()` after probes and before emitting the opcode.
-* [Guest scanning](../bootstrap/compiler.watt#L804) and
-  [linking](../bootstrap/compiler.watt#L5492) preserve the original tokens.
+* [Guest scanning](../bootstrap/compiler.watt#L495) skips opaque annotations
+  before token allocation. [Linking](../bootstrap/compiler.watt#L5560)
+  retains source locations.
   The guest tracks call and type operand widths relative to the unlinked
   guest encoding and excludes inserted probes when checking raw offsets.
-  In [each body](../bootstrap/compiler.watt#L4222), the locals vector starts
-  at `mark + 5`. The [branch recorder](../bootstrap/compiler.watt#L6336)
+  In [each body](../bootstrap/compiler.watt#L4290), the locals vector starts
+  at `mark + 5`. The [branch recorder](../bootstrap/compiler.watt#L6404)
   captures each output position after folded operands and probes, before
   the actual instruction. Pages for rows are allocated on demand.
   Type-only dependencies validate their hints without emitting records.
 * [Native emission](../src/compiler.rs#L1470) and
-  [guest assembly](../bootstrap/compiler.watt#L1725) must order records
+  [guest assembly](../bootstrap/compiler.watt#L1793) must order records
   around actual section anchors. A named anchor must be present and
   nonempty. Data count precedes code. Emit validated, ordered branch
   records before code. Reject invalid known hints at the source declaration
   before publishing any output. Preserve opaque bytes by default without
   interpreting their contents or promising that embedded offsets still
-  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5117).
+  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5185).
 * [Native profiling](../src/measure/probes.rs) and
   [guest measurement](../bootstrap/measure.watt) remap hints after inserting
   probes. Each driver copy retains original report positions. A malformed
