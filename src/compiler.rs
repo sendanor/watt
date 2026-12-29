@@ -254,6 +254,23 @@ fn validate_library(validator: &mut Validator, bytes: &[u8]) -> Result<wasmparse
         .context("invalid WebAssembly or unsupported C0 feature")
 }
 
+// Source type-only imports identify a raw module-local index. Bounds and
+// canonical kind must both be checked before accessing the function signature;
+// a recursive struct/array member is not a function even at a valid index.
+fn canonical_function_type(checked: &wasmparser::types::Types, index: u32) -> Result<&FuncType> {
+    ensure!(
+        (index as usize) < checked.type_count(),
+        "missing function type"
+    );
+    let wasmparser::types::ComponentCoreTypeId::Sub(id) = checked.core_type_at(index) else {
+        bail!("missing function type");
+    };
+    let wasmparser::CompositeInnerType::Func(signature) = &checked[id].composite_type.inner else {
+        bail!("missing function type");
+    };
+    Ok(signature)
+}
+
 #[derive(Clone)]
 struct Function {
     signature: FuncType,
@@ -1222,13 +1239,10 @@ impl Linker<'_> {
                 &mut isolated
             };
             for edge in source.type_imports {
-                ensure!(
-                    (edge.type_index as usize) < checked.type_count(),
-                    "missing function type"
-                );
-                let id = checked.core_type_at(edge.type_index).unwrap_sub();
-                checker
-                    .resolve(path, &edge.module, &edge.name, checked[id].unwrap_func())
+                canonical_function_type(&checked, edge.type_index)
+                    .and_then(|signature| {
+                        checker.resolve(path, &edge.module, &edge.name, signature)
+                    })
                     .with_context(|| {
                         source::expand::Located(
                             edge.span.start,
@@ -1733,3 +1747,63 @@ impl Linker<'_> {
 #[cfg(test)]
 #[path = "../tests/unit/compiler.rs"]
 mod tests;
+
+#[cfg(test)]
+mod gc_canonical_import_tests {
+    use super::*;
+
+    #[test]
+    fn component_module_types_are_not_import_signatures() -> Result<()> {
+        // Only a component can produce the non-subtype core ID. Exercise
+        // that boundary without allowing components in the source profile.
+        let bytes = wat::parse_str("(component (core type (module)))")?;
+        assert!(validate_for_build(&bytes).is_err());
+        let features = WasmFeatures::WASM2 | WasmFeatures::COMPONENT_MODEL;
+        let checked = Validator::new_with_features(features).validate_all(&bytes)?;
+        assert_eq!(checked.type_count(), 1);
+        let error = canonical_function_type(&checked, 0).unwrap_err();
+        assert_eq!(error.to_string(), "missing function type");
+        Ok(())
+    }
+
+    #[test]
+    fn type_only_imports_follow_recursive_members_and_check_canonical_kind() -> Result<()> {
+        let raw = r#"(module
+            (type $before (func))
+            (rec (type $node (struct (field (ref null $items))))
+                 (type $items (array (ref null $node))))
+            (import-source "lib.watt" "node" (type $F (func (param (ref null $node)))))
+            (type $after (func (result i32)))
+            (import-source "lib.watt" "items" (type $G (func (param (ref null $items))))))"#;
+        let source = source::parse(raw)?;
+        assert_eq!(
+            source
+                .type_imports
+                .iter()
+                .map(|edge| edge.type_index)
+                .collect::<Vec<_>>(),
+            [3, 5]
+        );
+        // Validate the raw assembled bytes with a test-only GC policy. The
+        // ordinary source build must still reject this profile.
+        assert!(validate_for_build(&source.wasm).is_err());
+        let checked = Validator::new_with_features(
+            runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC,
+        )
+        .validate_all(&source.wasm)?;
+        assert_eq!(checked.type_count(), 6);
+        assert!(canonical_function_type(&checked, 0)?.params().is_empty());
+        assert!(canonical_function_type(&checked, 1).is_err());
+        assert!(canonical_function_type(&checked, 2).is_err());
+        assert!(canonical_function_type(&checked, 6).is_err());
+        assert!(canonical_function_type(&checked, u32::MAX).is_err());
+        let first = canonical_function_type(&checked, source.type_imports[0].type_index)?;
+        let second = canonical_function_type(&checked, source.type_imports[1].type_index)?;
+        assert_eq!(first.params().len(), 1);
+        assert_eq!(second.params().len(), 1);
+        // Canonical references to the different recursive members cannot be
+        // mistaken for one another just because the signatures are scalar-sized.
+        assert_ne!(first, second);
+        Ok(())
+    }
+}

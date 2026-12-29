@@ -810,13 +810,31 @@ fn parse_module(
     let mut type_imports = Vec::new();
     // wast appends synthesized signatures after explicit type declarations.
     // Each type-only import leaves its inner type in the same index space.
-    let mut declared_types = 0;
+    let mut declared_types = 0u32;
     let mut function = 0;
     let positions = Positions::new(source);
     // Blank extensions in place so WAT diagnostics retain original byte offsets.
     for field in &module.children[1..] {
         match field.head() {
-            "type" => declared_types += 1,
+            "type" | "rec" => {
+                // The binary type index counts members, not recursion-group
+                // entries. Invalid group syntax still belongs to the WAT
+                // parser; only direct type declarations reserve raw slots.
+                let members = if field.head() == "rec" {
+                    u32::try_from(
+                        field
+                            .children
+                            .iter()
+                            .filter(|child| child.head() == "type")
+                            .count(),
+                    )?
+                } else {
+                    1
+                };
+                declared_types = declared_types
+                    .checked_add(members)
+                    .context("declared type index overflow")?;
+            }
             "import-source" | "import" => {
                 let is_func = field.children.get(3).is_some_and(|n| n.head() == "func");
                 if field.head() == "import-source" {
@@ -831,7 +849,9 @@ fn parse_module(
                                     expand::Located(span.start, display(&span).to_string())
                                 })?,
                         );
-                        declared_types += 1;
+                        declared_types = declared_types
+                            .checked_add(1)
+                            .context("declared type index overflow")?;
                         // Preserve the inner WAT type and its original offsets.
                         blank(&mut wat[span.start..decl.start]);
                         blank(&mut wat[decl.start + decl.text.len()..span.end]);
