@@ -122,7 +122,7 @@ async function mcp(body, env, owner, modules, writable, availableTools) {
   try {
     if (!(await allowed(env.DB, owner, compute(tool.name) ? "compute" : "general")))
       return fail(-32029, "Request limit reached");
-    const result = await operate(env, owner, tool.name, args, modules);
+    const result = await operate(env, owner, tool.name, args, modules, availableTools === localTools);
     return respond({
       content: [{ type: "text", text: JSON.stringify(result) }],
       structuredContent: result,

@@ -95,7 +95,7 @@ export function executeWasi(module, args, files, prompt, generate, host = {}) {
       return 0;
     },
     proc_exit(code) {
-      if (code) throw new Error(stdout().trim() || "WASI exit " + code);
+      if (code) throw wasiError(module, code, stdout().trim());
       throw stop;
     },
   };
@@ -299,4 +299,18 @@ function runCandidate(runtime, code, args, files, outputs, role, stdin, names, c
     calls.push([mode, argv]);
   }
   return { writes, output, calls };
+}
+
+// Keep the diagnostic tied to its original error and WASI module. A trap
+// or host exception with the same text must not pass as compiler output.
+const diagnostics = new WeakMap();
+function wasiError(module, code, output) {
+  const error = new Error(output || "WASI exit " + code);
+  if (code === 2) diagnostics.set(error, { module, message: error.message });
+  return error;
+}
+
+export function wasiDiagnostic(error, module) {
+  const exit = diagnostics.get(error);
+  return exit && exit.module === module ? exit.message : "";
 }

@@ -1,5 +1,5 @@
 import { digest } from "./access.mjs";
-import { compile, executeWasi, invoke } from "./wasm.mjs";
+import { compile, executeWasi, invoke, wasiDiagnostic } from "./wasm.mjs";
 import { buildWithOrigin, buildTools, cover } from "./toolset.mjs";
 import { parent, resolvePath } from "./paths.mjs";
 
@@ -423,7 +423,7 @@ export async function projectSources(disk, modules, roots, root = "") {
   return sources;
 }
 
-export async function operate(env, owner, name, args, modules) {
+export async function operate(env, owner, name, args, modules, localMcp = false) {
   const selection = ["read_source", "review", "query", "move_source", "copy_source"].includes(name)
     ? [editablePath(args.path)] : [];
   const disk = await snapshot(env.DB, owner, selection);
@@ -571,6 +571,13 @@ export async function operate(env, owner, name, args, modules) {
     const output = invoke(modules.runtime, binary, suite, command, args.coverage ? measure() : undefined, measure, origin);
     return { revision, path, output, passed: !/^Error:|^FAIL /m.test(output) };
   } catch (e) {
+    if (localMcp && (name === "check" || name === "build") && args.compiler === undefined && !disk.toolset) {
+      // Only the bundled compiler may report a single typed error for this entry.
+      const detail = wasiDiagnostic(e, modules.compiler);
+      if (detail.length <= 600 && detail.startsWith("TYPE_MISMATCH: " + path + ": compiler: ") &&
+          !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(detail) && / near byte [0-9]+$/.test(detail))
+        throw new DiskError(detail);
+    }
     const message = e.message.startsWith("compiler:") ? e.message.slice(0, 600) : "Wasm execution failed.";
     throw new DiskError(message);
   }

@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync as read } f
 import { digest, allowed } from "./site/worker/access.mjs";
 import { commit, snapshot, operate } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
-import { ask, candidate, compile, executeWasi, invoke } from "./site/worker/wasm.mjs";
+import { ask, candidate, compile, executeWasi, invoke, wasiDiagnostic } from "./site/worker/wasm.mjs";
 import { build, buildWithOrigin, dispatch, encode } from "./site/worker/toolset.mjs";
 import { seal, requestText } from "./site/worker/settings.mjs";
 
@@ -239,11 +239,11 @@ test("local MCP check uses Studio validation and keeps Sites tools unchanged", a
   assert.deepEqual(Object.keys(checked.structuredContent).sort(), ["output", "passed"]);
   const failed = (await callCheck({ path: invalidPath })).result;
   assert.equal(failed.isError, true);
-  assert.equal(failed.content[0].text, (await studio({ action: "check", path: invalidPath, revision: 2 })).error);
+  assert.match(failed.content[0].text, /^TYPE_MISMATCH: broken\.watt: compiler: invalid or unsupported source near byte \d+$/);
+  assert.equal((await studio({ action: "check", path: invalidPath, revision: 2 })).error, "Wasm execution failed.");
   assert.equal((await callCheck({ path: "../outside.watt" })).result.isError, true);
   assert.deepEqual(storedDisk(owner), before);
   assert.equal((await studio({ action: "workspace" })).revision, 2);
-
   const bucket = "compute:day:user:" + await digest("limits:" + owner);
   assert.equal(db.prepare("SELECT used FROM limits WHERE bucket=?").get(bucket).used, 5);
   assert(!(await rpc("tools/list", {}, owner)).result.tools.some((entry) => entry.name === "check"));
@@ -6393,4 +6393,42 @@ test("profile arguments preserve numeric bits and both prior reports", async () 
     assert.match(failed.error, reason);
     assert.deepEqual(await snapshot(env.DB, owner), disk);
   }
+});
+
+test("local MCP check and build match the shell's saved type diagnostic", async () => {
+  const owner = "local-mcp-type-error";
+  const studio = data => post(data, owner, "/api/studio", {}, { owner });
+  const path = "main.watt";
+  const valid = (await snapshot(env.DB, owner)).files[path];
+  const source = valid.replace("i32.const 12", "f64.const 13");
+  const save = (source, revision) => studio({ action: "write_source", path, source, revision });
+  assert.equal((await save(source, 0)).revision, 1);
+  const grant = await studio({ action: "connect", label: "Read-only compiler", writable: false });
+  const call = async (name, args = { path }) => (await post(
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+    owner, "/api/mcp", { Authorization: "Bearer " + grant.token }, { owner: null },
+  )).result;
+  const before = await snapshot(env.DB, owner);
+  const diagnostic = "TYPE_MISMATCH: main.watt: compiler: $square argument 1 expected i32, got f64 near byte 306";
+  assert.equal((await studio({ action: "shell", raw: "check main.watt", revision: 1 })).error, diagnostic);
+  for (const name of ["check", "build"]) {
+    assert.deepEqual(await call(name), { isError: true, content: [{ type: "text", text: diagnostic }] });
+  }
+  // Compiling the same broken file as a replacement tool is a different operation.
+  assert.equal((await call("check", { path, compiler: path })).content[0].text, "Wasm execution failed.");
+  assert.equal((await tool("build", { path }, owner)).content[0].text, "Wasm execution failed.");
+  assert.equal(wasiDiagnostic(new Error(diagnostic), modules.compiler), "");
+  assert.throws(() => compile(modules.compiler, { [path]: source }, path), error => {
+    assert.equal(wasiDiagnostic(error, modules.source), "");
+    assert.equal(wasiDiagnostic(error, modules.compiler), diagnostic);
+    return true;
+  });
+  assert.deepEqual(await snapshot(env.DB, owner), before);
+  // A long name can fill the shell's entire display budget. Do not send a partial diagnostic.
+  assert.equal((await save(source.replaceAll("$square", "$" + "s".repeat(610)), 1)).revision, 2);
+  assert.equal((await call("check")).content[0].text, "Wasm execution failed.");
+  assert.equal((await save(valid, 2)).revision, 3);
+  assert.equal((await call("check")).structuredContent.passed, true);
+  assert.ok((await call("build")).structuredContent.bytes > 0);
+  assert.equal((await snapshot(env.DB, owner)).revision, 3);
 });
