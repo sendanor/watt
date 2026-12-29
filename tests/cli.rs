@@ -968,10 +968,20 @@ fn compare_reports_changed_inputs_abi_and_test_membership() {
     }
 }
 
-#[test]
-fn shared_type_imports_bindings_and_invalid_modules() {
-    let p = Project::new("compat");
-    p.seed();
+// Every group receives the same dependency inputs in a private workspace.
+// Keep the positive matrix in one workspace so its outputs are overwritten
+// in the original sequence. Rejection groups need none of those outputs.
+fn shared_type_workspace(name: &str, cold: bool) -> Project {
+    let p = Project::new(name);
+    if cold {
+        p.seed();
+        // The real cold CLI build must match the immutable compiler fixture
+        // used by the independent rejection groups.
+        assert_eq!(p.read("c1.wasm").as_slice(), semantic_compiler());
+    } else {
+        p.put("compiler.watt", COMPILER);
+        fs::write(p.0.join("c1.wasm"), semantic_compiler()).unwrap();
+    }
     p.put(
         "library.watt",
         include_str!("../examples/compat/library.watt"),
@@ -989,6 +999,12 @@ fn shared_type_imports_bindings_and_invalid_modules() {
         r#"(module (func (export "f") (result i32) memory.size))"#,
     );
     p.put("pairs.watt", include_str!("../examples/compat/pairs.watt"));
+    p
+}
+
+#[test]
+fn shared_type_imports_positive() {
+    let p = shared_type_workspace("compat-positive", true);
     for (name, source, functions, imports) in [
         (
             "linked-pair",
@@ -1078,47 +1094,78 @@ fn shared_type_imports_bindings_and_invalid_modules() {
             p.cli(&["test", "c0-suite.wasm", "--target", "guest.wasm"], 0);
         }
     }
+}
 
+const SHARED_TYPE_INVALID: [&str; 31] = [
+    r#"(module (import-source "library.watt" "inc" (type $T (func (param i64) (result i32)))))"#,
+    r#"(module (import-source "library.watt" "inc" (type $T (func)) extra))"#,
+    r#"(module (import-source "library.watt" "missing" (type $T (func))))"#,
+    r#"(module (import-source "entry.watt" "inc" (type $T (func))))"#,
+    r#"(module (type $T (func (param i32))) (func (type $T) (param i64)))"#,
+    r#"(module (export "x" (func $missing)))"#,
+    r#"(module (func $f (export "x")) (export "x" (func $f)))"#,
+    "(module (func $f (param i32)) (start $f))",
+    "(module (memory 2 1))",
+    r#"(module (import-source "bad-test.watt" "f" (func $f (result i32))))"#,
+    r#"(module (import "state" "ram" (memory 1)) (import-source "bad-state.watt" "f" (func $f (result i32))))"#,
+    r#"(module (import-source "pairs.watt" "pair" (func $pair (param i32) (result i32 i32))))"#,
+    r#"(module (func (export "f") (result i32 i32) (test (args) (expect 1)) i32.const 1 i32.const 2))"#,
+    "(module (func data.drop 0))",
+    "(module (func (result i32) (result i32) i32.const 1))",
+    "(module (func (block (block (result i32) i32.const 0 i32.const 1 br_table 0 1) drop)))",
+    "(module (export \"x\" (memory 0)))",
+    "(module (func (result i32) i32.const 1 i32.trunc_sat_f32_u))",
+    "(module (func (result f32) f32.const 1e39))",
+    "(module (func (result f32) f32.const nan:0x800000))",
+    "(module (func (result f64) f64.const 1.2e+))",
+    "(module (func (result f64) f64.const 1_.0))",
+    "(module (func (result f64) f64.const 0x1p1024))",
+    "(module (table 2 1 funcref))",
+    "(module (func (result i32) (if (result i32) (i32.const 0) (then (i32.const 0)))))",
+    "(module (func (result i32) (block (result i32) br 0)))",
+    "(module (memory 1) (func (result i32) i32.const 0 i32.load align=8))",
+    "(module (memory 1) (func (result i32) i32.const 0 i32.load align=3))",
+    "(module (func (memory.fill (i32.const 0) (i32.const 0) (i32.const 0))))",
+    "(module (func (result i32) i32.const 1 i64.const 2 i32.const 0 select))",
+    "(module (global $n i32 (i32.const 1)) (func i32.const 2 global.set $n))",
+];
+
+fn reject_shared_type_modules(name: &str, invalid: &[&str]) {
+    let p = shared_type_workspace(name, false);
     p.put("keep.wasm", "original");
-    for invalid in [
-        r#"(module (import-source "library.watt" "inc" (type $T (func (param i64) (result i32)))))"#,
-        r#"(module (import-source "library.watt" "inc" (type $T (func)) extra))"#,
-        r#"(module (import-source "library.watt" "missing" (type $T (func))))"#,
-        r#"(module (import-source "entry.watt" "inc" (type $T (func))))"#,
-        r#"(module (type $T (func (param i32))) (func (type $T) (param i64)))"#,
-        r#"(module (export "x" (func $missing)))"#,
-        r#"(module (func $f (export "x")) (export "x" (func $f)))"#,
-        "(module (func $f (param i32)) (start $f))",
-        "(module (memory 2 1))",
-        r#"(module (import-source "bad-test.watt" "f" (func $f (result i32))))"#,
-        r#"(module (import "state" "ram" (memory 1)) (import-source "bad-state.watt" "f" (func $f (result i32))))"#,
-        r#"(module (import-source "pairs.watt" "pair" (func $pair (param i32) (result i32 i32))))"#,
-        r#"(module (func (export "f") (result i32 i32) (test (args) (expect 1)) i32.const 1 i32.const 2))"#,
-        "(module (func data.drop 0))",
-        "(module (func (result i32) (result i32) i32.const 1))",
-        "(module (func (block (block (result i32) i32.const 0 i32.const 1 br_table 0 1) drop)))",
-        "(module (export \"x\" (memory 0)))",
-        "(module (func (result i32) i32.const 1 i32.trunc_sat_f32_u))",
-        "(module (func (result f32) f32.const 1e39))",
-        "(module (func (result f32) f32.const nan:0x800000))",
-        "(module (func (result f64) f64.const 1.2e+))",
-        "(module (func (result f64) f64.const 1_.0))",
-        "(module (func (result f64) f64.const 0x1p1024))",
-        "(module (table 2 1 funcref))",
-        "(module (func (result i32) (if (result i32) (i32.const 0) (then (i32.const 0)))))",
-        "(module (func (result i32) (block (result i32) br 0)))",
-        "(module (memory 1) (func (result i32) i32.const 0 i32.load align=8))",
-        "(module (memory 1) (func (result i32) i32.const 0 i32.load align=3))",
-        "(module (func (memory.fill (i32.const 0) (i32.const 0) (i32.const 0))))",
-        "(module (func (result i32) i32.const 1 i64.const 2 i32.const 0 select))",
-        "(module (global $n i32 (i32.const 1)) (func i32.const 2 global.set $n))",
-    ] {
-        p.put("entry.watt", invalid);
+    for &source in invalid {
+        p.put("entry.watt", source);
         let args = ["build", "entry.watt", "-o", "keep.wasm"];
         p.cli(&args, 2);
+        assert_eq!(p.read("keep.wasm"), b"original", "native: {source}");
         p.guest("c1.wasm", &args, 2);
-        assert_eq!(p.read("keep.wasm"), b"original");
+        assert_eq!(p.read("keep.wasm"), b"original", "guest: {source}");
     }
+}
+
+#[test]
+fn shared_type_imports_invalid_01_to_06() {
+    reject_shared_type_modules("compat-invalid-01-06", &SHARED_TYPE_INVALID[..6]);
+}
+
+#[test]
+fn shared_type_imports_invalid_07_to_12() {
+    reject_shared_type_modules("compat-invalid-07-12", &SHARED_TYPE_INVALID[6..12]);
+}
+
+#[test]
+fn shared_type_imports_invalid_13_to_18() {
+    reject_shared_type_modules("compat-invalid-13-18", &SHARED_TYPE_INVALID[12..18]);
+}
+
+#[test]
+fn shared_type_imports_invalid_19_to_24() {
+    reject_shared_type_modules("compat-invalid-19-24", &SHARED_TYPE_INVALID[18..24]);
+}
+
+#[test]
+fn shared_type_imports_invalid_25_to_31() {
+    reject_shared_type_modules("compat-invalid-25-31", &SHARED_TYPE_INVALID[24..]);
 }
 
 #[test]

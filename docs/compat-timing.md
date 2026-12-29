@@ -10,6 +10,24 @@ Set `WATT_COMPAT_REUSE=0` to force both suites to rebuild independently.
 An unset variable and `WATT_COMPAT_REUSE=1` select the default. Any other
 explicit value also keeps the independent setup.
 
+On a reserved Linux worker, set `WATT_COMPAT_JOBS=N` to run independent
+Node checks concurrently. Leave it unset or use `1` for the serial path.
+Choose a positive decimal count within the reserved CPU and memory budget.
+The launcher checks the CPU affinity and visible cgroup v2 quotas. It
+does not allocate resources. Use a fresh environment without caches or
+profiling. Verify the runner first with `python3 -IB scripts/test-compat-jobs.py`
+on at least two reserved CPUs.
+
+The four batches follow compiler sealing, fixture publication, the shell
+and source builds, and the editor build. Each checker has private temporary
+files and separate output. The two boundary suites retain their direct
+private directories under the original lock so the same-run ownership
+check still applies. Verification waits for both. The launcher emits
+results and timing rows in command order, stops dependent work on failure
+and reaps siblings before releasing scratch. Parallel rows can overlap.
+Use elapsed time for the enclosing run and add CPU seconds separately.
+Do not add overlapping durations to estimate elapsed time.
+
 Timing remains optional in either mode. To time a required compatibility
 run, choose a new absolute path in a private directory.
 

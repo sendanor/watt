@@ -193,8 +193,16 @@ function exerciseLocations() {
       const bytes = compile(label, guest, `locations-${target}.wasm`, reference, mixedSum)
       reference ??= bytes
     }
-    // Keep headroom for larger units. Before hoisting the lookup key,
-    // both layouts ran out of fuel at this lower compiler allowance.
+    // A previous layout has the same result bytes. Replace it with a
+    // sentinel so a skipped write cannot look like a second good build.
+    // Wasmtime 48 exposed the extra per-slot call on the late layout.
+    const sentinel = Buffer.from("keep the last good output")
+    writeFileSync(join(work, "bounded.wasm"), sentinel)
+    const reason = invoke(["build", "case.watt", "-o", "bounded.wasm"],
+                          { WATT_COMPILER_FUEL: "1" }, 2)
+    assert.match(reason, /all fuel consumed/)
+    assert.deepEqual(readFileSync(join(work, "bounded.wasm")), sentinel)
+    // Keep both layouts and the original allowance on every engine.
     const bounded = spawnSync(watt, ["build", "case.watt", "-o", "bounded.wasm"], {
       cwd: work, timeout: 60000, env: { ...defaultHostEnv, WATT_COMPILER_FUEL: "480000000" },
     })

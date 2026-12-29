@@ -2,6 +2,12 @@
 # WATT-072 Check standard WAT independently of the common C0, fixed point and WABT profile.
 set -eu
 cd "$(dirname "$0")/.."
+# Keep the ordinary serial path free of Python and Linux requirements.
+# The operator reserves a whole-job budget before enabling concurrent checks.
+jobs=${WATT_COMPAT_JOBS-1}
+if [ "$jobs" != 1 ]; then
+    python3 -IB scripts/compat-jobs.py --check
+fi
 watt=${WATT:-target/debug/watt}
 mkdir -p target
 . ./scripts/scratch.sh
@@ -20,6 +26,47 @@ timed() {
         "$compat_python" scripts/compat-time.py "$WATT_COMPAT_TIMING_FILE" "$phase" "$@"
     else
         "$@"
+    fi
+}
+# Queue each original argv exactly once. A barrier owns the whole batch,
+# waits for all its children and fails before any dependent command.
+check_node() {
+    kind=$1
+    shift
+    if [ "$jobs" != 1 ]; then
+        printf '%s\0' "$kind" "$#" "$@" >> "$work/node-commands"
+    elif [ "$kind" = plain-node ]; then
+        timed node "$@"
+    else
+        WATT="$watt" timed node "$@"
+    fi
+}
+interrupt_batch() {
+    trap '' HUP INT TERM
+    kill -TERM "$scheduler" 2>/dev/null || :
+    wait "$scheduler" || :
+    # A supervisor killed without notice may have left children holding
+    # the private lease. Let watt_testdir recover it after their exit.
+    trap - EXIT
+    exit "$1"
+}
+barrier() {
+    if [ "$jobs" != 1 ]; then
+        python3 -IB scripts/compat-jobs.py "$watt" < "$work/node-commands" &
+        scheduler=$!
+        trap 'interrupt_batch 129' HUP
+        trap 'interrupt_batch 130' INT
+        trap 'interrupt_batch 143' TERM
+        status=0
+        wait "$scheduler" || status=$?
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        if [ "$status" -ne 0 ]; then
+            if [ "$status" -ge 128 ]; then trap - EXIT; fi
+            return "$status"
+        fi
+        : > "$work/node-commands"
     fi
 }
 cp examples/compat/* examples/types/* bootstrap/compiler.watt "$work/"
@@ -44,17 +91,19 @@ cmp "$work/c2.wasm" "$work/c3.wasm"
 if [ -f "$work/bootstrap-inputs.json" ]; then
     WATT="$watt" timed node node scripts/compat-bootstrap.mjs --seal "$work"
 fi
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-simd.mjs "$work/c1.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-tail-calls.mjs "$work/c1.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-extended-const.mjs "$work/c1.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-references.mjs "$work/c1.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-multi-memory.mjs --candidate "$work/c1.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --native-compile
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --guest-compile "$work/c1.wasm" "$work/c3.wasm"
-timed node node scripts/check-library-bindings.mjs "$work/c3.wasm"
-WATT="$watt" timed node node scripts/check-field-memargs.mjs "$work/c3.wasm"
-timed node node tests/field-offset-qa.mjs "$work/c3.wasm"
-timed node node tests/external-layout-qa.mjs "$work/c3.wasm"
+# Each checker reads the sealed compiler and creates a private workspace.
+check_node node node --disable-warning=ExperimentalWarning scripts/check-simd.mjs "$work/c1.wasm" "$work/c3.wasm"
+check_node node node --disable-warning=ExperimentalWarning scripts/check-tail-calls.mjs "$work/c1.wasm" "$work/c3.wasm"
+check_node node node --disable-warning=ExperimentalWarning scripts/check-extended-const.mjs "$work/c1.wasm" "$work/c3.wasm"
+check_node node node --disable-warning=ExperimentalWarning scripts/check-references.mjs "$work/c1.wasm" "$work/c3.wasm"
+check_node node node --disable-warning=ExperimentalWarning scripts/check-multi-memory.mjs --candidate "$work/c1.wasm" "$work/c3.wasm"
+check_node node node --disable-warning=ExperimentalWarning --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --native-compile
+check_node node node --disable-warning=ExperimentalWarning --no-experimental-wasm-legacy-eh scripts/check-exceptions.mjs --guest-compile "$work/c1.wasm" "$work/c3.wasm"
+check_node plain-node node scripts/check-library-bindings.mjs "$work/c3.wasm"
+check_node node node scripts/check-field-memargs.mjs "$work/c3.wasm"
+check_node plain-node node tests/field-offset-qa.mjs "$work/c3.wasm"
+check_node plain-node node tests/external-layout-qa.mjs "$work/c3.wasm"
+barrier
 for src in "$work"/*.wat "$work"/*.watt; do
     file=${src##*/}
     name=${file%.*}
@@ -250,8 +299,10 @@ shared_bootstrap=
 if [ -f "$work/bootstrap-fixedpoint.json" ]; then
     shared_bootstrap=$(WATT="$watt" timed node node scripts/compat-bootstrap.mjs "$work")
 fi
-WATT="$watt" WATT_COMPAT_REUSE="$reuse_bootstrap" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" timed node node scripts/check-capacity.mjs
-WATT="$watt" WATT_COMPAT_REUSE="$reuse_bootstrap" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" timed node node scripts/check-name-resolution.mjs
+# The two consumers each make a fresh copy. Verify the shared fixture after both.
+WATT_COMPAT_REUSE="$reuse_bootstrap" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" check_node boundary node scripts/check-capacity.mjs
+WATT_COMPAT_REUSE="$reuse_bootstrap" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" check_node boundary node scripts/check-name-resolution.mjs
+WATT_COMPAT_REUSE="$reuse_bootstrap" WATT_COMPAT_BOOTSTRAP="$shared_bootstrap" barrier
 if [ -n "$shared_bootstrap" ]; then
     WATT="$watt" timed node node scripts/compat-bootstrap.mjs --verify "$shared_bootstrap"
 fi
@@ -259,31 +310,35 @@ WATT="$watt" timed node node scripts/check-resource-settings.mjs
 cp bootstrap/shell.watt bootstrap/source.watt "$work/"
 guest c3 build shell.watt -o query-shell.wasm
 guest c3 build source.watt -o query-source.wasm
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-profile-output.mjs "$work/query-shell.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-query-quoted-exports.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-query-option-names.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-selector-sequences.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-nul-comments.mjs "$work/query-source.wasm" "$work/c3.wasm"
-timed node node --disable-warning=ExperimentalWarning scripts/check-explain-lines.mjs "$work/query-source.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-escape-locations.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node --disable-warning=ExperimentalWarning scripts/check-wat-whitespace.mjs "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-cr-comments.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-cr-macro.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-private-helper-indices.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-nested-macro-origins.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-cr-coverage.mjs "$work/query-shell.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-suite-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-shell-suite.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+# The shell and source modules are immutable until this batch completes.
+check_node node node scripts/check-profile-output.mjs "$work/query-shell.wasm"
+check_node node node scripts/check-query-quoted-exports.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-query-option-names.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-selector-sequences.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node --disable-warning=ExperimentalWarning scripts/check-nul-comments.mjs "$work/query-source.wasm" "$work/c3.wasm"
+check_node plain-node node --disable-warning=ExperimentalWarning scripts/check-explain-lines.mjs "$work/query-source.wasm"
+check_node node node scripts/check-escape-locations.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node --disable-warning=ExperimentalWarning scripts/check-wat-whitespace.mjs "$work/c3.wasm"
+check_node node node scripts/check-cr-comments.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-cr-macro.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-private-helper-indices.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-nested-macro-origins.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-cr-coverage.mjs "$work/query-shell.wasm" "$work/c3.wasm"
+check_node node node scripts/check-suite-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-shell-suite.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-missing-import.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+barrier
 cp bootstrap/editor.watt "$work/"
 # WATT-001 Run the CR transcript against the same editor build as the other query checks.
 guest c3 build editor.watt -o query-editor.wasm
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-cr-positions.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-suite-editor.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-TMPDIR="$work" timed node node scripts/check-hover-positions.mjs "$watt"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-record-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-query-layout-boundary.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-assert.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-assert-layout.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-assert-evaluation.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
-WATT="$watt" TMPDIR="$work" timed node node scripts/check-assert-policy.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+# These checks can start only after the editor has been built.
+check_node node node scripts/check-cr-positions.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+check_node node node scripts/check-suite-editor.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+check_node plain-node node scripts/check-hover-positions.mjs "$watt"
+check_node node node scripts/check-record-query.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+check_node node node scripts/check-query-layout-boundary.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-assert.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm"
+check_node node node scripts/check-assert-layout.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+check_node node node scripts/check-assert-evaluation.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+check_node node node scripts/check-assert-policy.mjs "$work/query-shell.wasm" "$work/query-source.wasm" "$work/c3.wasm" "$work/query-editor.wasm"
+barrier

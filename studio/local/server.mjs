@@ -16,6 +16,7 @@ import { readNativeConfig } from "./native-config.mjs";
 import { nativeService } from "./native-service.mjs";
 import { privateDirectory, privateFile, readPrivateFile, secureAncestors } from "./ui/paths.mjs";
 import { checkInputs, inventory, sameInventory, sha, stageFile } from "./ui/integrity.mjs";
+import { hostPolicy, runtimeExports } from "../site/worker/policy.mjs";
 // TODO WATT-133 Gate native local execution on host controls and the fixed-memory worker proof.
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const migrations = join(root, "studio/site/drizzle");
@@ -181,13 +182,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const nativeConfig = native ? readNativeConfig(file) : undefined;
     const revision = cleanCheckout(root);
     const staged = loadStage(stagePath, revision);
+    // Validate the one operator setting against the sealed runtime before
+    // opening state or listening. Never forward the process environment.
+    const bytes = process.env.WATT_STUDIO_PROGRAM_MEMORY_BYTES;
+    const grants = bytes === undefined ? {} : { WATT_STUDIO_PROGRAM_MEMORY_BYTES: bytes };
+    if (bytes !== undefined) runtimeExports(hostPolicy(staged.modules, grants).runtime);
     const dir = privateDirectory(resolve(statePath));
     if (dir === staged.stage || dir.startsWith(staged.stage + sep) || staged.stage.startsWith(dir + sep))
       throw Error("Keep private state and the stage separate");
     if (revision !== cleanCheckout(root)) throw Error("Local source changed during startup");
     const state = openState(dir);
     try {
-      const server = listener({ ...state, ...staged, nativeConfig });
+      const server = listener({ ...state, ...staged, env: { ...state.env, ...grants }, nativeConfig });
       // Stop new admission and interrupt owned work immediately. The
       // socket may close before the supervisor sees exit and pipe EOF.
       let draining;
