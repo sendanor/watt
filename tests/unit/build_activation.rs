@@ -102,3 +102,26 @@ fn durable_authority_requires_the_original_private_configuration() -> Result<()>
     assert!(disjoint(&durable.journal, &durable.journal.join("products")).is_err());
     Ok(())
 }
+
+#[test]
+fn durable_eof_never_confirms_an_unsettled_worker() -> Result<()> {
+    let cancelled = AtomicBool::new(true);
+    let unresolved = || Err(anyhow::anyhow!("no retirement proof"));
+    let contended = || Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+    for serving in [false, true] {
+        assert!(continue_serving(serving, false, &cancelled, unresolved()).is_err());
+        assert!(continue_serving(serving, false, &cancelled, contended()).is_err());
+        assert_eq!(
+            continue_serving(serving, false, &cancelled, Ok(true))?,
+            serving
+        );
+        assert_eq!(
+            continue_serving(serving, true, &cancelled, unresolved())?,
+            serving
+        );
+    }
+    cancelled.store(false, Ordering::Release);
+    assert!(continue_serving(true, true, &cancelled, unresolved()).is_err());
+    assert!(continue_serving(true, true, &cancelled, contended())?);
+    Ok(())
+}
