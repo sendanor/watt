@@ -319,6 +319,13 @@ impl Broker {
         })
     }
 
+    // Bind this transport to the same live authorization across ticks.
+    // The marker is host-only and cannot be serialized or used to dispatch.
+    pub(super) fn binding(&self, session: &Session) -> Result<(Arc<()>, u64)> {
+        self.authorization(session)?;
+        Ok((self.identity.clone(), session.id))
+    }
+
     pub fn revoke(&mut self, session: &Session) -> Result<()> {
         self.authorization(session)?;
         self.sessions.remove(&session.id);
@@ -384,9 +391,9 @@ impl Broker {
             .with_context(|| format!("reap project {id}"))
     }
 
-    /// Host-only coordinated pilot. Never called by the wire/CLI/MCP
-    /// dispatcher: actual affinity/resource enforcement and legacy exclusion
-    /// must be supplied by the owning service before operational enablement.
+    /// The local socket pilot requires the host's reservation policy.
+    /// The operator must supply actual resource enforcement and legacy
+    /// exclusion before enabling it for operational use.
     pub fn submit_reserved(
         &mut self,
         session: &Session,
@@ -394,6 +401,18 @@ impl Broker {
         entry: &Path,
         policy: &super::reserved::Policy,
         available: &super::admission::Available,
+    ) -> Result<Identity> {
+        self.submit_checked(session, recipe, entry, policy, available, |_| Ok(()))
+    }
+
+    pub(super) fn submit_checked(
+        &mut self,
+        session: &Session,
+        recipe: Recipe,
+        entry: &Path,
+        policy: &super::reserved::Policy,
+        available: &super::admission::Available,
+        check: impl FnOnce(&Identity) -> Result<()>,
     ) -> Result<Identity> {
         let auth = self.authorization(session)?;
         ensure!(
@@ -436,10 +455,19 @@ impl Broker {
         self.projects
             .get_mut(&project_id)
             .context("project unavailable")?
-            .submit_reserved(recipe, entry, policy, available)
+            .submit_inner(recipe, entry, None, Some((policy, available)), check)
     }
 
     pub fn dispatch(&mut self, session: &Session, request: Request) -> Result<Response> {
+        self.dispatch_checked(session, request, |_| Ok(()))
+    }
+
+    pub(super) fn dispatch_checked(
+        &mut self,
+        session: &Session,
+        request: Request,
+        check: impl Fn(&Response) -> Result<()>,
+    ) -> Result<Response> {
         let auth = self.authorization(session)?;
         let project_id = auth.project.clone();
         let grants = auth.grants;
@@ -482,6 +510,19 @@ impl Broker {
             }
             Request::Cancel { job } => {
                 ensure!(grants.cancel, "cancel denied");
+                // The worker can finish between the request and cancellation.
+                // Reserve the reply for every possible terminal outcome.
+                for status in [
+                    Status::Cancelled,
+                    Status::Failed,
+                    Status::Succeeded,
+                    Status::Running,
+                ] {
+                    check(&Response::Cancel {
+                        job: job.clone(),
+                        status,
+                    })?;
+                }
                 let status = p.cancel(&job)?;
                 Response::Cancel { job, status }
             }
@@ -539,6 +580,11 @@ impl Broker {
                     "artifact pull denied"
                 );
                 terminal(p, &job)?;
+                check(&Response::Pull {
+                    job: job.clone(),
+                    artifact: p.product(&job, &artifact)?.info().clone(),
+                    destination: destination.clone(),
+                })?;
                 let item = p.pull_info(&job, &artifact, &destination)?;
                 Response::Pull {
                     job,

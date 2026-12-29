@@ -27,15 +27,22 @@ pub(super) fn parse(args: &[String]) -> Result<Option<Request>> {
     };
     // A selector must be a job option. After a file name, the value
     // of an ordinary --root or --claims option can literally be --job.
-    let first = rest.first().map(String::as_str);
-    if !matches!(first, Some("--source" | "--recipe" | "--job"))
-        && !(verb == "artifact"
-            && matches!(
-                first,
-                Some("--artifact" | "--offset" | "--length" | "--destination")
-            )
-            && rest.iter().step_by(2).any(|s| s == "--job"))
-    {
+    let mut keys = rest.iter();
+    let mut selected = false;
+    while let Some(key) = keys.next() {
+        match key.as_str() {
+            "--source" | "--recipe" | "--job" => {
+                selected = true;
+                break;
+            }
+            "--artifact" | "--offset" | "--length" | "--destination" if verb == "artifact" => {
+                keys.next();
+            }
+            s if verb == "artifact" && s.starts_with("--destination=") => {}
+            _ => break,
+        }
+    }
+    if !selected {
         return Ok(None);
     }
     let allowed: &[&str] = match (verb.as_str(), action) {
@@ -45,21 +52,29 @@ pub(super) fn parse(args: &[String]) -> Result<Option<Request>> {
         _ => &["--job"],
     };
     let mut fields = BTreeMap::new();
-    for pair in rest.chunks(2) {
-        let key = pair[0].as_str();
-        ensure!(allowed.contains(&key), "unexpected argument {key:?}");
-        let value = pair
-            .get(1)
-            .filter(|s| {
-                !s.is_empty()
-                    && (!s.starts_with('-')
+    let mut args = rest.iter();
+    while let Some(word) = args.next() {
+        // An attached value also represents files such as "--result.wasm"
+        // or "-o" without interpreting a second command-line option.
+        let (key, value) = if let Some(value) = word.strip_prefix("--destination=") {
+            ("--destination", value)
+        } else {
+            let key = word.as_str();
+            let value = args
+                .next()
+                .filter(|s| {
+                    !s.starts_with('-')
                         || (key == "--source" && (s.ends_with(".watt") || s.ends_with(".wat")))
-                        || (key == "--destination" && !s.starts_with("--") && *s != "-o"))
-            })
-            .with_context(|| format!("missing value for {key}"))?;
+                        || (key == "--destination" && !s.starts_with("--") && *s != "-o")
+                })
+                .with_context(|| format!("missing value for {key}"))?;
+            (key, value.as_str())
+        };
+        ensure!(allowed.contains(&key), "unexpected argument {key:?}");
+        ensure!(!value.is_empty(), "missing value for {key}");
         ensure!(!value.contains(char::is_control), "invalid value for {key}");
         ensure!(
-            fields.insert(key, value.as_str()).is_none(),
+            fields.insert(key, value).is_none(),
             "duplicate argument {key}"
         );
     }
@@ -140,6 +155,19 @@ mod tests {
 
     #[test]
     fn maps_typed_recipes_and_job_queries() -> Result<()> {
+        for name in ["-o", "--result.wasm", "--help"] {
+            for cmd in [
+                format!("artifact pull --job a --artifact stdout --destination={name}"),
+                format!("artifact pull --destination={name} --job a --artifact stdout"),
+                format!("artifact pull --artifact stdout --destination={name} --job a"),
+            ] {
+                assert!(
+                    matches!(request(&cmd)?,Some(Request::Pull{destination,..}) if destination==name)
+                );
+            }
+        }
+        let args = ["submit", "--source", "my app.watt", "--recipe", "test"].map(str::to_owned);
+        assert!(matches!(parse(&args)?,Some(Request::Submit{entry,..}) if entry=="my app.watt"));
         assert!(matches!(request("submit --source -x.wat --recipe test")?,
             Some(Request::Submit { recipe:Recipe::Test,entry }) if entry=="-x.wat"));
         assert!(matches!(request("submit --source a.watt --recipe build")?,

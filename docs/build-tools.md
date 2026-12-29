@@ -1,7 +1,7 @@
 # WATT build tools and distributed test workers
 
-**WATT-076 design and component tests.** The job command parser and
-MCP session handler are tested separately from production activation.
+**WATT-076 design and component tests.** The CLI parser and stdio MCP session
+share one broker through a private Linux socket in the component tests.
 The examples below describe the approved interface and require the
 local broker. A stock CLI without that adapter cannot run them.
 The local Rust test worker experiment exercises the compiler project's
@@ -32,8 +32,9 @@ The following operations share one native implementation.
 ### Local job requests
 
 The operator starts a private service explicitly and authorizes a
-project and its permissions. The planned transport connects both
-clients to one local Unix socket.
+project and its permissions. The Linux transport binds one approved session
+to a socket in an owner-only directory. The host checks the session on
+every turn and advances worker cleanup even without a polling client.
 A tool request cannot choose that endpoint, a project root, a compiler
 or an SSH host. This requires no network port or background installation.
 
@@ -51,7 +52,20 @@ For a test job, use `submit --source FILE --recipe test`. A read
 starts at byte zero unless `--offset N` is present. Use `--length N`
 to request 1 through 65,536 bytes, with 65,536 as the default. The
 destination is one new file name under the approved output directory.
-Read access by itself does not allow installation.
+Use an attached value such as `--destination=--result.wasm` for names
+that may look like options. Read access by itself does not allow installation.
+
+Each connection carries one bounded JSON request followed by a write
+half-close and one reply. The service uses the lower of the client's
+reply allowance and the host's frame limit. It checks that an acknowledgement
+will fit before starting a job, cancelling one or installing a product.
+A full connection queue fails before transmission. After sending a request,
+a lost reply leaves the outcome uncertain. Check the job and destination
+before deciding how to recover. Clients never replay the request automatically.
+
+The component tests use an isolated worker fixture. Service startup,
+durable restart recovery and enforcement of host-wide resource budgets
+remain separate acceptance work.
 
 An explicit job selector distinguishes these operations from
 `watt build FILE -o OUTPUT`. For example, `watt build submit -o result.wasm`

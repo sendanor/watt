@@ -11,6 +11,7 @@ pub mod client;
 mod commands;
 mod execute;
 pub mod frontend;
+pub mod local;
 mod product;
 pub mod reserved;
 mod rpc;
@@ -572,7 +573,7 @@ impl Project {
         entry: &Path,
         expected: Option<&str>,
     ) -> Result<Identity> {
-        self.submit_inner(recipe, entry, expected, None)
+        self.submit_inner(recipe, entry, expected, None, |_| Ok(()))
     }
 
     /// Coordinated host-only pilot. The caller owns actual CPU/resource
@@ -585,7 +586,7 @@ impl Project {
         policy: &reserved::Policy,
         available: &admission::Available,
     ) -> Result<Identity> {
-        self.submit_inner(recipe, entry, None, Some((policy, available)))
+        self.submit_inner(recipe, entry, None, Some((policy, available)), |_| Ok(()))
     }
 
     fn settle_reservation(&mut self, id: &str) -> Result<()> {
@@ -655,6 +656,7 @@ impl Project {
         entry: &Path,
         expected: Option<&str>,
         admit: Option<(&reserved::Policy, &admission::Available)>,
+        check_reply: impl FnOnce(&Identity) -> Result<()>,
     ) -> Result<Identity> {
         self.retry_settled_reservations()?;
         ensure!(
@@ -686,9 +688,6 @@ impl Project {
         if let Some((policy, _)) = admit {
             policy.check(self)?;
         }
-        let dir = self.storage.join(&name);
-        DirBuilder::new().mode(0o700).create(&dir)?;
-        let mut scratch = Some(Scratch(dir.clone()));
         let identity = Identity {
             version: 1,
             project: self.id.clone(),
@@ -703,6 +702,12 @@ impl Project {
             limits: self.limits,
             host_limits: self.host_limits.clone(),
         };
+        // The socket must be able to acknowledge this exact identity before
+        // allocating worker scratch, reserving resources or launching a job.
+        check_reply(&identity)?;
+        let dir = self.storage.join(&name);
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let mut scratch = Some(Scratch(dir.clone()));
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let compiler = self.compiler.clone();

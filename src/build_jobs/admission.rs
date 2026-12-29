@@ -65,12 +65,12 @@ fn no_follow() -> Result<i32> {
         Err(invalid("unsupported Linux admission file flags"))
     }
 }
-fn descriptor(file: &File) -> PathBuf {
+pub(super) fn descriptor(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 // Pin one basename at a time: an intermediate symlink cannot be followed
 // after its predecessor was checked. O_PATH never invokes FIFO/device I/O.
-fn pin_path(path: &Path) -> Result<File> {
+pub(super) fn pin_path(path: &Path) -> Result<File> {
     use std::path::Component;
     check(path.is_absolute(), "relative resource path")?;
     let flags = O_PATH | no_follow()?;

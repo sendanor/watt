@@ -586,3 +586,129 @@ fn independent_reserved_pull_retries_after_durable_release() -> Result<()> {
 fn independent_reserved_pull_refuses_reverted_edit_but_get_still_reads() -> Result<()> {
     exercise_reserved_pull(true)
 }
+
+// A CLI submits a typed request. A separate MCP session can read it, but
+// only an explicit installation grant permits writing into the output root.
+#[test]
+fn build_frontends_share_a_reserved_job_and_keep_installation_authority_separate() -> Result<()> {
+    use crate::build_jobs::{broker::Session, frontend};
+    use serde_json::{json, Value};
+    use std::io::Cursor;
+    fn words(parts: &[&str]) -> Result<Request> {
+        frontend::command(&parts.iter().map(|s| s.to_string()).collect::<Vec<_>>())?
+            .context("missing typed command")
+    }
+    fn exchange(
+        broker: &mut Broker,
+        session: &Session,
+        job: &str,
+        destination: &str,
+    ) -> Result<Vec<Value>> {
+        let mut lines = String::new();
+        for msg in [
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"build_artifact_list","arguments":{"job":job}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"build_artifact_get","arguments":{"job":job,"artifact":"stdout","offset":5,"length":8}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"build_artifact_pull","arguments":{"job":job,"artifact":"stdout","destination":destination},"_meta":{"install":true}}}),
+        ] {
+            lines.push_str(&msg.to_string());
+            lines.push('\n');
+        }
+        let mut output = Vec::new();
+        frontend::stdio(Cursor::new(lines), &mut output, 4096, |request| {
+            Ok(serde_json::to_value(broker.dispatch(session, request)?)?)
+        })?;
+        let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output)
+            .into_iter()
+            .collect::<serde_json::Result<_>>()?;
+        assert_eq!(replies.len(), 4);
+        for (i, reply) in replies.iter().enumerate() {
+            assert_eq!(reply["id"], i);
+            assert!(reply.get("error").is_none());
+        }
+        Ok(replies)
+    }
+    let f = Fixture::new()?;
+    let p = f.project("shared")?;
+    let out = p.output.clone();
+    let mut b = Broker::new(1, 3)?;
+    let editor = b.register_coordinated(p)?;
+    let submitter = b.authorize("shared", PILOT)?;
+    let read = Grants {
+        test: false,
+        cancel: false,
+        ..PILOT
+    };
+    let reader = b.authorize("shared", read)?;
+    let installer = b.authorize_pull(&editor, read)?;
+    let source = "my app/main.watt";
+    editor.edit(|root| {
+        fs::create_dir(root.join("my app"))?;
+        fs::write(root.join(source), "(module)")?;
+        Ok(())
+    })?;
+    let Request::Submit { recipe, entry } =
+        words(&["submit", "--source", source, "--recipe", "test"])?
+    else {
+        anyhow::bail!("expected a submission")
+    };
+    assert_eq!(entry, source);
+    let id = b.submit_reserved(
+        &submitter,
+        recipe,
+        Path::new(&entry),
+        &f.policy(0)?,
+        &available(),
+    )?;
+    let job = &id.job;
+    wait_until(|| Ok(broker_status(&mut b, &submitter, job)? == Status::Succeeded))?;
+    let list =
+        serde_json::to_value(b.dispatch(&submitter, words(&["artifact", "list", "--job", job])?)?)?;
+    let get = serde_json::to_value(b.dispatch(
+        &submitter,
+        words(&[
+            "artifact",
+            "get",
+            "--job",
+            job,
+            "--artifact",
+            "stdout",
+            "--offset",
+            "5",
+            "--length",
+            "8",
+        ])?,
+    )?)?;
+    assert_eq!(get["bytes"], json!(b"fixture\n"));
+    let name = "saved result.txt";
+    assert!(fs::read_dir(&out)?.next().is_none());
+    let refused = exchange(&mut b, &reader, job, name)?;
+    assert_eq!(refused[1]["result"]["structuredContent"], list);
+    assert_eq!(refused[2]["result"]["structuredContent"], get);
+    assert_eq!(refused[3]["result"]["isError"], true);
+    assert!(fs::read_dir(&out)?.next().is_none());
+    b.revoke(&submitter)?;
+    let saved = exchange(&mut b, &installer, job, name)?;
+    assert_eq!(saved[1]["result"]["structuredContent"], list);
+    assert_eq!(saved[2]["result"]["structuredContent"], get);
+    let receipt = &saved[3]["result"]["structuredContent"];
+    assert_eq!(receipt["job"], id.job);
+    assert_eq!(receipt["destination"], name);
+    assert_eq!(receipt["artifact"], get["artifact"]);
+    assert_eq!(fs::read(out.join(name))?, b"PASS fixture\n");
+    let retry = words(&[
+        "artifact",
+        "pull",
+        "--job",
+        job,
+        "--artifact",
+        "stdout",
+        "--destination",
+        name,
+    ])?;
+    assert!(b.dispatch(&installer, retry).is_err());
+    assert_eq!(fs::read_dir(&out)?.count(), 1);
+    assert_eq!(fs::read(out.join(name))?, b"PASS fixture\n");
+    Ok(())
+}
