@@ -1,9 +1,12 @@
 # Studio Execution Service
 
-**[WATT-075](../PLAN.md) design proposal, 29 December 2026.** This document describes an optional
-operator-controlled remote *execution* backend. It is not implemented or
-enabled by this change. Do not start implementation or external deployment
-without separate owner approval of this design, its limits and its data flow.
+**[WATT-075](../CHANGELOG.md) design approved on 29 December 2026.**
+Independent review covered the proposal at `9ab37e1`. Sites continues to use
+Wasmi by default. Local native execution is tracked separately in
+[WATT-133](../PLAN.md). Implementation of the optional HTTPS service,
+external requests and deployment each require separate approval.
+The signing and nonce rules, retention periods, permitted origins and resource
+ceilings must be settled before implementation.
 
 ## Existing architecture and decision
 
@@ -289,11 +292,11 @@ and length-bounded before Studio interprets or displays it.
 
 ## Delivery plan and acceptance
 
-1. **Design and review only (current task).** Freeze the boundary, protocol
+1. **Design and review (approved).** Freeze the boundary, protocol
    shape, initial operation matrix, data minimization, supported host policy,
    authentication and explicit cancellation. Validate references and obtain
    owner and independent QA review. Record unresolved deployment policy and
-   data-retention decisions; do not create an endpoint or add dependencies.
+   data-retention decisions. Do not create an endpoint or add dependencies.
 2. **Shared adapter and contract fixtures (requires approval).** Keep the
    current default path unchanged, add one execution interface to both
    callers, define typed schema validation and a mock remote contract;

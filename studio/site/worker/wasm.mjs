@@ -220,7 +220,7 @@ export function stripCustom(bytes) {
   return bytes.subarray(0, write);
 }
 
-// TODO WATT-075 Review the proposed execution boundary and test provenance before enabling any new host.
+// Preserve test provenance across execution adapters as specified in docs/studio-execution-service.md.
 export function invoke(runtime, binary, suite = new Uint8Array(), call = "main", probes, measure, origin) {
   const vm = runtimeExports(runtime);
   // The trusted shell already parsed the arguments. WASI words cannot
