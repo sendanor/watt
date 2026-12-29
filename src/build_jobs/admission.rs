@@ -550,6 +550,22 @@ pub struct Ticket {
     epoch: Epoch,
     number: u64,
 }
+impl Ticket {
+    /// Exact opaque identity for a host recovery record, never a reconstructed
+    /// authority token. The journal stores a domain-separated digest of it.
+    pub(super) fn journal_bytes(&self) -> [u8; 56] {
+        let mut bytes = [0; 56];
+        for (i, n) in [self.pool.0, self.pool.1, self.gate.0, self.gate.1]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[i * 8..i * 8 + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        bytes[32..48].copy_from_slice(&self.epoch);
+        bytes[48..].copy_from_slice(&self.number.to_le_bytes());
+        bytes
+    }
+}
 #[derive(Clone, Debug)]
 struct Entry {
     active: bool,
@@ -852,6 +868,21 @@ pub struct Pool {
     budget: Budget,
 }
 impl Pool {
+    pub(super) fn journal_epoch_bytes(&self) -> Result<[u8; 56]> {
+        Ok(Ticket {
+            pool: self.identity,
+            gate: self.gate.ok_or_else(|| invalid("missing admission gate"))?,
+            epoch: self
+                .epoch
+                .ok_or_else(|| invalid("missing admission epoch"))?,
+            number: 0,
+        }
+        .journal_bytes())
+    }
+    pub(super) fn journal_root(&self) -> &Path {
+        &self.root
+    }
+
     pub(super) fn mount_id(&self) -> u64 {
         self.mount
     }

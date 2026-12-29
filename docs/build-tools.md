@@ -643,6 +643,66 @@ and function and WATT line coverage. Keep the diagnostic JIT experiment
 limited to its own eligible cases. A reused development result supplies
 no fresh coverage.
 
+### Exact coverage producer manifest prerequisite (candidate)
+
+The host-only [profile manifest](../src/build_jobs/profile_manifest.rs)
+verifies the exact independently registered case and producer union. It
+is not yet attached to the broker or the coverage merger. An expected plan
+binds the project, complete accepted submission, job and generation,
+admission/worker identity, snapshot, build, toolchain, adapter and
+instrumentation pins. The plan's canonical digest also covers the expected
+producer slots, their case identities and explicit byte budget. Neither
+the test output nor a requesting peer defines this plan.
+
+The trusted adapter registers each instrumented logical process, its exact
+object digest and its fresh raw output slots. A process ID from a filename
+is not an identity. A process may have one execution-result or discovery
+owner and additional explicitly declared support slots with the same object.
+Discovery and support slots cannot satisfy any case result. The execution
+owners must partition the independently verified Rust, WATT, WATTLE and
+Studio case identities exactly, with Rust cases for one target per libtest
+execution. A nested producer must be recorded in the independently
+authenticated spawn roster before its output can be considered expected;
+never infer missing roster entries from directory listings or accept
+arbitrary extra profiles. Distinct slots may legitimately have identical
+bytes, but cannot share a physical file identity or logical slot ID.
+
+The adapter provides actual observed job, process, slot, object, format,
+file identity, profile length and digest, independently observed normal
+process exit/reap and output closure, and freshly parsed case outcomes.
+A PASS line or raw profile followed by a failed exit cannot authorize a
+successful manifest. Execution and discovery owners require exit zero.
+An independently registered negative support command can require its exact
+nonzero normal exit without owning a test result; signalled or unresolved
+processes cannot supply fresh coverage. Every output slot of one logical
+process must agree on its independently expected exit.
+The verifier rejects incomplete, duplicated, mismatched, failed, cancelled
+or skipped inventories before opening profiles. Its private directory reader
+uses generated slot names (not case or project names), a pinned directory
+and `openat` with non-following O_PATH. It refuses unexpected files,
+symlinks, hardlinks, crossed mounts, changed or nonregular files, and hashes
+actual output bytes with a bounded read. The collector must already have
+verified that the exact contained worker tree has retired and the outputs
+are immutable; the manifest is not a process-tree proof or sandbox against
+a malicious same-UID local writer.
+
+Only after successful exact verification may the broker seal the canonical
+manifest and its domain-separated digest alongside the durable terminal
+receipt and actual immutable products. Confirm the directory, profile
+writers, artifact flushes and exact generation-specific reservation
+retirement before atomic terminal publication. On restart or transfer,
+reauthorize the request, compare against the original independently trusted
+plan and origin manifest, verify retained product/profile bytes before
+merging, and use the exact recorded origin/transfer identity rather than
+mistaking a copied file's inode for its original producer. A digest alone
+is not an authentication signature or authority to publish. The collector
+and verified transport, not a peer-supplied record, establish authenticity.
+This component does not parse LLVM or WATT coverage payloads, establish
+coverage counters, convert failed runs to success or permit cached receipts
+as fresh coverage. Keep the existing exact-object tool compatibility and
+100% Rust/WATT coverage gates. Real two-worker producer collection and the
+atomic broker/terminal integration still require independent acceptance.
+
 ## Opt-in grouped coverage sharding
 
 Default coverage remains serial. With an explicit physical-host admission
@@ -856,6 +916,101 @@ wire protocol and remote client verification are unchanged. This scope is
 in-process immutable lifetime only, not durable artifact storage or a remote
 streaming protocol; persistence across service restart remains separate.
 
+
+### Durable receipt metadata prerequisite (candidate)
+
+The host-only [journal](../src/build_jobs/journal.rs) provides explicit
+initialization and restart of one owner-private project metadata directory.
+It is not yet attached to the broker or the remote worker. The operator
+binds the directory to a digest of the project, exact configuration and
+admission-ledger epoch. Never supply that binding from a request or
+initialize an empty replacement as a restart. Separate configured metadata
+byte and job budgets bound the snapshot; exhausting either fails before
+publication. An operator must define verified retention before operational
+use, rather than silently deleting old records or resetting generations.
+
+The journal holds an exclusive lock on its pinned directory. Each mutation
+writes a private staged snapshot, checks its length and SHA-256, syncs the
+file, renames it over the previous state and syncs the directory. Reopen
+requires exactly one valid state file under the same binding, refuses an
+unfinished staging file, and confirms directory durability. Live reads
+and mutations refuse a changed file digest or inode. Ancestor validation,
+non-following `O_PATH` descriptors and the pinned directory prevent an
+input path from redirecting the state read to an arbitrary file. As with
+the admission ledger, the operator and same-UID local writers are trusted;
+this is not protection against an administrator rolling back the whole
+storage volume, or against malicious software running under that UID.
+
+Wire this prerequisite into the service in the following order:
+
+1. Explicitly initialize the journal during operator provisioning. On
+   restart only open the original directory under the exact binding.
+   Allocate a new generation durably before returning any identity using
+   that number. Multiple jobs of the same captured generation may use
+   that number, but never allocate it again. Create a queued record before
+   acknowledging submission; durably change it to running before spawn.
+2. Before terminal publication, the trusted external supervisor must
+   independently establish retirement of the exact generation-specific
+   worker containment: no surviving process tree, all owned children
+   reaped, output pipes and profile writers closed. Verify and durably
+   flush the exact products and manifest, including original project,
+   job, generation, recipe, snapshot, compiler and expected producer
+   inventory. Retire the exact admission token only with that evidence.
+   The terminal envelope stores the canonical receipt and product manifest;
+   the caller must validate them against retained immutable artifact bytes.
+   A terminal call is not itself proof of a stopped process or a valid
+   artifact. The journal cannot release a lease or authorize an MCP read.
+3. On restart, reauthorize each new session and verify the terminal
+   envelope, manifest and actual product bytes before exposing any result.
+   A queued or running record is unresolved even if it has no current
+   process in the broker table. Reconcile it against the original ledger
+   epoch and ticket, generation-specific supervisor evidence and durable
+   product store. Never rerun or reclaim it automatically, reset the
+   journal, or allow an unknown token to retire an active reservation.
+   If a crash occurred between retirement and publication, retain the
+   unresolved record until its exact disposition is verified.
+
+The opt-in [durable queue adapter](../src/build_jobs/durable_queue.rs)
+connects this prerequisite to the existing host-only project and broker
+queue without exposing an enable switch to a wire request. Journal format
+v2 binds each record to the exact submitted identity digest, generation and
+domain-separated admission epoch/ticket identity. A former candidate v1
+file is not silently reset or imported. `Policy::journal_binding` derives
+the project, immutable compiler, root identities, limits and exact
+admission/configuration binding; `Project::attach_durable_queue` accepts
+only a freshly registered sealed project with a separately provisioned
+journal and no unresolved historical records. A generation is allocated
+durably before submission, and the precise pending ticket and submission
+are recorded before acknowledging the queued job. No old session or
+in-memory job is imported on reopening. Durable historical result/artifact
+retrieval remains a separate integration task.
+
+This scope intentionally **does not start a journaled active worker**:
+the current service-wide direct-child launcher cannot supply independent
+generation-specific retirement evidence. Immediate, legacy and remote
+launches are refused in this opt-in mode; adequate resources leave the
+original pending ticket queued, with explicit cancellation and the
+existing deadline still available. The future external launcher must
+record the exact binding as `Running` before spawning and supply verified
+whole-tree retirement and durable product/profile evidence before terminal
+publication. In the current adapter, the sole terminal hook verifies the
+exact still-pending ticket, no worker, no captured pending input or
+products, and an actual cancellation/failure without child exit. It
+retires only that pending reservation before publishing the canonical
+empty-product receipt. A failed ledger release or journal publication
+withholds status/results/artifacts; a discrepancy remains unresolved and
+cannot start another job or silently recover on restart. The ordinary
+unjournaled interface and behavior are unchanged. This is a safe admission
+prerequisite, not a fully operational durable worker mode.
+
+The focused journal tests cover exact terminal and unresolved state across
+reopen, generation high-water after an unused allocation, exclusive lock,
+conflicting transitions, different project/epoch binding, malformed and
+interrupted state, live state replacement, symlink/root replacement and
+explicit metadata limits. Run the `journal::tests` native unit filter on a
+matching candidate. Operational acceptance still needs the actual broker,
+supervisor and product store integration, a process-crash/restart test with
+real worker receipts, and independent exact profile inventory checks.
 
 ### Required external worker containment (operator contract; not implemented)
 

@@ -1,0 +1,114 @@
+# Generation-specific worker containment reference
+
+This standalone operator fixture demonstrates an actual difference between
+reaping a direct child and retiring its entire process tree. It is not a
+production worker, broker, admission controller or privilege boundary.
+It does not replace the ordinary build/test commands or their existing
+resource leases.
+
+## Run on a designated Linux worker
+
+Use an explicitly authorized worker with cgroup2, an active systemd user
+manager, a pinned Python 3 interpreter and a private owner-only scratch
+root. Do not use a shared service identity or a public request handler.
+Acquire the existing physical-host admission lease first. No additional
+package, privilege, persistent service or external network access is
+needed. Create a fresh private subdirectory for this fixture and copy the
+two files there, preserving their bytes. With `PYTHON` set to the absolute
+path of the pinned interpreter and `FIXTURE` set to that private directory,
+run:
+
+```sh
+"$PYTHON" "$FIXTURE/controller.py" "$FIXTURE" "$PYTHON"
+```
+
+The controller creates two UUID-named, nonreused transient user *services*
+with `ExitType=cgroup`, `KillMode=control-group`, `Delegate=no`,
+`NoNewPrivileges=yes`, a 1.5 s stop deadline and a 25 s maximum runtime.
+Each has a 50% CPU quota, 64 MiB memory ceiling and eight-task ceiling.
+These are small fixture-specific resource reservations, not limits on a
+WATT program. The controller checks the effective service properties and
+its cgroup identity. It operates only on the two fresh generated unit names;
+the bounded runtime is an additional cleanup safeguard. Run in a
+cooperative test account in which no other controller can reuse those
+unique service names. The controller's final cleanup by fresh unit name is
+not a production reaper authorization protocol.
+
+A's direct child forks a descendant that closes both output pipes, moves
+to its own process group and session, ignores SIGTERM and keeps running.
+The direct child returns success and the service's direct monitor reaps it
+and sees both EOFs. The descendant remains in the exact A cgroup, which
+reports `populated 1`. B is independently live in its own identified
+cgroup. Bind the retirement request to the exact unit, systemd invocation
+ID and cgroup inode. Deliberately substitute B's invocation ID and inode
+into the A request and reject each without issuing a stop. A's descendant
+must still be running after both refused requests.
+
+Stop only the exact identified A unit through the trusted systemd manager
+outside its worker leaf. Check that the cgroup is removed or empty and
+that the original descendant identity is reaped, using its process start
+identity rather than sending a signal to a bare PID. Verify that B remains
+live in its unchanged distinct leaf after A retires. Then stop B and
+confirm independent cleanup. Preserve the controller output, fixture
+source hashes, status and receipt for QA; do not merge synthetic fixture
+profiles into compiler coverage.
+
+## Observed reference result
+
+The exact checked-in fixture ran on Linux cgroup2 with systemd 262 and
+Python 3.14.11. The ordinary admission lease was held throughout.
+
+- A's direct child exited 0, had both EOFs, and was already reaped.
+- Its detached, SIGTERM-resistant descendant remained live in A's cgroup;
+  the original process group did not represent the complete tree.
+- Both wrong-generation identity controls refused the stop.
+- A's exact stop completed in 1.652 s, its cgroup was removed and the
+  descendant was reaped. B remained active in its original cgroup.
+- B's exact stop completed in 0.014 s, its cgroup was removed and its
+  process was reaped. Both transient units were absent afterward.
+- All four retained receipt entries independently matched SHA-256, with
+  receipt manifest SHA-256
+  `de5b69010fcca248216b5f9af294485d5ed52b365c8fcf8fd5353fa5624b1e24`.
+  The actual result status was 0. The private evidence includes exact
+  invocation IDs, process start identities, cgroup inode and membership,
+  event transitions, limits and elapsed times.
+
+The exact source SHA-256s are:
+
+| File | SHA-256 |
+| --- | --- |
+| `worker.py` | `8448a50798a474007e590b8ed9abf4aea9eae3bbdafe0ebb1dae91a90fbd7f2c` |
+| `controller.py` | `c005f7f0a58bcdabba6d15cc2362b74d58d9a3cbe0182d7ce3742008e689328a` |
+
+## Required production boundary
+
+The actual user's cgroup delegation allowed the same UID to write both
+the worker's and its parent cgroup's `cgroup.procs`, despite
+`Delegate=no` on the transient unit. The reference therefore establishes
+whole-tree retirement for **cooperative trusted native WATT workers**,
+not containment against arbitrary hostile same-UID native code. A worker
+with the user-manager control socket or writable delegated cgroup can
+potentially migrate or change its management environment. No attempt to
+exercise such a privilege was made. Do not treat `NoNewPrivileges=yes`,
+process-group termination or direct-child wait as substitutes for a
+nondelegated worker boundary. An admission claiming a stronger threat
+model must refuse this environment until a separately privileged or
+separately identified trusted supervisor manages nondelegated worker
+leaves, denies worker migration and manager-control access, and verifies
+its actual enforcement.
+
+For production, retain the exact job/project/generation, ledger epoch and
+ticket, supervisor/unit invocation identity and pinned cgroup identity
+before launch. Never reuse a worker unit or cgroup identity for a later
+generation. The trusted external supervisor must validate the exact
+identity before stopping it, confirm that no descendants remain and
+reap owned children, verify output closure and durable artifact/profile
+inventory, then allow retirement of precisely that ledger reservation.
+A stale or unknown identity must never stop another generation. A
+missing, changed or unverifiable leaf leaves the reservation unresolved,
+not automatically free. Preserve independent workers during cancellation.
+
+The actual reference does not implement that broker integration, a
+restart journal, a production recovery protocol, verified disk quota or
+complete coverage manifest. Those remain separate WATT-143/WATT-076
+acceptance requirements. See the [build-service contract](../../../docs/build-tools.md).

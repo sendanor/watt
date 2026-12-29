@@ -1624,3 +1624,254 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
     assert!(!project.storage.join(&job).exists());
     Ok(())
 }
+
+#[test]
+fn durable_queue_retires_only_exact_never_started_ticket_and_preserves_generation() -> Result<()> {
+    use crate::build_jobs::journal::{Budget, Journal, State, TerminalStatus};
+    let fixture = MaintenanceFixture::new()?;
+    let mut project = fixture.project("durable")?;
+    let policy = fixture.policy(0)?;
+    let root = fixture.root.0.join("journal");
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let binding = policy.journal_binding(&project)?;
+    let budget = Budget {
+        bytes: 16384,
+        jobs: 8,
+    };
+    project.attach_durable_queue(&policy, Journal::initialize(&root, binding, budget)?)?;
+    assert!(project
+        .submit(Recipe::Test, Path::new("short.watt"))
+        .is_err());
+    assert!(project
+        .prepare_remote(Recipe::Test, Path::new("short.watt"))
+        .is_err());
+    assert!(project
+        .submit_reserved(
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy,
+            &fixture.available()
+        )
+        .is_err());
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(project)?;
+    let grants = Grants {
+        build: false,
+        test: true,
+        read: true,
+        cancel: true,
+    };
+    let session = broker.authorize("durable", grants)?;
+    let first = broker.submit_checked(
+        &session,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        None,
+        |_| Ok(()),
+    )?;
+    let scratch = broker.projects["durable"].storage.join(&first.job);
+    assert_eq!(first.generation, 1);
+    assert!(scratch.is_dir());
+    assert!(broker
+        .advance_pending(&session, &fixture.available())
+        .is_ok());
+    assert!(broker.projects["durable"].jobs[&first.job].worker.is_none());
+    assert!(!scratch.join("input").exists());
+    assert!(matches!(
+        broker.dispatch(
+            &session,
+            Request::Status {
+                job: first.job.clone()
+            }
+        )?,
+        Response::Status {
+            status: Status::Queued,
+            ..
+        }
+    ));
+    assert!(broker
+        .dispatch(
+            &session,
+            Request::Result {
+                job: first.job.clone()
+            }
+        )
+        .is_err());
+    let gate = fs::File::open(fixture.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    assert!(broker
+        .dispatch(
+            &session,
+            Request::Cancel {
+                job: first.job.clone()
+            }
+        )
+        .is_err());
+    assert!(broker
+        .dispatch(
+            &session,
+            Request::Result {
+                job: first.job.clone()
+            }
+        )
+        .is_err());
+    assert!(scratch.is_dir());
+    drop(gate);
+    assert!(
+        matches!(broker.dispatch(&session,Request::Result{job:first.job.clone()})?,Response::Result{receipt} if receipt.status==Status::Cancelled && receipt.exit_code.is_none())
+    );
+    assert!(
+        matches!(broker.dispatch(&session,Request::List{job:first.job.clone()})?,Response::List{artifacts,..} if artifacts.is_empty())
+    );
+    assert!(!scratch.exists());
+    let old = &broker.projects["durable"];
+    let mut reopened = Project::open_reserved(
+        old.id.clone(),
+        old.root.clone(),
+        old.storage.clone(),
+        old.output.clone(),
+        old.limits,
+        old.compiler.clone(),
+        &old.pin,
+    )?;
+    drop(broker);
+    let journal = Journal::open(&root, binding, budget)?;
+    let recorded = journal.records()?;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].job, first.job);
+    assert_eq!(recorded[0].binding.generation, first.generation);
+    assert!(matches!(
+        recorded[0].state,
+        State::Terminal {
+            status: TerminalStatus::Cancelled,
+            ..
+        }
+    ));
+    let wrong = fixture.policy(1)?;
+    assert_ne!(wrong.journal_binding(&reopened)?, binding);
+    reopened.attach_durable_queue(&policy, journal)?;
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(reopened)?;
+    assert!(broker
+        .dispatch(
+            &session,
+            Request::Result {
+                job: first.job.clone()
+            }
+        )
+        .is_err());
+    let fresh = broker.authorize("durable", grants)?;
+    assert!(broker
+        .dispatch(
+            &fresh,
+            Request::Result {
+                job: first.job.clone()
+            }
+        )
+        .is_err());
+    let second = broker.submit_checked(
+        &fresh,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        None,
+        |_| Ok(()),
+    )?;
+    assert_eq!(second.generation, 2);
+    drop(broker);
+    let journal = Journal::open(&root, binding, budget)?;
+    assert_eq!(journal.records()?.len(), 2);
+    assert!(journal.records()?.iter().all(|record| matches!(
+        record.state,
+        State::Terminal {
+            status: TerminalStatus::Cancelled,
+            ..
+        }
+    )));
+    Ok(())
+}
+
+#[test]
+fn durable_queue_never_publishes_or_recovers_after_terminal_write_budget_failure() -> Result<()> {
+    use crate::build_jobs::journal::{Budget, Journal, State};
+    let fixture = MaintenanceFixture::new()?;
+    let mut project = fixture.project("withheld")?;
+    let policy = fixture.policy(0)?;
+    let root = fixture.root.0.join("journal");
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let binding = policy.journal_binding(&project)?;
+    let budget = Budget {
+        bytes: 1024,
+        jobs: 8,
+    };
+    project.attach_durable_queue(&policy, Journal::initialize(&root, binding, budget)?)?;
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(project)?;
+    let grants = Grants {
+        build: false,
+        test: true,
+        read: true,
+        cancel: true,
+    };
+    let session = broker.authorize("withheld", grants)?;
+    let id = broker.submit_checked(
+        &session,
+        Recipe::Test,
+        Path::new("short.watt"),
+        &policy,
+        None,
+        |_| Ok(()),
+    )?;
+    assert!(broker
+        .dispatch(
+            &session,
+            Request::Cancel {
+                job: id.job.clone()
+            }
+        )
+        .is_err());
+    let p = &broker.projects["withheld"];
+    assert!(
+        !p.reservations.contains_key(&id.job),
+        "never-started ticket was not retired"
+    );
+    assert!(!p.storage.join(&id.job).exists());
+    let mut reopened = Project::open_reserved(
+        p.id.clone(),
+        p.root.clone(),
+        p.storage.clone(),
+        p.output.clone(),
+        p.limits,
+        p.compiler.clone(),
+        &p.pin,
+    )?;
+    for request in [
+        Request::Status {
+            job: id.job.clone(),
+        },
+        Request::Result {
+            job: id.job.clone(),
+        },
+        Request::List {
+            job: id.job.clone(),
+        },
+    ] {
+        assert!(broker.dispatch(&session, request).is_err());
+    }
+    assert!(broker
+        .submit_checked(
+            &session,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy,
+            None,
+            |_| Ok(())
+        )
+        .is_err());
+    drop(broker);
+    let journal = Journal::open(&root, binding, budget)?;
+    assert_eq!(journal.records()?[0].state, State::Queued);
+    assert!(reopened.attach_durable_queue(&policy, journal).is_err());
+    Ok(())
+}

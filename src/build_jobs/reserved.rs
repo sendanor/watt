@@ -6,6 +6,7 @@ use super::admission::observations::{unit_seal, UnitLimits, UnitSeal};
 use super::admission::{descriptor, fd_mount_id, pin_path};
 use super::{admission, digest, directory, Project, Scratch};
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -229,6 +230,68 @@ impl Policy {
         }
         Ok(())
     }
+    /// Bind one operator journal to the exact project, ledger epoch and
+    /// configured reservation policy. No caller-supplied path or request
+    /// acquires a journal capability.
+    pub fn journal_binding(&self, project: &Project) -> Result<super::journal::Binding> {
+        self.check(project)?;
+        let unit = self.service_unit.as_ref().map(|u| {
+            (
+                &u.root,
+                &u.path,
+                format!("{:?}", u.unit),
+                [
+                    u.limits.cpu_quota_us,
+                    u.limits.cpu_period_us,
+                    u.limits.memory_bytes,
+                    u.limits.swap_bytes,
+                    u.limits.tasks,
+                ],
+                u.volume_cap,
+                u.volume,
+            )
+        });
+        let project_config = (
+            &project.id,
+            &project.root,
+            project.root_id,
+            &project.storage,
+            project.storage_id,
+            &project.output,
+            project.output_id,
+            &project.compiler,
+            &project.pin,
+            project.limits,
+            &project.host_limits,
+            project.saved.as_ref().map(|pair| &pair.pins),
+        );
+        let policy_config = (
+            self.pool.journal_epoch_bytes()?.to_vec(),
+            self.pool.journal_root(),
+            &self.cpus,
+            self.memory,
+            self.disk,
+            self.tasks,
+            self.enforce,
+            &self.profile_root,
+            self.profile_identity,
+            unit,
+        );
+        Ok(Sha256::new_with_prefix(b"watt-durable-queue-binding-v1\0")
+            .chain_update(serde_json::to_vec(&(project_config, policy_config))?)
+            .finalize()
+            .into())
+    }
+    pub(super) fn journal_separate(&self, root: &Path) -> Result<()> {
+        ensure!(
+            [self.profile_root.as_path(), self.pool.journal_root()]
+                .iter()
+                .all(|other| !root.starts_with(other) && !other.starts_with(root)),
+            "journal overlaps reservation roots"
+        );
+        Ok(())
+    }
+
     pub(super) fn prepare(
         &self,
         project: &Project,
@@ -366,6 +429,20 @@ pub(super) struct Reservation {
     released: bool,
 }
 impl Reservation {
+    pub(super) fn journal_ticket(&self) -> Result<super::journal::Binding> {
+        let State::Pending { ticket, .. } = &self.state else {
+            anyhow::bail!("expected a pending journal reservation")
+        };
+        Ok(Sha256::new_with_prefix(b"watt-admission-ticket-v1\0")
+            .chain_update(ticket.journal_bytes())
+            .finalize()
+            .into())
+    }
+    pub(super) fn never_started(&self) -> bool {
+        matches!(self.state, State::Pending { .. })
+            && !self.launched
+            && self.safe.load(Ordering::Acquire)
+    }
     pub(super) fn start(&mut self, available: &admission::Available) -> Result<bool> {
         let State::Pending { pool, ticket } = &self.state else {
             anyhow::bail!("reservation already started")
