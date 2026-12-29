@@ -7059,3 +7059,6 @@ test("only the host grants program memory to Studio and MCP runs", async () => {
   }
   await check("0");
 });
+
+import { memory64Tests } from "./test-memory64.mjs";
+memory64Tests({ test, env, post, rpc, tool, commit, storedDisk, encode });

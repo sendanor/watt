@@ -629,3 +629,86 @@ fn saved_worker_exit_zero_cannot_publish_an_incomplete_inventory() -> Result<()>
     assert!(fs::read_dir(&c.scratch)?.next().is_none());
     Ok(())
 }
+
+#[test]
+fn operator_service_unit_is_optional_but_requires_named_bounded_ceilings() -> Result<()> {
+    let (root, mut value) = fixture()?;
+    let path = root.0.join("service.json");
+    File::create_new(&path)?.set_permissions(fs::Permissions::from_mode(0o600))?;
+    fs::write(&path, serde_json::to_vec(&value)?)?;
+    assert!(config(&path)?.admission.host.service_unit.is_none());
+
+    let unit = json!({
+        "path": "/sys/fs/cgroup/user.slice/watt.service",
+        "cpu_quota_us": 50_000, "cpu_period_us": 100_000,
+        "memory_bytes": 64, "swap_bytes": 0, "tasks": 12, "volume_bytes": 64
+    });
+    let config_at = |unit: Value, value: &mut Value| -> Result<Config> {
+        value["admission"]["host"]["service_unit"] = unit;
+        fs::write(&path, serde_json::to_vec(value)?)?;
+        config(&path)
+    };
+    let check = |c: &Config| -> Result<()> {
+        let host = &c.admission.host;
+        let budget = Budget {
+            cpus: [0].into(),
+            memory: 100,
+            disk: 100,
+            tasks: 16,
+            jobs: 1,
+        };
+        host.service_unit
+            .as_ref()
+            .unwrap()
+            .check(host, &c.admission.worker, &budget)
+    };
+    check(&config_at(unit.clone(), &mut value)?)?;
+    for malformed in [Value::Null, json!([unit.clone()]), json!({})] {
+        assert!(config_at(malformed, &mut value).is_err());
+    }
+    let mut bad = unit.clone();
+    bad["delegate"] = json!(true);
+    assert!(config_at(bad, &mut value).is_err());
+    for (field, invalid) in [
+        ("path", json!("/sys/fs/cgroup/../elsewhere")),
+        ("path", json!("/sys/fs/cgroup")),
+        ("cpu_quota_us", json!(100_001)),
+        ("cpu_period_us", json!(0)),
+        ("memory_bytes", json!(40)),
+        ("memory_bytes", json!(101)),
+        ("swap_bytes", json!(1)),
+        ("tasks", json!(8)),
+        ("tasks", json!(9)),
+        ("tasks", json!(17)),
+        ("volume_bytes", json!(39)),
+        ("volume_bytes", json!(101)),
+    ] {
+        let mut bad = unit.clone();
+        bad[field] = invalid;
+        assert!(check(&config_at(bad, &mut value)?).is_err(), "{field}");
+    }
+    Ok(())
+}
+
+#[test]
+fn service_startup_rejects_impossible_configured_headroom_and_floors() -> Result<()> {
+    let (_root, json) = fixture()?;
+    let mut config: Config = serde_json::from_value(json)?;
+    let worker = &config.admission.worker;
+    let host = &mut config.admission.host;
+    let minimum = host.service_minimum(worker)?;
+    assert_eq!((minimum.memory, minimum.tasks, minimum.disk), (41, 10, 40));
+    host.pid_headroom = 8;
+    assert!(host.service_minimum(worker).is_err());
+    host.pid_headroom = 9;
+    host.service_minimum(worker)?;
+    host.scratch_available_bytes = 39;
+    assert!(host.service_minimum(worker).is_err());
+    host.scratch_available_bytes = 40;
+    host.memory_floor = u64::MAX;
+    assert!(host.service_minimum(worker).is_err());
+    host.memory_floor = 1;
+    host.pid_floor = u64::MAX;
+    assert!(host.service_minimum(worker).is_err());
+    Ok(())
+}

@@ -11,12 +11,19 @@ use anyhow::{bail, ensure, Context, Result};
 pub(crate) use bench::guest::{measure_guest, recheck_guest};
 pub use probes::Locations;
 pub(crate) use profile::{profile_guest, ProfileSources};
+#[cfg(feature = "native-operator-profiles")]
+pub(crate) use profile::{profile_operator_memory64, GuestProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+// The existing portable profile rewriter reserves its first 1 MiB for
+// raw module input (bootstrap/measure.watt). This is an implementation
+// bound of profiling only, not a WATT language or execution memory limit.
+pub(crate) const RAW_PROFILE_MAX_BYTES: usize = 1048576;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

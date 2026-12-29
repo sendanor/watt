@@ -234,3 +234,183 @@ fn no_launch_if_any_available_dimension_is_empty() -> Result<()> {
     }
     Ok(())
 }
+
+const UNIT: &str = "/sys/fs/cgroup/user.slice/watt.service";
+const UNIT_CEILINGS: UnitLimits = UnitLimits {
+    cpu_quota_us: 150_000,
+    cpu_period_us: 100_000,
+    memory_bytes: 4096,
+    swap_bytes: 0,
+    tasks: 8,
+};
+
+fn read_unit(path: &Path, mount: Option<u64>) -> Result<String> {
+    assert_eq!(mount, path.starts_with(ROOT).then_some(4));
+    let value = match path.to_str().unwrap() {
+        MEMBER | "/proc/self/cgroup" => "0::/user.slice/watt.service\n",
+        "/proc/thread-self/mountinfo" => MOUNT,
+        "/sys/fs/cgroup/cgroup.controllers" => "cpu memory io pids",
+        "/sys/fs/cgroup/user.slice/memory.max" | "/sys/fs/cgroup/user.slice/pids.max" => "max",
+        file if path.parent() == Some(Path::new(UNIT)) => {
+            match path.file_name().unwrap().to_str().unwrap() {
+                "cgroup.type" => "domain",
+                "cpu.max" => "75000 50000\n",
+                "cpu.max.burst" | "memory.swap.max" => "0",
+                "memory.max" => "4096",
+                "pids.max" => "8",
+                _ => panic!("unexpected unit control: {file}"),
+            }
+        }
+        _ if path.parent() == Some(Path::new(ROOT)) => {
+            return Err(std::io::ErrorKind::NotFound.into())
+        }
+        _ => panic!("unexpected unit probe: {path:?}"),
+    };
+    Ok(value.into())
+}
+
+#[test]
+fn verifies_exact_worker_cgroup_and_aggregate_cpu_ratio() -> Result<()> {
+    let (root, unit) = (Path::new(ROOT), Path::new(UNIT));
+    assert_eq!(
+        verify_unit_sample(root, unit, UNIT_CEILINGS, read_unit)?.0,
+        4
+    );
+    let limits = UnitLimits {
+        cpu_quota_us: u64::MAX,
+        cpu_period_us: u64::MAX,
+        ..UNIT_CEILINGS
+    };
+    assert_eq!(
+        verify_unit_sample(root, unit, limits, |p, m| {
+            if p.ends_with("cpu.max") && p.parent() == Some(unit) {
+                Ok(format!("{} {}", u64::MAX - 1, u64::MAX))
+            } else {
+                read_unit(p, m)
+            }
+        })?
+        .0,
+        4
+    );
+    for wrong in [
+        root,
+        Path::new("/sys/fs/cgroup.other/a"),
+        Path::new("user.slice/watt.service"),
+    ] {
+        assert!(
+            verify_unit_sample(root, wrong, UNIT_CEILINGS, |_, _| panic!(
+                "invalid path was read"
+            ))
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_missing_unlimited_excess_or_unstable_unit_controls() {
+    let (root, unit) = (Path::new(ROOT), Path::new(UNIT));
+    for (name, value) in [
+        ("/proc/self/cgroup", "0::/user.slice/other.service"),
+        (MEMBER, "0::/user.slice/watt.service/nested"),
+        ("/sys/fs/cgroup/cgroup.controllers", "cpu pids"),
+        ("/sys/fs/cgroup/cpu.max", "max 100000"),
+        (
+            "/sys/fs/cgroup/user.slice/watt.service/cgroup.type",
+            "domain threaded",
+        ),
+        (
+            "/sys/fs/cgroup/user.slice/watt.service/cpu.max",
+            "max 50000",
+        ),
+        ("/sys/fs/cgroup/user.slice/watt.service/cpu.max", "75000 0"),
+        (
+            "/sys/fs/cgroup/user.slice/watt.service/cpu.max",
+            "75001 50000",
+        ),
+        (
+            "/sys/fs/cgroup/user.slice/watt.service/cpu.max",
+            "75000 50000 0",
+        ),
+        ("/sys/fs/cgroup/user.slice/watt.service/cpu.max.burst", "1"),
+        ("/sys/fs/cgroup/user.slice/watt.service/memory.max", "max"),
+        ("/sys/fs/cgroup/user.slice/watt.service/memory.max", "4097"),
+        (
+            "/sys/fs/cgroup/user.slice/watt.service/memory.swap.max",
+            "max",
+        ),
+        (
+            "/sys/fs/cgroup/user.slice/watt.service/memory.swap.max",
+            "1",
+        ),
+        ("/sys/fs/cgroup/user.slice/watt.service/pids.max", "max"),
+        ("/sys/fs/cgroup/user.slice/watt.service/pids.max", "9"),
+    ] {
+        assert!(
+            verify_unit_sample(root, unit, UNIT_CEILINGS, |p, m| {
+                if p == Path::new(name) {
+                    Ok(value.into())
+                } else {
+                    read_unit(p, m)
+                }
+            })
+            .is_err(),
+            "{name}: {value}"
+        );
+    }
+    assert!(verify_unit_sample(root, unit, UNIT_CEILINGS, |p, m| {
+        if p == unit.join("memory.swap.max") {
+            Err(std::io::ErrorKind::NotFound.into())
+        } else {
+            read_unit(p, m)
+        }
+    })
+    .is_err());
+    let first = Cell::new(true);
+    assert!(verify_unit_sample(root, unit, UNIT_CEILINGS, |p, m| {
+        if p == unit.join("pids.max") && !first.replace(false) {
+            Ok("7".into())
+        } else {
+            read_unit(p, m)
+        }
+    })
+    .is_err());
+
+    let first = Cell::new(true);
+    assert!(verify_unit_sample(root, unit, UNIT_CEILINGS, |p, m| {
+        if p == Path::new(MEMBER) && !first.replace(false) {
+            Ok("0::/user.slice/other.service".into())
+        } else {
+            read_unit(p, m)
+        }
+    })
+    .is_err());
+}
+
+#[test]
+fn tighter_ancestors_reduce_the_static_unit_capacity() -> Result<()> {
+    let (root, unit) = (Path::new(ROOT), Path::new(UNIT));
+    let (_, leaf, capacity) = verify_unit_sample(root, unit, UNIT_CEILINGS, |path, mount| {
+        if path == root.join("user.slice/memory.max") {
+            Ok("2048".into())
+        } else if path == root.join("user.slice/pids.max") {
+            Ok("6".into())
+        } else {
+            read_unit(path, mount)
+        }
+    })?;
+    assert_eq!((leaf.memory_bytes, leaf.tasks), (4096, 8));
+    assert_eq!(capacity, (2048, 6));
+    let first = Cell::new(true);
+    assert!(
+        verify_unit_sample(root, unit, UNIT_CEILINGS, |path, mount| {
+            if path == root.join("user.slice/pids.max") && !first.replace(false) {
+                Ok("6".into())
+            } else {
+                read_unit(path, mount)
+            }
+        })
+        .is_err()
+    );
+    Ok(())
+}

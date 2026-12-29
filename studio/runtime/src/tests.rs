@@ -1535,3 +1535,90 @@ fn explicit_program_memory_grant_is_fresh_and_distinct_from_tool_memory() {
         (func (export "main") (result i32) i32.const -1 call $set i32.const 42))"#;
     assert!(invoke(forged, "", "main").starts_with("Error:"));
 }
+
+#[test]
+fn raw_memory64_preserves_width_growth_traps_and_the_shared_program_grant() {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROGRAM_MEMORY_BYTES.set(self.0);
+        }
+    }
+    let _reset = Reset(PROGRAM_MEMORY_BYTES.get());
+    const PAGE: u32 = 65_536;
+    let access = include_str!("../../../tests/memory64/access.wat.txt");
+    let mixed = include_str!("../../../tests/memory64/mixed.wat.txt");
+    let narrow = include_str!("../../../tests/multi-memory/scalar.wat.txt");
+
+    set_program_memory_bytes(4 * PAGE);
+    assert_eq!(invoke(narrow, "", "main"), "42");
+    assert_eq!(invoke(access, "", "main"), "42");
+    assert_eq!(invoke(access, "", "pages"), "1");
+    assert_eq!(invoke(access, "", "grow 1"), "1");
+    assert_eq!(invoke(access, "", "grow 4294967296"), "-1");
+    assert!(invoke(access, "", "far").starts_with("Error:"));
+    assert_eq!(invoke(mixed, "", "main"), "42");
+    assert_eq!(invoke(mixed, "", "pages"), "1 1");
+    assert_eq!(invoke(mixed, "", "grow"), "1 1");
+    for call in ["badSource", "badDestination"] {
+        assert!(invoke(mixed, "", call).starts_with("Error:"), "{call}");
+    }
+    // A wide offset, copy operand or growth count must not truncate to
+    // memory32. Existing one-store accounting charges both address widths.
+    for (cap, access_grow, mixed_grow) in [
+        (2 * PAGE - 1, "-1", None),
+        (2 * PAGE, "1", Some("-1 -1")),
+        (3 * PAGE, "1", Some("1 -1")),
+        (4 * PAGE, "1", Some("1 1")),
+    ] {
+        set_program_memory_bytes(cap);
+        assert_eq!(invoke(access, "", "grow 1"), access_grow);
+        let result = invoke(mixed, "", "grow");
+        if let Some(expected) = mixed_grow {
+            assert_eq!(result, expected, "cap {cap}");
+        } else {
+            assert!(result.starts_with("Error:"), "cap {cap}: {result}");
+        }
+    }
+    set_program_memory_bytes(PAGE - 1);
+    assert!(invoke(access, "", "main").starts_with("Error:"));
+    set_program_memory_bytes(PAGE);
+    assert_eq!(invoke(access, "", "main"), "42");
+    assert_eq!(invoke(access, "", "grow 1"), "-1");
+    // Never allocate a large wide minimum. Its grant is measured in bytes,
+    // before native host representability or allocation can be exceeded.
+    assert!(invoke(
+        r#"(module (memory i64 65536) (func (export "main") (result i32) i32.const 42))"#,
+        "",
+        "main"
+    )
+    .starts_with("Error:"));
+    for source in include_str!("../../../tests/memory64/invalid.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(";;"))
+    {
+        let result = invoke(source, "", "main");
+        assert!(result.starts_with("Error:"), "{source}: {result}");
+        // Independently validate the unmodified raw binary; a missing
+        // export alone must not count as a width/limit rejection.
+        let bytes = wat::parse_str(source).unwrap();
+        assert!(
+            Module::new(&interpreter(), bytes.as_slice()).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn raw_table64_capability_never_truncates_indices_or_bypasses_table_grants() {
+    // Wasmi couples memory64 and table64 in its raw validation flag. This
+    // existing interpreter behavior does not enable C0 or native table64.
+    let source = include_str!("../../../tests/memory64/table64.wat.txt");
+    assert_eq!(invoke(source, "", "main"), "42");
+    assert!(invoke(source, "", "far").starts_with("Error:"));
+    assert_eq!(invoke(source, "", "grow"), "1");
+    assert_eq!(invoke(source, "", "huge"), "-1");
+    let excessive =
+        r#"(module (table i64 4097 funcref) (func (export "main") (result i32) i32.const 42))"#;
+    assert!(invoke(excessive, "", "main").starts_with("Error:"));
+}
