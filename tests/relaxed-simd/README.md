@@ -35,3 +35,61 @@ and the encoded module. With `--enable-relaxed-simd`, both must pass.
 Changing the second operand to an i32 load must fail even with that flag.
 The runner uses `--no-check` only to encode this type error so WABT and
 V8 can independently reject the same binary.
+
+
+## Private native execution pilot
+
+The initial typed native execution pilot was an internal test-only seam. The ordinary
+C0 build/runtime validator, production engine configurations, profiler,
+WATTLE, Studio, proof/replay and public interfaces keep their existing gates.
+The separate native test engine allows only the additional relaxed SIMD
+proposal, keeps fuel and existing pure execution limits, uses no WASI imports,
+and does not enter the ordinary module, disk-JIT or test-result caches.
+That pilot had no environment switch, Cargo release feature or module metadata grant.
+
+The focused native tests use the same swizzle and Q15 fixture sources as the
+independent reference. Their allowed-result assertions check every lane, all
+256 swizzle indices, signed Q15 saturation/wrap and rounding. They also check
+invalid operands, ordinary scalar/fixed SIMD, denied unrelated proposals,
+disabled validation before and after the opt-in, independent engine identities,
+and a deliberately planted PASS record that may not authorize a disabled
+execution. Run the exact native unit binary with the filters
+`private_relaxed_simd` and `relaxed_simd_never_reuses_a_pass` after the next
+coordinated native build. No native test result is asserted until that run.
+
+### Proposed public contract (requires separate approval and implementation)
+
+Use an explicit per-operation `--wasm-profile deterministic|relaxed-simd`
+CLI option and a closed enum `wasmProfile` on authorized Studio/MCP/build-job
+requests. Absence means deterministic. Reject unknown, repeated or conflicting
+values and unsupported operation/profile combinations before compilation or
+execution, not by falling back. Do not infer the selected profile from the
+module, an environment variable or engine defaults. Every source compiler,
+binary validator, execution engine, child launch and report must carry this
+same explicit selection. Nested tool invocations remain deterministic unless a
+separate authorized request selects the relaxed profile; no guest can broaden
+its caller's permission. Keep the profile outside host import/grant semantics.
+
+Before enabling each operation, verify C0/C1/C3, WATTLE and Studio profile
+transport, disabled and enabled byte validation, actual engine results, and
+profile-specific output/replay/instrumentation identity. An opt-in request
+must bypass deterministic result reuse even when its bytes happen to contain
+only stable instructions. Prove/check-certificate/replay and deterministic
+profiling comparisons must reject an opt-in unless their semantics and reports
+are explicitly extended to support permissible result sets. Prior deterministic
+artifacts and receipts do not authorize a relaxed request. Compiled code reuse,
+if later enabled, needs a separately reviewed profile and engine identity key;
+no cached test verdicts may be imported. This pilot does not enable public
+operations or claim WATT-068 completion.
+
+### Local operator entrypoint candidate
+
+The optional `watt-native-profile` executable exposes only an explicit raw
+native run. The same private engine and proposals are selected through a
+consumed per-operation authority. The ordinary CLI still denies the request,
+including when built with the optional feature. `cargo test --locked
+--features native-operator-profiles --test native-operator-profile` checks
+actual CLI result sets, malformed requests, invalid lanes, other proposals,
+no imports, existing fuel budgets, stable controls and untouched cache paths.
+The private native unit fixtures remain the exhaustive lane controls. No
+Studio, MCP, WATTLE, compiler or measurement profile is enabled.

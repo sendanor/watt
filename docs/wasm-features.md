@@ -243,7 +243,7 @@ checks those records and the exact candidate before integration. Keep the
 ## Reference types and tables
 
 WATT-060 covers nullable function and external references in ordinary WAT.
-WATT-061 stays on hold pending its [separate execution checks](../tests/typed-references/README.md#native-experiment).
+WATT-061 is active in [isolated native candidates](../tests/typed-references/README.md#wasmtime-48-candidates).
 The `gc-drc` feature of Wasmtime 48.0.12 supplies storage for `externref`.
 Both the [host](../src/host.rs#L62) and the [profiler](../src/measure/profile.rs#L12)
 enable ordinary reference types and disable typed function references,

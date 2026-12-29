@@ -152,7 +152,8 @@ fn key(suite: &[u8], target: &[u8]) -> Key {
 fn deterministic_suite<'a>(suite: &'a [u8], target: &[u8]) -> Option<Vec<&'a str>> {
     fn inspect<'a>(bytes: &'a [u8], suite: bool, names: &mut Vec<&'a str>) -> Option<()> {
         let features = WasmFeatures::WASM2
-            // TODO WATT-068 Keep relaxed vector operations out of default validation and deterministic test reuse.
+            // TODO WATT-068 Never admit an opt-in execution profile to result reuse.
+            - WasmFeatures::RELAXED_SIMD
             - WasmFeatures::SIMD
             - WasmFeatures::REFERENCE_TYPES
             - WasmFeatures::FLOATS;

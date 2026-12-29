@@ -1,0 +1,80 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  ;; The host supplies one fresh zeroed page to both instances. Neither
+  ;; instance initializes it. All addresses below are byte offsets.
+  (import "watt" "memory" (memory 1 1 shared))
+
+  ;; Bytes 0..7 stay zero throughout the rendezvous. A successful notify
+  ;; proves a real waiter was parked, even when the sender arrived first.
+  (func $pause
+    (drop (memory.atomic.wait32 (i32.const 16) (i32.const 0) (i64.const 1000000))))
+  (func $send (export "send") (result i32)
+    (if (memory.atomic.notify (i32.const 24) (i32.const 1)) (then unreachable))
+    (if (i32.atomic.rmw.cmpxchg (i32.const 8) (i32.const 0) (i32.const 42))
+      (then unreachable))
+    (if (i32.ne (i32.atomic.rmw.cmpxchg (i32.const 8) (i32.const 0) (i32.const 99))
+                (i32.const 42))
+      (then unreachable))
+    (loop $wake
+      (call $pause)
+      (br_if $wake (i32.eqz (memory.atomic.notify (i32.const 0) (i32.const 1)))))
+    (i32.const 1))
+  (func $receive32 (export "receive32") (result i32)
+    (if (i32.ne (memory.atomic.wait32 (i32.const 0) (i32.const 1) (i64.const -1))
+                (i32.const 1))
+      (then unreachable))
+    (if (i32.ne (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const 0))
+                (i32.const 2))
+      (then unreachable))
+    (if (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1))
+      (then unreachable))
+    (i32.atomic.load (i32.const 8)))
+  (func (export "receive64") (result i32)
+    (if (i32.ne (memory.atomic.wait64 (i32.const 0) (i64.const 1) (i64.const -1))
+                (i32.const 1))
+      (then unreachable))
+    (if (i32.ne (memory.atomic.wait64 (i32.const 0) (i64.const 0) (i64.const 0))
+                (i32.const 2))
+      (then unreachable))
+    (if (memory.atomic.wait64 (i32.const 0) (i64.const 0) (i64.const -1))
+      (then unreachable))
+    (i32.atomic.load (i32.const 8)))
+
+  ;; Both agents enter at the barrier on byte 32. Each uses the value
+  ;; returned by the increment at 36 to claim a distinct byte in 64..575.
+  (func (export "race") (result i32) (local $remaining i32) (local $old i32)
+    (drop (i32.atomic.rmw.add (i32.const 32) (i32.const 1)))
+    (loop $arrive
+      (if (i32.ne (i32.atomic.load (i32.const 32)) (i32.const 2))
+        (then (call $pause) (br $arrive))))
+    (local.set $remaining (i32.const 256))
+    (loop $increment
+      (local.set $old (i32.atomic.rmw.add (i32.const 36) (i32.const 1)))
+      (if (i32.ge_u (local.get $old) (i32.const 512)) (then unreachable))
+      (if (i32.atomic.rmw8.cmpxchg_u (i32.add (i32.const 64) (local.get $old))
+                                     (i32.const 0) (i32.const 1))
+        (then unreachable))
+      (br_if $increment (local.tee $remaining
+        (i32.sub (local.get $remaining) (i32.const 1)))))
+    (loop $finish
+      (if (i32.lt_u (i32.atomic.load (i32.const 36)) (i32.const 512))
+        (then (call $pause) (br $finish))))
+    (i32.atomic.load (i32.const 36)))
+
+  ;; A completed send is observable by the supervisor. Waking this worker
+  ;; again cannot stop it. A deadline must also cover the next wait.
+  (func (export "park") (result i32)
+    (drop (call $receive32))
+    (loop $again
+      (drop (memory.atomic.wait32 (i32.const 0) (i32.const 0) (i64.const -1)))
+      (br $again))
+    unreachable)
+  (func (export "fail") (result i32)
+    (drop (call $send))
+    (call $pause)
+    unreachable)
+  (func (export "spin") (result i32) (loop $again (br $again)) unreachable)
+  (func (export "misaligned") (result i32) (i32.atomic.load (i32.const 1)))
+  (func (export "outside") (result i32) (i32.atomic.load8_u (i32.const 65536)))
+  (func (export "fixed") (result i32) (memory.grow (i32.const 1))))

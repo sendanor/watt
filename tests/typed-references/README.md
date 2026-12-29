@@ -35,9 +35,8 @@ The [upstream fix](https://github.com/bytecodealliance/wasmtime/pull/14407)
 and [advisory](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-m63x-6p34-q65x)
 describe the accounting problem. The observation on the opt-in v25 candidate
 comes from its source and test results. The advisory lists later releases.
-[WATT-142](../../CHANGELOG.md) pins the [native engine](../../Cargo.toml#L23) to Wasmtime
-48.0.12 LTS. WATT-061 still requires its own [execution checks](../../PLAN.md)
-on that engine, including fuel accounting.
+[WATT-142](../../CHANGELOG.md) pins the [native engine](../../Cargo.toml) to Wasmtime
+48.0.12 LTS. The [WATT-061 acceptance gates](../../PLAN.md) remain open.
 
 The shipping profile still disables typed function references in the
 [validator](../../src/compiler.rs), [execution engines](../../src/host/cache.rs)
@@ -45,3 +44,25 @@ and [profiler](../../src/measure/profile.rs), including for binary input.
 The Studio interpreter Wasmi 0.46.0 also lacks this feature. The Studio
 tests on the experimental tree checked explicit rejection and existing
 operations. No deployed service was tested or changed.
+
+## Wasmtime 48 candidates
+
+The isolated raw engine probe at `a5c0fcd` passed 28 checks on Wasmtime
+48.0.12 across both Cranelift optimization modes. It measured total fuel
+separately from the minimum successful grant and checked the trap one
+unit below that minimum. Cases include 20,000 typed tail calls, both
+nullable branches and the unchanged ordinary feature gates. The receipt
+manifest SHA-256 is
+`2e9a763005d1531387792cd135e1e447c495dbb6ced46e5ead52498a6477cc2c`.
+
+At `7ced44e` the separate native candidate exercises canonical C0 linking,
+typed calls and their tail form, effects, source diagnostics and profile
+rewriting. Its seven integration tests live in `tests/typed_references.rs`
+at that revision. Keep fuel enabled. The raw engine result above covers
+only that engine probe.
+
+The guest compiler at that revision still rejects the typed forms. Keep
+the three negative controls until C1 and C3 accept the intended sources.
+Verify that Studio reports unsupported typed calls separately from malformed
+input on Wasmi 0.46.0. Shared compiler compatibility, affected coverage
+and independent review remain prerequisites for integration.

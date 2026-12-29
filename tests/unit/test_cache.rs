@@ -312,3 +312,27 @@ fn restoring_only_directory_access_cannot_revive_a_read_only_pass() -> Result<()
     assert_eq!(options.run(&store.0, &project, &suite, &target)?, 1);
     Ok(())
 }
+
+#[test]
+fn relaxed_simd_never_reuses_a_pass_even_if_a_receipt_exists() -> Result<()> {
+    let store = Workspace::new()?;
+    let project = store.0.join("project");
+    std::fs::create_dir(&project)?;
+    let options = Options {
+        base: Some(store.0.clone()),
+        budget: 4096,
+        verify: false,
+        bypass: false,
+    };
+    let suite = wat::parse_str("(module (func (export \"test_ok\") (result i32) i32.const 1))")?;
+    let relaxed = wat::parse_str(include_str!("../relaxed-simd/swizzle.wat.txt"))?;
+    assert!(deterministic_suite(&suite, &relaxed).is_none());
+    assert!(deterministic_suite(&relaxed, &suite).is_none());
+    let cache = Cache::open(&store.0, &project, options.budget, DIRECTORY)?;
+    let receipt = key(&suite, &relaxed);
+    cache.store(&receipt, PASSED)?;
+    assert_eq!(cache.load(&receipt)?.as_deref(), Some(PASSED));
+    // A planted pass cannot bypass the default disabled execution profile.
+    assert!(options.run(&store.0, &project, &suite, &relaxed).is_err());
+    Ok(())
+}

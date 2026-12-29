@@ -533,11 +533,10 @@ fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() ->
         let raw = format!("{prefix}{body}))");
         let bytes = wat::parse_str(&raw)?;
         let error = validate_for_build(&bytes).unwrap_err();
-        let validator = &error
+        let validator = error
             .downcast_ref::<ValidationError>()
-            .context("expected validator error")?
-            .0;
-        let at = validator.offset();
+            .context("expected validator error")?;
+        let at = validator.offset;
         assert_eq!(
             source::binary_location(&raw, &bytes, at),
             raw.find(bad),
@@ -550,11 +549,43 @@ fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() ->
             assert_eq!(source::binary_location(&stale, &bytes, at), None);
         }
         if bad == "4 drop" {
-            assert_eq!(validator.message(), "invalid lane index");
+            assert_eq!(validator.message, "invalid lane index");
+            // Preserve the public binary diagnostic separately from the
+            // raw message and exact binary offset used for source mapping.
+            assert_eq!(
+                validator.to_string(),
+                format!("invalid lane index (at offset 0x{at:x})")
+            );
             // A decoding failure can only identify its own invalid immediate.
             assert_eq!(source::binary_location(&raw, &bytes, at - 1), None);
         }
         validate_for_build(&wat::parse_str(raw.replace(bad, good))?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn table64_rejection_preserves_message_and_binary_location() -> Result<()> {
+    for input in [
+        "(module (table i64 1 funcref))",
+        r#"(module (import "env" "wide" (table i64 1 funcref)))"#,
+    ] {
+        let bytes = wat::parse_str(input)?;
+        let (_, expected) = memory_widths(&bytes)?;
+        let expected = expected.context("expected table64 declaration offset")?;
+        let error = validate_for_build(&bytes).unwrap_err();
+        let validator = error
+            .downcast_ref::<ValidationError>()
+            .context("expected validator error")?;
+        assert_eq!(
+            validator.message,
+            "WebAssembly table64 remains unsupported by the C0 profile"
+        );
+        assert_eq!(validator.offset, expected);
+        assert_eq!(
+            validator.to_string(),
+            format!("{} (at offset 0x{expected:x})", validator.message)
+        );
     }
     Ok(())
 }
