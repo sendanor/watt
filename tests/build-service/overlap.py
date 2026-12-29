@@ -318,8 +318,20 @@ def submit(k):
 
 def status(k, *wanted):
     row = call(k, "status", "--job", jobs[k])
-    assert row["op"] == "status" and row["job"] == jobs[k] and row["status"] in wanted, row
+    assert row["op"] == "status" and row["job"] == jobs[k], row
     assert row["project"] == cfg[k]["project"] and row["worker"] == "local"
+    if row["status"] == "Failed":
+        # A terminal status alone loses the cause on supervisor EOF. Read
+        # this job's private receipt and any authorized stderr before drain.
+        result = call(k, "result", "--job", jobs[k], code=1)["receipt"]
+        assert result["identity"] == receipts[k] and result["status"] == "Failed"
+        listing = call(k, "artifact", "list", "--job", jobs[k])
+        for item in listing:
+            if item["name"] == "stderr":
+                fetch(k, item)
+        event("failure", service=k, job=jobs[k], exit_code=result["exit_code"])
+        raise AssertionError(f"{k} failed; see private result and artifact records")
+    assert row["status"] in wanted, row
     if row["status"] == "Queued":
         assert not children_of(k) and row["queued_for"] is not None
         for field in ("scratch", "profiles"):
@@ -333,25 +345,29 @@ def products(k, listing):
     names = {item["name"] for item in listing}
     assert len(names) == len(listing) and expected in names and names <= {expected,"stderr"}
     for item in listing:
-        name, size = item["name"], item["length"]
-        assert item["media_type"] == ("application/wasm" if name == "module.wasm" else "application/octet-stream")
-        assert 0 < size <= cfg[k]["limits"]["output_bytes"]
-        block = min(65536, (cfg[k]["transport"]["message_bytes"] - 1024) // 4)
-        assert block > 0
-        data = bytearray()
-        while len(data) < size:
-            row = call(k, "artifact", "get", "--job", jobs[k], "--artifact", name,
-                       "--offset", str(len(data)), "--length", str(block))
-            assert row["job"] == jobs[k] and row["offset"] == len(data) and row["artifact"] == item
-            assert len(row["bytes"]) == min(block, size - len(data))
-            data.extend(row["bytes"])
-        assert hashlib.sha256(data).hexdigest() == item["sha256"]
-        if name == "module.wasm":
-            assert len(data) > 8 and data.startswith(b"\0asm\x01\0\0\0")
-        elif name == "stdout":
-            assert data == fixtures[k]["expected_stdout"].encode()
-        save(k + "." + name, data)
-        event("artifact", service=k, **item)
+        fetch(k, item)
+
+
+def fetch(k, item):
+    name, size = item["name"], item["length"]
+    assert item["media_type"] == ("application/wasm" if name == "module.wasm" else "application/octet-stream")
+    assert 0 < size <= cfg[k]["limits"]["output_bytes"]
+    block = min(65536, (cfg[k]["transport"]["message_bytes"] - 1024) // 4)
+    assert block > 0
+    data = bytearray()
+    while len(data) < size:
+        row = call(k, "artifact", "get", "--job", jobs[k], "--artifact", name,
+                   "--offset", str(len(data)), "--length", str(block))
+        assert row["job"] == jobs[k] and row["offset"] == len(data) and row["artifact"] == item
+        assert len(row["bytes"]) == min(block, size - len(data))
+        data.extend(row["bytes"])
+    assert hashlib.sha256(data).hexdigest() == item["sha256"]
+    if name == "module.wasm":
+        assert len(data) > 8 and data.startswith(b"\0asm\x01\0\0\0")
+    elif name == "stdout":
+        assert data == fixtures[k]["expected_stdout"].encode()
+    save(k + "." + name, data)
+    event("artifact", service=k, **item)
 
 
 def finish(k, reaped=False):

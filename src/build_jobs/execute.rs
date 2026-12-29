@@ -100,6 +100,23 @@ struct ResourceMonitor<'a> {
     budget: &'a Resources,
 }
 
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
+
+// Linux may drop the address space before the exit becomes waitable.
+// Permit one ordinary sampling interval for completion, never a second
+// live sample in place of a missing one. Only the owned child's actual
+// wait status can excuse the incomplete observation.
+fn reaped_after_sample(
+    deadline: Instant,
+    mut reaped: impl FnMut() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if reaped()? {
+        return Ok(true);
+    }
+    thread::sleep(SAMPLE_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    reaped()
+}
+
 fn process_usage(status: &str) -> Result<Option<(u64, u64)>> {
     let field = |key| status.lines().find_map(|line| line.strip_prefix(key));
     let state = field("State:")
@@ -202,7 +219,7 @@ impl ResourceMonitor<'_> {
         tree_blocks(&self.profiles, &mut used, self.budget.disk, limits)
     }
 
-    fn process(&self, child: &mut Child) -> Result<()> {
+    fn process(&self, child: &mut Child, deadline: Instant) -> Result<()> {
         let status = fs::read(format!("/proc/{}/status", child.id()));
         let usage = status
             .map_err(anyhow::Error::from)
@@ -222,10 +239,8 @@ impl ResourceMonitor<'_> {
             }
             Ok(None) => {}
             Err(error) => {
-                // A process can exit while procfs is rendering its fields.
-                // Only an actual reap excuses an absent or incomplete sample.
-                if child.try_wait()?.is_none() {
-                    return Err(error).context("sample WATT child resources");
+                if !reaped_after_sample(deadline, || Ok(child.try_wait()?.is_some()))? {
+                    return Err(anyhow::anyhow!("sample WATT child resources: {error}"));
                 }
             }
         }
@@ -264,14 +279,14 @@ impl Limits<'_> {
                 return Ok(());
             }
             if let Some(resources) = resources {
-                resources.process(child)?;
+                resources.process(child, self.deadline)?;
                 if Instant::now() >= next_disk {
                     resources.disk(self)?;
                     next_disk = Instant::now() + Duration::from_millis(50);
                 }
             }
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            thread::sleep(Duration::from_millis(10).min(remaining));
+            thread::sleep(SAMPLE_INTERVAL.min(remaining));
         }
     }
 
@@ -545,6 +560,35 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn incomplete_process_sample_needs_direct_reap_proof() -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for (answers, expected) in [
+            (vec![true], true),
+            (vec![false, true], true),
+            (vec![false, false], false),
+        ] {
+            let mut replies = answers.into_iter();
+            let finished = reaped_after_sample(deadline, || {
+                Ok(replies.next().expect("unbounded wait for a missing sample"))
+            })?;
+            assert_eq!(finished, expected);
+            assert_eq!(replies.next(), None);
+        }
+        let mut calls = 0;
+        let failure = reaped_after_sample(Instant::now(), || {
+            calls += 1;
+            if calls == 1 {
+                Ok(false)
+            } else {
+                Err(io::Error::other("no exit proof"))
+            }
+        });
+        assert!(failure.is_err());
+        assert_eq!(calls, 2);
+        Ok(())
+    }
 
     #[test]
     fn samples_rss_and_threads_without_treating_zombies_as_running() -> Result<()> {
