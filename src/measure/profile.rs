@@ -52,7 +52,7 @@ impl Policy {
         let mut store = host::store(&engine)?;
         store.set_fuel(self.fuel.limit)?;
         store.set_epoch_deadline(1);
-        // TODO WATT-034 Check typed profile calls across the native CLI, WATTLE and Studio.
+        // TODO WATT-098 Require a portable phase sequence with explicit host sampling capabilities.
         let instance = Instance::new(&mut store, &module, &[]).map_err(self.fuel.on_error())?;
         let mut calls = Bound::bind(invocation, buffers, &instance, &mut store)?;
         let stacks = Arc::new(Mutex::new(Vec::new()));

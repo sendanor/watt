@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { defaultHostEnv } from "./default-host-env.mjs"
-
+// TODO WATT-099 Compare the same typed workload and prior artifacts on every supported profile path.
 const cli = resolve(process.env.WATT || join(import.meta.dirname, "../target/debug/watt"))
 assert.equal(process.argv.length, 3, "Supply the WATTLE shell module")
 const host = { ...defaultHostEnv }

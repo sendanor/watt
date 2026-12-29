@@ -950,7 +950,7 @@ fn parse_module(
     })
 }
 
-// TODO WATT-069 Parse standard annotations and enforce the approved custom section retention rules.
+// Validate and attach hints before any requested production section filtering.
 fn encode(text: &str, hints: hints::Annotations) -> std::result::Result<Vec<u8>, wast::Error> {
     let mut buf = wast::parser::ParseBuffer::new(text)?;
     buf.track_instr_spans(hints.has_targets());

@@ -474,7 +474,7 @@ impl Snapshot {
         Ok(one)
     }
 
-    // TODO WATT-071 Report proven independent SIMD candidates on request without changing strict lint.
+    // TODO WATT-100 Match opt-in text ranges to the exact original bytes reported in JSON.
     fn lint(&mut self, tree: &Tree<'_>) {
         for top in &tree.root.children {
             let Some(f) = top.function_body() else {
