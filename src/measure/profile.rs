@@ -802,8 +802,10 @@ fn profile_sampling_preserves_deep_wasm_stack_frames() -> Result<()> {
                 else
                     call $capture
                 end))"#,
-        )?,
-    )?;
+        )
+        .expect("parse the fixed recursive profiling fixture"),
+    )
+    .expect("compile the fixed recursive profiling fixture");
     let mut store = wasmtime::Store::new(&engine, (0usize, false));
     store.set_fuel(100_000)?;
     store.set_epoch_deadline(1);

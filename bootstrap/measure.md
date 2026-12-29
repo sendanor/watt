@@ -274,7 +274,7 @@ The CLI builds the ordinary module, adds counters to a private copy and checks t
 
 | Signal | How to read it |
 | --- | --- |
-| CPU | By default a timer requests Wasmtime stack samples every 200 microseconds for up to 4,096 ticks. The [sampling engine](../src/measure/profile.rs#L25) sets the capture depth to 64 frames per stack. Epoch checks favor function entries and loop headers. A hot loop can therefore appear on the `loop` line. |
+| CPU | By default a timer requests Wasmtime stack samples every 200 microseconds for up to 4,096 ticks. The [sampling engine](../src/measure/profile.rs#L19) sets the capture depth to 64 frames per stack. Epoch checks favor function entries and loop headers. A hot loop can therefore appear on the `loop` line. |
 | Exclusive and inclusive | Exclusive counts samples at a leaf site. Inclusive counts stacks containing that site, including work in callees. Stacks list zero-based site indices from leaf to caller. Null frames lack a source mapping. Unmapped leaves count toward `unattributed`. |
 | Instructions | `hits` counts executions of each mapped operator, excluding `else` and `end` delimiters and compiler-generated guard wrappers. The counters also see a module start function. Instruction costs vary. |
 | Memory | At `memory.grow`, `hits` counts attempts and `growth_pages` measures the actual size difference. A failed request adds zero pages. Other sites have null growth. Allocation counts, allocated bytes, live and peak live bytes and host memory are unavailable. |

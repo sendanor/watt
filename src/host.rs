@@ -846,11 +846,7 @@ fn execute_command(
             // alone cannot identify a tool on a writable disk.
             let bundled = (compiler && bundled_tool(bytes, bundled_compiler()))
                 || bundled_tool(bytes, bundled_source());
-            let engine = if bundled {
-                cache::bundled_engine()?
-            } else {
-                cache::engine(true)?
-            };
+            let engine = cache::image_engine(bundled, !git && grant.is_none())?;
             let module = load(&engine, bytes)?;
             let mut mount = Mount::new(disk);
             mount.git = git;

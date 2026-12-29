@@ -1,9 +1,13 @@
 //! Reuse validated code within a host thread. Stores, instances, WASI handles,
 //! capabilities, budgets and mutable guest state always belong to one run.
-use super::{validate, Engine, Module, Result};
+use super::{validate, Config, Engine, Module, Result};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use wasmtime::OptLevel;
+
+#[cfg(all(feature = "test-jit-cache", target_os = "linux", debug_assertions))]
+#[path = "test_jit_cache.rs"]
+mod test_jit_cache;
 
 const MAX_MODULES: usize = 16;
 const MAX_BYTES: usize = 32 << 20;
@@ -15,6 +19,10 @@ thread_local! {
     static COMMAND: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static BUNDLED: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static TEST: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    #[cfg(all(feature = "test-jit-cache", target_os = "linux", debug_assertions))]
+    static IMAGE_COMMAND: RefCell<Option<Engine>> = const { RefCell::new(None) };
+    #[cfg(all(feature = "test-jit-cache", target_os = "linux", debug_assertions))]
+    static IMAGE_BUNDLED: RefCell<Option<Engine>> = const { RefCell::new(None) };
     static CODE: RefCell<Cache> = const { RefCell::new(Cache::new()) };
 }
 
@@ -37,10 +45,47 @@ pub(super) fn test_engine() -> Result<Engine> {
     engine_for(&TEST, false, OptLevel::None)
 }
 
+// Only the explicit, image-only development experiment can load a
+// run-owned cache. Host filesystem commands and ordinary engines retain
+// their original uncached configuration.
+pub(super) fn image_engine(bundled: bool, _allow_cache: bool) -> Result<Engine> {
+    #[cfg(all(feature = "test-jit-cache", target_os = "linux", debug_assertions))]
+    if std::env::var_os("WATT_TEST_JIT_CACHE_DIR").is_some()
+        || std::env::var_os("WATT_TEST_JIT_CACHE_TOKEN").is_some()
+    {
+        // Reject a granted outer image command before it can launch an
+        // otherwise ungranted child that would opt into this cache.
+        anyhow::ensure!(
+            _allow_cache,
+            "test JIT cache experiment cannot combine with host grants"
+        );
+        let (slot, opt) = if bundled {
+            (&IMAGE_BUNDLED, OptLevel::None)
+        } else {
+            (&IMAGE_COMMAND, OptLevel::Speed)
+        };
+        return engine_with(slot, true, opt, test_jit_cache::configure);
+    }
+    if bundled {
+        bundled_engine()
+    } else {
+        engine(true)
+    }
+}
+
 fn engine_for(
     slot: &'static std::thread::LocalKey<RefCell<Option<Engine>>>,
     timed: bool,
     opt: OptLevel,
+) -> Result<Engine> {
+    engine_with(slot, timed, opt, |_| Ok(()))
+}
+
+fn engine_with(
+    slot: &'static std::thread::LocalKey<RefCell<Option<Engine>>>,
+    timed: bool,
+    opt: OptLevel,
+    configure: impl FnOnce(&mut Config) -> Result<()>,
 ) -> Result<Engine> {
     slot.with_borrow_mut(|saved| {
         if let Some(engine) = saved {
@@ -48,6 +93,7 @@ fn engine_for(
         }
         let mut config = super::runtime_config();
         config.epoch_interruption(timed).cranelift_opt_level(opt);
+        configure(&mut config)?;
         let engine = Engine::new(&config)?;
         *saved = Some(engine.clone());
         Ok(engine)
