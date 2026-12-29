@@ -1,0 +1,281 @@
+"""One private, explicitly approved cooperative broker restart proof on Linux."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+TOOLS = ("WATT_SYSTEMCTL", "WATT_SYSTEMD_RUN", "WATT_BUILD_CLI", "WATT_GATE", "BROKER_PROOF")
+PROVISION = "supervised_build_provision_new_ledger"
+RESTART = "supervised_build_restart_on_verified_volume"
+PRODUCE = "supervised_build_producer_on_verified_volume"
+ACCEPT = b'(module (func (export "main") (result i32) i32.const 42))'
+REJECT = b'(module (func (result i32) f32.const 0))'
+DIAGNOSTIC = b"build cache: bypass (disabled)\n"
+MIB = 1 << 20
+DISK = 64 * MIB
+MEMORY = 1024 * MIB
+TASKS = 48
+CGROUP = Path("/sys/fs/cgroup")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def identity(path):
+    meta = path.stat()
+    return [meta.st_dev, meta.st_ino]
+
+
+def mount(path):
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_text()
+        return int(re.search(r"^mnt_id:\s+(\d+)$", info, re.M)[1])
+    finally:
+        os.close(fd)
+
+
+def save(path, data):
+    if not isinstance(data, bytes):
+        data = (json.dumps(data, sort_keys=True) + "\n").encode()
+    with path.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def verify_tools(pins, root):
+    for name in TOOLS:
+        path = Path(pins[name])
+        meta = path.stat()
+        require(path.resolve(strict=True) == path and stat.S_ISREG(meta.st_mode)
+                and meta.st_uid in (0, os.getuid()) and meta.st_mode & 0o111
+                and not meta.st_mode & 0o6022, f"invalid tool {name}")
+        require(digest(path) == pins[name + "_SHA256"], f"changed tool {name}")
+        if name in ("WATT_BUILD_CLI", "WATT_GATE", "BROKER_PROOF"):
+            require(mount(path) == mount(root), f"{name} outside controller mount")
+    require(not Path(pins["WATT_BUILD_CLI"]).stat().st_mode & 0o222, "CLI must be sealed")
+
+
+def capacity(root, floor):
+    usage = os.statvfs(root)
+    free = usage.f_bavail * usage.f_frsize
+    require(0 < floor and floor + DISK <= free, "missing aggregate disk headroom")
+    return free
+
+
+def configuration(root, pins, cpu, unit, floor):
+    return {
+        "project": "restart", "compiler_sha256": pins["WATT_BUILD_CLI_SHA256"],
+        **{name: str(root / name) for name in ("source", "scratch", "profiles", "output", "socket")},
+        "immutable_source": True,
+        "grants": dict(build=True, test=False, read=True, cancel=True, pull=False),
+        "limits": dict(files=4, input_bytes=4096, output_bytes=65536, time_ms=120000, jobs=3),
+        "transport": dict(message_bytes=262144, clients=2, timeout_ms=5000),
+        "admission": {
+            "ledger": str(root / "ledger"), "epoch": "0" * 32,
+            "budget": dict(cpus=[cpu], memory_bytes=MEMORY + 512 * MIB, tasks=TASKS + 12,
+                           disk_bytes=DISK, jobs=3),
+            "worker": dict(cpus=[cpu], memory_bytes=512 * MIB, disk_bytes=16 * MIB),
+            "host": {
+                "cgroup_root": str(CGROUP), "memory_floor": 128 * MIB,
+                "pid_floor": 8, "pid_headroom": 32, "tasks": 12,
+                "scratch_available_bytes": DISK, "pressure": dict(cpu=9500, memory=1000, io=5000),
+                "service_unit": dict(path=str(unit), cpu_quota_us=50000, cpu_period_us=100000,
+                                     memory_bytes=MEMORY, swap_bytes=0, tasks=TASKS,
+                                     storage="trusted-cooperative", free_floor_bytes=floor),
+            },
+        },
+    }
+
+
+def ledger(root, plan, ticket):
+    # No outstanding records. Validate the entire header including both
+    # identities in the controller namespace and the original budget.
+    path = root / "ledger"
+    data = (path / "ledger").read_bytes()
+    save(root / f"ledger-{ticket}.tsv", data)
+    fields = data.decode().split("\t")
+    require(len(fields) == 13 and re.fullmatch("[0-9a-f]{32}", fields[3]), "invalid ledger")
+    budget = plan["admission"]["budget"]
+    expected = ["watt-admission-v3", *identity(path / "gate"), fields[3],
+                *identity(Path("/proc/self/ns/mnt")), mount(root), *budget["cpus"],
+                budget["memory_bytes"], budget["disk_bytes"], budget["tasks"], budget["jobs"], ticket]
+    require(data == ("\t".join(map(str, expected)) + "\n").encode(), "unexpected ledger state")
+    return fields[3]
+
+
+def witnesses(output, config, module, pid):
+    rows = [line.split(" ", 1) for line in output.decode().splitlines()
+            if line.startswith("WATT_BROKER_")]
+    require([row[0] for row in rows] == ["WATT_BROKER_WITNESS", "WATT_BROKER_REAP",
+                                         "WATT_BROKER_RESTART"], "missing or unordered witnesses")
+    live, reap, recovered = [json.loads(row[1]) for row in rows]
+    require(live == recovered and rows[0][1] == rows[2][1], "reopened bytes changed")
+    require(reap == dict(producer=live["producer"], reader=pid, exit=0)
+            and pid != live["producer"], "producer was not reaped by the reader")
+    require(bytes(live["config"]).hex() == digest(config), "operator policy changed")
+    jobs = live["jobs"]
+    require(len(jobs) == len({row["job"] for row in jobs}) == 3, "unexpected job set")
+    expected = [("Cancelled", None, set()), ("Succeeded", 0, {"module.wasm", "stderr"}),
+                ("Failed", 2, {"stderr"})]
+    for row, (status, code, names) in zip(jobs, expected, strict=True):
+        receipt = json.loads(bytes(row["receipt"]))
+        require(receipt["identity"]["job"] == row["job"] and receipt["status"] == status
+                and receipt["exit_code"] == code, "receipt mismatch")
+        manifest = json.loads(bytes(row["manifest"]))
+        products = row["products"]
+        require(set(products) == {a["name"] for a in manifest} == names
+                and len(manifest) == len(names), "artifact list mismatch")
+        for item in manifest:
+            data = bytes(products[item["name"]])
+            require(0 < len(data) == item["length"]
+                    and hashlib.sha256(data).hexdigest() == item["sha256"], "product mismatch")
+    require(bytes(jobs[1]["products"]["module.wasm"]) == module
+            and bytes(jobs[1]["products"]["stderr"]) == DIAGNOSTIC, "unexpected accepted output")
+
+
+def controller(root, request):
+    require(identity(root) == request["root"] and root == Path.cwd(), "changed proof directory")
+    pins, floor, cpu = request["pins"], request["floor"], request["cpu"]
+    require(os.sched_getaffinity(0) == {cpu}, "controller affinity mismatch")
+    membership = Path("/proc/self/cgroup").read_text().strip()
+    require(membership.startswith("0::/") and "\n" not in membership, "expected unified cgroup")
+    unit = CGROUP / membership[4:]
+    require(unit.name == request["unit"], "wrong controller unit")
+    controls = {k: (unit / k).read_text().strip() for k in
+                ("cpu.max", "memory.max", "memory.swap.max", "pids.max")}
+    require(controls == {"cpu.max": "50000 100000", "memory.max": str(MEMORY),
+                         "memory.swap.max": "0", "pids.max": str(TASKS)}, "wrong live ceilings")
+    save(root / "controller.json", dict(unit=str(unit), identity=identity(unit), cpu=cpu,
+         values=controls, free=capacity(root, floor), namespace=identity(Path("/proc/self/ns/mnt")),
+         mount=mount(root), invocation=os.environ["INVOCATION_ID"]))
+    verify_tools(pins, root)
+    for name in ("journal", "products", "source", "scratch", "profiles", "output", "reference", "tmp"):
+        (root / name).mkdir(mode=0o700)
+    for name, data in [("accept.watt", ACCEPT), ("reject.watt", REJECT)]:
+        path = root / "source" / name
+        save(path, data)
+        path.chmod(0o400)
+    env = dict(pins, HOME=str(root), TMPDIR=str(root / "tmp"), RAYON_NUM_THREADS="1",
+               WATT_BROKER_PROOF="1", WATT_BROKER_JOURNAL=str(root / "journal"),
+               WATT_BROKER_PRODUCTS=str(root / "products"))
+
+    def run(label, argv, cwd=root):
+        start = time.monotonic_ns()
+        with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            out, err = proc.communicate()
+        save(root / f"{label}.stdout", out)
+        save(root / f"{label}.stderr", err)
+        save(root / f"{label}.json", dict(pid=proc.pid, argv=argv, status=proc.returncode,
+                                         elapsed_ns=time.monotonic_ns() - start))
+        if label == "restart":
+            sys.stdout.buffer.write(out)
+            sys.stdout.flush()
+        require(proc.returncode == 0, f"{label} exited {proc.returncode}, see retained logs")
+        return out, err, proc.pid
+
+    proof = pins["BROKER_PROOF"]
+    listing, err, _ = run("inventory", [proof, "--list", "--ignored", "--format", "terse"])
+    for case in (PROVISION, RESTART, PRODUCE):
+        require(not err and listing.splitlines().count(f"{case}: test".encode()) == 1,
+                f"missing or duplicate test {case}")
+
+    def execute(label, cases):
+        out, err, pid = run(label, [proof, "--ignored", "--exact", cases[0], "--nocapture",
+                                    "--test-threads=1"])
+        require(not err and out.count(b"test result: ok. 1 passed; 0 failed;") == len(cases)
+                and all(out.count(f"test {name} ...".encode()) == 1 for name in cases),
+                f"{label} test inventory differs")
+        return out, pid
+
+    config = configuration(root, pins, cpu, unit, floor)
+    save(root / "plan.json", config)
+    env["WATT_BROKER_PLAN"] = str(root / "plan.json")
+    execute("provision", [PROVISION])
+    del env["WATT_BROKER_PLAN"]
+    config["admission"]["epoch"] = ledger(root, config, 1)
+    policy = root / "service.json"
+    save(policy, config)
+    reference = root / "reference"
+    save(reference / "accept.watt", ACCEPT)
+    cli = pins["WATT_BUILD_CLI"]
+    out, err, _ = run("build", [cli, "build", "./accept.watt", "--root", ".", "--no-cache",
+                               "-o", "reference.wasm"], reference)
+    require(not out and err == DIAGNOSTIC, "unexpected reference build output")
+    out, err, _ = run("run", [cli, "run", "reference.wasm"], reference)
+    require(out == b"42\n" and not err, "reference module did not return 42")
+    module = (reference / "reference.wasm").read_bytes()
+    env.update(WATT_BROKER_CONFIG=str(policy), WATT_BROKER_MODULE_SHA256=hashlib.sha256(module).hexdigest())
+    out, pid = execute("restart", [RESTART, PRODUCE])
+    require(ledger(root, config, 4) == config["admission"]["epoch"], "changed epoch")
+    witnesses(out, policy, module, pid)
+    for name in ("output", "scratch", "profiles"):
+        require(not any((root / name).iterdir()), f"nonempty {name} after proof")
+    verify_tools(pins, root)
+    save(root / "verified.json", dict(event="verified", free=capacity(root, floor),
+         module=env["WATT_BROKER_MODULE_SHA256"], output_sha256=hashlib.sha256(out).hexdigest()))
+
+
+def launch(root):
+    require(os.environ.get("WATT_BROKER_PROOF") == "1"
+            and os.environ.get("WATT_BROKER_STORAGE") == "trusted-cooperative",
+            "explicit cooperative worker and storage approval required")
+    cpus = os.sched_getaffinity(0)
+    require(len(cpus) == 1, "bind the launcher to one reserved CPU")
+    cpu, = cpus
+    floor = int(os.environ["WATT_BROKER_FREE_FLOOR_BYTES"])
+    require(root.is_absolute() and root.resolve() == root, "expected absolute fresh directory")
+    capacity(root.parent, floor)
+    pins = {k: os.environ[k] for tool in TOOLS for k in (tool, tool + "_SHA256")}
+    verify_tools(pins, root.parent)
+    root.mkdir(mode=0o700)
+    unit = f"watt-broker-{uuid.uuid4().hex}.service"
+    request = dict(root=identity(root), unit=unit, pins=pins, cpu=cpu, floor=floor)
+    file = root / "request.json"
+    save(file, request)
+    props = ["Restart=no", "UMask=0077", "ExitType=cgroup", "KillMode=control-group",
+             "Delegate=no", "NoNewPrivileges=yes", "SendSIGKILL=yes", "TimeoutStopSec=1500ms",
+             "RuntimeMaxSec=360s", "Nice=10", "CPUQuota=50%", "CPUQuotaPeriodSec=100ms",
+             f"CPUAffinity={cpu}", f"MemoryMax={MEMORY}", "MemorySwapMax=0", f"TasksMax={TASKS}"]
+    command = [pins["WATT_SYSTEMD_RUN"], "--user", "--pipe", "--wait", "--collect", "--quiet",
+               "--expand-environment=no", "--no-ask-password", "--service-type=exec",
+               f"--unit={unit}", f"--working-directory={root}", *["--property=" + p for p in props],
+               str(Path("/proc/self/exe").resolve()), "-IB", str(Path(__file__).resolve()),
+               "--controller", str(root), digest(file)]
+    save(root / "launch.json", command)
+    done = subprocess.run(command, stdin=subprocess.DEVNULL, env={"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
+    save(root / "launch-status.json", done.returncode)
+    done.check_returncode()
+    result = json.loads((root / "verified.json").read_bytes())
+    require((root / "ledger-4.tsv").is_file() and result["event"] == "verified"
+            and digest(root / "restart.stdout") == result["output_sha256"],
+            "missing or changed final broker evidence")
+    print(json.dumps(result), flush=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) == 4 and sys.argv[1] == "--controller":
+        folder = Path(sys.argv[2])
+        payload = (folder / "request.json").read_bytes()
+        require(hashlib.sha256(payload).hexdigest() == sys.argv[3], "changed proof request")
+        controller(folder, json.loads(payload))
+    elif len(sys.argv) == 2:
+        launch(Path(sys.argv[1]))
+    else:
+        sys.exit("usage: broker-run.py NEW_PRIVATE_DIRECTORY")
