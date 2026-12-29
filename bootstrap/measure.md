@@ -243,7 +243,9 @@ Without the old target, a changed workload is incomparable. A missing export or 
 
 ### Change a time limit
 
-`--max-ns N` requires **every** measured batch average to be strictly below N ns/op. Exit 1 indicates a missed limit. Exit 2 indicates invalid input, a fixture mismatch or an execution error. Reclassify saved samples without calling the target again.
+`--max-ns N` requires **every** measured batch average to be strictly below N ns/op. Exit 1 indicates a missed limit. Exit 2 indicates invalid input, a fixture mismatch or an execution error. When a v2 run or recheck misses its limit, the native CLI prints the text or JSON verdict and leaves the report path untouched. The native CLI retains the v1 behavior of saving the report even on a missed limit.
+
+Reclassify saved samples without calling the target again.
 
 ```sh
 target/debug/watt bench --recheck target/old.json --max-ns 1000000 --report target/rechecked.json
