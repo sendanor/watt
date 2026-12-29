@@ -165,7 +165,9 @@ The independent check in `scripts/verify.sh` needs WABT (`wat2wasm`, `wasm-valid
 
 Use Git and Python 3.11 or newer to audit a specific commit with `scripts/seed.sh --audit HEAD`. This read-only check lists the exact Git commit and frozen commands, checks direct pins, committed public inputs, literal Rust includes and inline Markdown destination paths, and needs no Cargo or registry access.
 
-The distribution gate runs as a regular Linux user. Put the installed Rust toolchain from [rust-toolchain.toml](../rust-toolchain.toml), Cargo, a C compiler and linker, Git, Python, Node.js 24, `mkfifo`, `unshare` and `ip` on a trusted PATH. Use the actual toolchain binaries so changing HOME cannot trigger a toolchain download. The host must provide `/proc`, nested unprivileged user namespaces, private network namespaces, Unix sockets and an executable scratch filesystem. Keep the [shared host reservation](../docs/build-tools.md) for all children. The script respects the allocated Cargo, test and Rayon limits, defaulting to one each.
+The distribution gate runs as a regular Linux user. Put the installed Rust toolchain from [rust-toolchain.toml](../rust-toolchain.toml), Cargo, a C compiler and linker, Git, Python, Node.js 24, `sh`, `mkfifo`, `unshare` and `ip` on a trusted PATH. Use the actual toolchain binaries so changing HOME cannot trigger a toolchain download. The test scripts also require an executable `/bin/sh`. On Nix, keep the system `/bin/sh` link and include the approved `sh` on PATH.
+
+The host must provide `/proc`, nested unprivileged user namespaces, private network namespaces and executable scratch storage. The build service tests use both pathname and Linux abstract Unix sockets with peer credentials. Keep the [shared host reservation](../docs/build-tools.md) for all children. The script respects the allocated Cargo, test and Rayon limits, defaulting to one each.
 
 ### Prepare immutable dependency sources
 
@@ -181,7 +183,7 @@ Preparation checks each compressed archive against Cargo.lock, then copies only 
 
 ### Test a candidate
 
-Set `INVENTORY` and `INVENTORY_SHA256` from the independently reviewed ordinary [test inventory](../scripts/coverage-shards.py) for the exact final Git tree. Its JSON fields are `tree`, `targets` (target names mapped to sorted, unique case names) and `total`. Keep the absolute scratch path short for Unix sockets. Use a private path without whitespace or ancestor Cargo configuration. The optional smoke command checks the namespace and Cargo runner on a two-test dependency-free fixture.
+Set `INVENTORY` and `INVENTORY_SHA256` from the independently reviewed ordinary [test inventory](../scripts/coverage-shards.py) for the exact final Git tree. Its JSON fields are `tree`, `targets` (target names mapped to sorted, unique case names) and `total`. Keep the absolute scratch path short for Unix sockets. Use a private path without whitespace or ancestor Cargo configuration. The optional smoke command checks the namespace, both shell paths, FIFO creation and both Unix socket forms before Cargo. Its two-test dependency-free fixture also invokes the freshly built executable.
 
 ```sh
 scratch=$(mktemp -d /tmp/ws.XXXXXXXX)
@@ -197,6 +199,8 @@ scripts/seed.sh --vendor "$STORE" --vendor-sha256 "$VENDOR_SHA256" \
 ```
 
 The script verifies the store again and packages committed public blobs and dependency **sources**. It extracts the candidate into an empty directory outside the checkout. The build, tests and descendants share a new network namespace with only loopback for local fixtures. The runner verifies the namespace, routes, user mapping and effective capabilities. It starts with empty home, Cargo home, cache, temporary and target directories. Each newly built test executable must list the reviewed cases and then run all of them once with no filters, ignored cases or failures. The optional integrations run separately.
+
+Cargo supplies the matching local CLI to integration tests. The runner excludes host CLI overrides, agent credentials and endpoints, cache settings, compiler wrappers, coverage settings and external test executables. The agent tests use scripted responses and local fixtures. The separate coverage and adapter gates still require their own evidence.
 
 Every extracted file must match the manifest before and after the tests. The script rechecks the archive hash before replacing `target/watt-c0.tar.gz`. Failures preserve the private scratch and the previous archive. On success, keep the private `target/seed-evidence-*/` directory with its platform, command logs, status, timings, inventory, per-command product and test executable digests and `SHA256SUMS`. Compare the archive digest in `result.json` before using the archive. This local check grants no release or deployment authority.
 
