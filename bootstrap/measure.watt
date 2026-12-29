@@ -274,6 +274,68 @@
   (data (i32.const 4001120) "_hits_")
   (data (i32.const 4001130) "_pages_")
 
+  ;; Core validation checks custom names but leaves their contents opaque.
+  ;; Walk the one known payload alongside the code, bounded by its own end.
+  (data (i32.const 4001600) "metadata.code.branch_hint")
+  (global $hint-start (mut i32) (i32.const 0))
+  (global $hint-at (mut i32) (i32.const 0))
+  (global $hint-end (mut i32) (i32.const 0))
+  (global $hint-rows (mut i32) (i32.const 0))
+  (global $hint-index (mut i32) (i32.const 0))
+
+  ;; The rewrite ABI traps on invalid input. No copy length or probes are
+  ;; published. The caller must report any source diagnostic before rewriting.
+  (func $invalid-branch-hint
+    unreachable)
+
+  ;; A hint may end just before a valid section with similar byte values.
+  (func $hint-byte (result i32) (local $p i32)
+    (local.set $p (global.get $hint-at))
+    (if (i32.ge_u (local.get $p) (global.get $hint-end)) (then (call $invalid-branch-hint)))
+    (global.set $hint-at (i32.add (local.get $p) (i32.const 1)))
+    (i32.load8_u (local.get $p)))
+
+  ;; Accept padded u32 lengths. A fifth byte has only four usable bits.
+  (func $hint-u32 (result i32) (local $n i32) (local $shift i32) (local $b i32)
+    (loop $more
+      (local.set $b (call $hint-byte))
+      (if (i32.and (i32.eq (local.get $shift) (i32.const 28)) (i32.ge_u (local.get $b) (i32.const 16)))
+        (then (call $invalid-branch-hint)))
+      (local.set $n (i32.or (local.get $n) (i32.shl (i32.and (local.get $b) (i32.const 127)) (local.get $shift))))
+      (local.set $shift (i32.add (local.get $shift) (i32.const 7)))
+      (br_if $more (i32.ge_u (local.get $b) (i32.const 128))))
+    local.get $n)
+
+  ;; Match the entire UTF-8 name. Leave other sections in their original order.
+  (func $hint-open (param $stop i32) (param $after-code i32) (local $name i32) (local $i i32)
+    (if (i32.ne (call $leb) (i32.const 25)) (then (return)))
+    (local.set $name (call $take (i32.const 25)))
+    (loop $match
+      (if (i32.ne (i32.load8_u (i32.add (local.get $name) (local.get $i))) (i32.load8_u offset=4001600 (local.get $i)))
+        (then (return)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $match (i32.lt_u (local.get $i) (i32.const 25))))
+    (if (i32.or (local.get $after-code) (global.get $hint-end)) (then (call $invalid-branch-hint)))
+    (global.set $hint-start (global.get $cursor))
+    (global.set $hint-at (global.get $cursor))
+    (global.set $hint-end (local.get $stop))
+    (global.set $hint-rows (call $hint-u32))
+    (if (global.get $hint-rows) (then (global.set $hint-index (call $hint-u32)))))
+
+  ;; Both copies end an if or br_if with the original instruction bytes.
+  ;; Record the new offset after its probe, relative to the locals vector.
+  ;; Use the sign bit of this site's function word until the second pass.
+  ;; Every valid original index fits in the 1 MiB module.
+  (func $hint-site (param $at i32) (param $base i32) (local $op i32) (local $offset i32)
+    (local.set $op (i32.load8_u (local.get $at)))
+    (if (i32.and (i32.ne (local.get $op) (i32.const 4)) (i32.ne (local.get $op) (i32.const 13)))
+      (then (call $invalid-branch-hint)))
+    (if (i32.ne (call $hint-u32) (i32.const 1)) (then (call $invalid-branch-hint)))
+    (if (i32.gt_u (call $hint-byte) (i32.const 1)) (then (call $invalid-branch-hint)))
+    (local.set $offset (i32.sub (i32.sub (global.get $out) (local.get $base)) (i32.sub (global.get $cursor) (local.get $at))))
+    (i32.store offset=1048576 (i32.shl (i32.sub (global.get $sites) (i32.const 1)) (i32.const 4))
+      (i32.or (local.get $offset) (i32.const -2147483648))))
+
   ;; Read one opcode or immediate byte within the active section.
   (func $octet (result i32)
     (i32.load8_u (call $take (i32.const 1))))
@@ -437,6 +499,7 @@
 
   ;; Rewrite the body after the unchanged local declarations.
   (func $body (param $function i32) (local $limit i32) (local $mark i32) (local $p i32) (local $n i32)
+    (local $at i32) (local $row i32) (local $left i32) (local $offset i32)
     (local.set $limit (call $leb))
     (local.set $limit (i32.add (local.get $limit) (global.get $cursor)))
     (local.set $mark (call $reserve (i32.const 5)))
@@ -449,11 +512,32 @@
         (local.set $n (i32.sub (local.get $n) (i32.const 1)))
         (br $locals)))
     (call $copy (local.get $p) (i32.sub (global.get $cursor) (local.get $p)))
+    ;; Consume each row at most once. Duplicate, reversed or missing targets
+    ;; leave sites at body end or rows at module end and fail the rewrite.
+    (local.set $row (i32.and (i32.ne (global.get $hint-rows) (i32.const 0))
+        (i32.eq (global.get $hint-index) (local.get $function))))
+    (if (local.get $row)
+      (then
+        (local.set $left (call $hint-u32))
+        (if (local.get $left) (then (local.set $offset (call $hint-u32))))))
     (block $end-body
       (loop $more
-        (br_if $end-body (i32.ge_u (global.get $cursor) (local.get $limit)))
+        (local.set $at (global.get $cursor))
+        (br_if $end-body (i32.ge_u (local.get $at) (local.get $limit)))
         (call $instruction (local.get $function))
+        (if (local.get $left)
+          (then
+            (if (i32.eq (i32.sub (local.get $at) (local.get $p)) (local.get $offset))
+              (then
+                (call $hint-site (local.get $at) (i32.add (local.get $mark) (i32.const 5)))
+                (local.set $left (i32.sub (local.get $left) (i32.const 1)))
+                (if (local.get $left) (then (local.set $offset (call $hint-u32))))))))
         (br $more)))
+    (if (local.get $left) (then (call $invalid-branch-hint)))
+    (if (local.get $row)
+      (then
+        (global.set $hint-rows (i32.sub (global.get $hint-rows) (i32.const 1)))
+        (if (global.get $hint-rows) (then (global.set $hint-index (call $hint-u32))))))
     (call $patch (local.get $mark)))
 
   ;; Find an unused __watt[x...]_ namespace before adding exports.
@@ -707,11 +791,47 @@
     (if (i32.eq (local.get $id) (i32.const 10)) (then (call $emit-code) (return)))
     (call $copy (local.get $p) (i32.sub (local.get $stop) (local.get $p))))
 
+  ;; The first pass validated every row and marked exactly one probe per
+  ;; hint, in order. Restore its original function before returning the copy.
+  ;; The trace import shifts only the function index written to the section.
+  (func $emit-hints (local $mark i32) (local $rows i32) (local $function i32)
+    (local $left i32) (local $slot i32) (local $entry i32)
+    (call $byte (i32.const 0))
+    (local.set $mark (call $reserve (i32.const 5)))
+    (call $copy (global.get $cursor) (i32.sub (global.get $hint-start) (global.get $cursor)))
+    (global.set $cursor (global.get $hint-start))
+    (local.set $rows (call $leb))
+    (call $varint (i64.extend_i32_u (local.get $rows)))
+    (local.set $slot (i32.const 1048576))
+    (block $done
+      (loop $functions
+        (br_if $done (i32.eqz (local.get $rows)))
+        (local.set $rows (i32.sub (local.get $rows) (i32.const 1)))
+        (local.set $function (call $leb))
+        (call $varint (i64.extend_i32_u (i32.add (local.get $function) (global.get $tracing))))
+        (local.set $left (call $leb))
+        (call $varint (i64.extend_i32_u (local.get $left)))
+        (loop $sites
+          (br_if $functions (i32.eqz (local.get $left)))
+          (local.set $left (i32.sub (local.get $left) (i32.const 1)))
+          (loop $find
+            (if (i32.ge_u (local.get $slot) (i32.const 1310720)) (then unreachable))
+            (local.set $entry (i32.load (local.get $slot)))
+            (local.set $slot (i32.add (local.get $slot) (i32.const 16)))
+            (br_if $find (i32.ge_s (local.get $entry) (i32.const 0))))
+          (i32.store (i32.sub (local.get $slot) (i32.const 16)) (local.get $function))
+          (call $skip (i32.const 2))
+          (call $varint (i64.extend_i32_u (i32.and (local.get $entry) (i32.const 2147483647))))
+          (call $byte (i32.const 1))
+          (call $byte (call $octet))
+          (br $sites))))
+    (call $patch (local.get $mark)))
+
   ;; First pass counts probes and rewrites code. Second pass splices the
   ;; new vectors before the start, element, data-count or code section.
   (func $sections (param $emit i32)
     (local $id i32) (local $p i32) (local $stop i32) (local $next i32)
-    (local $n i32) (local $i i32) (local $length i32)
+    (local $n i32) (local $i i32) (local $length i32) (local $after-code i32)
     (local.set $next (i32.const 6))
     (global.set $cursor (i32.const 8))
     (block $done
@@ -722,6 +842,13 @@
         (local.set $length (call $leb))
         (if (i32.gt_u (local.get $length) (i32.sub (global.get $end) (global.get $cursor))) (then unreachable))
         (local.set $stop (i32.add (global.get $cursor) (local.get $length)))
+        (if (i32.eqz (local.get $id))
+          (then
+            (if (local.get $emit)
+              (then
+                (if (i32.eq (local.get $stop) (global.get $hint-end))
+                  (then (call $emit-hints) (br $more))))
+              (else (call $hint-open (local.get $stop) (local.get $after-code))))))
         (if (i32.and (local.get $emit) (global.get $tracing))
           (then
             (call $trace-section (local.get $id) (local.get $p) (local.get $stop))
@@ -749,6 +876,7 @@
             (if (i32.eq (local.get $id) (i32.const 7)) (then (call $names)))
             (if (i32.eq (local.get $id) (i32.const 10))
               (then
+                (local.set $after-code (i32.const 1))
                 (local.set $n (call $leb))
                 (call $varint (i64.extend_i32_u (local.get $n)))
                 (block $end-code
@@ -777,6 +905,10 @@
 
   ;; Reset both passes so switching modes cannot retain previous probes.
   (func $rewrite (param $size i32) (result i32)
+    (memory.fill (i32.const 4001200) (i32.const 0) (i32.const 12))
+    (global.set $hint-at (i32.const 0))
+    (global.set $hint-end (i32.const 0))
+    (global.set $hint-rows (i32.const 0))
     (if (i32.gt_u (local.get $size) (i32.const 1048576)) (then unreachable))
     (global.set $end (local.get $size))
     (global.set $sites (i32.const 0))
@@ -786,6 +918,8 @@
     (global.set $prefix (i32.const 6))
     (global.set $out (i32.const 1310720))
     (call $sections (i32.const 0))
+    (if (i32.or (global.get $hint-rows) (i32.ne (global.get $hint-at) (global.get $hint-end)))
+      (then (call $invalid-branch-hint)))
     (if (i32.eqz (global.get $sites)) (then unreachable))
     (global.set $code-end (global.get $out))
     (if (i32.gt_u (global.get $code-end) (i32.const 2097152)) (then unreachable))

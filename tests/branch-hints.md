@@ -22,6 +22,21 @@ node tests/branch-hints.mjs --custom target/bootstrap/c1.wasm target/bootstrap/c
 node tests/branch-hints.mjs --guest target/bootstrap/c1.wasm target/bootstrap/c3.wasm
 ```
 
+For the [guest profile copies](profile-branch-hints.mjs), supply a current
+build of [measure.watt](../bootstrap/measure.watt) to Node.js 24 with
+WABT's `wasm-objdump` available.
+
+```sh
+node tests/profile-branch-hints.mjs path/to/measure.wasm
+```
+
+The hand-encoded target has 129 functions. In the trace copy, a tick import
+moves function 127 to 128 and adds a byte to the direct call in function 128.
+The test checks all 40 probe records against original instruction positions,
+including the growth flag. It disassembles both copies, checks the empty
+row, opaque sections and export names, exercises both outcomes, then checks
+rejection and recovery on the same driver instance.
+
 The full suite also specifies pending unknown-annotation behavior.
 It needs Node.js 24 and WABT
 1.0.41 (`wat2wasm` and `wasm-objdump`). The first command checks the reference
@@ -103,10 +118,14 @@ emitted. Unknown annotations still need separate support.
   before publishing any output. Preserve opaque bytes by default without
   interpreting their contents or promising that embedded offsets still
   apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5117).
-* [Native profiling](../src/measure/probes.rs) remaps hints after counters
-  and retains original report positions. [Guest measurement](../bootstrap/measure.watt#L712)
-  still needs remapping for each private copy after counter or trace
-  insertion, accounting for the new trace import.
+* [Native profiling](../src/measure/probes.rs) and
+  [guest measurement](../bootstrap/measure.watt) remap hints after inserting
+  probes. Each driver copy retains original report positions. A malformed
+  hint traps before a copy length is returned. The guest ABI has no
+  diagnostic field. Source diagnostics belong to the compiler. For a saved
+  binary, the [native caller](../src/measure/profile.rs) and
+  [Studio caller](../studio/site/worker/pprof.mjs) still need preflight
+  validation to identify the offending function and byte to the user.
 * [Native tests](../src/host/policy.rs) distinguish source policy, disposable
   targets, saved targets and saved suites. A saved target carrying
   `watt.tests.v1` is ambiguous. A saved suite needs the suite ABI and a
