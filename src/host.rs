@@ -1,6 +1,6 @@
 //! Only explicit command invocations receive WASI capabilities.
 use crate::{
-    compiler::validate,
+    compiler::{validate, ExecutionProfile},
     disk::Disk,
     disk_wasi::Mount,
     source::coverage::{Instrumented, Summary},
@@ -60,9 +60,18 @@ pub enum Workspace<'a> {
 // raw binary loads under the same proposal gates as the source validator.
 // Typed references and standard exceptions require their own accepted gates.
 pub(crate) fn runtime_config() -> Config {
+    runtime_config_for(ExecutionProfile::Deterministic)
+}
+
+fn runtime_config_for(profile: ExecutionProfile) -> Config {
     use wasmtime::WasmFeatures as Features;
-    let allowed =
+    let base =
         Features::WASM2 | Features::TAIL_CALL | Features::EXTENDED_CONST | Features::MULTI_MEMORY;
+    let allowed = match profile {
+        ExecutionProfile::Deterministic => base - Features::RELAXED_SIMD,
+        #[cfg(test)]
+        ExecutionProfile::RelaxedSimd => base | Features::RELAXED_SIMD,
+    };
     let mut config = Config::new();
     config
         .wasm_features(Features::all() - allowed, false)
@@ -195,9 +204,31 @@ pub(crate) fn entry_point(
         })
 }
 
+fn run_module(bytes: &[u8], profile: ExecutionProfile) -> Result<(Engine, Module)> {
+    match profile {
+        ExecutionProfile::Deterministic => {
+            let engine = engine()?;
+            let module = load(&engine, bytes)?;
+            Ok((engine, module))
+        }
+        #[cfg(test)]
+        ExecutionProfile::RelaxedSimd => {
+            // Validate before creating an engine. The experimental lane is
+            // fresh and never enters the ordinary module/JIT/result caches.
+            crate::compiler::validate_with_profile(bytes, profile)?;
+            let engine = Engine::new(&runtime_config_for(profile))?;
+            let module = Module::from_binary(&engine, bytes)?;
+            Ok((engine, module))
+        }
+    }
+}
+
 pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
-    let engine = engine()?;
-    let module = load(&engine, bytes)?;
+    run_with_profile(bytes, name, ExecutionProfile::Deterministic)
+}
+
+fn run_with_profile(bytes: &[u8], name: &str, profile: ExecutionProfile) -> Result<i32> {
+    let (engine, module) = run_module(bytes, profile)?;
     let (mut store, fuel) = pure_store(&engine, "WATT_RUN_FUEL")?;
     let instance = Instance::new(&mut store, &module, &[]).map_err(fuel.on_error())?;
     let function = entry_point(&instance, &mut store, name)?;
@@ -1074,3 +1105,7 @@ fn deadline(
 #[cfg(test)]
 #[path = "../tests/unit/host.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/relaxed_simd.rs"]
+mod relaxed_simd_tests;

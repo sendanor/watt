@@ -40,22 +40,40 @@ impl std::error::Error for ValidationError {}
 // Keep ordinary modules on the single validation path. If validation fails,
 // retry with only standard exceptions added. This recognizes exception types
 // and instructions even without tags, and keeps malformed module diagnostics.
-fn runtime_profile() -> WasmFeatures {
+// The opt-in is private to the native pilot until CLI, WATTLE and Studio
+// transport the same explicit per-operation authority. No global setting.
+#[derive(Clone, Copy)]
+pub(crate) enum ExecutionProfile {
+    Deterministic,
+    #[cfg(test)]
+    RelaxedSimd,
+}
+
+fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
     // WASM2 includes fixed-width SIMD and nullable function and external
     // references. Extended constants add integer add/sub/mul. Reading a
     // defined global would require GC, which remains outside this profile.
-    WasmFeatures::WASM2
+    let base = WasmFeatures::WASM2
         | WasmFeatures::TAIL_CALL
         | WasmFeatures::EXTENDED_CONST
-        | WasmFeatures::MULTI_MEMORY
+        | WasmFeatures::MULTI_MEMORY;
+    match profile {
+        ExecutionProfile::Deterministic => base - WasmFeatures::RELAXED_SIMD,
+        #[cfg(test)]
+        ExecutionProfile::RelaxedSimd => base | WasmFeatures::RELAXED_SIMD,
+    }
 }
 
 pub fn validate(bytes: &[u8]) -> Result<()> {
-    if Validator::new_with_features(runtime_profile())
+    validate_with_profile(bytes, ExecutionProfile::Deterministic)
+}
+
+pub(crate) fn validate_with_profile(bytes: &[u8], profile: ExecutionProfile) -> Result<()> {
+    if Validator::new_with_features(runtime_profile(profile))
         .validate_all(bytes)
         .is_err()
     {
-        validate_for_build(bytes)?;
+        validate_build_with_profile(bytes, profile)?;
         bail!(crate::host::Rejection(
             "WebAssembly exception handling is not supported by the Wasmtime runtime".into()
         ));
@@ -66,7 +84,11 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
 // Typed function references, Wasm GC, legacy exceptions and relaxed SIMD
 // remain disabled. Successful compilation does not authorize execution.
 pub(crate) fn validate_for_build(bytes: &[u8]) -> Result<()> {
-    Validator::new_with_features(runtime_profile() | WasmFeatures::EXCEPTIONS)
+    validate_build_with_profile(bytes, ExecutionProfile::Deterministic)
+}
+
+fn validate_build_with_profile(bytes: &[u8], profile: ExecutionProfile) -> Result<()> {
+    Validator::new_with_features(runtime_profile(profile) | WasmFeatures::EXCEPTIONS)
         .validate_all(bytes)
         .map_err(ValidationError)
         .context("invalid WebAssembly or unsupported C0 feature")?;
