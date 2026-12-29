@@ -7,6 +7,21 @@ use std::time::Duration;
 use wasmtime::{Engine, Instance, Module, UpdateDeadline, WasmBacktrace};
 
 pub(super) type Stack = Vec<Option<usize>>;
+const SAMPLE_STACK_FRAMES: usize = 64;
+
+fn profile_engine(sample: bool) -> Result<Engine> {
+    let mut config = host::runtime_config();
+    // Precompiled inputs run once before the counter pass.
+    config.epoch_interruption(sample).generate_address_map(true);
+    if sample {
+        // Wasmtime 48 caps force_capture at its configured backtrace depth.
+        // Preserve the existing profiler-specific limit, not the engine default.
+        config.wasm_backtrace_max_frames(std::num::NonZeroUsize::new(SAMPLE_STACK_FRAMES));
+    }
+    Engine::new(&config)
+        .map_err(anyhow::Error::from)
+        .context("create profiling engine")
+}
 
 // Take one snapshot for all passes so the reported settings describe
 // both the production execution and its instrumented comparison.
@@ -33,14 +48,7 @@ impl Policy {
         sample: bool,
         prefix: &str,
     ) -> Result<(Results, u64, Vec<Stack>)> {
-        let engine = Engine::new(
-            host::runtime_config()
-                // Precompiled inputs run once before the counter pass.
-                .epoch_interruption(sample)
-                .generate_address_map(true),
-        )
-        .map_err(anyhow::Error::from)
-        .context("create profiling engine")?;
+        let engine = profile_engine(sample)?;
         let module = Module::from_binary(&engine, bytes)?;
         let buffers = invocation.prepare(&module)?;
         let mut store = host::store(&engine)?;
@@ -64,7 +72,7 @@ impl Policy {
                 let stack = trace
                     .frames()
                     .iter()
-                    .take(64)
+                    .take(SAMPLE_STACK_FRAMES)
                     .map(|f| {
                         let index = f.func_index();
                         offsets
@@ -774,5 +782,44 @@ fn profile_keeps_guest_labels_without_a_shared_root() -> Result<()> {
     // An unanchored guest path must clear the previously resolved prefix.
     sources.set_root(Path::new(""))?;
     assert_eq!(sources.location(file, 3, 5)?, (file.to_owned(), 3, 5));
+    Ok(())
+}
+
+// Capture at a deterministic host call instead of racing a wall-clock tick.
+// This uses the same sampling engine and stack-capture API as Policy::execute.
+#[test]
+fn profile_sampling_preserves_deep_wasm_stack_frames() -> Result<()> {
+    let engine = profile_engine(true)?;
+    let module = Module::from_binary(
+        &engine,
+        &wat::parse_str(
+            r#"(module
+            (import "test" "capture" (func $capture))
+            (func $deep (export "deep") (param i32)
+                local.get 0
+                if
+                    local.get 0 i32.const 1 i32.sub call $deep
+                else
+                    call $capture
+                end))"#,
+        )?,
+    )?;
+    let mut store = wasmtime::Store::new(&engine, (0usize, false));
+    store.set_fuel(100_000)?;
+    store.set_epoch_deadline(1);
+    let capture =
+        wasmtime::Func::wrap(&mut store, |mut cx: wasmtime::Caller<'_, (usize, bool)>| {
+            let trace = WasmBacktrace::force_capture(&cx);
+            let frames = trace.frames();
+            *cx.data_mut() = (
+                frames.len(),
+                frames.iter().all(|f| f.module_offset().is_some()),
+            );
+        });
+    let instance = Instance::new(&mut store, &module, &[capture.into()])?;
+    instance
+        .get_typed_func::<i32, ()>(&mut store, "deep")?
+        .call(&mut store, 80)?;
+    assert_eq!(*store.data(), (SAMPLE_STACK_FRAMES, true));
     Ok(())
 }
