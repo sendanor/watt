@@ -102,7 +102,7 @@ The following paths are relative to each crate's source root. The original
 review checked crate file checksums and package pins against the native and
 Studio lockfiles. The versions below are available at `9a0afd4`. Check the
 [native limiter](../../../src/host/aggregate.rs) again with the
-[48.0.12 candidate](../../../Cargo.toml#L41).
+[48.0.12 candidate](../../../Cargo.toml#L53).
 
 - **Wasmtime 25.0.3.** `src/runtime/limits.rs:32–91,227–237` defines a
   per-memory builder and byte-valued callbacks. `src/runtime/store.rs:1261–1288`

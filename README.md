@@ -48,7 +48,7 @@ Use `return_call` for direct tail recursion and `return_call_indirect` for dispa
 
 The [native C0 compiler](bootstrap/seed.md#c0-profile) and the [guest compiler](bootstrap/compatibility.md) preserve explicit custom sections in ordinary WAT and remap [branch hints](tests/branch-hints.md) when linking. Other well-formed WAT annotations act as whitespace. Use [`build --strip-custom`](docs/cli.md#omit-custom-sections-from-one-build) to omit all custom sections from one validated production module.
 
-The native and self-hosted compilers can build [standard exception handlers](bootstrap/compatibility.md#exception-handling) for an external engine. Try `target/debug/watt build tests/exceptions.wat.txt -o target/exceptions.wasm`. The current WATT hosts cannot run these modules.
+The native and self-hosted compilers can build [standard exception handlers](bootstrap/compatibility.md#exception-handling) for an external engine. Try `target/debug/watt build tests/exceptions.wat.txt -o target/exceptions.wasm`. For a local pure call or direct WASIp1 command, use the [operator-authorized exception profile](docs/relaxed-simd-profile.md#standard-exception-operator-profile-watt-066). Ordinary execution, WATTLE and Studio decline these modules.
 
 ## Use the CLI written in WATT
 
