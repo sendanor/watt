@@ -4983,7 +4983,10 @@ fn native_lint_ignores_keep_extended_rule_ranges_and_other_findings() {
     }
     let refs: Vec<_> = names.iter().map(String::as_str).collect();
     let reports = lint_simd_batch(&p, &refs);
-    for ((_, _, code, remaining), pair) in cases.iter().zip(reports.chunks_exact(2)) {
+    let (pairs, extra) = reports.as_chunks::<2>();
+    assert!(extra.is_empty());
+    assert_eq!(pairs.len(), cases.len());
+    for ((_, _, code, remaining), pair) in cases.iter().zip(pairs) {
         let active = pair[0]["hints"]
             .as_array()
             .unwrap()
