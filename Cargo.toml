@@ -6,6 +6,10 @@ license = "MIT"
 description = "WATT seed compiler and WebAssembly test runner"
 publish = false
 
+[features]
+# Explicit development experiment; ordinary builds never enable native disk caching.
+test-jit-cache = ["wasmtime/cache"]
+
 [dependencies]
 anyhow = "=1.0.105"
 serde = { version = "=1.0.230", features = ["derive"] }
