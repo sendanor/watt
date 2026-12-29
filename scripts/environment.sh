@@ -177,16 +177,21 @@ index_too_large() (
     cmp "$work/index.before" "$work/index.after"
 )
 
-# Keep synthetic files off the two restart paths. Only the combined
-# selection crosses 1 MiB when one space is appended to the second file.
+# Keep synthetic files off the two restart paths. Add one byte at a time
+# to check the selections immediately below, at and above 1 MiB.
 index_boundary() (
     disk="$work/index-limit.wdisk"
     cp "$work/image.wdisk" "$disk"
-    for name in left right; do
-        printf '%-524288s' "(module (func (export \"$name\")))" > "$work/$name.watt"
-        test "$(wc -c < "$work/$name.watt")" -eq 524288
-        "$watt" disk put "$disk" "$name.watt" "$work/$name.watt"
-    done
+    printf '%-524288s' '(module (func (export "left")))' > "$work/left.watt"
+    printf '%-524287s' '(module (func (export "right")))' > "$work/right.watt"
+    test "$(wc -c < "$work/left.watt")" -eq 524288
+    test "$(wc -c < "$work/right.watt")" -eq 524287
+    "$watt" disk put "$disk" left.watt "$work/left.watt"
+    "$watt" disk put "$disk" right.watt "$work/right.watt"
+    index_batch "$work" index-limit-minus-one.json left.watt right.watt
+    printf ' ' >> "$work/right.watt"
+    test "$(wc -c < "$work/right.watt")" -eq 524288
+    "$watt" disk put "$disk" right.watt "$work/right.watt"
     index_batch "$work" index-limit.json left.watt right.watt
     printf ' ' >> "$work/right.watt"
     test "$(wc -c < "$work/right.watt")" -eq 524289
@@ -215,6 +220,6 @@ disk="$work/checkout"
 test "$(shell run linked.wasm)" = 8
 exercise
 diff -r "$work/tree/files" "$disk/files"
-(cd "$work" && sha256sum index.json index-source.json index-limit.json)
+(cd "$work" && sha256sum index.json index-source.json index-limit-minus-one.json index-limit.json)
 cp "$work/inputs.sha256" target/mvp2-inputs.sha256
 echo "PASS offline guest bootstrap, shell, local linking, suites and both restarts"

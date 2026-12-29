@@ -12,6 +12,10 @@ type Result<T> = std::result::Result<T, Error>;
 fn fault(message: &'static str) -> Error {
     Error::new(message)
 }
+// Wasmi already returns the editor's error type.
+fn guest_result<T>(result: Result<T>) -> Result<T> {
+    result
+}
 fn host_error(error: Error) -> Error {
     error
 }

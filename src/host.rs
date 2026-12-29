@@ -967,14 +967,12 @@ fn execute_command(
     store.set_fuel(fuel.limit)?;
     let mut linker = wasmtime::Linker::new(engine);
     if allow_ai {
-        linker.func_wrap(
-            ai::ABI,
-            "generate",
+        let generate_host =
             |caller: wasmtime::Caller<'_, Command>, input, length, output, capacity| {
                 ai::generate(caller, input, length, output, capacity)
                     .map_err(wasmtime::Error::from_anyhow)
-            },
-        )?;
+            };
+        linker.func_wrap(ai::ABI, "generate", generate_host)?;
     }
     p1::add_to_linker_sync(&mut linker, |state: &mut Command| &mut state.wasi)?;
     if store.data().mount.is_some() {

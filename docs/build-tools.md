@@ -189,10 +189,33 @@ recorded 20 distinct tests. This changes the Linux inventory from 604 to
 inventory. The worker acceptance still requires a complete profile union.
 
 Admit work by physical host. Count VMs on that host together. Check CPU
-placement, available memory, disk and pressure before running at most
-two one-CPU workers in one heavy gate. Bound list and execution time,
-reap child processes on cancellation and isolate discovery profiles.
-Record queue, setup, execution and reporting wall time and CPU separately.
+placement, available memory, disk and pressure against the aggregate
+admitted jobs. A constrained host can use a conservative operator
+policy; do not impose an arbitrary universal worker count.
+
+Distinguish a build or other mutable setup from a test of already sealed,
+read-only artifacts. The former leases only its actual mutable resources.
+The latter uses a private scratch directory, profile and output path; it
+may start while the former is running when the aggregate resources and
+nonoverlapping access are independently verified. An exclusive build
+cache lease must not become a host-wide test mutex. A job that cannot
+prove its immutable inputs, independent scratch or resource budget waits
+or fails with the specific reason. Do not bypass an actual conflicting
+lease. An authorized SSH worker applies the same admission policy.
+
+Schedule eligible short checks promptly while preserving progress of
+older heavy jobs. Expose both queue time and execution time in status
+and receipts. A deterministic scheduler regression must demonstrate that
+a short job on sealed objects begins before an independent long build
+ends when resources suffice, that jobs sharing mutable resources do not
+overlap, and that insufficient CPU, memory or disk, cancellation and
+worker loss release or retain the appropriate lease safely. Multiple
+worktrees on the same host must share admission state. No job may skip
+its assertions merely because another job performed a test. Keep queue,
+setup, execution and reporting wall time and CPU separate.
+
+Bound list and execution time, reap child processes on cancellation and
+isolate discovery profiles.
 
 Compare the complete expected inventory to actual case and profile IDs.
 Reject missing, duplicate, empty, wrong-job or wrong-build evidence.
@@ -217,10 +240,13 @@ no fresh coverage.
    simultaneous jobs. Test no automatic write-back, path/digest/size
    rejection, unauthorized or cross-job retrieval, existing-file
    protection, interrupted transfer cleanup and atomic publication.
-3. **Isolated execution.** Independently verify worker resource limits,
-   queue and cancellation/restart accounting, no missing/duplicate test
-   cases, unchanged original assertions, and correct receipts. Verify
-   immutable setup reuse without sharing mutable state or test verdicts.
+3. **Isolated execution and admission.** Independently verify worker
+   resource limits, resource-specific leases, independent short and
+   heavy job progress, queue and cancellation/restart accounting, no
+   missing/duplicate test cases, unchanged original assertions, and
+   correct receipts. Verify immutable setup reuse without sharing mutable
+   state or test verdicts. Demonstrate and measure these controls on a
+   host with jobs from separate worktrees.
 4. **SSH worker.** With an owner-authorized destination, attach a real
    compatible worker using normal SSH, verify host key and bounded
    stdio protocol, transfer exact snapshots/artifacts, reject wrong

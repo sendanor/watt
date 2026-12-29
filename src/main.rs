@@ -159,7 +159,7 @@ fn module_name(path: &Path) -> Result<&str> {
     ensure!(binary(path), "disk execution requires a .wasm module");
     path.to_str().context("invalid module path")
 }
-
+// TODO WATT-143 Admit build jobs against shared resource reservations before launch.
 fn cli(args: Vec<String>) -> Result<u8> {
     if help::show(&args)? {
         return Ok(0);
