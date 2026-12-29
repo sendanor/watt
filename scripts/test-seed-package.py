@@ -184,6 +184,52 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 seed.isolated_environment(Path(work))
 
+    def test_only_reviewed_ordinary_binaries_may_use_test_threads(self):
+        names = ["accept", "reject"]
+        safe = {"ai", "cli", "environment", "guest_coverage", "measure", "source_tools"}
+        suites = {"ordinary": dict.fromkeys(safe | {"watt", "qa_regressions", "new_target"}, names),
+                  "threads": {"environment": names}}
+        with patch.object(seed.os, "sched_getaffinity", return_value={4, 5, 6}), \
+                patch.dict(seed.os.environ, {"PATH": "/bin"}, clear=True):
+            self.assertEqual(seed.test_settings(suites)["parallel_targets"], {})
+            seed.os.environ.update(WATT_SEED_TEST_THREADS="3", CARGO_BUILD_JOBS="2",
+                                   RUST_TEST_THREADS="1", RAYON_NUM_THREADS="1")
+            plan = seed.test_settings(suites) | {"suites": suites}
+            self.assertEqual(plan["parallel_targets"], dict.fromkeys(safe, 2))
+            self.assertEqual(plan["build_jobs"], 2)
+            offline.check_reservation(plan)
+            for name in safe:
+                self.assertEqual(offline.target_args(plan, "ordinary", name),
+                                 (2, ["--test-threads=2", "--show-output", "--color", "never"]))
+            for name in ("watt", "qa_regressions", "new_target"):
+                self.assertEqual(offline.target_args(plan, "ordinary", name), (1, []))
+            self.assertEqual(offline.target_args(plan, "threads", "environment"), (1, []))
+            for key in ("CARGO_BUILD_JOBS", "WATT_SEED_TEST_THREADS"):
+                for bad in ("0", "4", "-1", "1x"):
+                    with patch.dict(seed.os.environ, {key: bad}), self.assertRaises(ValueError):
+                        seed.test_settings(suites)
+            for field in ("build_jobs", "seed_test_threads", "affinity"):
+                with self.assertRaises(ValueError):
+                    offline.check_reservation(plan | {field: [0, 1, 2] if field == "affinity" else 4})
+            with self.assertRaises(ValueError):
+                offline.target_args(plan | {"parallel_targets": {"cli": 3}}, "ordinary", "cli")
+            for key in ("RUST_TEST_THREADS", "RAYON_NUM_THREADS"):
+                with patch.dict(seed.os.environ, {key: "2"}), self.assertRaises(ValueError):
+                    seed.isolated_environment(Path("unused"))
+
+    def test_parallel_output_needs_unique_starts_and_terminal_successes(self):
+        names = ["accept", "reject"]
+        log = (b"running 2 tests\ntest reject - should panic ... ok\n"
+               b"test accept ... native output\nok\n\nsuccesses:\n\nsuccesses:\n"
+               b"    reject\n    accept\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; "
+               b"0 measured; 0 filtered out; finished in 0.01s\n")
+        offline.passed(log, names, parallel=True)
+        for before, after in [(b"    accept", b""), (b"    reject", b"    accept"),
+                              (b"    reject", b"    wrong"), (b"test accept", b"test reject"),
+                              (b"0 filtered out", b"1 filtered out")]:
+            with self.assertRaises(ValueError):
+                offline.passed(log.replace(before, after), names, parallel=True)
+
     def test_discovery_and_the_terminal_result_are_both_required(self):
         names = ["accept", "reject"]
         offline.listed("reject: test\naccept: test", names)
@@ -431,10 +477,41 @@ fn rejection_probe() {
             seed.write(fixture, name, (here.parent / name).read_bytes())
         (fixture / "vendor").mkdir()
         tests = {"ordinary": {"seed_smoke": ["unit_probe"], "named_case": ["rejection_probe"]}}
+        if seed.admitted("WATT_SEED_TEST_THREADS") > 1:
+            # One process, one immutable setup and two overlapping libtest
+            # cases. A timeout panic cannot satisfy the expected rejection.
+            seed.write(fixture, "tests/environment.rs", b"""
+use std::{io::Write, sync::{OnceLock, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
+static READY: OnceLock<AtomicUsize> = OnceLock::new();
+fn meet() {
+    let count = READY.get_or_init(|| AtomicUsize::new(0));
+    count.fetch_add(1, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count.load(Ordering::SeqCst) != 2 {
+        assert!(Instant::now() < deadline, "other case did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+#[test]
+fn direct_output() {
+    writeln!(std::io::stdout(), "direct fixture output").unwrap();
+    meet();
+}
+#[test]
+#[should_panic(expected = "expected overlap rejection")]
+fn rejected() {
+    meet();
+    panic!("expected overlap rejection");
+}
+""")
+            tests["ordinary"]["environment"] = ["direct_output", "rejected"]
         result = seed.run_frozen(fresh, fixture, seed.frozen_commands([]), tests)
         print((result / "platform.json").read_text())
         print((result / "ordinary.log").read_text())
-        print("PASS isolated dependency-free Cargo smoke (2 probes only)")
+        if "environment" in tests["ordinary"]:
+            print((result / "ordinary/environment.json").read_text())
+        count = sum(map(len, tests["ordinary"].values()))
+        print(f"PASS isolated dependency-free Cargo smoke ({count} probes only)")
 
 
 if __name__ == "__main__":

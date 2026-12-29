@@ -92,7 +92,7 @@ def listed(data, expected):
     require(names and sorted(names) == expected, "actual frozen test names differ")
 
 
-def passed(data, names):
+def passed(data, names, parallel=False):
     # The binary just listed every name. Run it unfiltered and check the
     # terminal summary even when a test writes directly to the stdout stream.
     started = re.findall(rb"^test ([a-zA-Z0-9_:]+)(?: - should panic)? \.\.\.", data, re.MULTILINE)
@@ -102,6 +102,31 @@ def passed(data, names):
     summary = (f"test result: ok. {count} passed; 0 failed; 0 ignored; "
                "0 measured; 0 filtered out;").encode()
     require(len(summaries) == 1 and summaries[0].startswith(summary), "incomplete frozen results")
+    if parallel:
+        # Parallel libtest reports completion in arbitrary order. Cross-check
+        # its terminal success list, independent of direct child output.
+        _, heading, tail = data.rpartition(b"\nsuccesses:\n")
+        rows, marker, _ = tail.partition(b"\ntest result: ")
+        actual = sorted(line for line in rows.splitlines() if line)
+        require(heading and marker and actual == [b"    " + n.encode() for n in names],
+                "unexpected parallel success list")
+
+
+def check_reservation(plan):
+    require(sorted(os.sched_getaffinity(0)) == plan["affinity"]
+            and 1 <= plan["build_jobs"] <= len(plan["affinity"])
+            and 1 <= plan["seed_test_threads"] <= len(plan["affinity"])
+            and os.environ["CARGO_BUILD_JOBS"] == str(plan["build_jobs"])
+            and os.environ["RUST_TEST_THREADS"] == os.environ["RAYON_NUM_THREADS"] == "1",
+            "offline reservation changed")
+
+
+def target_args(plan, mode, name):
+    threads = plan["parallel_targets"].get(name, 1) if mode == "ordinary" else 1
+    require(1 <= threads <= min(plan["seed_test_threads"], len(plan["suites"][mode][name])),
+            "invalid frozen target limits")
+    flags = [f"--test-threads={threads}", "--show-output", "--color", "never"] if threads > 1 else []
+    return threads, flags
 
 
 def target(plan, mode, binary):
@@ -114,15 +139,21 @@ def target(plan, mode, binary):
     require(re.fullmatch(r"[a-f0-9]+", suffix) and names, "unexpected Cargo test binary")
     receipt = Path(os.environ["HOME"]).parent / "evidence" / mode / f"{name}.json"
     require(not receipt.exists(), "duplicate frozen target")
+    check_reservation(plan)
+    threads, flags = target_args(plan, mode, name)
     before = digest(binary)
     listed(output(binary, "--list", "--format", "terse"), names)
     require(before == digest(binary), "test changed during discovery")
-    process = subprocess.run([binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    argv = [str(binary), *flags]
+    start = time.monotonic_ns()
+    process = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    elapsed = time.monotonic_ns() - start
     sys.stdout.buffer.write(process.stdout)
     process.check_returncode()
-    passed(process.stdout, names)
+    passed(process.stdout, names, parallel=threads > 1)
     require(before == digest(binary), "test changed during execution")
-    save(receipt, {"names": names, "binary_sha256": before, "exit": process.returncode})
+    save(receipt, {"names": names, "binary_sha256": before, "exit": process.returncode,
+                   "threads": threads, "argv": argv, "elapsed_ns": elapsed})
 
 
 def products(directory, mode, cargo):
@@ -167,6 +198,7 @@ def run(plan, pin):
          "test_threads": os.environ["RUST_TEST_THREADS"], "rayon_threads": os.environ["RAYON_NUM_THREADS"]})
     cargo = tomllib.loads(Path("Cargo.toml").read_text())
     for mode, command in plan["commands"].items():
+        check_reservation(plan)
         env = os.environ.copy()
         expected = plan["suites"].get(mode)
         if expected:

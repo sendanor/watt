@@ -520,16 +520,36 @@ def test_suites(commands, ordinary):
     return suites
 
 
+# Only integration tests with independent projects and immutable per-process
+# setup. Keep shared service state, nested Cargo and optional commands serial.
+PARALLEL_TARGETS = {"ai", "cli", "environment", "guest_coverage", "measure", "source_tools"}
+
+
+def admitted(key):
+    value = os.environ.get(key, "1")
+    require(re.fullmatch(r"[1-9][0-9]*", value) and int(value) <= len(os.sched_getaffinity(0)),
+            f"invalid reservation for {key}")
+    return int(value)
+
+
+def test_settings(suites):
+    limit = admitted("WATT_SEED_TEST_THREADS")
+    return {"affinity": sorted(os.sched_getaffinity(0)), "build_jobs": admitted("CARGO_BUILD_JOBS"),
+            "seed_test_threads": limit,
+            "parallel_targets": {name: min(limit, len(names))
+                                 for name, names in suites["ordinary"].items()
+                                 if name in PARALLEL_TARGETS and min(limit, len(names)) > 1}}
+
+
 def isolated_environment(root):
     # Do not forward credentials, tool wrappers, flags, Cargo settings, WATT
     # caches or host sockets. Keep the job's already allocated CPU limits.
     env = {"PATH": os.environ["PATH"], "CARGO_NET_OFFLINE": "true", "LC_ALL": "C",
            "CARGO_TERM_COLOR": "never"}
-    for key in ("CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "RAYON_NUM_THREADS"):
-        value = os.environ.get(key, "1")
-        require(re.fullmatch(r"[1-9][0-9]*", value) and int(value) <= len(os.sched_getaffinity(0)),
-                f"invalid reservation for {key}")
-        env[key] = value
+    env["CARGO_BUILD_JOBS"] = str(admitted("CARGO_BUILD_JOBS"))
+    for key in ("RUST_TEST_THREADS", "RAYON_NUM_THREADS"):
+        require(admitted(key) == 1, f"{key} must stay at one for the offline suite")
+        env[key] = "1"
     for key, name in (("HOME", "h"), ("CARGO_HOME", "cargo"), ("CARGO_TARGET_DIR", "build"),
                       ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "tmp")):
         path = root / name
@@ -543,7 +563,7 @@ def run_frozen(root, extracted, commands, suites):
     env = isolated_environment(root)
     evidence = root / "evidence"
     evidence.mkdir(mode=0o700)
-    plan = {"commands": commands, "suites": suites, "outer_net": os.readlink("/proc/self/ns/net"),
+    plan = {**test_settings(suites), "commands": commands, "suites": suites, "outer_net": os.readlink("/proc/self/ns/net"),
             "uid": os.getuid(), "gid": os.getgid()}
     require(plan["uid"] != 0, "offline checks require an unprivileged user")
     data = json.dumps(plan).encode()
@@ -570,7 +590,14 @@ def run_frozen(root, extracted, commands, suites):
             check_thread_tests(log)
         for name, names in suites.get(mode, {}).items():
             record = json.loads((evidence / mode / f"{name}.json").read_bytes())
+            threads = plan["parallel_targets"].get(name, 1) if mode == "ordinary" else 1
+            flags = [f"--test-threads={threads}", "--show-output", "--color", "never"] if threads > 1 else []
+            binary = Path(record["argv"][0])
             require(record["names"] == names and record["exit"] == 0
+                    and record["threads"] == threads and record["argv"][1:] == flags
+                    and binary.parent == root / "build/debug/deps"
+                    and re.fullmatch(re.escape(name) + "-[0-9a-f]+", binary.name)
+                    and type(record["elapsed_ns"]) is int and record["elapsed_ns"] > 0
                     and re.fullmatch("[a-f0-9]{64}", record["binary_sha256"]),
                     f"frozen target evidence differs: {name}")
     return evidence
