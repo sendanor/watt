@@ -4,7 +4,7 @@
 
 `watt run FILE` defaults to `deterministic`. Explicit
 `--wasm-profile deterministic` uses that same path. The ordinary CLI
-recognizes `relaxed-simd`, `exceptions` and `memory64` but refuses to
+recognizes `relaxed-simd`, `exceptions`, `memory64` and `gc` but refuses to
 authorize them, even when built with the optional feature. It rejects
 unknown and repeated selections. Neither a request argument, an environment
 variable nor a module can enable a profile.

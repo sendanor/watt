@@ -1085,7 +1085,7 @@ fn gc_requires_the_dedicated_pure_grant_and_is_never_inherited() {
     assert!(!denied.contains("read missing.wasm"));
     for (args, reason) in [
         (
-            vec!["run", "missing.wat", "--wasm-profile", "gc"],
+            vec!["run", "missing.txt", "--wasm-profile", "gc"],
             "gc requires a pure native .wasm",
         ),
         (
@@ -1196,5 +1196,123 @@ fn gc_operator_enforces_combined_heap_capacity_fuel_and_fresh_stores() {
         error.contains("() -> i32") && !error.contains("unreachable"),
         "{error}"
     );
+    assert!(!p.0.join("cache").exists());
+}
+
+// The operator may compile a closed graph in memory for one pure run.
+// Ordinary execution and persistent build output have no such grant.
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_operator_compiles_explicit_local_sources_with_checked_recursive_types() {
+    let p = Project::new("gc-source-operator");
+    let tree = include_str!("gc/tree.wat.txt");
+    let tree = tree.replace(
+        "(func (export \"visit\")",
+        "(func $visit (export \"visit\")",
+    );
+    let source = format!(
+        "{}\n  (func (export \"main\") (result i32) i32.const 0 call $visit)
+        (func (export \"null\") (result i32) i32.const 1 call $visit)
+        (func (export \"bounds\") (result i32) i32.const 2 call $visit)
+        (func (export \"i31\") (result i32) i32.const -1 ref.i31 i31.get_u))",
+        tree.trim_end().strip_suffix(')').unwrap()
+    );
+    p.put("tree.watt", &source);
+    p.put("prior.wasm", "existing product");
+    let invoke = |name, status| {
+        operator(
+            &p,
+            &["run", "tree.watt", "--wasm-profile", "gc", "--invoke", name],
+            status,
+            &[],
+        )
+    };
+    for (name, value) in [
+        ("main", "42\n"),
+        ("nullable", "1\n"),
+        ("i31", "2147483647\n"),
+    ] {
+        assert_eq!(invoke(name, 0), value);
+    }
+    for name in ["wrong_type", "null", "bounds"] {
+        let diagnostic = invoke(name, 2);
+        assert!(
+            diagnostic.contains("execution failed"),
+            "{name}: {diagnostic}"
+        );
+    }
+    let run = ["run", "tree.watt", "--wasm-profile", "gc"];
+    let fuel = operator(&p, &run, 2, &[("WATT_RUN_FUEL", "1")]);
+    assert!(fuel.contains("fuel"), "{fuel}");
+    let memory = operator(&p, &run, 2, &[("WATT_MEMORY_BYTES", "1")]);
+    assert!(!memory.is_empty());
+    assert_eq!(operator(&p, &run, 0, &[]), "42\n");
+    p.put(
+        "library.watt",
+        r#"(module (rec (type $A (struct)) (type $F (func (result i32))))
+      (func (export "value") (type $F) i32.const 42))"#,
+    );
+    let linked = r#"(module (rec (type $A (struct)) (type $F (func (result i32))))
+      (import-source "library.watt" "value" (func $x (type $F)))
+      (global $g (ref $F) (ref.func $x))
+      (func (export "main") (result i32) global.get $g call_ref $F))"#;
+    p.put("entry.watt", linked);
+    let linked_args = ["run", "entry.watt", "--wasm-profile", "gc"];
+    assert_eq!(operator(&p, &linked_args, 0, &[]), "42\n");
+    p.put(
+        "entry.watt",
+        &linked.replace("(struct)", "(struct (field i32))"),
+    );
+    let error = operator(&p, &linked_args, 2, &[]);
+    assert!(
+        error.contains("type") && !error.contains("execution failed"),
+        "{error}"
+    );
+
+    let scalar = include_str!("../examples/hello.wat");
+    p.put("ordinary.wat", scalar);
+    assert_eq!(p.cli(&["run", "ordinary.wat"], 0), "42\n");
+    assert!(p.cli(&run, 2).contains("gc is not authorized"));
+    assert!(!p
+        .cli(&["build", "tree.watt", "-o", "prior.wasm"], 2)
+        .is_empty());
+    assert_eq!(p.read("prior.wasm"), b"existing product");
+    assert_eq!(p.read("tree.watt"), source.as_bytes());
+    assert!(!p.0.join("cache").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_operator_rejects_bad_sources_before_execution_and_keeps_authority_local() {
+    let p = Project::new("gc-source-denials");
+    let run = ["run", "case.wat", "--wasm-profile", "gc"];
+    for (text, reason) in [
+        ("(module (type $S (struct (field i32))) (func i64.const 42 struct.new $S drop))","type mismatch"),
+        ("(module (type $S (struct (field i32))) (func (param (ref $S)) local.get 0 i32.const 1 struct.set $S 0))","immutable"),
+        ("(module (type $A (array i32)) (func (param (ref $A)) local.get 0 i32.const 0 i32.const 1 array.set $A))","immutable"),
+        ("(module (type $A (array (ref i31))) (func ref.null i31 array.new_fixed $A 1 drop))","type mismatch"),
+    ] {
+        p.put("case.wat",text);
+        let diagnostic = operator(&p,&run,2,&[]);
+        assert!(diagnostic.contains(reason) && !diagnostic.contains("execution failed"),"{diagnostic}");
+        assert_eq!(p.read("case.wat"),text.as_bytes());
+    }
+    for option in ["--wasi", "--root", "--disk", "--allow-git", "-o"] {
+        let denied = operator(
+            &p,
+            &["run", "missing.wat", "--wasm-profile", "gc", option],
+            2,
+            &[],
+        );
+        assert!(denied.contains("pure native run"), "{denied}");
+    }
+    assert!(p
+        .cli(&["run", "missing.wat", "--wasm-profile", "gc"], 2)
+        .contains("gc is not authorized"));
+    p.put(
+        "case.wat",
+        r#"(module (func (export "main") (result i32) i32.const 42 ref.i31 i31.get_s))"#,
+    );
+    assert_eq!(operator(&p, &run, 0, &[]), "42\n");
     assert!(!p.0.join("cache").exists());
 }

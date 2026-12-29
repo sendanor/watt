@@ -53,7 +53,7 @@ impl<'a> OperatorRun<'a> {
     }
 }
 
-const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile gc [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile memory64 [--invoke NAME]\n       watt-native-profile profile FILE.wasm --wasm-profile memory64 [--invoke NAME] [--arg VALUE] [--iterations N] [--no-sampling]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. Only the memory64 profile admits raw measured execution with a JSON report on stdout. No build, test, proof, benchmark or output file transport.";
+const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile gc [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile memory64 [--invoke NAME]\n       watt-native-profile profile FILE.wasm --wasm-profile memory64 [--invoke NAME] [--arg VALUE] [--iterations N] [--no-sampling]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nGC source runs compile local .wat or .watt files in memory on Linux.\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. Only the memory64 profile admits raw measured execution with a JSON report on stdout. No build, test, proof, benchmark or output file transport.";
 
 // This is a separate operation grant, not permission to measure arbitrary
 // selected profiles. Reject every option outside the raw profile grammar
@@ -221,7 +221,14 @@ fn execute(args: &[String]) -> Result<u8> {
         }
         RequestedWasmProfile::Exceptions => OperatorProfile::Exceptions,
         RequestedWasmProfile::Gc => {
-            ensure!(crate::binary(path), "gc requires a pure native .wasm run");
+            ensure!(
+                crate::binary(path)
+                    || matches!(
+                        path.extension().and_then(|v| v.to_str()),
+                        Some("wat" | "watt")
+                    ),
+                "gc requires a pure native .wasm, .wat or .watt run"
+            );
             OperatorProfile::Gc
         }
         RequestedWasmProfile::Memory64 => {
@@ -263,6 +270,10 @@ fn execute(args: &[String]) -> Result<u8> {
         read_profile_bytes(path)?
     } else if crate::binary(path) {
         crate::read(path)?
+    } else if matches!(profile, OperatorProfile::Gc) {
+        // A selected source operation produces bytes for this invocation
+        // only. Never hand GC input to the ordinary workspace or cache.
+        crate::compiler::build_gc_source(path)?
     } else {
         crate::load(path, Path::new("."))?
     };

@@ -8,15 +8,8 @@ use wasmtime::{Collector, Engine, Instance, Module, Store};
 // host does. This selected profile adds typed references and GC ONLY to the
 // exact stock baseline. Other optional profiles must not compose implicitly.
 fn validate(bytes: &[u8]) -> Result<()> {
-    use wasmparser::{Validator, WasmFeatures as F};
-    let allowed = (F::WASM2
-        | F::TAIL_CALL
-        | F::EXTENDED_CONST
-        | F::MULTI_MEMORY
-        | F::FUNCTION_REFERENCES
-        | F::GC)
-        - F::RELAXED_SIMD
-        - F::EXCEPTIONS;
+    use wasmparser::Validator;
+    let allowed = crate::compiler::gc_operator_features();
     Validator::new_with_features(allowed)
         .validate_all(bytes)
         .map_err(|error| {

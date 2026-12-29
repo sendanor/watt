@@ -7130,3 +7130,63 @@ test("ordinary Studio declines both shared pages and atomic instructions", async
   assert.equal(control.structuredContent.output, "42");
   assert.equal((await shell("run plain.wasm")).output, "42");
 });
+
+// WATT-067. Run the existing recursive-group reference in V8 first.
+// Studio must decline both its bytes and source without changing the owner disk.
+test("ordinary Studio declines recursive GC without changing the disk", async () => {
+  const owner = "gc-boundary";
+  const source = read(new URL("../tests/gc/tree.wat.txt", import.meta.url), "utf8");
+  const tree = Buffer.from(
+    "0061736d01000000011c044e025f027f016301005e63000060016e017f60017f017f6000017f0307060203040403030735050576697369740001086e756c6c61626c6500020a77726f6e675f747970650003067369676e6564000408756e7369676e656400050a69060b002000fb1600fb0200000b37010263004129d001fb0000210141002001d000fb080102fb0000210220012001100041016afb0500002002fb0200012000fb0b0110000b0800d06efb1700d10b0800412afb1c10000b08002000fb1cfb1d0b08002000fb1cfb1e0b004b046e616d65010701000472656164022804000100046974656d01030005696e64657801046c6561660204726f6f74040100016e050100016e04110200044e6f646501084368696c6472656e", "hex",
+  );
+  const ref = new WebAssembly.Instance(new WebAssembly.Module(tree)).exports;
+  assert.equal(ref.nullable(), 1);
+  assert.equal(ref.visit(0), 42);
+  assert.throws(() => ref.visit(2), WebAssembly.RuntimeError);
+  const files = {
+    "tree.wat": source,
+    "plain.wat": '(module (func (export "main") (result i32) i32.const 42))',
+  };
+  const artifacts = {
+    "tree.wasm": encode(tree),
+    "plain.wasm": encode(Buffer.from("0061736d010000000105016000017f03020100070801046d61696e00000a06010400412a0b", "hex")),
+  };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
+  const snapshot = () => [
+    db.prepare("SELECT * FROM disks WHERE owner=?").all(owner),
+    db.prepare("SELECT * FROM disk_parts WHERE owner=? ORDER BY path").all(owner),
+  ];
+  const before = snapshot();
+  const shell = async (raw, fields = {}) => {
+    const result = await post({ action: "shell", raw, revision: 1, ...fields }, owner);
+    assert.deepEqual(snapshot(), before);
+    return result;
+  };
+  assert.equal((await shell("run plain.wasm")).output, "42");
+  const command = "run --invoke nullable tree.wasm";
+  const raw = await shell(command);
+  const forged = await shell(command, { wasmProfile: "gc" });
+  const rejected = await shell("build tree.wat plain.wasm");
+  const fromSource = await tool("run", { path: "tree.wat" }, owner);
+  assert.deepEqual(snapshot(), before);
+  const unknown = await rpc("tools/call", {
+    name: "run", arguments: { path: "plain.wat", wasmProfile: "gc" },
+  }, owner);
+  assert.deepEqual(snapshot(), before);
+  const control = await tool("run", { path: "plain.wat" }, owner);
+  assert.deepEqual(snapshot(), before);
+  assert.equal((await shell("run plain.wasm")).output, "42");
+  assert.equal(control.structuredContent.revision, 1);
+  assert.equal(control.structuredContent.output, "42");
+  assert.equal(raw.passed, false);
+  assert.equal(raw.revision, 1);
+  assert.deepEqual(forged, raw);
+  assert.match(raw.output, /^Error: .*gc.*(?:not enabled|must be enabled|requires|enabled)/i);
+  const offset = Buffer.byteLength(source.slice(0, source.indexOf("(rec")));
+  assert.equal(offset, 148);
+  assert.ok(rejected.error.endsWith("tree.wat: compiler: invalid or unsupported source near byte " + offset));
+  assert.equal(fromSource.isError, true);
+  assert.equal(fromSource.content[0].text, "Wasm execution failed.");
+  assert.equal(fromSource.structuredContent, undefined);
+  assert.equal(unknown.error?.code, -32602);
+});

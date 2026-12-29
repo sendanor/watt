@@ -47,6 +47,8 @@ OPERATOR_TESTS = {
     b"gc_operator_enforces_combined_heap_capacity_fuel_and_fresh_stores",
 }
 LINUX_OPERATOR_TESTS = {
+    b"gc_operator_compiles_explicit_local_sources_with_checked_recursive_types",
+    b"gc_operator_rejects_bad_sources_before_execution_and_keeps_authority_local",
     b"operator_memory64_profile_reports_exact_mixed_growth_and_numeric_results",
     b"operator_memory64_profile_refuses_ungranted_routes_and_withholds_reports_on_traps",
 }
