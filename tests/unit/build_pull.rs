@@ -47,6 +47,19 @@ fn remote_products_match_the_receipt_manifest_and_both_limits() -> Result<()> {
     let other = Product::new("module.wasm", "application/wasm", b"01234567".to_vec());
     assert!(other.info.check_listing("module.wasm", &list).is_err());
     assert!(other.verified().is_err());
+    // A module header followed by an incomplete type section has an honest
+    // length and digest. Reject the payload without trying to run it.
+    let truncated = Product::new(
+        "module.wasm",
+        "application/wasm",
+        [MODULE, &[1, 1]].concat(),
+    );
+    check_manifest(&result, std::slice::from_ref(&truncated.info), 10)?;
+    assert!(truncated
+        .verified()
+        .unwrap_err()
+        .to_string()
+        .contains("invalid WebAssembly"));
     assert!(check_manifest(&result, &list, 9).is_err());
     result.identity.limits.output_bytes = 9;
     assert!(check_manifest(&result, &list, 10).is_err());

@@ -118,10 +118,16 @@ impl Artifact {
                 && self.sha256 == format!("{:x}", Sha256::digest(bytes)),
             "artifact length or digest mismatch"
         );
-        ensure!(
-            self.name != "module.wasm" || bytes.starts_with(b"\0asm\x01\0\0\0"),
-            "expected a WebAssembly module"
-        );
+        if self.name == "module.wasm" {
+            // Validate the entire build product before exposing or installing
+            // it. A correct digest can still describe a malformed module.
+            // Use the build profile so a compile-only feature stays portable.
+            ensure!(
+                bytes.starts_with(b"\0asm\x01\0\0\0"),
+                "expected a WebAssembly module"
+            );
+            crate::compiler::validate_for_build(bytes)?;
+        }
         Ok(())
     }
 }
