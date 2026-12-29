@@ -102,13 +102,18 @@ python3 -IB tests/build-service/overlap.py "$WATT" "$A" "$B" "$C" "$D" \
 `--natural` requires `--saved-test DIR` and excludes `--barrier`. All
 four paths must resolve. Only A and C policies are read and only those
 two services start. Once the observer sees A's long build running, it
-submits `suite.wasm` once through the CLI. Require C's actual child,
+submits `suite.wasm` once through the CLI. Add `--short-mcp` to submit
+C through the same project's stdio MCP service instead. Read the job
+through the CLI using that service's socket. Require C's actual child,
 its exit observed through a Linux pidfd and its reaping while A's child
 is still live. Check A's active ledger claim throughout these events.
 A job status or delayed collection of a receipt cannot establish that
 ordering. Check C's receipt and actual stdout against `manifest.json`,
 including exactly `PASS test_main (1)` and `PASS test_add (1)` in order.
-Verify the retrieved A module returns 4096 after the observation.
+Verify that A is still executing after C's complete result and artifact
+have been retrieved and checked. Record the time from submission through
+that check separately from child execution time. Verify the retrieved A
+module returns 4096 after the observation.
 A missed overlap is inconclusive. Keep the evidence and avoid adding
 delays or treating this observation as a speed measurement.
 

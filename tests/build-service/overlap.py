@@ -223,20 +223,29 @@ def snapshot(name, expected, count):
             assert (int(dev), int(ino)) == (m.st_dev, m.st_ino)
 
 
-def spawn(k, tag, args, is_server=False):
+def spawn(k, tag, args, is_server=False, frames=None):
     global sequence
     sequence += 1
     key = f"{sequence:03d}-{k}-{tag}"
     env = os.environ.copy()
-    if is_server:
+    if frames is not None:
+        save(key + ".in", frames)
+    if is_server or frames is not None:
         env.pop("WATT_BUILD_SOCKET", None)
     else:
         env["WATT_BUILD_SOCKET"] = cfg[k]["socket"]
     assert identity(cli) == seal
+    stdin = subprocess.PIPE if is_server or frames is not None else subprocess.DEVNULL
     with (evidence / (key + ".out")).open("xb") as out, (evidence / (key + ".err")).open("xb") as err:
         proc = subprocess.Popen([cli, "build", *args], env=env, stdout=out, stderr=err,
-                                start_new_session=True, stdin=subprocess.PIPE if is_server else subprocess.DEVNULL)
+                                start_new_session=True, stdin=stdin)
     children[key] = proc
+    if frames is not None:
+        # Send all three lines in one pipe write and immediately signal EOF.
+        # Never wait for the MCP reply before observing the actual worker.
+        with proc.stdin:
+            written = os.write(proc.stdin.fileno(), frames)
+            assert written == len(frames)
     if is_server:
         servers[k] = proc
     event("spawn", key=key, pid=proc.pid, args=args, cpus=sorted(os.sched_getaffinity(proc.pid)) if is_server else None)
@@ -385,12 +394,45 @@ def reap(k):
     event("reaped", service=k, pid=pid)
 
 
+MCP_VERSION = "2025-11-25"
+
+
+def mcp_submit():
+    frames = [
+        dict(id=0, method="initialize", params=dict(protocolVersion=MCP_VERSION, capabilities={},
+             clientInfo=dict(name="watt-acceptance", version="1"))),
+        dict(method="notifications/initialized"),
+        dict(id=1, method="tools/call", params=dict(name="build_submit",
+             arguments=dict(source=fixtures["C"]["entry"], recipe="test"))),
+    ]
+    return b"".join(json.dumps(dict(jsonrpc="2.0", **f)).encode() + b"\n" for f in frames)
+
+
+def mcp_reply(raw):
+    assert raw.endswith(b"\n")
+    hello, reply = [json.loads(line) for line in raw.splitlines()]
+    for number, row in enumerate((hello, reply)):
+        assert row["jsonrpc"] == "2.0" and row["id"] == number and "error" not in row
+    info = hello["result"]
+    assert info["protocolVersion"] == MCP_VERSION and info["capabilities"] == {"tools": {}}
+    assert info["serverInfo"]["name"] == "watt-build" and info["serverInfo"]["version"]
+    result = reply["result"]
+    assert result["isError"] is False
+    text, = result["content"]
+    assert text["type"] == "text" and json.loads(text["text"]) == result["structuredContent"]
+    return result["structuredContent"]
+
+
 def call(k, *args, code=0):
     if interrupted:
         raise InterruptedError(interrupted[0])
     started = now()
     end = started + timeout
-    key, p = spawn(k, "-".join(args[:2]) if args[0] == "artifact" else args[0], [*args, "--json"])
+    via_mcp = short_mcp and k == "C" and args[0] == "submit"
+    if via_mcp:
+        key, p = spawn(k, "mcp-submit", ["mcp", "--socket", cfg[k]["socket"]], frames=mcp_submit())
+    else:
+        key, p = spawn(k, "-".join(args[:2]) if args[0] == "artifact" else args[0], [*args, "--json"])
     # Watch the actual child concurrently with the acknowledgement, which
     # can reach the driver after a small build has already started.
     if args[0] == "submit" and k in "AC":
@@ -431,7 +473,8 @@ def call(k, *args, code=0):
         return None
     assert p.returncode == code, (key, p.returncode)
     assert not (evidence / (key + ".err")).stat().st_size, key
-    return json.loads((evidence / (key + ".out")).read_bytes())
+    raw = (evidence / (key + ".out")).read_bytes()
+    return mcp_reply(raw) if via_mcp else json.loads(raw)
 
 
 def submit(k):
@@ -531,7 +574,7 @@ def finish(k, reaped=False):
 
 
 def exercise():
-    event("parameters", natural=natural, barrier=barrier, wait_ms=args.wait_ms, compiler_sha256=pin)
+    event("parameters", short_mcp=short_mcp, natural=natural, barrier=barrier, wait_ms=args.wait_ms, compiler_sha256=pin)
     check_policies()
     snapshot("before", "", 0)
     for k in cfg:
@@ -553,8 +596,12 @@ def exercise():
         # Receipt and artifact checks can take longer than either worker.
         submit("C")
         reap("C")
-        reap("A")
         finish("C", reaped=True)
+        # A usable result requires the matching receipt, listing and
+        # complete verified output while A is still executing.
+        live_long("verified-output")
+        event("short-available", job=jobs["C"], sha256=digest(evidence / "C.stdout"))
+        reap("A")
         finish("A", reaped=True)
         snapshot("idle", "", 2)
         return
@@ -660,11 +707,15 @@ if __name__ == "__main__":
     parser.add_argument("--wait-ms", type=int, required=True)
     parser.add_argument("--saved-test", type=control, metavar="DIR", help="verify precompiled short tests")
     parser.add_argument("--natural", action="store_true", help="run only A and saved C without a barrier")
+    parser.add_argument("--short-mcp", action="store_true", help="submit only natural C through MCP stdio")
     parser.add_argument("--barrier", action="store_true", help="hold A during the correctness exercise")
     args = parser.parse_args()
     barrier, saved, natural = args.barrier, args.saved_test, args.natural
     if natural and (barrier or not saved):
         parser.error("--natural requires --saved-test and excludes --barrier")
+    short_mcp = args.short_mcp
+    if short_mcp and not natural:
+        parser.error("--short-mcp requires --natural")
     order = "AC" if natural else "ABCD"
     manifest = json.loads(Path(__file__).with_name("scheduler").joinpath("manifest.json").read_bytes())["projects"]
     fixtures = {}
