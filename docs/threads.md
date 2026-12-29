@@ -27,11 +27,11 @@ allocation without granting permission to share it. Neither the
 [instruction encoder](../bootstrap/compiler.watt#L3763) nor the
 [measurement decoder](../bootstrap/measure.watt#L433) handles atomic instructions.
 
-**Native execution.** [Cargo.toml](../Cargo.toml#L19) pins Wasmtime and
+**Native execution.** [Cargo.toml](../Cargo.toml#L23) pins Wasmtime and
 `wasmtime-wasi` to 48.0.12 LTS with default features disabled. WATT requests
 `runtime`, `cranelift`, `std`, `gc-drc`, `anyhow` and `backtrace` for Wasmtime
 and `p1` for WASI. Neither requests `threads`. The [execution profile](../src/host.rs#L62)
-explicitly excludes threads for [cached engines](../src/host/cache.rs#L49)
+explicitly excludes threads for [cached engines](../src/host/cache.rs#L94)
 and [profiling](../src/measure/profile.rs#L12). Recheck Cargo feature
 unification before any change. [Pure run](../src/host.rs#L198) supplies
 no imports. Ordinary commands have no [worker or shared memory grant](../src/host.rs#L109).
