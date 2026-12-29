@@ -2159,6 +2159,8 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         loop_add.replace("i32.const -3", "i32.const -2147483649"),
         loop_add.replace("i32.const -3", "i32.const -3 0"),
         loop_add.replace("i32.const 64", "i32.const 60"),
+        // The range proof applies only to an unsigned loop condition.
+        loop_add.replace("i32.lt_u", "i32.lt_s"),
     ] {
         fs::write(&file, &source)?;
         let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
