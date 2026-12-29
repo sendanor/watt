@@ -336,6 +336,9 @@
   (global $original (mut i32) (i32.const 0))
   (global $prefix (mut i32) (i32.const 0))
   (global $code-end (mut i32) (i32.const 0))
+  ;; Closed modules have at most 100 memory declarations, indexed by byte
+  ;; at 4001700..4001800. Use the actual memory index in every grow probe.
+  (global $memory-count (mut i32) (i32.const 0))
   (data (i32.const 4001100) "\7e\01\42\00\0b")
   (data (i32.const 4001110) "__watt")
   (data (i32.const 4001120) "_hits_")
@@ -418,6 +421,28 @@
       (br_if $more (i32.ge_u (local.get $b) (i32.const 128))))
     local.get $v)
 
+  ;; Skip a complete validated unsigned immediate without truncating wide
+  ;; limits/offsets into the driver's u32 index decoder.
+  (func $skip-wide
+    (loop $more
+      (br_if $more (i32.ge_u (call $octet) (i32.const 128)))))
+
+  ;; Record memory widths from the closed module's validated memory section.
+  (func $memory-widths (param $stop i32) (local $i i32) (local $flags i32)
+    (global.set $memory-count (call $leb))
+    (if (i32.gt_u (global.get $memory-count) (i32.const 100)) (then unreachable))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eq (local.get $i) (global.get $memory-count)))
+        (local.set $flags (call $leb))
+        (if (i32.and (local.get $flags) (i32.const -6)) (then unreachable))
+        (i32.store8 offset=4001700 (local.get $i) (i32.and (local.get $flags) (i32.const 4)))
+        (call $skip-wide)
+        (if (i32.and (local.get $flags) (i32.const 1)) (then (call $skip-wide)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $more)))
+    (if (i32.ne (global.get $cursor) (local.get $stop)) (then unreachable)))
+
   ;; Consume a fixed number of LEB operands, including branch table labels.
   (func $skip (param $n i32)
     (loop $more
@@ -427,7 +452,8 @@
 
   ;; Bit 6 adds a memory index before the offset. SIMD lanes follow the offset.
   (func $memarg
-    (call $skip (select (i32.const 2) (i32.const 1) (i32.and (call $leb) (i32.const 64)))))
+    (if (i32.and (call $leb) (i32.const 64)) (then (drop (call $leb))))
+    (call $skip-wide))
 
   ;; Classify operands before copying the original instruction verbatim.
   (func $operands (param $op i32)
@@ -504,7 +530,10 @@
     (if (local.get $op)
       (then
         (call $byte (i32.const 63)) (call $varint (i64.extend_i32_u (local.get $memory)))
-        (call $byte (i32.const 173)) (call $byte (local.get $op)))
+        (if (i32.ge_u (local.get $memory) (global.get $memory-count)) (then unreachable))
+        (if (i32.eqz (i32.load8_u offset=4001700 (local.get $memory)))
+          (then (call $byte (i32.const 173))))
+        (call $byte (local.get $op)))
       (else
         (call $byte (i32.const 66)) (call $byte (i32.const 1)) (call $byte (i32.const 124))))
     (call $byte (i32.const 36))
@@ -955,6 +984,7 @@
                   (else (call $copy (local.get $p) (i32.sub (local.get $stop) (local.get $p))))))))
           (else
             (if (i32.eq (local.get $id) (i32.const 2)) (then (if (call $leb) (then unreachable))))
+            (if (i32.eq (local.get $id) (i32.const 5)) (then (call $memory-widths (local.get $stop))))
             (if (i32.eq (local.get $id) (i32.const 6)) (then (global.set $original (call $leb))))
             (if (i32.eq (local.get $id) (i32.const 7)) (then (call $names)))
             (if (i32.eq (local.get $id) (i32.const 10))
@@ -998,6 +1028,7 @@
     (global.set $sites (i32.const 0))
     (global.set $counters (i32.const 0))
     (global.set $original (i32.const 0))
+    (global.set $memory-count (i32.const 0))
     (memory.fill (i32.const 4002000) (i32.const 0) (i32.const 16385))
     (global.set $prefix (i32.const 6))
     (global.set $out (i32.const 1310720))

@@ -3803,7 +3803,11 @@ fn memory_and_table_operand_errors_use_the_original_spelling() {
             "(table $t i32 1 5 externref)",
         ),
         ("(memory 1 2 shared)", "(memory", "(memory 1 2)"),
-        ("(memory i64 1)", "(memory", "(memory i32 1)"),
+        (
+            "(memory i64 0x1_0000_0000_0001)",
+            "0x1_0000_0000_0001",
+            "(memory i64 1)",
+        ),
     ] {
         let prefix = "(module\r\n  (; κ 🌊 ;) ";
         let at = prefix.len() + field.find(needle).unwrap();

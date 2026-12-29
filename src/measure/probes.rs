@@ -97,9 +97,18 @@ impl Locations {
     }
 
     pub(super) fn instrument(self, bytes: &[u8], prefix: &str) -> Result<(Vec<u8>, Vec<Site>)> {
+        let (output, sites) = self.rewrite(bytes, prefix)?;
+        compiler::validate(&output)?;
+        Ok((output, sites))
+    }
+
+    // Keep the production validation gate above. Compile-only tests can
+    // inspect a private copy without authorizing the ordinary runtime.
+    fn rewrite(self, bytes: &[u8], prefix: &str) -> Result<(Vec<u8>, Vec<Site>)> {
         let mut globals = enc::GlobalSection::new();
         let mut exports = enc::ExportSection::new();
         let mut code = enc::CodeSection::new();
+        let mut memory_widths = Vec::new();
         let mut sites = vec![];
         let mut r = RoundtripReencoder;
         let mut input_hints = hints::Section::default();
@@ -109,6 +118,11 @@ impl Locations {
             match payload? {
                 Payload::ImportSection(reader) => {
                     ensure!(reader.count() == 0, "profile requires a closed module")
+                }
+                Payload::MemorySection(reader) => {
+                    for memory in reader {
+                        memory_widths.push(memory?.memory64);
+                    }
                 }
                 Payload::GlobalSection(reader) => r.parse_global_section(&mut globals, reader)?,
                 Payload::ExportSection(reader) => r.parse_export_section(&mut exports, reader)?,
@@ -158,17 +172,22 @@ impl Locations {
                             let growth_pages = if let MemoryGrow(memory) = op {
                                 // Sample the selected memory on both sides. A failed grow adds zero.
                                 let pages = counter("pages");
+                                let wide = *memory_widths
+                                    .get(memory as usize)
+                                    .context("profile memory index is missing")?;
                                 f.instruction(&GlobalGet(pages))
-                                    .instruction(&MemorySize(memory))
-                                    .instruction(&I64ExtendI32U)
-                                    .instruction(&I64Sub)
-                                    .instruction(&GlobalSet(pages));
+                                    .instruction(&MemorySize(memory));
+                                if !wide {
+                                    f.instruction(&I64ExtendI32U);
+                                }
+                                f.instruction(&I64Sub).instruction(&GlobalSet(pages));
                                 f.instruction(&op);
                                 f.instruction(&GlobalGet(pages))
-                                    .instruction(&MemorySize(memory))
-                                    .instruction(&I64ExtendI32U)
-                                    .instruction(&I64Add)
-                                    .instruction(&GlobalSet(pages));
+                                    .instruction(&MemorySize(memory));
+                                if !wide {
+                                    f.instruction(&I64ExtendI32U);
+                                }
+                                f.instruction(&I64Add).instruction(&GlobalSet(pages));
                                 Some(0)
                             } else {
                                 f.instruction(&op);
@@ -235,9 +254,7 @@ impl Locations {
                 };
             }
         }
-        let output = module.finish();
-        compiler::validate(&output)?;
-        Ok((output, sites))
+        Ok((module.finish(), sites))
     }
 }
 
@@ -324,5 +341,55 @@ fn branch_hints_follow_selected_memory_growth_probes() -> Result<()> {
     assert_eq!(accesses, [("size", 1), ("grow", 1), ("size", 1)]);
     assert_eq!(branch, Some(42));
     assert_eq!(hint.unwrap(), &[1, 0, 1, 42, 1, 1]);
+    Ok(())
+}
+
+#[test]
+fn memory64_counted_copy_uses_the_selected_width_without_enabling_runtime() -> Result<()> {
+    let source = include_str!("../../tests/memory64/profile-grow.wat.txt");
+    let bytes = wat::parse_str(source)?;
+    let expansion = crate::source::expand::lower(source, true)?;
+    let mut locations = Locations::default();
+    locations.record(0, Path::new("memory64.wat"), source, source, &expansion)?;
+    let (copy, sites) = locations.rewrite(&bytes, "__test_")?;
+    let profile = wasmparser::WasmFeatures::WASM2
+        | wasmparser::WasmFeatures::MULTI_MEMORY
+        | wasmparser::WasmFeatures::MEMORY64;
+    wasmparser::Validator::new_with_features(profile).validate_all(&copy)?;
+    // The usual host still refuses this validated, compile-only output.
+    assert!(compiler::validate(&copy).is_err());
+    let mut accesses = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&copy) {
+        if let Payload::CodeSectionEntry(body) = payload? {
+            for op in body.get_operators_reader()? {
+                match op? {
+                    wasmparser::Operator::MemorySize { mem } => accesses.push(("size", mem)),
+                    wasmparser::Operator::MemoryGrow { mem } => accesses.push(("grow", mem)),
+                    wasmparser::Operator::I64ExtendI32U => accesses.push(("extend", 0)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(
+        accesses,
+        [
+            ("size", 0),
+            ("extend", 0),
+            ("grow", 0),
+            ("size", 0),
+            ("extend", 0),
+            ("size", 1),
+            ("grow", 1),
+            ("size", 1),
+        ]
+    );
+    let growth: Vec<_> = sites
+        .iter()
+        .filter(|site| site.growth_pages.is_some())
+        .collect();
+    assert_eq!(growth.len(), 2);
+    assert_eq!(&bytes[growth[0].offset..growth[0].offset + 2], &[0x40, 0]);
+    assert_eq!(&bytes[growth[1].offset..growth[1].offset + 2], &[0x40, 1]);
     Ok(())
 }

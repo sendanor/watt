@@ -1,0 +1,9 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+;; Memory64 profile probes: two distinct grow sites and a wide offset.
+(module
+  (memory $left (export "left") 1 2)
+  (memory $right (export "right") i64 1 2)
+  (func (export "grow32") (result i32) i32.const 1 memory.grow $left)
+  (func (export "grow64") (result i64) i64.const 1 memory.grow $right)
+  (func (export "far") (result i32) i64.const 0 i32.load8_u $right offset=4294967296))

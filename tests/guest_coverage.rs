@@ -74,6 +74,7 @@ fn instrument(source: &str) -> Result<(Vec<u8>, usize, BTreeSet<usize>)> {
 #[derive(Clone, Copy, PartialEq)]
 enum Host {
     Normal,
+    CompileWideMemory,
     ReturningExit,
     ExpandedCases,
     WriteError,
@@ -229,7 +230,15 @@ fn compiler_source_lines() -> Result<()> {
                 assert_eq!(&stdout.contents()[..], b"CD");
                 assert!(!output.exists());
             } else {
-                Validator::new().validate_all(&fs::read(&output)?)?;
+                if host == Host::CompileWideMemory {
+                    use wasmparser::WasmFeatures;
+                    Validator::new_with_features(
+                        WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64,
+                    )
+                    .validate_all(&fs::read(&output)?)?;
+                } else {
+                    Validator::new().validate_all(&fs::read(&output)?)?;
+                }
             }
         } else {
             let err = result.unwrap_err();
@@ -889,6 +898,22 @@ fn compiler_source_lines() -> Result<()> {
         .chain(include_str!("extended-const-invalid.txt").lines())
     {
         run(wat, &build, 2, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
+    }
+    // Memory64 compilation is separate from the ordinary runtime profile.
+    for wat in [
+        "(module (memory i64 1))",
+        "(module (memory i64 0 281474976710656))",
+        include_str!("memory64/access.wat.txt"),
+        include_str!("memory64/mixed.wat.txt"),
+        "(module (memory 1) (memory $wide i64 1) (func (result v128) (v128.load $wide offset=18446744073709551615 (i64.const 0))))",
+    ] {
+        run(wat, &build, 0, Host::CompileWideMemory)?;
+    }
+    for wat in include_str!("memory64/invalid.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with(";;"))
+    {
+        run(wat, &build, 2, Host::Normal)?;
     }
     // wasmparser validates the output. The pinned host runs only the compiler.
     for wat in [
@@ -5328,6 +5353,58 @@ fn measurement_driver_source_lines() -> Result<()> {
             assert_eq!(hits.get(&mut observer).i64(), Some(calls));
         }
     }
+    // Compile-only driver instrumentation can be tested independently of
+    // the still-disabled production memory64 profile. Only this fixture's
+    // separate reference engine enables wide memories and no imports.
+    let wide_bytes = wat::parse_str(include_str!("memory64/profile-grow.wat.txt"))?;
+    arena.write(&mut store, 0, &wide_bytes)?;
+    let n = instrument.call(&mut store, wide_bytes.len() as u32)? as usize;
+    let data = arena.data(&store);
+    assert_eq!(&data[..wide_bytes.len()], wide_bytes);
+    let wide_copy = &data[2097152..2097152 + n];
+    let profile = wasmparser::WasmFeatures::WASM2
+        | wasmparser::WasmFeatures::MULTI_MEMORY
+        | wasmparser::WasmFeatures::MEMORY64;
+    Validator::new_with_features(profile).validate_all(wide_copy)?;
+    let mut wide_offsets = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&wide_bytes) {
+        if let wasmparser::Payload::CodeSectionEntry(body) = payload? {
+            for item in body.get_operators_reader()?.into_iter_with_offsets() {
+                if let (wasmparser::Operator::MemoryGrow { mem }, at) = item? {
+                    wide_offsets.push((mem, at));
+                }
+            }
+        }
+    }
+    assert_eq!(wide_offsets.len(), 2);
+    let mut reference_config = wasmtime::Config::new();
+    reference_config.wasm_features(wasmtime::WasmFeatures::MEMORY64, true).consume_fuel(true);
+    let reference = Engine::new(&reference_config)?;
+    let counted = Module::new(&reference, wide_copy)?;
+    let mut target = Store::new(&reference, ());
+    target.set_fuel(1_000_000)?;
+    let copy = wasmtime::Instance::new(&mut target, &counted, &[])?;
+    let grow32 = copy.get_typed_func::<(), i32>(&mut target, "grow32")?;
+    let grow64 = copy.get_typed_func::<(), i64>(&mut target, "grow64")?;
+    let left = copy.get_memory(&mut target, "left").unwrap();
+    let right = copy.get_memory(&mut target, "right").unwrap();
+    for (result, calls) in [(1, 1), (-1, 2)] {
+        assert_eq!(grow32.call(&mut target, ())?, result);
+        assert_eq!(grow64.call(&mut target, ())?, i64::from(result));
+        assert_eq!([left.size(&target), right.size(&target)], [2, 2]);
+        for &(_, at) in &wide_offsets {
+            let pages = copy.get_global(&mut target, &format!("__watt_pages_{at}")).unwrap();
+            let hits = copy.get_global(&mut target, &format!("__watt_hits_{at}")).unwrap();
+            assert_eq!(pages.get(&mut target).i64(), Some(1));
+            assert_eq!(hits.get(&mut target).i64(), Some(calls));
+        }
+    }
+    assert!(copy.get_typed_func::<(), i32>(&mut target, "far")?.call(&mut target, ()).is_err());
+    // Reusing the same driver must not inherit the previous width table.
+    let memory32 = wat::parse_str(include_str!("multi-memory/accounting/profile-grow.wat.txt"))?;
+    arena.write(&mut store, 0, &memory32)?;
+    let n = instrument.call(&mut store, memory32.len() as u32)? as usize;
+    Validator::new().validate_all(&arena.data(&store)[2097152..2097152 + n])?;
     let start = wat::parse_str("(module (func $f nop) (start $f))")?;
     arena.write(&mut store, 0, &start)?;
     assert!(trace.call(&mut store, start.len() as u32).is_err());
