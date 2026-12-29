@@ -255,10 +255,22 @@ fn validate_library(validator: &mut Validator, bytes: &[u8]) -> Result<wasmparse
         .context("invalid WebAssembly or unsupported C0 feature")
 }
 
+// A function's parameters and results do not identify its enclosing
+// recursion group. Keep the validator identity beside the ABI for the
+// duration of this link. It must never become an emitted type index.
+#[derive(Debug)]
+struct CanonicalSignature<'a> {
+    id: wasmparser::types::CoreTypeId,
+    abi: &'a FuncType,
+}
+
 // Source type-only imports identify a raw module-local index. Bounds and
 // canonical kind must both be checked before accessing the function signature;
 // a recursive struct/array member is not a function even at a valid index.
-fn canonical_function_type(checked: &wasmparser::types::Types, index: u32) -> Result<&FuncType> {
+fn canonical_function_type(
+    checked: &wasmparser::types::Types,
+    index: u32,
+) -> Result<CanonicalSignature<'_>> {
     ensure!(
         (index as usize) < checked.type_count(),
         "missing function type"
@@ -269,11 +281,12 @@ fn canonical_function_type(checked: &wasmparser::types::Types, index: u32) -> Re
     let wasmparser::CompositeInnerType::Func(signature) = &checked[id].composite_type.inner else {
         bail!("missing function type");
     };
-    Ok(signature)
+    Ok(CanonicalSignature { id, abi: signature })
 }
 
 #[derive(Clone)]
 struct Function {
+    type_id: wasmparser::types::CoreTypeId,
     signature: FuncType,
     index: u32,
 }
@@ -1088,7 +1101,13 @@ impl Linker<'_> {
         Ok(file)
     }
 
-    fn resolve(&mut self, path: &Path, module: &str, name: &str, ty: &FuncType) -> Result<u32> {
+    fn resolve(
+        &mut self,
+        path: &Path,
+        module: &str,
+        name: &str,
+        expected: CanonicalSignature<'_>,
+    ) -> Result<u32> {
         let parent = path.parent().context("missing parent")?;
         let file = if self.buffers.is_some() {
             self.editor_path(parent, module)?
@@ -1132,10 +1151,15 @@ impl Linker<'_> {
         let target = self.libraries[&file]
             .get(name)
             .with_context(|| format!("missing function export {name:?}"))?;
+        let ty = expected.abi;
         ensure!(
             &target.signature == ty,
             "incompatible signature for {name:?}: expected {ty:?}, found {:?}",
             target.signature
+        );
+        ensure!(
+            target.type_id == expected.id,
+            "incompatible signature for {name:?}: different recursive type identity"
         );
         Ok(target.index)
     }
@@ -1216,7 +1240,13 @@ impl Linker<'_> {
             e.context(source::expand::Located(at, format!("near byte {byte}")))
         })?;
         validator.reset();
-        let signature = |index| checked[checked.core_function_at(index)].unwrap_func();
+        let signature = |index| {
+            let id = checked.core_function_at(index);
+            CanonicalSignature {
+                id,
+                abi: checked[id].unwrap_func(),
+            }
+        };
         // Check type-only dependencies in a separate linker. Nothing emitted
         // during these checks may reserve a runtime function or import.
         if !source.type_imports.is_empty() {
@@ -1531,10 +1561,12 @@ impl Linker<'_> {
         let exports = exports
             .into_iter()
             .map(|(name, i)| {
+                let signature = signature(i);
                 (
                     name.to_owned(),
                     Function {
-                        signature: signature(i).clone(),
+                        type_id: signature.id,
+                        signature: signature.abi.clone(),
                         index: map.function_index(i),
                     },
                 )
@@ -1834,18 +1866,22 @@ mod gc_canonical_import_tests {
         )
         .validate_all(&source.wasm)?;
         assert_eq!(checked.type_count(), 6);
-        assert!(canonical_function_type(&checked, 0)?.params().is_empty());
+        assert!(canonical_function_type(&checked, 0)?
+            .abi
+            .params()
+            .is_empty());
         assert!(canonical_function_type(&checked, 1).is_err());
         assert!(canonical_function_type(&checked, 2).is_err());
         assert!(canonical_function_type(&checked, 6).is_err());
         assert!(canonical_function_type(&checked, u32::MAX).is_err());
         let first = canonical_function_type(&checked, source.type_imports[0].type_index)?;
         let second = canonical_function_type(&checked, source.type_imports[1].type_index)?;
-        assert_eq!(first.params().len(), 1);
-        assert_eq!(second.params().len(), 1);
+        assert_eq!(first.abi.params().len(), 1);
+        assert_eq!(second.abi.params().len(), 1);
         // Canonical references to the different recursive members cannot be
         // mistaken for one another just because the signatures are scalar-sized.
-        assert_ne!(first, second);
+        assert_ne!(first.abi, second.abi);
+        assert_ne!(first.id, second.id);
         Ok(())
     }
 }

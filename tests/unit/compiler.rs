@@ -766,3 +766,41 @@ fn recursive_imports_require_matching_canonical_members() -> Result<()> {
     assert!(error.is::<ValidationError>(), "{error:#}");
     Ok(())
 }
+
+#[test]
+fn recursive_function_imports_preserve_the_enclosing_group_identity() -> Result<()> {
+    let library = r#"(module
+        (rec (type $A (struct)) (type $F (func (result i32))))
+        (func (export "value") (type $F) i32.const 42))"#;
+    let entry = r#"(module
+        (rec (type $A (struct)) (type $F (func (result i32))))
+        (import-source "lib.watt" "value" (func $v (type $F)))
+        (global $g (ref $F) (ref.func $v))
+        (func (export "main") (result i32) global.get $g call_ref $F))"#;
+    let bytes = link_gc_fixture(entry, library)?;
+    assert_eq!(run_linked_gc_fixture(&bytes)?, 42);
+
+    // In the first negative case only the sibling struct changes. In the
+    // second the same ABI is declared outside that group. Reject both at
+    // the source edge, before dropping or re-encoding an import.
+    for (source, edge) in [
+        (
+            entry.replace("(struct)", "(struct (field i32))"),
+            "import-source \"lib.watt\"",
+        ),
+        (
+            r#"(module (import-source "lib.watt" "value" (type $F (func (result i32)))))"#
+                .to_owned(),
+            "import-source type \"lib.watt\"",
+        ),
+    ] {
+        let error = link_gc_fixture(&source, library).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains(edge), "{message}");
+        assert_eq!(
+            error.root_cause().to_string(),
+            "incompatible signature for \"value\": different recursive type identity"
+        );
+    }
+    Ok(())
+}
