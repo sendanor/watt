@@ -1054,6 +1054,10 @@ fn compiler_source_lines() -> Result<()> {
         .chain(include_str!("typed-references/invalid-branches.txt").lines())
         .chain(include_str!("references/disabled.txt").lines())
         .chain([
+            // Exercise the named direct argument diagnostic, including
+            // the expected and the actual non-null reference families.
+            "(module (func $take (param (ref func))) (func (param (ref extern)) local.get 0 call $take))",
+            "(module (func $take (param (ref exn))) (func i32.const 0 call $take))",
             "(module (func block $o (result i64) block $i (result i32) unreachable br_table $i $o end drop unreachable end drop))",
             "(module (type $T (func)) (func block $o (result externref (ref null $T)) block $i (result funcref (ref null $T)) unreachable br_table $i $o end drop drop unreachable end drop drop))",
             "(module (type $T (func)) (func (local (ref $T)) local.get 0 drop))",
@@ -1563,6 +1567,15 @@ fn compiler_canonical_lines(
       (import-source "canonical.watt" "get" (func $get (result (ref $entry))))
       (func (export "main") (result i32) call $get return_call_ref $entry))"#;
     run(linked, &build, 0, Host::CompileTypedReference)?;
+    // In the unlinked form the imported function precedes the body.
+    // A type returned by the alias participates in raw hint index replay.
+    let hinted = r#"(module
+      (@custom "metadata.code.branch_hint" (before code) "\01\01\01\03\01\00")
+      (type $entry (func (result i32)))
+      (import-source "canonical.watt" "get" (func $get (result (ref $entry))))
+      (func (export "main") (result i32)
+        i32.const 0 if end call $get return_call_ref $entry))"#;
+    run(hinted, &build, 0, Host::CompileTypedReference)?;
     run(
         &linked.replace("(ref $entry)", "(ref null $entry)"),
         &build,

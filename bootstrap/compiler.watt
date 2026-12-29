@@ -5224,7 +5224,7 @@
     (if (call $range (local.get $op) (i32.const 226) (i32.const 227))
       (then
         (if (i32.or (i32.ge_u (local.get $ty) (i32.const 256))
-              (i32.and (i32.eq (local.get $op) (i32.const 226)) (call $index-token (local.get $arg))))
+            (i32.and (i32.eq (local.get $op) (i32.const 226)) (call $index-token (local.get $arg))))
           (then
             (if (i32.eq (local.get $op) (i32.const 227))
               (then
