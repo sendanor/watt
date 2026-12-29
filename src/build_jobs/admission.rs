@@ -294,17 +294,20 @@ pub struct Budget {
     pub cpus: BTreeSet<u32>,
     pub memory: u64,
     pub disk: u64,
+    /// Host task slots count processes and their threads, independently of job count.
+    pub tasks: u64,
     pub jobs: usize,
 }
 
 /// A new host observation, made by the trusted coordinator, not a job request.
-/// Memory/disk are remaining admission capacity after the operator's safety
-/// floors and unrelated reservations; using observed free bytes is conservative.
+/// Remaining capacity after operator floors and unrelated reservations.
+/// Comparing all active claims to current headroom is conservative.
 #[derive(Clone, Debug)]
 pub struct Available {
     pub cpus: BTreeSet<u32>,
     pub memory: u64,
     pub disk: u64,
+    pub tasks: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -381,6 +384,7 @@ pub struct Claim {
     cpus: BTreeSet<u32>,
     memory: u64,
     disk: u64,
+    tasks: u64,
     resources: Vec<Resource>,
 }
 impl Claim {
@@ -413,6 +417,12 @@ impl Claim {
         )?;
         Self::make(cpus, memory, disk, sealed, writes, scratch, profiles)
     }
+    /// Reserve the worker's entire process and thread demand before admission.
+    pub fn with_tasks(mut self, tasks: u64) -> Result<Self> {
+        check(tasks > 0, "empty task reservation")?;
+        self.tasks = tasks;
+        Ok(self)
+    }
     fn make(
         cpus: BTreeSet<u32>,
         memory: u64,
@@ -438,6 +448,7 @@ impl Claim {
             cpus,
             memory,
             disk,
+            tasks: 1,
             resources,
         };
         claim.validate()?;
@@ -445,7 +456,11 @@ impl Claim {
     }
     fn validate(&self) -> Result<()> {
         check(
-            !self.cpus.is_empty() && self.memory > 0 && self.disk > 0 && self.resources.len() >= 3,
+            !self.cpus.is_empty()
+                && self.memory > 0
+                && self.disk > 0
+                && self.tasks > 0
+                && self.resources.len() >= 3,
             "empty resource claim",
         )?;
         check(
@@ -526,6 +541,7 @@ impl Ledger {
         let mut cpus = BTreeSet::new();
         let mut memory = 0u64;
         let mut disk = 0u64;
+        let mut tasks = 0u64;
         for claim in claims {
             if !claim.cpus.is_subset(&self.budget.cpus)
                 || !claim.cpus.is_subset(&available.cpus)
@@ -542,9 +558,14 @@ impl Ledger {
                 return false;
             };
             disk = d;
+            let Some(t) = tasks.checked_add(claim.tasks) else {
+                return false;
+            };
+            tasks = t;
         }
         memory <= self.budget.memory.min(available.memory)
             && disk <= self.budget.disk.min(available.disk)
+            && tasks <= self.budget.tasks.min(available.tasks)
     }
     fn ready(&self, number: u64, available: &Available) -> bool {
         let active: Vec<_> = self
@@ -557,6 +578,7 @@ impl Ledger {
             cpus: self.budget.cpus.clone(),
             memory: self.budget.memory,
             disk: self.budget.disk,
+            tasks: self.budget.tasks,
         };
         // Rank pending requests in ticket order, distinguishing an actually
         // eligible older request from an older request blocked by a still
@@ -628,7 +650,7 @@ impl Ledger {
     fn encode(&self) -> String {
         let b = &self.budget;
         let mut text = format!(
-            "watt-admission-v2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "watt-admission-v3\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             self.gate.0,
             self.gate.1,
             hex(&self.epoch),
@@ -638,18 +660,20 @@ impl Ledger {
             cpu_text(&b.cpus),
             b.memory,
             b.disk,
+            b.tasks,
             b.jobs,
             self.next
         );
         for (n, e) in &self.entries {
             let c = &e.claim;
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}",
                 n,
                 u8::from(e.active),
                 cpu_text(&c.cpus),
                 c.memory,
-                c.disk
+                c.disk,
+                c.tasks
             ));
             for r in &c.resources {
                 let m = match &r.mode {
@@ -676,7 +700,8 @@ impl Ledger {
             .ok_or_else(|| invalid("missing ledger"))?
             .split('\t')
             .collect();
-        let ["watt-admission-v2", dev, ino, epoch, nsdev, nsino, mount, c, m, d, j, n] = head[..]
+        let ["watt-admission-v3", dev, ino, epoch, nsdev, nsino, mount, c, m, d, t, j, n] =
+            head[..]
         else {
             return Err(invalid("invalid ledger header"));
         };
@@ -691,6 +716,7 @@ impl Ledger {
                 cpus: cpus(c)?,
                 memory: num(m)?,
                 disk: num(d)?,
+                tasks: num(t)?,
                 jobs: num(j)?,
             },
             next: num(n)?,
@@ -698,7 +724,7 @@ impl Ledger {
         };
         for line in lines {
             let fields: Vec<_> = line.split('\t').collect();
-            let [n, active, c, m, d, ref tail @ ..] = fields[..] else {
+            let [n, active, c, m, d, t, ref tail @ ..] = fields[..] else {
                 return Err(invalid("invalid ledger entry"));
             };
             let number: u64 = num(n)?;
@@ -728,6 +754,7 @@ impl Ledger {
                 cpus: cpus(c)?,
                 memory: num(m)?,
                 disk: num(d)?,
+                tasks: num(t)?,
                 resources,
             };
             claim.validate()?;
@@ -748,6 +775,7 @@ impl Ledger {
         }
         check(
             ledger.next > 0
+                && ledger.budget.tasks > 0
                 && ledger.entries.len() <= ledger.budget.jobs
                 && ledger.encode() == text,
             "invalid or noncanonical admission ledger",
@@ -762,12 +790,14 @@ impl Ledger {
             cpus: ledger.budget.cpus.clone(),
             memory: ledger.budget.memory,
             disk: ledger.budget.disk,
+            tasks: ledger.budget.tasks,
         };
         check(
             ledger.entries.values().all(|e| {
                 e.claim.cpus.is_subset(&limit.cpus)
                     && e.claim.memory <= limit.memory
                     && e.claim.disk <= limit.disk
+                    && e.claim.tasks <= limit.tasks
             }) && ledger.fits(active.iter().copied(), &limit)
                 && active
                     .iter()
@@ -807,7 +837,11 @@ impl Pool {
     /// is retained on error and cannot be reopened as a new epoch.
     pub fn initialize_new(root: &Path, budget: Budget) -> Result<Self> {
         check(
-            !budget.cpus.is_empty() && budget.memory > 0 && budget.disk > 0 && budget.jobs > 0,
+            !budget.cpus.is_empty()
+                && budget.memory > 0
+                && budget.disk > 0
+                && budget.tasks > 0
+                && budget.jobs > 0,
             "invalid admission budget",
         )?;
         trusted_ancestors(root)?;
@@ -847,7 +881,11 @@ impl Pool {
     }
     fn checked(root: &Path, budget: Budget) -> Result<Self> {
         check(
-            !budget.cpus.is_empty() && budget.memory > 0 && budget.disk > 0 && budget.jobs > 0,
+            !budget.cpus.is_empty()
+                && budget.memory > 0
+                && budget.disk > 0
+                && budget.tasks > 0
+                && budget.jobs > 0,
             "invalid admission budget",
         )?;
         trusted_ancestors(root)?;
@@ -1057,7 +1095,8 @@ impl Pool {
                 l.entries.len() < l.budget.jobs
                     && claim.cpus.is_subset(&l.budget.cpus)
                     && claim.memory <= l.budget.memory
-                    && claim.disk <= l.budget.disk,
+                    && claim.disk <= l.budget.disk
+                    && claim.tasks <= l.budget.tasks,
                 "request exceeds host policy",
             )?;
             let number = l.next;

@@ -11,6 +11,7 @@ fn view() -> HostView<'static> {
         cpus: BTreeSet::from([1, 2, 4, 8]),
         memory: 16_384,
         disk: 1024,
+        tasks: 8,
         jobs: 8,
     });
     HostView {
@@ -65,7 +66,17 @@ fn intersect_scope_and_bound_launch_pressure() -> Result<()> {
     assert_eq!(o.pids, 6);
     let a = o.for_start(6, limits)?.unwrap();
     assert_eq!(a.cpus, BTreeSet::from([1, 2, 8]));
-    assert_eq!((a.memory, a.disk), (5120, 987));
+    assert_eq!((a.memory, a.disk, a.tasks), (5120, 987, 6));
+    let unlimited = view().sample(|p, m| {
+        if p.ends_with("pids.max") && p.parent() != Some(Path::new(ROOT)) {
+            Ok("max".into())
+        } else {
+            read(p, m)
+        }
+    })?;
+    assert_eq!(unlimited.pids, 98);
+    assert_eq!(unlimited.for_start(8, limits)?.unwrap().tasks, 8);
+    assert!(unlimited.for_start(9, limits)?.is_none());
     assert!(o.for_start(7, limits)?.is_none());
     for stricter in [
         Pressure { cpu: 100, ..limits },
@@ -103,8 +114,13 @@ fn system_and_operator_caps_survive_an_unlimited_or_overdrawn_group() -> Result<
         }
     })?;
     assert_eq!(
-        (o.available.memory, o.available.disk, o.pids),
-        (11_264, 1024, 3)
+        (
+            o.available.memory,
+            o.available.disk,
+            o.pids,
+            o.available.tasks
+        ),
+        (11_264, 1024, 3, 3)
     );
     let o = v.sample(|p, m| {
         if p == Path::new(MEMBER) {
@@ -125,7 +141,7 @@ fn system_and_operator_caps_survive_an_unlimited_or_overdrawn_group() -> Result<
             read(p, m)
         }
     })?;
-    assert_eq!((o.available.memory, o.pids), (0, 0));
+    assert_eq!((o.available.memory, o.pids, o.available.tasks), (0, 0, 0));
     Ok(())
 }
 

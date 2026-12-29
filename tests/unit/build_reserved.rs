@@ -15,6 +15,7 @@ fn cpus(values: &[u32]) -> BTreeSet<u32> {
 }
 fn available() -> admission::Available {
     admission::Available {
+        tasks: 16,
         cpus: cpus(&[0, 1]),
         memory: 100,
         disk: 100,
@@ -42,6 +43,7 @@ impl Fixture {
         let pool = admission::Pool::initialize_new(
             &root.join("ledger"),
             admission::Budget {
+                tasks: 16,
                 cpus: cpus(&[0, 1]),
                 memory: 100,
                 disk: 100,
@@ -300,6 +302,7 @@ fn host_only_broker_pilot_binds_one_pool_and_requires_reviewed_compiler() -> Res
     let another = admission::Pool::initialize_new(
         &f.root.0.join("foreign-ledger"),
         admission::Budget {
+            tasks: 16,
             cpus: cpus(&[0, 1]),
             memory: 100,
             disk: 100,

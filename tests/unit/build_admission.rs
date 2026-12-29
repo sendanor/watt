@@ -11,6 +11,7 @@ fn budget() -> Budget {
         cpus: cpu(&[0, 1, 2, 3]),
         memory: 100,
         disk: 100,
+        tasks: 8,
         jobs: 32,
     }
 }
@@ -19,6 +20,7 @@ fn free() -> Available {
         cpus: cpu(&[0, 1, 2, 3]),
         memory: 100,
         disk: 100,
+        tasks: 8,
     }
 }
 struct Fixture(PathBuf);
@@ -324,6 +326,7 @@ fn external_cpu_pressure_does_not_make_an_older_disjoint_request_global() {
         cpus: cpu(&[2, 3]),
         memory: 20,
         disk: 20,
+        tasks: 8,
     };
     assert!(p.try_start(old, &pressure).unwrap().is_none());
     p.try_start(light, &pressure)
@@ -793,4 +796,130 @@ fn nonblocking_maintenance_retains_active_and_pending_tokens_on_busy_gate() {
     assert!(lease.released);
     p.cancel_now(pending).unwrap();
     assert!(p.try_start(pending, &free()).is_err());
+}
+
+#[test]
+fn task_slots_are_shared_across_controllers_and_released_after_reaping() {
+    let f = Fixture::new();
+    let a = f.pool();
+    let cache = f.dir("cache");
+    let artifact = f.artifact("sealed");
+    let heavy = f.heavy("worker", &cache, &[0], 5, 5);
+    assert_eq!(heavy.tasks, 1);
+    let first = a.submit(heavy.with_tasks(5).unwrap()).unwrap();
+    let mut running = a.try_start(first, &free()).unwrap().unwrap();
+
+    // A second controller must account for the first one's durable reservation.
+    let b = Pool::open(&f.0.join("ledger"), budget()).unwrap();
+    let light = f.light("exact", &artifact, &[1], 5, 5);
+    assert_eq!(light.tasks, 1);
+    let exact = b.submit(light.with_tasks(3).unwrap()).unwrap();
+    let tight = Available { tasks: 7, ..free() };
+    assert!(b.try_start(exact, &tight).unwrap().is_none());
+    let mut parallel = b.try_start(exact, &free()).unwrap().unwrap();
+    parallel.release().unwrap();
+
+    let extra = b
+        .submit(
+            f.light("extra", &artifact, &[2], 5, 5)
+                .with_tasks(4)
+                .unwrap(),
+        )
+        .unwrap();
+    let roomy = Available { tasks: 9, ..free() };
+    assert!(b.try_start(extra, &roomy).unwrap().is_none());
+    running.release().unwrap();
+    b.try_start(extra, &roomy)
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn task_slots_reject_zero_oversized_and_overflowing_claims() {
+    let f = Fixture::new();
+    let root = f.0.join("ledger");
+    assert!(Pool::initialize_new(
+        &root,
+        Budget {
+            tasks: 0,
+            ..budget()
+        }
+    )
+    .is_err());
+    assert!(!root.exists());
+    let p = f.pool();
+    let artifact = f.artifact("sealed");
+    let claim = f.light("small", &artifact, &[0], 1, 1);
+    assert!(claim.clone().with_tasks(0).is_err());
+    assert!(p.submit(claim.clone().with_tasks(9).unwrap()).is_err());
+
+    let large = Pool::initialize_new(
+        &f.0.join("large"),
+        Budget {
+            tasks: u64::MAX,
+            ..budget()
+        },
+    )
+    .unwrap();
+    let all = Available {
+        tasks: u64::MAX,
+        ..free()
+    };
+    let first = large.submit(claim.with_tasks(u64::MAX).unwrap()).unwrap();
+    let mut active = large.try_start(first, &all).unwrap().unwrap();
+    let next = large
+        .submit(f.light("later", &artifact, &[1], 1, 1))
+        .unwrap();
+    assert!(large.try_start(next, &all).unwrap().is_none());
+    active.release().unwrap();
+    large
+        .try_start(next, &all)
+        .unwrap()
+        .unwrap()
+        .release()
+        .unwrap();
+}
+
+#[test]
+fn ledger_v3_requires_canonical_task_counts_in_header_and_claims() {
+    let f = Fixture::new();
+    let p = f.pool();
+    let t = p
+        .submit(
+            f.light("a", &f.artifact("sealed"), &[0], 1, 1)
+                .with_tasks(3)
+                .unwrap(),
+        )
+        .unwrap();
+    let raw = fs::read_to_string(f.0.join("ledger/ledger")).unwrap();
+    let (header, row) = raw.split_once('\n').unwrap();
+    assert!(header.starts_with("watt-admission-v3\t"));
+    assert!(header.ends_with("\t100\t100\t8\t32\t2"));
+    assert!(row.starts_with("1\t0\t0\t1\t1\t3\t"));
+    assert_eq!(Ledger::decode(&raw).unwrap().encode(), raw);
+    let previous = raw.replacen("\t8\t32\t2\n", "\t32\t2\n", 1).replacen(
+        "\n1\t0\t0\t1\t1\t3\t",
+        "\n1\t0\t0\t1\t1\t",
+        1,
+    );
+    assert!(Ledger::decode(&previous.replacen("v3", "v2", 1)).is_err());
+    for (line, index) in [(0, 10), (1, 5)] {
+        for value in [None, Some("0"), Some("03"), Some("18446744073709551616")] {
+            let mut rows = [header.to_owned(), row.to_owned()];
+            let mut fields = rows[line].split('\t').collect::<Vec<_>>();
+            if let Some(value) = value {
+                fields[index] = value;
+            } else {
+                fields.remove(index);
+            }
+            rows[line] = fields.join("\t");
+            assert!(Ledger::decode(&rows.join("\n")).is_err());
+        }
+    }
+    assert!(
+        Ledger::decode(&raw.replacen("\n1\t0\t0\t1\t1\t3\t", "\n1\t0\t0\t1\t1\t9\t", 1)).is_err()
+    );
+    p.cancel(t).unwrap();
 }

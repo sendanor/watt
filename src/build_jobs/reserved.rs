@@ -18,6 +18,7 @@ pub struct Policy {
     pool: admission::Pool,
     cpus: BTreeSet<u32>,
     memory: u64,
+    tasks: u64,
     disk: u64,
     profile_root: PathBuf,
     profile_identity: (u64, u64),
@@ -39,10 +40,15 @@ impl Policy {
             pool,
             cpus,
             memory,
+            tasks: 1,
             disk,
             profile_root,
             profile_identity,
         })
+    }
+    pub(super) fn tasks(mut self, count: u64) -> Self {
+        self.tasks = count;
+        self
     }
     pub(super) fn pool(&self) -> &admission::Pool {
         &self.pool
@@ -92,7 +98,8 @@ impl Policy {
             &[(&project.compiler, &project.pin)],
             &scratch.0,
             &profiles,
-        )?;
+        )?
+        .with_tasks(self.tasks)?;
         // Metadata/seal checks precede the digest read; the reviewed exact
         // immutable toolchain is also rechecked before and after execution.
         ensure!(

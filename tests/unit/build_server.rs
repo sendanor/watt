@@ -29,7 +29,7 @@ fn fixture() -> Result<(Scratch, Value)> {
         "transport": {"message_bytes": 8192, "clients": 2, "timeout_ms": 5000},
         "admission": {
             "ledger": path.join("ledger"), "epoch": "0".repeat(32),
-            "budget": {"cpus":[0], "memory_bytes":100, "disk_bytes":100, "jobs":1},
+            "budget": {"cpus":[0], "memory_bytes":100, "disk_bytes":100, "tasks":16, "jobs":1},
             "worker": {"cpus":[0], "memory_bytes":40, "disk_bytes":40},
             "host": {
                 "cgroup_root": "/sys/fs/cgroup", "memory_floor": 1, "pid_floor": 1,
@@ -83,6 +83,106 @@ fn operator_policy_is_private_explicit_and_never_issued_by_a_request() -> Result
     json["grants"].as_object_mut().unwrap().remove("read");
     fs::write(&path, serde_json::to_vec(&json)?)?;
     assert!(config(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn operator_policy_requires_objects_and_keeps_cpu_arrays() -> Result<()> {
+    let (root, value) = fixture()?;
+    let path = root.0.join("service.json");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    fs::write(&path, serde_json::to_vec(&value)?)?;
+    let parsed = config(&path)?;
+    assert_eq!(parsed.admission.budget.cpus, [0]);
+    assert_eq!(parsed.admission.worker.cpus, [0]);
+
+    // Each array uses the struct's field order and the otherwise valid
+    // values, so rejection tests the JSON shape rather than the contents.
+    for (pointer, fields) in [
+        (
+            "",
+            &[
+                "project",
+                "source",
+                "scratch",
+                "output",
+                "profiles",
+                "socket",
+                "compiler_sha256",
+                "immutable_source",
+                "grants",
+                "limits",
+                "transport",
+                "admission",
+            ][..],
+        ),
+        ("/grants", &["build", "test", "read", "cancel", "pull"][..]),
+        (
+            "/limits",
+            &["files", "input_bytes", "output_bytes", "time_ms", "jobs"][..],
+        ),
+        (
+            "/transport",
+            &["message_bytes", "clients", "timeout_ms"][..],
+        ),
+        (
+            "/admission",
+            &["ledger", "epoch", "budget", "worker", "host"][..],
+        ),
+        (
+            "/admission/budget",
+            &["cpus", "memory_bytes", "disk_bytes", "tasks", "jobs"][..],
+        ),
+        (
+            "/admission/worker",
+            &["cpus", "memory_bytes", "disk_bytes"][..],
+        ),
+        (
+            "/admission/host",
+            &[
+                "cgroup_root",
+                "memory_floor",
+                "pid_floor",
+                "pid_headroom",
+                "scratch_available_bytes",
+                "tasks",
+                "pressure",
+            ][..],
+        ),
+        ("/admission/host/pressure", &["cpu", "memory", "io"][..]),
+    ] {
+        let mut malformed = value.clone();
+        let slot = malformed.pointer_mut(pointer).context("fixture object")?;
+        let values = fields
+            .iter()
+            .map(|name| slot.get(*name).expect("fixture key").clone())
+            .collect();
+        *slot = Value::Array(values);
+        fs::write(&path, serde_json::to_vec(&malformed)?)?;
+        let Err(error) = config(&path) else {
+            panic!("accepted positional policy at {pointer:?}")
+        };
+        assert!(
+            format!("{error:#}").contains("invalid build service configuration"),
+            "{error:#}"
+        );
+    }
+
+    let text = serde_json::to_string(&value)?;
+    let duplicate = text.replacen("\"build\":true", "\"build\":true,\"build\":false", 1);
+    assert_ne!(duplicate, text);
+    fs::write(&path, duplicate)?;
+    let Err(error) = config(&path) else {
+        panic!("accepted duplicate grant")
+    };
+    assert!(
+        format!("{error:#}").contains("duplicate field `build`"),
+        "{error:#}"
+    );
     Ok(())
 }
 
@@ -153,6 +253,7 @@ exit 1
     let pool = Pool::initialize_new(
         &c.admission.ledger,
         Budget {
+            tasks: 16,
             cpus: [0].into(),
             memory: 100,
             disk: 100,
@@ -179,6 +280,7 @@ exit 1
     c.grants.pull = false;
     c.immutable_source = false;
     let available = || Available {
+        tasks: 16,
         cpus: [0].into(),
         memory: 100,
         disk: 100,

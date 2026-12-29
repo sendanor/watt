@@ -11,13 +11,39 @@ use super::local::{Endpoint, Settings};
 use super::reserved::Policy;
 use super::{Limits, Project};
 use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeSet;
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+// Serde's struct visitor also accepts positional arrays. Operator policy
+// requires named fields. Keep streaming map decoding so duplicate keys
+// reach the existing derive checks instead of being overwritten in a map.
+fn object<'de, D, T>(input: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Named<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Named<T> {
+        type Value = T;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("a JSON object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> std::result::Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    input.deserialize_map(Named(std::marker::PhantomData))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,9 +56,13 @@ struct Config {
     socket: PathBuf,
     compiler_sha256: String,
     immutable_source: bool,
+    #[serde(deserialize_with = "object")]
     grants: Permissions,
+    #[serde(deserialize_with = "object")]
     limits: JobLimits,
+    #[serde(deserialize_with = "object")]
     transport: Transport,
+    #[serde(deserialize_with = "object")]
     admission: Admission,
 }
 
@@ -69,14 +99,18 @@ struct Transport {
 struct Admission {
     ledger: PathBuf,
     epoch: String,
+    #[serde(deserialize_with = "object")]
     budget: HostBudget,
+    #[serde(deserialize_with = "object")]
     worker: Worker,
+    #[serde(deserialize_with = "object")]
     host: Host,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostBudget {
+    tasks: u64,
     cpus: Vec<u32>,
     memory_bytes: u64,
     disk_bytes: u64,
@@ -119,8 +153,12 @@ fn config(path: &Path) -> Result<Config> {
     );
     // Bound this read to the approved file size, even if a writer appends.
     let mut input = File::open(descriptor(&pin))?.take(before.len());
-    let config = serde_json::from_reader(BufReader::new(&mut input))
-        .context("invalid build service configuration")?;
+    let config = {
+        let mut json = serde_json::Deserializer::from_reader(BufReader::new(&mut input));
+        let config = object(&mut json).context("invalid build service configuration")?;
+        json.end().context("invalid build service configuration")?;
+        config
+    };
     let after = pin_path(path)?.metadata()?;
     ensure!(
         input.limit() == 0
@@ -151,6 +189,7 @@ fn cpus(values: &[u32]) -> Result<BTreeSet<u32>> {
 impl Admission {
     fn policy(&self, profiles: &Path) -> Result<(Policy, Budget)> {
         let budget = Budget {
+            tasks: self.budget.tasks,
             cpus: cpus(&self.budget.cpus)?,
             memory: self.budget.memory_bytes,
             disk: self.budget.disk_bytes,
@@ -159,6 +198,8 @@ impl Admission {
         let worker = cpus(&self.worker.cpus)?;
         ensure!(
             worker.is_subset(&budget.cpus)
+                && self.host.tasks > 0
+                && self.host.tasks <= budget.tasks
                 && self.worker.memory_bytes <= budget.memory
                 && self.worker.disk_bytes <= budget.disk,
             "worker reservation exceeds host budget"
@@ -173,7 +214,8 @@ impl Admission {
                 self.worker.memory_bytes,
                 self.worker.disk_bytes,
                 profiles.to_owned(),
-            )?,
+            )?
+            .tasks(self.host.tasks),
             budget,
         ))
     }
@@ -291,6 +333,7 @@ struct Host {
     pid_headroom: u64,
     scratch_available_bytes: u64,
     tasks: u64,
+    #[serde(deserialize_with = "object")]
     pressure: Thresholds,
 }
 

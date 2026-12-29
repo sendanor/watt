@@ -393,6 +393,7 @@ impl MaintenanceFixture {
         let pool = Pool::initialize_new(
             &root.join("ledger"),
             Budget {
+                tasks: 16,
                 cpus: [0, 1].into_iter().collect(),
                 memory: 100,
                 disk: 100,
@@ -443,6 +444,7 @@ impl MaintenanceFixture {
     }
     fn available(&self) -> crate::build_jobs::admission::Available {
         crate::build_jobs::admission::Available {
+            tasks: 16,
             cpus: [0, 1].into_iter().collect(),
             memory: 100,
             disk: 100,

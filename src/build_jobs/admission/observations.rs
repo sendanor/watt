@@ -48,7 +48,7 @@ impl Observation {
         Ok((!self.available.cpus.is_empty()
             && self.available.memory > 0
             && self.available.disk > 0
-            && self.pids >= tasks
+            && self.pids.min(self.available.tasks) >= tasks
             && self.pressure.cpu <= ceiling.cpu
             && self.pressure.memory <= ceiling.memory
             && self.pressure.io <= ceiling.io)
@@ -244,6 +244,7 @@ impl HostView<'_> {
             pressure.io = pressure.io.max(psi(&control(dir, "io.pressure")?)?);
         }
         check(scope()? == before, "host observation scope changed")?;
+        let pids = pids.saturating_sub(self.pid_floor);
         Ok(Observation {
             available: Available {
                 cpus: before.2,
@@ -252,8 +253,9 @@ impl HostView<'_> {
                     .memory
                     .min(memory.saturating_sub(self.memory_floor)),
                 disk: self.budget.disk.min(self.scratch_available_bytes),
+                tasks: self.budget.tasks.min(pids),
             },
-            pids: pids.saturating_sub(self.pid_floor),
+            pids,
             pressure,
         })
     }

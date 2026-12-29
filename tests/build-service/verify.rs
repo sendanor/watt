@@ -63,7 +63,7 @@ fn ledger(path: &Path, epoch: &str) -> (String, u64) {
     let line = data.strip_suffix('\n').unwrap();
     assert!(!line.contains('\n'), "unsettled build reservation");
     let (header, next) = line.rsplit_once('\t').unwrap();
-    assert!(header.starts_with("watt-admission-v2\t"));
+    assert!(header.starts_with("watt-admission-v3\t"));
     assert_eq!(header.split('\t').nth(3), Some(epoch));
     (header.to_owned(), next.parse().unwrap())
 }
@@ -89,18 +89,22 @@ impl Drop for Service {
 struct Client<'a> {
     cli: &'a Path,
     socket: &'a Path,
+    release: &'a str,
     timeout: Duration,
 }
 
 impl Client<'_> {
-    fn cli(&self, args: &[&str]) -> Value {
-        let output = Command::new(self.cli)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(self.cli);
+        command
             .env("WATT_BUILD_SOCKET", self.socket)
             .arg("build")
-            .args(args)
-            .arg("--json")
-            .output()
-            .unwrap();
+            .args(args);
+        command
+    }
+
+    fn cli(&self, args: &[&str]) -> Value {
+        let output = self.command(args).arg("--json").output().unwrap();
         assert!(
             output.status.success() && output.stderr.is_empty(),
             "{output:?}"
@@ -121,6 +125,13 @@ impl Client<'_> {
             );
             status["status"] == "Succeeded"
         });
+        let text = self.command(&["status", "--job", job]).output().unwrap();
+        assert!(text.status.success() && text.stderr.is_empty(), "{text:?}");
+        let project = submitted["identity"]["project"].as_str().unwrap();
+        assert_eq!(
+            text.stdout,
+            format!("{job}  succeeded\nProject  {project}\nWorker   local\n").as_bytes()
+        );
         let result = self.cli(&["result", "--job", job]);
         let receipt = &result["receipt"];
         assert_eq!(receipt["identity"], submitted["identity"]);
@@ -132,7 +143,8 @@ impl Client<'_> {
 
     fn mcp(&self, version: &str, calls: &[(&str, Value)]) -> Vec<Value> {
         let mut frames = vec![
-            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":version}}),
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                "protocolVersion":version,"capabilities":{},"clientInfo":{"name":"watt-acceptance","version":"1"}}}),
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
         ];
@@ -171,7 +183,13 @@ impl Client<'_> {
             assert_eq!(row["id"], i);
             assert!(row.get("error").is_none(), "{row}");
         }
-        assert_eq!(replies[0]["result"]["protocolVersion"], version);
+        assert_eq!(
+            replies[0]["result"],
+            json!({
+                "protocolVersion":version, "capabilities":{"tools":{}},
+                "serverInfo":{"name":"watt-build","version":self.release}
+            })
+        );
         schema(&replies[1]["result"]["tools"]);
         replies
             .into_iter()
@@ -240,7 +258,7 @@ fn schema(list: &Value) {
     }
 }
 
-fn artifact(get: &Value, list: &Value, job: &str, name: &str, media: &str) -> Vec<u8> {
+fn artifact(get: &Value, job: &str, name: &str, media: &str) -> Vec<u8> {
     let bytes: Vec<u8> = serde_json::from_value(get["bytes"].clone()).unwrap();
     let expected = json!({"name":name, "media_type":media, "length":bytes.len(),
         "sha256":format!("{:x}", Sha256::digest(&bytes))});
@@ -248,7 +266,6 @@ fn artifact(get: &Value, list: &Value, job: &str, name: &str, media: &str) -> Ve
     assert_eq!(get["offset"], 0);
     assert_eq!(get["job"], job);
     assert_eq!(get["artifact"], expected);
-    assert_eq!(list, &json!([expected]));
     bytes
 }
 
@@ -297,8 +314,21 @@ fn operator_project_build_and_test_share_a_sealed_cli_and_release_both_jobs() {
     let expected = snapshot(&source);
     assert!(empty(&scratch) && empty(&output));
     assert!(!socket.try_exists().unwrap());
+    let version = Command::new(&cli).arg("--version").output().unwrap();
+    assert!(
+        version.status.success() && version.stderr.is_empty(),
+        "{version:?}"
+    );
+    let release = std::str::from_utf8(&version.stdout)
+        .unwrap()
+        .strip_prefix("watt ")
+        .unwrap()
+        .strip_suffix('\n')
+        .unwrap();
+    assert!(!release.is_empty());
     let client = Client {
         cli: &cli,
+        release,
         socket: &socket,
         timeout: Duration::from_millis(policy["limits"]["time_ms"].as_u64().unwrap()),
     };
@@ -353,7 +383,13 @@ fn operator_project_build_and_test_share_a_sealed_cli_and_release_both_jobs() {
         "--artifact",
         "module.wasm",
     ]);
-    let wasm = artifact(&get, &list, &first, "module.wasm", "application/wasm");
+    let diagnostics = client.cli(&["artifact", "get", "--job", &first, "--artifact", "stderr"]);
+    assert_eq!(list, json!([diagnostics["artifact"], get["artifact"]]));
+    assert_eq!(
+        artifact(&diagnostics, &first, "stderr", "application/octet-stream"),
+        b"build cache: bypass (disabled)\n"
+    );
+    let wasm = artifact(&get, &first, "module.wasm", "application/wasm");
     assert!(wasm.starts_with(b"\0asm\x01\0\0\0"));
     assert!(empty(&output), "unexpected automatic installation");
     let pull = client.cli(&[
@@ -371,6 +407,14 @@ fn operator_project_build_and_test_share_a_sealed_cli_and_release_both_jobs() {
     assert_eq!(fs::read(&destination).unwrap(), wasm);
     let installed = fs::File::open(&destination).unwrap();
     let before = installed.metadata().unwrap();
+    let run = Command::new(&cli)
+        .env_remove("WATT_BUILD_SOCKET")
+        .arg("run")
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(run.status.success() && run.stderr.is_empty(), "{run:?}");
+    assert_eq!(run.stdout, b"42\n");
 
     // Independent stdio process, same service and grant. Read a CLI job,
     // reject a second install and an undeclared argument, then submit Test.
@@ -419,6 +463,10 @@ fn operator_project_build_and_test_share_a_sealed_cli_and_release_both_jobs() {
                 "build_artifact_get",
                 json!({"job":second,"artifact":"stdout"}),
             ),
+            (
+                "build_artifact_get",
+                json!({"job":second,"artifact":"stderr"}),
+            ),
             ("build_cancel", json!({"job":second})),
         ],
     );
@@ -426,15 +474,15 @@ fn operator_project_build_and_test_share_a_sealed_cli_and_release_both_jobs() {
     assert_eq!(new[0]["status"], "Succeeded");
     assert_eq!(new[1], receipt);
     assert_eq!(new[2]["job"], second);
-    let log = artifact(
-        &new[3],
-        &new[2]["artifacts"],
-        &second,
-        "stdout",
-        "application/octet-stream",
+    assert_eq!(
+        new[2]["artifacts"],
+        json!([new[3]["artifact"], new[4]["artifact"]])
     );
+    let log = artifact(&new[3], &second, "stdout", "application/octet-stream");
     assert_eq!(log, b"PASS test_main (1)\n");
-    assert_eq!(new[4], "Build operation failed.");
+    assert_eq!(artifact(&new[4], &second, "stderr", "application/octet-stream"),
+        b"build cache: bypass (disabled)\ntest cache: bypass (requires an ordinary compiled suite and target)\n");
+    assert_eq!(new[5], "Build operation failed.");
     drop(service.0.stdin.take());
     wait(Duration::from_secs(8), || {
         service.0.try_wait().unwrap().is_some()

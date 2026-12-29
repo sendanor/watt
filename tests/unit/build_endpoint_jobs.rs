@@ -135,6 +135,7 @@ printf '\000asm\001\000\000\000' > "$7"
         },
     )?;
     let available = || Available {
+        tasks: 16,
         cpus: [0].into(),
         memory: 100,
         disk: 100,
@@ -142,6 +143,7 @@ printf '\000asm\001\000\000\000' > "$7"
     let pool = Pool::initialize_new(
         &base.join("ledger"),
         Budget {
+            tasks: 16,
             cpus: [0].into(),
             memory: 100,
             disk: 100,
