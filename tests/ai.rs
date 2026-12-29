@@ -439,22 +439,32 @@ fn shell_mcp_explanation_is_bound_to_the_host_port_and_disk_revision() {
         .contains("(func $broken"));
 }
 
-// The real adapter talks only to this loopback fixture. Reading the
-// answer from a file lets consecutive requests exercise different drafts.
-#[test]
-fn shell_authoring_keeps_immutable_checks_and_limits_the_compiler_snapshot() {
-    use std::io::{BufRead, BufReader};
-    struct Provider(std::process::Child);
-    impl Drop for Provider {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let p = Project::new("shell-author");
-    let square = include_str!("../examples/square/square.watt");
+const AUTHOR_SQUARE: &str = include_str!("../examples/square/square.watt");
+const AUTHOR_SHELL: &str = include_str!("../bootstrap/shell.watt");
+
+fn author_shell() -> &'static [u8] {
+    // One cold build of the exact embedded source and CLI per test process;
+    // every standalone named test also performs this cold build. The result
+    // is immutable, never persisted across processes or loaded from the cache.
+    static SHELL: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    SHELL.get_or_init(|| {
+        let p = Project::new("shell-author-immutable");
+        p.put("command.watt", AUTHOR_SHELL);
+        p.cli(
+            &["build", "command.watt", "-o", "shell.wasm", "--no-cache"],
+            0,
+        );
+        p.read("shell.wasm")
+    })
+}
+
+fn author_project(name: &str) -> (Project, String) {
+    let p = Project::new(name);
+    let square = AUTHOR_SQUARE;
     let checked = format!(";; @coverage lines >= 100%\n{square}");
-    build(&p, "shell.wasm", include_str!("../bootstrap/shell.watt"));
+    // Copy bytes, never share mutable project files or disk state.
+    p.put("command.watt", AUTHOR_SHELL);
+    std::fs::write(p.0.join("shell.wasm"), author_shell()).unwrap();
     p.put("main.watt", &checked);
     p.put("checks.watt", include_str!("../examples/agent/checks.watt"));
     p.put("math.watt", include_str!("../examples/agent/math.watt"));
@@ -472,80 +482,50 @@ fn shell_authoring_keeps_immutable_checks_and_limits_the_compiler_snapshot() {
         ],
         0,
     );
-    let unchanged = p.read("dev");
-    let args = [
-        "run",
-        "--shell",
-        "--disk",
-        "dev",
-        "--allow-ai",
-        "echo",
-        "--ai-command",
-        "generate",
-        "shell.wasm",
-    ];
-    let prompt = run(
-        &p,
-        &args,
-        "generate Add two --use math.watt --output=x.watt --suite checks.watt\n",
-        0,
-    );
-    let input: serde_json::Value =
-        serde_json::from_str(&prompt[prompt.find('{').unwrap()..]).unwrap();
-    assert_eq!(input["task"], "Add two");
-    assert_eq!(input["entries"][0]["file"], "math.watt");
-    assert_eq!(input["entries"][1]["file"], "checks.watt");
-    assert!(!prompt.contains("private") && !prompt.contains("square"));
-    let pin = input["entries"][0]["sha256"].as_str().unwrap();
-    run(
-        &p,
-        &args,
-        &format!("generate task --output x.watt --use math.watt@{pin}\n"),
-        0,
-    );
-    for (line, message) in [
-        (
-            "generate task --output a.watt --use math.watt@abc",
-            "PIN_MISMATCH",
-        ),
-        (
-            "generate task --output a.watt --use math.watt --use math.watt",
-            "repeated source",
-        ),
-        ("generate '   ' --output x.watt", "nonempty task"),
-        ("generate task --output main.watt", "new output"),
-        ("generate task --output other.wasm", "expected WAT"),
-        ("optimize main.watt", "--ai-command optimize"),
-        (
-            "generate task --output x.watt\ngenerate task --output y.watt",
-            "budget exhausted",
-        ),
-    ] {
-        let log = run(&p, &args, &format!("{line}\n"), 2);
-        assert!(log.contains(message), "{log}");
+    (p, checked)
+}
+
+const AUTHOR_ARGS: [&str; 9] = [
+    "run",
+    "--shell",
+    "--disk",
+    "dev",
+    "--allow-ai",
+    "echo",
+    "--ai-command",
+    "generate",
+    "shell.wasm",
+];
+
+struct AuthorChild(std::process::Child);
+impl Drop for AuthorChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
-    assert!(run(
-        &p,
-        &["run", "--shell", "--disk", "dev", "shell.wasm"],
-        "optimize\n",
-        2
-    )
-    .contains("--allow-ai"));
-    let broken = include_str!("../bootstrap/shell.watt").replace(
-        "(i32.shr_u (i32.sub (local.get $next) (i32.const 19000)) (i32.const 2))",
-        "(i32.const 1)",
-    );
-    assert!(broken.contains("(call $invoke (i32.const 3) (i32.const 1) (i32.const 19000))"));
-    build(&p, "broken.wasm", &broken);
-    let path = std::env::var_os("PATH").unwrap();
-    let mut provider = Provider(
-        Command::new("node")
-            .env_clear()
-            .env("PATH", &path)
-            .current_dir(&p.0)
-            .args([
-                "-e",
-                r#"
+}
+
+// The real adapter talks only to this per-case loopback fixture. Reading the
+// answer from a file lets consecutive requests exercise different drafts.
+struct AuthorProvider<'a> {
+    project: &'a Project,
+    _child: AuthorChild,
+    path: std::ffi::OsString,
+    port: String,
+}
+
+impl<'a> AuthorProvider<'a> {
+    fn new(p: &'a Project) -> Self {
+        use std::io::{BufRead, BufReader};
+        let path = std::env::var_os("PATH").unwrap();
+        let mut provider = AuthorChild(
+            Command::new("node")
+                .env_clear()
+                .env("PATH", &path)
+                .current_dir(&p.0)
+                .args([
+                    "-e",
+                    r#"
 const server = require("node:http").createServer(async(req,res)=>{
   let body="";
   for await (const chunk of req) body+=chunk;
@@ -562,24 +542,38 @@ const server = require("node:http").createServer(async(req,res)=>{
 });
 server.listen(0,"127.0.0.1",()=>console.log(server.address().port));
 "#,
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut port = String::new();
-    BufReader::new(provider.0.stdout.take().unwrap())
-        .read_line(&mut port)
-        .unwrap();
-    let invoke = |disk: &str, requests: &str, command: &[&str], reply: &str, status: i32| {
-        p.put("answer", reply);
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut port = String::new();
+        BufReader::new(provider.0.stdout.take().unwrap())
+            .read_line(&mut port)
+            .unwrap();
+        Self {
+            project: p,
+            _child: provider,
+            path,
+            port,
+        }
+    }
+    fn invoke(
+        &self,
+        disk: &str,
+        requests: &str,
+        command: &[&str],
+        reply: &str,
+        status: i32,
+    ) -> String {
+        self.project.put("answer", reply);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_watt"));
-        cmd.current_dir(&p.0)
+        cmd.current_dir(&self.project.0)
             .env_clear()
-            .env("PATH", &path)
+            .env("PATH", &self.path)
             .env(
                 "WATT_OPENAI_BASE_URL",
-                format!("http://127.0.0.1:{}/v1", port.trim()),
+                format!("http://127.0.0.1:{}/v1", self.port.trim()),
             )
             .env("WATT_OPENAI_API", "chat")
             .env("WATT_MODEL", "fixture")
@@ -609,18 +603,90 @@ server.listen(0,"127.0.0.1",()=>console.log(server.address().port));
         );
         assert_eq!(result.status.code(), Some(status), "{command:?}: {log}");
         log
-    };
-    let request =
-        |command: &[&str], reply: &str, status: i32| invoke("dev", "1", command, reply, status);
-    let create = ["generate", "Square", "--output", "new.watt"];
-    assert!(request(&create, &format!("```watt\n{square}```"), 0).contains("PASS test_square"));
-    let optimize = ["optimize", "main.watt"];
-    let preview = request(&optimize, &checked, 0);
-    assert!(preview.contains("→") && preview.contains("Preview only"));
-    let mutant = square
+    }
+
+    fn request(&self, command: &[&str], reply: &str, status: i32) -> String {
+        self.invoke("dev", "1", command, reply, status)
+    }
+}
+
+fn author_mutant() -> String {
+    AUTHOR_SQUARE
         .replace("i32.mul", "i32.add")
-        .replace("expect 25", "expect 10");
-    assert!(request(&optimize, &mutant, 2).contains("draft rejected"));
+        .replace("expect 25", "expect 10")
+}
+
+#[test]
+fn shell_authoring_prompt_pin_and_grant_denials() {
+    let (p, _) = author_project("shell-author-pins");
+    let unchanged = p.read("dev");
+    let prompt = run(
+        &p,
+        &AUTHOR_ARGS,
+        "generate Add two --use math.watt --output=x.watt --suite checks.watt\n",
+        0,
+    );
+    let input: serde_json::Value =
+        serde_json::from_str(&prompt[prompt.find('{').unwrap()..]).unwrap();
+    assert_eq!(input["task"], "Add two");
+    assert_eq!(input["entries"][0]["file"], "math.watt");
+    assert_eq!(input["entries"][1]["file"], "checks.watt");
+    assert!(!prompt.contains("private") && !prompt.contains("square"));
+    let pin = input["entries"][0]["sha256"].as_str().unwrap();
+    run(
+        &p,
+        &AUTHOR_ARGS,
+        &format!("generate task --output x.watt --use math.watt@{pin}\n"),
+        0,
+    );
+    for (line, message) in [
+        (
+            "generate task --output a.watt --use math.watt@abc",
+            "PIN_MISMATCH",
+        ),
+        (
+            "generate task --output a.watt --use math.watt --use math.watt",
+            "repeated source",
+        ),
+        ("generate '   ' --output x.watt", "nonempty task"),
+        ("generate task --output main.watt", "new output"),
+        ("generate task --output other.wasm", "expected WAT"),
+        ("optimize main.watt", "--ai-command optimize"),
+        (
+            "generate task --output x.watt\ngenerate task --output y.watt",
+            "budget exhausted",
+        ),
+    ] {
+        let log = run(&p, &AUTHOR_ARGS, &format!("{line}\n"), 2);
+        assert!(log.contains(message), "{log}");
+    }
+    assert!(run(
+        &p,
+        &["run", "--shell", "--disk", "dev", "shell.wasm"],
+        "optimize\n",
+        2
+    )
+    .contains("--allow-ai"));
+    assert_eq!(unchanged, p.read("dev"));
+}
+
+#[test]
+fn shell_authoring_keeps_immutable_checks_and_limits_the_compiler_snapshot() {
+    let (p, checked) = author_project("shell-author-candidates");
+    let square = AUTHOR_SQUARE;
+    let unchanged = p.read("dev");
+    let provider = AuthorProvider::new(&p);
+    let create = ["generate", "Square", "--output", "new.watt"];
+    assert!(provider
+        .request(&create, &format!("```watt\n{square}```"), 0)
+        .contains("PASS test_square"));
+    let optimize = ["optimize", "main.watt"];
+    let preview = provider.request(&optimize, &checked, 0);
+    assert!(preview.contains("→") && preview.contains("Preview only"));
+    let mutant = author_mutant();
+    assert!(provider
+        .request(&optimize, &mutant, 2)
+        .contains("draft rejected"));
     let linked = r#"(module (import-source "math.watt" "add" (func $a (param i32 i32) (result i32))) (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 call $a))"#;
     let add = [
         "generate",
@@ -630,37 +696,92 @@ server.listen(0,"127.0.0.1",()=>console.log(server.address().port));
         "--suite",
         "checks.watt",
     ];
-    assert!(request(&add, linked, 2).contains("candidate failed"));
-    assert!(
-        request(&[&add[..], &["--use", "math.watt"]].concat(), linked, 0).contains("PASS test_add")
-    );
+    assert!(provider
+        .request(&add, linked, 2)
+        .contains("candidate failed"));
+    assert!(provider
+        .request(&[&add[..], &["--use", "math.watt"]].concat(), linked, 0)
+        .contains("PASS test_add"));
     assert_eq!(unchanged, p.read("dev"));
+}
+
+#[test]
+fn shell_authoring_enforces_call_budget_and_retries_in_order() {
+    let (p, _) = author_project("shell-author-retry");
+    let unchanged = p.read("dev");
+    let mutant = author_mutant();
+    let provider = AuthorProvider::new(&p);
     // Never let an untrusted shell raise the host's default one-call grant.
     let repeat = ["optimize", "--iterations", "2"];
-    assert!(request(&repeat, &mutant, 2).contains("budget exhausted"));
-    let repaired = invoke("dev", "2", &repeat, "retry", 0);
+    assert!(provider
+        .request(&repeat, &mutant, 2)
+        .contains("budget exhausted"));
+    let repaired = provider.invoke("dev", "2", &repeat, "retry", 0);
     assert!(repaired.contains("FAIL test_square") && repaired.contains("PASS test_square"));
     assert_eq!(unchanged, p.read("dev"));
+}
+
+fn checkpoint_case(disk: &str) {
+    let (p, checked) = author_project(&format!("shell-author-checkpoint-{disk}"));
+    let square = AUTHOR_SQUARE;
+    let mutant = author_mutant();
+    let provider = AuthorProvider::new(&p);
     p.cli(
         &["disk", "create", "--dir", "tree", "shell.wasm", "main.watt"],
         0,
     );
-    for disk in ["dev", "tree"] {
-        let start = ["optimize", "--session", "progress.json"];
-        let resume = [
-            "optimize",
-            "--session=progress.json",
-            "--iterations=2",
-            "--resume",
-        ];
-        let read = || -> serde_json::Value {
-            serde_json::from_str(&p.cli(&["disk", "cat", disk, "progress.json"], 0)).unwrap()
-        };
-        let rejected = invoke(disk, "1", &start, &mutant, 2);
-        assert!(rejected.contains("draft rejected"), "{rejected}");
-        assert_eq!(read()["attempts"], 1);
-        assert!(invoke(disk, "1", &start, square, 2).contains("new session"));
-        assert!(invoke(
+    // Each case creates both independent disk formats; the opposite disk is
+    // a sentinel and must remain byte-identical across every transition.
+    fn tree_snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        fn visit(path: &std::path::Path, files: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
+            for entry in std::fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                let path = entry.path();
+                if kind.is_dir() {
+                    files.push((path.clone(), None));
+                    visit(&path, files);
+                } else {
+                    assert!(kind.is_file());
+                    files.push((path.clone(), Some(std::fs::read(path).unwrap())));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        visit(root, &mut files);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+    let tree = || tree_snapshot(&p.0.join("tree"));
+    let other_dev = p.read("dev");
+    let other_tree = tree();
+    let check_other = || {
+        if disk == "dev" {
+            assert_eq!(tree(), other_tree);
+        } else {
+            assert_eq!(p.read("dev"), other_dev);
+        }
+    };
+    let start = ["optimize", "--session", "progress.json"];
+    let resume = [
+        "optimize",
+        "--session=progress.json",
+        "--iterations=2",
+        "--resume",
+    ];
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&p.cli(&["disk", "cat", disk, "progress.json"], 0)).unwrap()
+    };
+    let rejected = provider.invoke(disk, "1", &start, &mutant, 2);
+    assert!(rejected.contains("draft rejected"), "{rejected}");
+    assert_eq!(read()["attempts"], 1);
+    check_other();
+    assert!(provider
+        .invoke(disk, "1", &start, square, 2)
+        .contains("new session"));
+    check_other();
+    assert!(provider
+        .invoke(
             disk,
             "1",
             &["optimize", "--session=progress.json", "--resume"],
@@ -668,31 +789,62 @@ server.listen(0,"127.0.0.1",()=>console.log(server.address().port));
             2
         )
         .contains("BUDGET_EXHAUSTED"));
-        let wrong = [
-            "generate",
-            "Sum",
-            "--output=new.watt",
-            "--session=progress.json",
-            "--iterations=2",
-            "--resume",
-        ];
-        assert!(invoke(disk, "1", &wrong, square, 2).contains("STALE_SESSION"));
-        assert_eq!(read()["attempts"], 1);
-        assert!(invoke(disk, "1", &resume, square, 0).contains("PASS test_square"));
-        let done = read();
-        assert_eq!(done["attempts"], 2);
-        assert_eq!(done["passed"], true);
-        assert!(invoke(disk, "1", &resume, square, 2).contains("STALE_SESSION"));
-        assert_eq!(p.cli(&["disk", "cat", disk, "main.watt"], 0), checked);
-    }
-    assert!(request(&["optimize", "--session=main.watt"], square, 2).contains(".json"));
+    check_other();
+    let wrong = [
+        "generate",
+        "Sum",
+        "--output=new.watt",
+        "--session=progress.json",
+        "--iterations=2",
+        "--resume",
+    ];
+    assert!(provider
+        .invoke(disk, "1", &wrong, square, 2)
+        .contains("STALE_SESSION"));
+    assert_eq!(read()["attempts"], 1);
+    check_other();
+    assert!(provider
+        .invoke(disk, "1", &resume, square, 0)
+        .contains("PASS test_square"));
+    check_other();
+    let done = read();
+    assert_eq!(done["attempts"], 2);
+    assert_eq!(done["passed"], true);
+    assert!(provider
+        .invoke(disk, "1", &resume, square, 2)
+        .contains("STALE_SESSION"));
+    check_other();
+    assert_eq!(p.cli(&["disk", "cat", disk, "main.watt"], 0), checked);
+    check_other();
+}
+
+#[test]
+fn shell_authoring_checkpoints_file_disk_independently() {
+    checkpoint_case("dev");
+}
+
+#[test]
+fn shell_authoring_checkpoints_directory_disk_independently() {
+    checkpoint_case("tree");
+}
+
+#[test]
+fn shell_authoring_reserves_interrupted_attempt_and_rejects_pending_edits() {
+    let (p, _) = author_project("shell-author-interrupted");
+    let square = AUTHOR_SQUARE;
+    let provider = AuthorProvider::new(&p);
+    assert!(provider
+        .request(&["optimize", "--session=main.watt"], square, 2)
+        .contains(".json"));
     let stopped = ["optimize", "--iterations=3", "--session=interrupted.json"];
-    assert!(invoke("dev", "3", &stopped, "interrupt", 2).contains("AI request failed"));
+    assert!(provider
+        .invoke("dev", "3", &stopped, "interrupt", 2)
+        .contains("AI request failed"));
     let reservation: serde_json::Value =
         serde_json::from_str(&p.cli(&["disk", "cat", "dev", "interrupted.json"], 0)).unwrap();
     assert_eq!(reservation["attempts"], 1);
     // A checkpoint never commits edits made earlier in a command stream.
-    let mut granted = args;
+    let mut granted = AUTHOR_ARGS;
     granted[5] = "openai";
     granted[7] = "optimize";
     let before = p.read("dev");
@@ -704,10 +856,15 @@ server.listen(0,"127.0.0.1",()=>console.log(server.address().port));
     );
     assert!(log.contains("pending disk edits"), "{log}");
     assert_eq!(before, p.read("dev"));
-    p.cli(&["disk", "put", "dev", "shell.wasm", "broken.wasm"], 0);
-    assert!(
-        run(&p, &args, "generate task --output x.watt\n", 2).contains("invalid authoring request")
+    let broken = include_str!("../bootstrap/shell.watt").replace(
+        "(i32.shr_u (i32.sub (local.get $next) (i32.const 19000)) (i32.const 2))",
+        "(i32.const 1)",
     );
+    assert!(broken.contains("(call $invoke (i32.const 3) (i32.const 1) (i32.const 19000))"));
+    build(&p, "broken.wasm", &broken);
+    p.cli(&["disk", "put", "dev", "shell.wasm", "broken.wasm"], 0);
+    assert!(run(&p, &AUTHOR_ARGS, "generate task --output x.watt\n", 2)
+        .contains("invalid authoring request"));
 }
 
 #[test]
