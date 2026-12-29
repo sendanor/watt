@@ -48,6 +48,7 @@ fn engine_for(
         }
         let mut config = Config::new();
         config
+            .wasm_multi_memory(true)
             .wasm_reference_types(true)
             .wasm_function_references(false)
             .wasm_gc(false)

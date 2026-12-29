@@ -40,7 +40,10 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
     // references. Typed references, Wasm GC and relaxed SIMD remain disabled.
     // Extended constants add integer add/sub/mul. Reading a defined global
     // would require GC, which remains outside this profile.
-    let profile = WasmFeatures::WASM2 | WasmFeatures::TAIL_CALL | WasmFeatures::EXTENDED_CONST;
+    let profile = WasmFeatures::WASM2
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::EXTENDED_CONST
+        | WasmFeatures::MULTI_MEMORY;
     Validator::new_with_features(profile)
         .validate_all(bytes)
         .map_err(ValidationError)
