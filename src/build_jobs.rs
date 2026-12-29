@@ -10,6 +10,7 @@ mod snapshot;
 pub mod wire;
 
 use anyhow::{ensure, Context, Result};
+pub use execute::HostLimits;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -52,6 +53,7 @@ pub struct Identity {
     pub os: &'static str,
     pub arch: &'static str,
     pub limits: Limits,
+    pub host_limits: HostLimits,
 }
 
 #[derive(Debug, Serialize)]
@@ -215,6 +217,7 @@ pub struct Project {
     compiler: PathBuf,
     pin: String,
     limits: Limits,
+    host_limits: HostLimits,
     generation: u64,
     jobs: BTreeMap<String, Job>,
 }
@@ -281,6 +284,7 @@ impl Project {
             compiler,
             pin,
             limits,
+            host_limits: HostLimits::read()?,
             generation: 0,
             jobs: BTreeMap::new(),
         })
@@ -369,6 +373,7 @@ impl Project {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             limits: self.limits,
+            host_limits: self.host_limits.clone(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
@@ -378,20 +383,12 @@ impl Project {
         let deadline = start
             .checked_add(self.limits.time)
             .context("invalid job deadline")?;
-        let max_output = self.limits.output_bytes;
+        let request = identity.clone();
         let worker = thread::Builder::new().spawn(move || {
             let outcome = (|| {
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
                 materialize(&scratch.0, &snapshot)?;
-                let execution = execute::run(
-                    &compiler,
-                    &scratch.0,
-                    &snapshot.entry,
-                    recipe,
-                    max_output,
-                    deadline,
-                    &flag,
-                )?;
+                let execution = execute::run(&compiler, &scratch.0, &request, deadline, &flag)?;
                 ensure!(digest(&compiler)? == pin, "compiler identity changed");
                 ensure!(Instant::now() < deadline, "WATT job timed out");
                 Ok(execution)

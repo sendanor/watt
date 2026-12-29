@@ -180,3 +180,98 @@ fn cancellation_timeout_and_failed_build_leave_no_publishable_module() -> Result
     assert!(p.submit(Recipe::Test, entry).is_err());
     Ok(())
 }
+
+#[test]
+fn worker_pins_only_operator_limits_for_both_recipes() -> Result<()> {
+    use serde_json::{json, Value};
+    let expected = json!({
+        "WATT_TEST_CASES":1, "WATT_TEST_FUEL":800000, "WATT_RUN_FUEL":900000,
+        "WATT_MEMORY_BYTES":67108864, "WATT_TABLE_ELEMENTS":1024,
+        "WATT_COMMAND_FUEL":350000000, "WATT_COMPILER_FUEL":360000000,
+        "WATT_COMMAND_TIMEOUT_MS":20000, "WATT_COMPILER_TIMEOUT_MS":25000,
+        "WATT_DISK_FILES":17, "WATT_DISK_DIRECTORIES":11,
+        "WATT_DISK_FILE_BYTES":1048576, "WATT_DISK_BYTES":2097152
+    });
+    // Keep host policy changes out of other tests in this process.
+    const CHILD: &str = "WATT_UNIT_JOB_LIMITS";
+    if std::env::var_os(CHILD).is_none() {
+        for value in ["0001", "0", "private-value"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            for (key, n) in expected.as_object().unwrap() {
+                child.env(key, n.to_string());
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "build_jobs::tests::worker_pins_only_operator_limits_for_both_recipes",
+                ])
+                .env(CHILD, "1")
+                .env("WATT_TEST_CASES", value)
+                .env("WATT_SHELL_LAUNCHES", "9")
+                .env("WATT_MCP_TOKEN", "private-value")
+                .env("WATT_BUILD_CACHE_DIR", "private-value")
+                .output()?;
+            let log = String::from_utf8_lossy(&output.stdout);
+            ensure!(
+                output.status.success() && log.contains("1 passed"),
+                "{log}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    }
+    if std::env::var("WATT_TEST_CASES")? != "0001" {
+        assert_eq!(
+            HostLimits::read().unwrap_err().to_string(),
+            "WATT_TEST_CASES must be a positive decimal integer"
+        );
+        return Ok(());
+    }
+
+    let (base, mut p) = project()?;
+    let accepted = execute(&mut p, Recipe::Test, 0)?;
+    assert_eq!(json!(accepted.host_limits), expected);
+    fs::write(
+        p.root.join("main.watt"),
+        r#"(module (func (export "id") (param i32) (result i32)
+            (test (args 1) (expect 1)) (test (args 2) (expect 2)) local.get 0))"#,
+    )?;
+    for recipe in [Recipe::Build, Recipe::Test] {
+        let job = execute(&mut p, recipe, 2)?;
+        let receipt = json!(p.result(&job.job)?);
+        assert_eq!(receipt["identity"]["host_limits"], expected);
+        assert!(!receipt.to_string().contains("private-value"));
+        let error = String::from_utf8_lossy(p.get(&job.job, "stderr")?);
+        assert!(
+            error.contains("2 cases (limit 1, WATT_TEST_CASES)"),
+            "{error}"
+        );
+        assert!(p.get(&job.job, "module.wasm").is_err());
+    }
+
+    // Advertise the same settings, but never accept them from a frame.
+    let source = p.capture(Path::new("main.watt"))?;
+    let grant = serde_json::to_vec(&json!({
+        "protocol":1, "project":p.id, "entry":source.entry, "snapshot":source.digest,
+        "compiler":p.pin, "toolchain":"test", "build":true, "test":true,
+        "max_files":2, "max_input":4096, "max_output":8192, "max_ms":30000, "jobs":1
+    }))?;
+    let permit = format!("{:x}", Sha256::digest(&grant));
+    fs::write(base.0.join("permit.json"), grant)?;
+    symlink(&p.compiler, base.0.join("watt"))?;
+    fs::rename(&p.root, base.0.join("input"))?;
+    fs::rename(&p.storage, base.0.join("work"))?;
+    fs::rename(&p.output, base.0.join("output"))?;
+    let frame = json!({
+        "protocol":1, "permit":permit, "sequence":1,
+        "request":{"op":"submit","recipe":"Test","host_limits":{"WATT_TEST_CASES":2}}
+    });
+    let mut reply = Vec::new();
+    let error = wire::serve(&base.0, format!("{frame}\n").as_bytes(), &mut reply).unwrap_err();
+    assert_eq!(error.to_string(), "invalid worker request");
+    let hello: Value = serde_json::from_slice(&reply)?;
+    assert_eq!(hello["host_limits"], expected);
+    assert!(!hello.to_string().contains("private-value"));
+    assert_eq!(fs::read_dir(base.0.join("work"))?.count(), 0);
+    Ok(())
+}

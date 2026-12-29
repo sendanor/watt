@@ -1,7 +1,8 @@
 //! One local recipe on a sealed input tree. The caller owns the private
 //! directory until both the WATT process and its output readers have stopped.
-use super::Recipe;
+use super::{Identity, Recipe};
 use anyhow::{ensure, Context, Result};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -27,6 +28,41 @@ pub(super) struct Execution {
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
     pub(super) wasm: Option<Vec<u8>>,
+}
+
+/// Numeric operator settings for the sealed build and test recipes. Omitted
+/// keys keep the pinned CLI's defaults and compiler-to-command fallbacks.
+/// Only this reader can construct the map. A request cannot supply keys.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct HostLimits(BTreeMap<&'static str, u64>);
+
+impl HostLimits {
+    pub(super) fn read() -> Result<Self> {
+        let mut settings = BTreeMap::new();
+        for key in [
+            "WATT_MEMORY_BYTES",
+            "WATT_TABLE_ELEMENTS",
+            "WATT_TEST_CASES",
+            "WATT_TEST_FUEL",
+            "WATT_RUN_FUEL",
+            "WATT_COMMAND_FUEL",
+            "WATT_COMMAND_TIMEOUT_MS",
+            "WATT_COMPILER_FUEL",
+            "WATT_COMPILER_TIMEOUT_MS",
+            "WATT_DISK_FILES",
+            "WATT_DISK_DIRECTORIES",
+            "WATT_DISK_FILE_BYTES",
+            "WATT_DISK_BYTES",
+        ] {
+            // The CLI rejects explicit zero. A zero default therefore
+            // distinguishes absence without a second environment read.
+            let value = crate::host::allowance(key, 0)?;
+            if value != 0 {
+                settings.insert(key, value);
+            }
+        }
+        Ok(Self(settings))
+    }
 }
 
 // Charge both pipes as they drain, then the artifact against the same
@@ -80,15 +116,14 @@ impl Limits<'_> {
 pub(super) fn run(
     watt: &Path,
     private_dir: &Path,
-    entry: &str,
-    recipe: Recipe,
-    max_output: u64,
+    identity: &Identity,
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Result<Execution> {
+    let recipe = identity.recipe;
     let limits = Limits {
         used: AtomicU64::new(0),
-        limit: max_output,
+        limit: identity.limits.output_bytes,
         deadline,
         cancelled,
     };
@@ -117,21 +152,11 @@ pub(super) fn run(
         })
         // The snapshot already checked this relative path. Prefixing it
         // keeps a leading dash in a file name out of the CLI option parser.
-        .arg(format!("./{entry}"))
+        .arg(format!("./{}", identity.entry))
         .args(["--root", ".", "--no-cache"]);
-    // Only the operator can set the existing numeric resource limits.
-    // In particular no home, credentials, grant flags or caches are inherited.
-    for key in [
-        "WATT_MEMORY_BYTES",
-        "WATT_TABLE_ELEMENTS",
-        "WATT_TEST_FUEL",
-        "WATT_RUN_FUEL",
-        "WATT_COMMAND_FUEL",
-        "WATT_COMPILER_FUEL",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
+    // Use the receipt's snapshot, even if the host environment has changed.
+    for (&key, value) in &identity.host_limits.0 {
+        command.env(key, value.to_string());
     }
     if matches!(recipe, Recipe::Build) {
         command.args(["-o", "../result.wasm"]);

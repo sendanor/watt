@@ -128,6 +128,7 @@ pub fn serve(base: &Path, mut input: impl BufRead, mut out: impl Write) -> Resul
             "protocol":1,"permit":permit,"project":grant.project,"arch":std::env::consts::ARCH,
             "os":std::env::consts::OS,"toolchain":grant.toolchain,"compiler":p.pin,
             "snapshot":source.digest,"members":members,"limits":limits,
+            "host_limits":p.host_limits,
             "recipes":{"build":grant.build,"test":grant.test}
         }),
     )?;
