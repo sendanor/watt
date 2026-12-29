@@ -77,6 +77,77 @@ browser or device adapter could cover separately authorized checks.
 No Sunwake worktree, remote browser, device or project files are
 needed to test this first generic interface.
 
+## Feature-specific testing and joint acceptance
+
+Independent feature work is the unit of routine development. Give each feature
+an explicit test entry or reviewed profile containing its positive and negative
+cases and the relevant native, WATTLE and Studio checks. Submit separate jobs
+for independent features; workers may execute them concurrently on separately
+reserved resources. Keep queue, setup, execution and reporting receipts separate.
+Do not require a Git checkout, CI script, Nix or GitHub to select a WATT test.
+
+The local worker candidate already has a typed `test` recipe whose single
+project-relative `.watt` or `.wat` source is the selection boundary. It invokes
+the ordinary WATT test command on the sealed source snapshot without caching
+verdicts. A feature-specific test entry can use local imports to select its
+implementation and fixture closure. For example, with an authorized project
+session and a worker version supporting the existing build-job frontend:
+
+```sh
+watt build submit --recipe test --source tests/feature-a.watt
+watt build submit --recipe test --source tests/feature-b.watt
+watt build status --job JOB_ID
+watt build result --job JOB_ID
+```
+
+The same candidate MCP request uses `build_submit` with
+`{"recipe":"test","source":"tests/feature-a.watt"}` and `build_result` with
+`{"job":"JOB_ID"}`. The paths above are illustrative project test entries, not
+files supplied by the WATT compiler repository. Read the actual case inventory
+and result, not just the successful submission or process exit. This is a
+selection of one WATT test source, not a new public case-filter API. A worker
+must fail or report an explicitly empty inventory instead of accepting it as
+feature proof. The candidate does not yet authenticate exact case inventories
+in its native receipt; until that is implemented, verify them independently
+against the sealed entry and its actual output. Do not claim that a public
+deployed worker already supports this workflow where the frontend is absent.
+
+For compiler development, the reusable internal adapter must select an
+operator-reviewed named profile mapping to exact Cargo target/case IDs (or a
+WATT test entry, a compatibility fixture or a Studio check), not arbitrary
+shell commands. An independent expected inventory is sealed with the source,
+fixture, adapter, toolchain/ABI and build identities. Expand any reviewed
+selector against the actual executable listing and reject zero, extra,
+duplicate or missing cases. Execute only those exact cases on the matching
+sealed artifacts with independent mutable scratch and profile paths. Record
+the selected and actual IDs, command identity, exit codes, artifact digests,
+feature and dependency scope, and QA outcome. For example a split compiler
+semantic-type family is one reviewed profile with all its current exact test
+names, not a broad `cargo test` invocation for every edit. The current public
+WATT worker accepts only the native WATT entry-point recipe; a compiler Cargo
+profile is an adapter integration requirement, not an available public recipe.
+Do not add a free-form command or reinterpret an untrusted manifest as code.
+
+A feature's scoped receipt is eligible for independent integration when every
+required affected check passes and QA verifies the exact snapshot and dependency
+closure. Compatible independent changes may be reconciled immediately, without
+forcing repeated full test campaigns. If a reconciliation changes shared
+compiler, host, adapter, fixture, ABI, dependencies or relevant configuration,
+rerun affected checks and record the new identity; leave unchanged evidence
+attached to its original scope. Keep an explicit list of remaining joint
+acceptance obligations. A scoped passing receipt never asserts whole-project
+coverage or release readiness.
+
+Once the combined integration candidate is ready, schedule one shared full
+acceptance campaign for its exact source, complete inventory and required
+host/guest/Studio profiles. Collect fresh coverage for every original assertion,
+including negative cases and separate optional-feature coverage, at the existing
+100% Rust line/function and WATT executable-line thresholds. Share the result
+with independent QA; do not duplicate the campaign per feature or count a cached
+verdict as fresh coverage. If an integrated input changes after the run, identify
+the affected evidence and satisfy the required final gate for the actual
+candidate rather than claiming the older result applies.
+
 ## Identities, snapshots and worker execution
 
 The owner registers a project by a local opaque project ID and an
