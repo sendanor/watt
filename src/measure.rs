@@ -20,7 +20,7 @@ use std::time::Instant;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct Case {
+pub struct Scalar {
     pub target: String,
     pub name: String,
     pub input: i32,
@@ -28,8 +28,43 @@ pub struct Case {
     pub range: [i32; 2],
 }
 
-// TODO WATT-033 Check argument and result types across benchmark targets and saved harnesses.
+// TODO WATT-139 Match the native declaration checks and v2 harness in the guest compiler.
 pub(crate) use declaration::Declaration;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Fixed {
+    target: String,
+    name: String,
+    signature: abi::Signature,
+    args: Vec<String>,
+    expected: Option<Vec<String>>,
+}
+
+// Keep the original scalar object and its field order, even in a mixed
+// harness. Only other signatures have fixed inputs and exact bit strings.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Case {
+    Scalar(Scalar),
+    Fixed(Fixed),
+}
+
+impl Case {
+    fn name(&self) -> &str {
+        match self {
+            Self::Scalar(case) => &case.name,
+            Self::Fixed(case) => &case.name,
+        }
+    }
+
+    fn target(&self) -> &str {
+        match self {
+            Self::Scalar(case) => &case.target,
+            Self::Fixed(case) => &case.target,
+        }
+    }
+}
 
 pub fn validate(cases: &[Case]) -> Result<()> {
     validate_cases(cases.iter(), |_, message| anyhow::Error::msg(message))
@@ -43,20 +78,21 @@ pub(crate) fn validate_cases<'a>(
     ensure!(cases.len() <= LIMIT, located(LIMIT, "too many benchmarks"));
     let mut names = BTreeSet::new();
     for (index, case) in cases.enumerate() {
+        let name = case.name();
         ensure!(
-            !case.name.is_empty()
-                && case.name.len() <= 128
-                && !case.name.chars().any(char::is_control),
+            !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
             located(index, "invalid benchmark name")
         );
         ensure!(
-            names.insert(&case.name),
+            names.insert(name),
             located(index, "duplicate benchmark name")
         );
-        ensure!(
-            case.range[0] <= case.range[1],
-            located(index, "reversed benchmark range")
-        );
+        if let Case::Scalar(case) = case {
+            ensure!(
+                case.range[0] <= case.range[1],
+                located(index, "reversed benchmark range")
+            );
+        }
     }
     Ok(())
 }

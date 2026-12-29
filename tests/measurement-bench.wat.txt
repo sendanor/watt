@@ -1,0 +1,8 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+
+(interface $Numbers
+  (func $sum (param i32 i32) (result i64)))
+
+(benchmark-suite $Addition (target $Numbers)
+  (benchmark $sum "signed" (args 42 -1) (expect 41)))

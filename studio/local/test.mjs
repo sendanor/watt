@@ -15,7 +15,7 @@ import { initOwner, localAuth } from "./auth.mjs";
 import { localHandler } from "./handler.mjs";
 import { serve } from "../site/worker/service.mjs";
 import { digest } from "../site/worker/access.mjs";
-// TODO WATT-134 Check the two staged entry points without changing the deployed host.
+// Check the two staged entry points without changing the deployed host.
 const origin = "http://127.0.0.1:8787";
 const migrations = new URL("../site/drizzle/", import.meta.url);
 
@@ -224,6 +224,138 @@ test("real loopback HTTP listener preserves login and shared Studio API over res
   }
 });
 
+test("disconnecting a Studio or MCP write before SQLite begins leaves the revision available", { timeout: 10000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-disconnect-"));
+  const statePath = join(root, "state");
+  const token = initialize(statePath);
+  const state = openState(statePath);
+  const { DB } = state.env;
+  let nextBatch;
+  let pending;
+  const env = {
+    ...state.env,
+    DB: {
+      ...DB,
+      async batch(statements, signal) {
+        const batch = nextBatch;
+        if (!batch) return DB.batch(statements, signal);
+        nextBatch = undefined;
+        batch.waiting.resolve();
+        await batch.resume.promise;
+        try {
+          const result = await DB.batch(statements, signal);
+          batch.finished.resolve(null);
+          return result;
+        } catch (error) {
+          batch.finished.resolve(error);
+          throw error;
+        }
+      },
+    },
+  };
+  const server = listener({ ...state, env, modules: {}, publicRoot: root });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const port = server.address().port;
+    const base = "http://127.0.0.1:" + port;
+    const jsonHeaders = { Origin: base, "Content-Type": "application/json", Connection: "close" };
+    const call = (path, body, headers = {}) => fetch(base + path, {
+      method: "POST", headers: { ...jsonHeaders, ...headers }, body: JSON.stringify(body),
+    });
+    const login = await call("/api/local/sign-in", { token });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const session = await fetch(base + "/api/local/session", { headers: { Cookie: cookie, Connection: "close" } });
+    assert.equal(session.status, 200);
+    const { profile } = await session.json();
+    const browser = { Cookie: cookie, "X-Watt-Studio": "1", "X-Watt-Profile": profile };
+    const issue = await call("/api/studio", { action: "connect", label: "Disconnect fixture", writable: true }, browser);
+    assert.equal(issue.status, 200);
+    const bearer = { Authorization: "Bearer " + (await issue.json()).token };
+    const workspace = async () => {
+      const response = await call("/api/studio", { action: "workspace" }, browser);
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const write = (source, revision) => ({ path: "disconnect.wat", source, revision });
+    const endpoints = [
+      { path: "/api/studio", headers: browser, body: args => ({ action: "write_source", ...args }) },
+      { path: "/api/mcp", headers: bearer, body: args => ({
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "write_source", arguments: args },
+      }) },
+    ];
+    const initial = "(module)";
+    const seed = await call("/api/studio", endpoints[0].body(write(initial, 0)), browser);
+    assert.equal(seed.status, 200);
+    assert.equal((await seed.json()).revision, 1);
+
+    for (const [index, endpoint] of endpoints.entries()) {
+      const before = await workspace();
+      const source = `(module (func (result i32) i32.const ${index + 1}))`;
+      const body = endpoint.body(write(source, before.revision));
+      const bytes = Buffer.from(JSON.stringify(body));
+      // Send syntactically complete JSON, but close before the declared HTTP
+      // body ends. A received JSON prefix must never authorize a disk write.
+      await new Promise((resolve, reject) => {
+        let aborting = false;
+        server.once("request", (incoming, outgoing) => {
+          let received = 0;
+          incoming.on("data", chunk => {
+            received += chunk.length;
+            if (received !== bytes.length) return;
+            aborting = true;
+            request.destroy();
+          });
+          outgoing.once("close", () => {
+            if (aborting) resolve();
+            else reject(Error("Connection closed before the complete JSON prefix reached the server"));
+          });
+        });
+        const request = httpRequest({ host: "127.0.0.1", port, path: endpoint.path,
+          method: "POST", headers: { ...jsonHeaders, ...endpoint.headers, "Content-Length": bytes.length + 1 } });
+        request.on("error", error => { if (!aborting) reject(error); });
+        request.end(bytes);
+      });
+
+      assert.deepEqual(await workspace(), before);
+
+      // Send a complete request this time. The shared service has prepared
+      // a write batch, but the real SQLite adapter has not started it.
+      pending = { waiting: Promise.withResolvers(), resume: Promise.withResolvers(), finished: Promise.withResolvers() };
+      nextBatch = pending;
+      const closed = Promise.withResolvers();
+      server.once("request", (_incoming, outgoing) => outgoing.once("close", closed.resolve));
+      const request = httpRequest({ host: "127.0.0.1", port, path: endpoint.path,
+        method: "POST", headers: { ...jsonHeaders, ...endpoint.headers, "Content-Length": bytes.length } });
+      request.on("error", () => {});
+      request.end(bytes);
+      await pending.waiting.promise;
+      request.destroy();
+      await closed.promise;
+      pending.resume.resolve();
+      const cancellation = await pending.finished.promise;
+      assert.equal(cancellation?.name, "AbortError");
+      assert.deepEqual(await workspace(), before);
+
+      const recovered = await call(endpoint.path, body, endpoint.headers);
+      assert.equal(recovered.status, 200);
+      const result = await recovered.json();
+      const revision = index === 0 ? result.revision : result.result?.structuredContent?.revision;
+      assert.equal(revision, before.revision + 1);
+      const after = await workspace();
+      assert.equal(after.revision, revision);
+      assert.equal(after.files["disconnect.wat"], source);
+    }
+  } finally {
+    pending?.resume.resolve();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    state.database.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("normal-host nobody UID is denied; restricted namespace requires exact mapping and a canonical mapped-user private anchor", () => {
   const owner = 1000, nobody = 65534;
   const entry = (path, uid, mode, canonical = path) => ({
@@ -383,4 +515,103 @@ test("local stage and complete sealed UI inventory reject changed/added/missing/
     assert.throws(() => loadStage(stage, "different"), /source revisions differ/);
     assert.doesNotThrow(() => loadStage(stage, revision));
   } finally { rmSync(stage, { recursive: true, force: true }); }
+});
+
+// No guest runtime is needed to exercise the real local ingress, shared service
+// and persisted D1-shaped SQLite transaction. Do not mark execution/cancellation
+// accepted on the strength of this fixture.
+test("independent local installations isolate grants and roll back real service writes after a mid-batch failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-isolation-"));
+  const publicRoot = join(root, "public");
+  mkdirSync(publicRoot);
+  writeFileSync(join(publicRoot, "index.html"), "<h1>Local fixture</h1>");
+  const assets = inventory(publicRoot);
+  const states = [];
+  try {
+    async function installation(name) {
+      const dir = join(root, name);
+      const token = initialize(dir);
+      const state = openState(dir);
+      states.push(state);
+      // Same listener origin deliberately: a foreign bearer must be rejected
+      // by the independent grant database, not just by the audience check.
+      const handler = localHandler({ origin, ...state, modules: {}, publicRoot, assets });
+      const call = async (path, body, headers = {}, method = "POST") => {
+        const response = await handler(new Request(origin + path, { method,
+          headers: { Host: new URL(origin).host, Origin: origin, "Content-Type": "application/json", ...headers },
+          ...(method === "GET" ? {} : { body: JSON.stringify(body) }) }));
+        return { status: response.status, headers: response.headers, body: await response.json() };
+      };
+      const login = await call("/api/local/sign-in", { token });
+      assert.equal(login.status, 200);
+      const cookie = login.headers.get("set-cookie").split(";")[0];
+      const session = await call("/api/local/session", undefined, { Cookie: cookie }, "GET");
+      assert.equal(session.status, 200);
+      const profile = session.body.profile;
+      const studio = body => call("/api/studio", body, { Cookie: cookie, "X-Watt-Studio": "1", "X-Watt-Profile": profile });
+      const grant = (await studio({ action: "connect", label: "Disposable fixture", writable: true })).body;
+      assert.match(grant.token, /^watt_[a-f0-9]{64}$/);
+      const mcp = (tool, args, bearer = grant.token, headers = {}) => call("/api/mcp", {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: tool, arguments: args},
+      }, { Authorization: "Bearer " + bearer, ...headers });
+      return { state, call, studio, mcp, grant, cookie, profile, token };
+    }
+    const a = await installation("a"), b = await installation("b");
+    const sourceA = "(module (func))", sourceB = "(module (func (result i32) i32.const 5))";
+    assert.notEqual(a.profile, b.profile);
+    const write = (source, revision) => ({action: "write_source", path: "isolated.watt", source, revision});
+    assert.equal((await a.studio(write(sourceA, 0))).status, 200);
+    assert.equal((await b.studio(write(sourceB, 0))).status, 200);
+    assert.equal((await b.call("/api/local/sign-in", {token: a.token})).status, 401);
+    assert.equal((await b.call("/api/local/session", undefined, {Cookie: a.cookie}, "GET")).status, 401);
+    for (const [target, outsider] of [[a,b], [b,a]]) {
+      const foreign = { "oai-authenticated-user-id": outsider.profile, "x-forwarded-user": outsider.profile };
+      assert.equal((await target.mcp("read_source", {path: "isolated.watt"}, outsider.grant.token, foreign)).status, 401);
+      assert.equal((await target.call("/api/studio", {action:"workspace"}, {
+        ...foreign, Cookie: outsider.cookie, "X-Watt-Studio":"1", "X-Watt-Profile": outsider.profile,
+      })).status, 401);
+    }
+    assert.equal((await a.mcp("read_source", {path: "isolated.watt"})).body.result.structuredContent.source, sourceA);
+    assert.equal((await b.mcp("read_source", {path: "isolated.watt"})).body.result.structuredContent.source, sourceB);
+    const db = a.state.database;
+    const rows = () => ({ head: db.prepare("SELECT owner,revision,files FROM disks ORDER BY owner").all(),
+      parts: db.prepare("SELECT owner,path,body FROM disk_parts ORDER BY owner,path").all() });
+    const before = rows();
+    // Shared service updates the disk head, then parts in one D1 batch. Make
+    // the parts insert fail, after that head update, for both front doors.
+    db.exec("CREATE TRIGGER reject_fixture_part BEFORE INSERT ON disk_parts WHEN NEW.path = 's/isolated.watt' BEGIN SELECT RAISE(ABORT,'fixture batch failure'); END");
+    const failedUI = await a.studio(write(sourceB, 1));
+    assert.equal(failedUI.status, 400);
+    assert.deepEqual(rows(), before);
+    const failedMCP = await a.mcp("write_source", {path:"isolated.watt", source:sourceB, revision:1});
+    assert.equal(failedMCP.body.result.isError, true);
+    assert.deepEqual(rows(), before);
+    db.exec("DROP TRIGGER reject_fixture_part");
+    const recovery = await a.mcp("write_source", {path:"isolated.watt", source:sourceB, revision:1});
+    assert.equal(recovery.body.result.isError, false);
+    assert.equal((await a.studio({action:"workspace"})).body.revision, 2);
+    assert.equal((await b.studio({action:"workspace"})).body.revision, 1);
+    assert.equal((await a.studio({action:"disconnect", id:a.grant.id})).status, 200);
+    assert.equal((await a.mcp("read_source", {path:"isolated.watt"})).status, 401);
+    assert.equal((await b.mcp("read_source", {path:"isolated.watt"})).body.result.structuredContent.source, sourceB);
+    // Force the existing general day bucket to its documented cap. The
+    // two entry points must deny the same owner's request, while the other
+    // installation remains operational. No expensive guest invocation.
+    const owner = db.prepare("SELECT id FROM watt_local_owner").get().id;
+    const bucket = "general:day:user:" + await digest("limits:" + owner);
+    const day = 86400000;
+    db.prepare("UPDATE limits SET until=?, used=3000 WHERE bucket=?")
+      .run((Math.floor(Date.now()/day)+1)*day, bucket);
+    assert.equal((await a.studio({action:"workspace"})).status, 429);
+    const secondGrant = (await b.studio({action:"connect", label:"Second fixture", writable:false})).body.token;
+    const bOwner = b.state.database.prepare("SELECT id FROM watt_local_owner").get().id;
+    const bBucket = "general:day:user:" + await digest("limits:" + bOwner);
+    b.state.database.prepare("UPDATE limits SET until=?, used=3000 WHERE bucket=?")
+      .run((Math.floor(Date.now()/day)+1)*day, bBucket);
+    assert.equal((await b.mcp("read_source", {path:"isolated.watt"}, secondGrant)).body.error.code, -32029);
+    assert.equal((await b.studio({action:"workspace"})).status, 429);
+  } finally {
+    for (const state of states) state.database.close();
+    rmSync(root, {recursive:true, force:true});
+  }
 });

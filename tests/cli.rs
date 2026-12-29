@@ -1225,63 +1225,166 @@ fn shared_core_profile_accepts_wat_and_rejects_invalid_input() {
     }
 }
 
-#[test]
-fn semantic_types_are_checked_before_erasure() {
-    let p = Project::new("types");
-    p.seed();
+// Keep the compiler fixture private to this process, like the immutable
+// environment bootstrap fixtures. All examples still use fresh CLI processes
+// and fresh mutable files; a different test binary/process builds its own C1.
+fn semantic_compiler() -> &'static [u8] {
+    static C1: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    C1.get_or_init(|| {
+        let p = Project::new("semantic-compiler-fixture");
+        p.put("compiler.watt", COMPILER);
+        p.cli(
+            &["build", "compiler.watt", "-o", "c1.wasm", "--no-cache"],
+            0,
+        );
+        p.read("c1.wasm")
+    })
+}
+
+fn semantic_workspace(name: &str) -> Project {
+    let p = Project::new(name);
+    p.put("compiler.watt", COMPILER);
+    fs::write(p.0.join("c1.wasm"), semantic_compiler()).unwrap();
     p.put(
         "interfaces.watt",
         include_str!("../examples/types/interfaces.watt"),
     );
-    for (name, source) in [
-        ("identity", include_str!("../examples/types/identity.watt")),
-        ("branches", include_str!("../examples/types/branches.watt")),
-        ("records", include_str!("../examples/types/records.watt")),
-        ("generics", include_str!("../examples/types/generics.watt")),
-        (
-            "immutable",
-            include_str!("../examples/types/immutable.watt"),
-        ),
-        ("link", include_str!("../examples/types/link.watt")),
-    ] {
-        p.put("example.watt", source);
-        p.cli(&["build", "example.watt", "-o", "seed.wasm"], 0);
-        p.guest("c1.wasm", &["build", "example.watt", "-o", "guest.wasm"], 0);
-        assert_eq!(p.read("seed.wasm"), p.read("guest.wasm"), "{name}");
-        p.cli(
-            &["test", "--emit-wasm", "example.watt", "-o", "tests.wasm"],
-            0,
-        );
-        p.cli(&["test", "tests.wasm", "--target", "guest.wasm"], 0);
-        let covered = p.cli(
-            &[
-                "test",
-                "example.watt",
-                "--coverage",
-                "--report",
-                "lines.json",
-            ],
-            0,
-        );
-        assert!(covered.contains("lines, missing []"), "{name}: {covered}");
-        if name == "generics" {
-            assert!(covered.contains("coverage 8/8"), "{covered}");
-        }
+    p
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_cold_compiler() {
+    let cold = Project::new("semantic-compiler-cold");
+    cold.put("compiler.watt", COMPILER);
+    cold.cli(
+        &["build", "compiler.watt", "-o", "c1.wasm", "--no-cache"],
+        0,
+    );
+    let first = semantic_workspace("semantic-compiler-first");
+    assert_eq!(cold.read("compiler.watt"), first.read("compiler.watt"));
+    assert_eq!(cold.read("c1.wasm"), first.read("c1.wasm"));
+    // Reusing code bytes must not couple mutable workspaces or later tests.
+    first.put("c1.wasm", "changed workspace only");
+    let second = semantic_workspace("semantic-compiler-second");
+    assert_eq!(cold.read("c1.wasm"), second.read("c1.wasm"));
+    assert_ne!(first.read("c1.wasm"), second.read("c1.wasm"));
+}
+
+fn check_semantic_example(name: &str, source: &str) {
+    let p = semantic_workspace(&format!("semantic-{name}"));
+    p.put("example.watt", source);
+    p.cli(&["build", "example.watt", "-o", "seed.wasm"], 0);
+    p.guest("c1.wasm", &["build", "example.watt", "-o", "guest.wasm"], 0);
+    assert_eq!(p.read("seed.wasm"), p.read("guest.wasm"), "{name}");
+    p.cli(
+        &["test", "--emit-wasm", "example.watt", "-o", "tests.wasm"],
+        0,
+    );
+    p.cli(&["test", "tests.wasm", "--target", "guest.wasm"], 0);
+    let covered = p.cli(
+        &[
+            "test",
+            "example.watt",
+            "--coverage",
+            "--report",
+            "lines.json",
+        ],
+        0,
+    );
+    assert!(covered.contains("lines, missing []"), "{name}: {covered}");
+    if name == "generics" {
+        assert!(covered.contains("coverage 8/8"), "{covered}");
     }
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_identity() {
+    check_semantic_example("identity", include_str!("../examples/types/identity.watt"));
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_branches() {
+    check_semantic_example("branches", include_str!("../examples/types/branches.watt"));
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_records() {
+    check_semantic_example("records", include_str!("../examples/types/records.watt"));
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_generics() {
+    check_semantic_example("generics", include_str!("../examples/types/generics.watt"));
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_immutable() {
+    check_semantic_example(
+        "immutable",
+        include_str!("../examples/types/immutable.watt"),
+    );
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_link() {
+    check_semantic_example("link", include_str!("../examples/types/link.watt"));
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_artifact_name() {
+    let p = semantic_workspace("semantic-artifact-name");
     // A module may have the same name as a private build artifact.
     p.put(
         "compiler.wasm",
         include_str!("../examples/types/points.watt"),
     );
     p.cli(&["build", "compiler.wasm", "-o", "out.wasm"], 0);
+}
+
+fn check_semantic_invalid_range(first: usize, last: usize) {
+    let p = Project::new(&format!("semantic-invalid-{first}-{last}"));
+    let cases: Vec<_> = include_str!("types-invalid.txt").lines().collect();
+    // Fail rather than silently omit a new fixture line when the inventory
+    // changes. The six named disjoint ranges cover all 43 original cases.
+    assert_eq!(cases.len(), 43, "update the named invalid test ranges");
     p.put("out.wasm", "original");
-    for line in include_str!("types-invalid.txt").lines() {
+    for line in &cases[first - 1..last] {
         let (diagnostic, source) = line.split_once(' ').unwrap();
         p.put("invalid.watt", source);
         let log = p.cli(&["build", "invalid.watt", "-o", "out.wasm"], 2);
         assert!(log.contains(diagnostic), "{line}: {log}");
         assert_eq!(p.read("out.wasm"), b"original");
     }
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_invalid_01_to_08() {
+    check_semantic_invalid_range(1, 8);
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_invalid_09_to_16() {
+    check_semantic_invalid_range(9, 16);
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_invalid_17_to_24() {
+    check_semantic_invalid_range(17, 24);
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_invalid_25_to_32() {
+    check_semantic_invalid_range(25, 32);
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_invalid_33_to_40() {
+    check_semantic_invalid_range(33, 40);
+}
+
+#[test]
+fn semantic_types_are_checked_before_erasure_invalid_41_to_43() {
+    check_semantic_invalid_range(41, 43);
 }
 
 #[test]

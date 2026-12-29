@@ -51,6 +51,31 @@ fn restores_the_first_file_if_the_second_install_fails() -> Result<()> {
 }
 
 #[test]
+fn benchmark_v2_aborted_stream_preserves_the_previous_report() -> Result<()> {
+    let scratch = scratch("stream")?;
+    let dir = &scratch.0;
+    let path = dir.join("benchmark.json");
+    let prior = br#"{"sentinel":-1}"#;
+    for replace in [false, true] {
+        if replace {
+            fs::write(&path, prior)?;
+        }
+        let error = stream(&path, |out| {
+            out.write_all(br#"{"runtime":["#)?;
+            out.flush()?;
+            anyhow::bail!("interrupted benchmark report")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted benchmark report");
+        assert_eq!(fs::read_dir(dir)?.count(), usize::from(replace));
+        if replace {
+            assert_eq!(fs::read(&path)?, prior);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_a_write_to_a_directory_with_the_requested_destination() -> Result<()> {
     let dir = scratch("destination")?;
     let report = dir.0.join("report.json");

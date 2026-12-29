@@ -7386,3 +7386,161 @@ fn disk_profiles_keep_ordered_arguments_and_preserve_reports_on_rejection() {
         assert_eq!(p.read("dev"), before);
     }
 }
+
+fn shell_benchmark_budget(p: &Project, budget: &str, args: &[&str], code: i32) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .env("WATT_BENCH_RESULT_BYTES", budget)
+        .args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"])
+        .args(args)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(code), "{budget}: {err}");
+    if code == 0 {
+        return String::from_utf8(out.stdout).unwrap();
+    }
+    assert!(out.stdout.is_empty());
+    assert!(
+        !err.contains("command trapped") && !err.contains("unreachable"),
+        "{err}"
+    );
+    err.into_owned()
+}
+
+#[test]
+fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
+    use serde_json::{json, Value};
+    for directory in [true, false] {
+        let p = empty_workspace("measure-fixed", directory);
+        // No compiler on the disk. Source emission and the on-disk driver
+        // are independent, and only the native CLI emits this harness.
+        std::fs::write(p.0.join("shell.wasm"), &bootstrap_modules()[1]).unwrap();
+        p.put("target.wat", include_str!("measurement-args.wat.txt"));
+        p.put("suite.watt", include_str!("measurement-bench.wat.txt"));
+        p.cli(&["build", "target.wat", "-o", "target.wasm"], 0);
+        p.cli(
+            &["bench", "suite.watt", "--emit-wasm", "-o", "suite.wasm"],
+            0,
+        );
+        for file in ["shell.wasm", "target.wasm", "suite.wasm"] {
+            p.cli(&["disk", "put", "dev", file, file], 0);
+        }
+        let args = [
+            "bench",
+            "suite.wasm",
+            "--target",
+            "target.wasm",
+            "--iterations",
+            "3",
+            "--samples",
+            "2",
+        ];
+        let native: Value =
+            serde_json::from_str(&p.cli(&[&args[..], &["--json"]].concat(), 0)).unwrap();
+        let log = shell(
+            &p,
+            &[&args[..], &["--json", "--report", "saved.json"]].concat(),
+            0,
+        );
+        let saved = p.cli(&["disk", "cat", "dev", "saved.json"], 0);
+        assert_eq!(log.strip_suffix('\n').unwrap(), saved);
+        let run: Value = serde_json::from_str(&saved).unwrap();
+        for field in [
+            "format",
+            "target_sha256",
+            "harness_sha256",
+            "workload_sha256",
+            "workload",
+        ] {
+            assert_eq!(run[field], native[field], "{field}");
+        }
+        assert_eq!(run["environment"]["driver"], "watt.measure.v1");
+        assert_eq!(run["environment"]["generator"], "fixed-v2");
+        assert_eq!(
+            run["runtime"][0]["results"],
+            json!(vec![["0x0000000000000029"]; 6])
+        );
+        assert_eq!(
+            run["runtime"][0]["checksum"],
+            native["runtime"][0]["checksum"]
+        );
+        let failure = shell(
+            &p,
+            &[&args[..], &["--max-ns", "0", "--report", "saved.json"]].concat(),
+            1,
+        );
+        assert!(failure.contains("FAIL"), "{failure}");
+        assert_eq!(p.cli(&["disk", "cat", "dev", "saved.json"], 0), saved);
+
+        // A report quota must reject these fixed rows before executing the target.
+        let denied = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_DISK_FILE_BYTES", "4194304")
+            .args(["run", "--shell", "--disk", "dev", "shell.wasm", "--"])
+            .args(&args[..4])
+            .args(["--iterations", "1000000", "--report", "saved.json"])
+            .output()
+            .unwrap();
+        let rejected = String::from_utf8_lossy(&denied.stderr);
+        assert_eq!(denied.status.code(), Some(2), "{rejected}");
+        assert!(denied.stdout.is_empty());
+        assert!(
+            rejected.contains("benchmark report exceeds disk quota"),
+            "{rejected}"
+        );
+        assert!(!rejected.contains("command trapped"), "{rejected}");
+        assert_eq!(p.cli(&["disk", "cat", "dev", "saved.json"], 0), saved);
+
+        if !directory {
+            // A v1 harness on the same host ignores the v2 result budget.
+            command(
+                &p,
+                "square",
+                include_str!("../examples/measure/square.watt"),
+            );
+            p.cli(
+                &["bench", "square.watt", "--emit-wasm", "-o", "legacy.wasm"],
+                0,
+            );
+            p.cli(&["disk", "put", "dev", "legacy.wasm", "legacy.wasm"], 0);
+            let legacy = ["bench", "legacy.wasm", "--target", "square.wasm"];
+            assert!(shell_benchmark_budget(&p, "0", &legacy, 0).contains("small result=1764"));
+            // Each of the six timed calls returns one packed i64.
+            let exact = shell_benchmark_budget(&p, "48", &[&args[..], &["--json"]].concat(), 0);
+            let accepted: Value = serde_json::from_str(&exact).unwrap();
+            assert_eq!(
+                accepted["runtime"][0]["results"],
+                run["runtime"][0]["results"]
+            );
+            assert!(shell_benchmark_budget(&p, "49", &args, 0).contains("PASS"));
+            for budget in ["47", "0"] {
+                let err = shell_benchmark_budget(&p, budget, &args, 2);
+                assert!(err.contains("WATT_BENCH_RESULT_BYTES"), "{err}");
+            }
+
+            // Both checks must finish before the trapping initializer can run.
+            for (file, first, budget, reason) in [
+                ("short", "i32", "47", "WATT_BENCH_RESULT_BYTES"),
+                ("wrong", "f32", "48", "incompatible benchmark signature"),
+            ] {
+                command(
+                    &p,
+                    file,
+                    &format!(
+                        r#"(module (func $bad unreachable) (start $bad)
+                  (func (export "sum") (param {first} i32) (result i64) unreachable))"#
+                    ),
+                );
+                let before = p.read("dev");
+                let target = format!("{file}.wasm");
+                let mut request = args;
+                request[3] = &target;
+                let flags = [&request[..], &["--json", "--report", "saved.json"]].concat();
+                let err = shell_benchmark_budget(&p, budget, &flags, 2);
+                assert!(err.contains(reason), "{err}");
+                assert_eq!(p.read("dev"), before);
+            }
+        }
+    }
+}

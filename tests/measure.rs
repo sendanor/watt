@@ -2109,17 +2109,19 @@ fn benchmark_source_checks_each_operand_before_extracting_or_timing() {
             p.put("case.watt", &format!("{open}{clauses}{close}"));
             let error = p.cli(&check, 2);
             assert!(error.contains(reason), "{clauses}: {error}");
+            p.cli(&emit, 2);
         }
-        // The operands are valid. Only the v1 signature can be emitted.
+        // Rejected operands must keep the previous harness. Correcting
+        // them permits extraction without running the unreachable target.
+        assert_eq!(p.read("case.wasm"), b"prior");
         p.put(
             "case.watt",
             &format!("{open}(args 42 -1) (expect 41){close}"),
         );
-        for args in [&check[..], &emit[..]] {
-            let error = p.cli(args, 2);
-            assert!(error.contains("benchmark requires (i32) -> i32"), "{error}");
-        }
-        assert_eq!(p.read("case.wasm"), b"prior");
+        p.cli(&check, 0);
+        p.cli(&emit, 0);
+        assert!(p.read("case.wasm").starts_with(b"\0asm"));
+        p.put("case.wasm", "prior");
     }
     for vector in [
         "(v128.const i32x4 1 2 3)",
@@ -2167,6 +2169,346 @@ fn benchmark_signed_and_hexadecimal_operands_keep_the_same_v1_harness() {
     assert_eq!(bytes, emit("standalone.wasm"));
 }
 
+const VALUES: &str = include_str!("measurement-args.wat.txt");
+const ADDITION: &str = include_str!("measurement-bench.wat.txt");
+// TODO WATT-141 Replay the same benchmark contract on all three hosts.
+#[test]
+fn benchmark_v2_roundtrips_typed_inputs_and_observations() {
+    let p = Project::new("bench-sum");
+    let case = r#"(benchmark "signed" (args 0x2a 0xffff_ffff) (expect 0x29))"#;
+    let inline = VALUES.replacen("(i64.add", &format!("{case}\n    (i64.add"), 1);
+    p.put("inline.wat", &inline);
+    p.put("target.wat", VALUES);
+    p.put("external.watt", ADDITION);
+    for (input, wasm) in [("inline.wat", "a.wasm"), ("target.wat", "b.wasm")] {
+        p.cli(&["build", input, "-o", wasm], 0);
+    }
+    assert_eq!(p.read("a.wasm"), p.read("b.wasm"));
+    for (input, wasm) in [
+        ("inline.wat", "suite.wasm"),
+        ("external.watt", "other.wasm"),
+    ] {
+        p.cli(&["bench", input, "--emit-wasm", "-o", wasm], 0);
+    }
+    let harness = p.read("suite.wasm");
+    assert_eq!(harness, p.read("other.wasm"));
+    let mut validator = wasmparser::Validator::new();
+    validator.validate_all(&harness).unwrap();
+    let mut reference: Option<Value> = None;
+    for args in [
+        &["inline.wat"][..],
+        &["target.wat", "--suite", "external.watt"],
+        &["external.watt", "--target", "a.wasm"],
+        &["suite.wasm", "--target", "b.wasm"],
+    ] {
+        let mut command = vec!["bench"];
+        command.extend_from_slice(args);
+        command.extend([
+            "--iterations",
+            "3",
+            "--samples",
+            "2",
+            "--report",
+            "run.json",
+        ]);
+        let report = json_run(&p, &command);
+        assert_eq!(
+            report,
+            serde_json::from_slice::<Value>(&p.read("run.json")).unwrap()
+        );
+        assert_eq!(report["format"], "watt.bench.v2");
+        assert_eq!(report["environment"]["generator"], "fixed-v2");
+        let fixture = &report["workload"]["cases"][0];
+        assert_eq!(
+            fixture["signature"],
+            json!({"params":["i32","i32"],"results":["i64"]})
+        );
+        assert_eq!(fixture["args"], json!(["0x0000002a", "0xffffffff"]));
+        assert_eq!(fixture["expected"], json!(["0x0000000000000029"]));
+        let answer = &report["runtime"][0];
+        assert_eq!(answer["result"], fixture["expected"]);
+        assert_eq!(answer["results"], json!(vec![["0x0000000000000029"]; 6]));
+        let checksum = 41_u64
+            .to_le_bytes()
+            .repeat(6)
+            .into_iter()
+            .fold(0_i64, |sum, b| {
+                sum.wrapping_mul(31).wrapping_add(i64::from(b))
+            });
+        assert_eq!(answer["checksum"], checksum);
+        if let Some(old) = &reference {
+            for field in ["target_sha256", "harness_sha256", "workload_sha256"] {
+                assert_eq!(&report[field], &old[field]);
+            }
+        }
+        reference = Some(report);
+    }
+
+    let changed = json_run(
+        &p,
+        &[
+            "bench",
+            "inline.wat",
+            "--iterations",
+            "2",
+            "--samples",
+            "2",
+            "--baseline",
+            "run.json",
+            "--baseline-target",
+            "a.wasm",
+        ],
+    );
+    assert_eq!(changed["changes"][0]["kind"], "WORKLOAD_CHANGED");
+    assert_eq!(changed["comparisons"].as_array().unwrap().len(), 2);
+
+    let mut saved = reference.unwrap();
+    saved["runtime"][0]["samples_ns_per_op"] = json!([99.0, 101.0]);
+    p.put("saved", &saved.to_string());
+    let limit = ["bench", "--recheck", "saved", "--max-ns", "101"];
+    let result = p.cli(&limit, 1);
+    assert!(
+        result.contains("signed result=[0x0000000000000029]"),
+        "{result}"
+    );
+    let replay = json_run(&p, &["bench", "--recheck", "saved", "--max-ns", "102"]);
+    assert_eq!(
+        replay["runtime"][0]["results"],
+        saved["runtime"][0]["results"]
+    );
+    assert_eq!(replay["workload_sha256"], saved["workload_sha256"]);
+    let prior = p.read("run.json");
+    for (path, bad) in [
+        ("/format", json!("watt.bench.v1")),
+        ("/runtime/0/result", json!(41)),
+        ("/runtime/0/results", json!([])),
+        ("/runtime/0/results/5", json!(["0x0000000000000028"])),
+        ("/runtime/0/checksum", json!(0)),
+    ] {
+        let mut altered = saved.clone();
+        *altered.pointer_mut(path).unwrap() = bad;
+        p.put("saved", &altered.to_string());
+        p.cli(
+            &[
+                "bench",
+                "--recheck",
+                "saved",
+                "--max-ns",
+                "102",
+                "--report",
+                "run.json",
+            ],
+            2,
+        );
+        assert_eq!(p.read("run.json"), prior);
+    }
+}
+
+#[test]
+fn benchmark_v2_checks_ordered_bits_and_empty_rows_in_mixed_suites() {
+    let p = Project::new("bench-echo");
+    let target = VALUES.replacen(
+        "(module",
+        r#"(module (func (export "id") (param i32) (result i32) local.get 0)"#,
+        1,
+    );
+    p.put("values.wat", &target);
+    let suite = r#"(interface $Api
+        (func $echo (param i32 i64 f32 f64 v128) (result i32 i64 f32 f64 v128))
+        (func $discard (param i32))
+        (func $pair (result i32 i64))
+        (func $id (param i32) (result i32)))
+      (benchmark-suite $Numbers (target $Api)
+        (benchmark $echo "bits"
+          (args -1 0xffffffffffffffff -0.0 -nan:0x8000000000001 (v128.const i32x4 1 2 -1 0x03020100))
+          (expect -1 -1 -0.0 -nan:0x8000000000001 (v128.const i64x2 0x200000001 0x03020100ffffffff)))
+        (benchmark $discard "empty" (args 9) (expect))
+        (benchmark $pair "none" (args) (expect -1 0x8000000000000001))
+        (benchmark $id "scalar" (args 4) (expect 4) (range -1 -1)))"#;
+    p.put("suite.watt", suite);
+    let args = [
+        "bench",
+        "values.wat",
+        "--suite",
+        "suite.watt",
+        "--iterations",
+        "2",
+        "--samples",
+        "1",
+        "--report",
+        "result",
+    ];
+    let report = json_run(&p, &args);
+    assert_eq!(report["environment"]["generator"], "lcg64-v1+fixed-v2");
+    let bits = json!([
+        "0xffffffff",
+        "0xffffffffffffffff",
+        "0x80000000",
+        "0xfff8000000000001",
+        "0x03020100ffffffff0000000200000001"
+    ]);
+    assert_eq!(report["workload"]["cases"][0]["args"], bits);
+    let rows = &report["runtime"];
+    assert_eq!(rows[0]["results"], json!([bits, bits]));
+    assert_eq!(rows[1]["results"], json!([[], []]));
+    assert_eq!(rows[1]["checksum"], 0);
+    assert_eq!(
+        rows[2]["result"],
+        json!(["0xffffffff", "0x8000000000000001"])
+    );
+    assert_eq!(rows[3]["result"], 4);
+    assert_eq!(rows[3]["checksum"], -32);
+    assert!(rows[3].get("results").is_none());
+    let replay = json_run(
+        &p,
+        &[
+            "bench",
+            "--recheck",
+            "result",
+            "--max-ns",
+            "18446744073709551615",
+        ],
+    );
+    assert_eq!(replay["runtime"], *rows);
+    let saved = p.read("result");
+    for (before, after) in [
+        ("expect -1 -1 -0.0", "expect -1 -1 0.0"),
+        ("0001 (v128.const i64x2", "0002 (v128.const i64x2"),
+        ("0x03020100ffffffff", "0x03020101ffffffff"),
+        (
+            "(result i32 i64 f32 f64 v128)",
+            "(result i32 i64 f32 f64 externref)",
+        ),
+    ] {
+        p.put("suite.watt", &suite.replace(before, after));
+        p.cli(&args, 2);
+        assert_eq!(p.read("result"), saved);
+    }
+}
+
+#[test]
+fn benchmark_v2_checks_every_call_and_rejects_bad_bindings_before_start() {
+    let p = Project::new("bench-fixed-checks");
+    let run = [
+        "bench",
+        "work.wat",
+        "--iterations",
+        "2",
+        "--samples",
+        "2",
+        "--report",
+        "out",
+    ];
+    p.put(
+        "work.wat",
+        &VALUES.replace(
+            "(global.set $counter",
+            r#"(benchmark "advance" (args 2)) (global.set $counter"#,
+        ),
+    );
+    let report = json_run(&p, &run);
+    let timed = &report["runtime"][0];
+    assert_eq!(timed["result"], json!(["0x0000000000000002"]));
+    assert_eq!(
+        timed["results"],
+        json!([
+            ["0x0000000000000044"],
+            ["0x0000000000000046"],
+            ["0x0000000000000048"],
+            ["0x000000000000004a"]
+        ])
+    );
+    let prior = p.read("out");
+    let mut malformed = report.clone();
+    malformed["runtime"][0]["results"][1] = json!([]);
+    p.put("malformed", &malformed.to_string());
+    let error = p.cli(&["bench", "--recheck", "malformed", "--max-ns", "200"], 2);
+    assert!(error.contains("wrong benchmark tuple length"), "{error}");
+
+    // Fixture, last warmup, first timed call, last call of sample two.
+    for bad_call in [1, 33, 34, 37] {
+        let text = format!(
+            r#"(module (global $n (mut i32) (i32.const 0))
+            (func (export "f") (result i32)
+              (benchmark "changing" (args) (expect 0))
+              (global.set $n (i32.add (global.get $n) (i32.const 1)))
+              (i32.eq (global.get $n) (i32.const {bad_call}))))"#
+        );
+        p.put("work.wat", &text);
+        let error = p.cli(&run, 2);
+        assert!(error.contains("changing: expected"), "{error}");
+        assert_eq!(p.read("out"), prior);
+    }
+    p.put("case.watt", ADDITION);
+    p.cli(
+        &["bench", "case.watt", "--emit-wasm", "-o", "saved.wasm"],
+        0,
+    );
+    p.put(
+        "bad.wat",
+        r#"(module (func $trap unreachable) (start $trap)
+        (func (export "sum") (param f32 i32) (result i64) unreachable))"#,
+    );
+    let saved = [
+        "bench",
+        "saved.wasm",
+        "--target",
+        "bad.wat",
+        "--report",
+        "out",
+    ];
+    let error = p.cli(&saved, 2);
+    assert!(
+        error.contains("incompatible benchmark signature"),
+        "{error}"
+    );
+    let mut corrupted = p.read("saved.wasm");
+    let at = corrupted
+        .windows(10)
+        .position(|w| w == b"0x0000002a")
+        .unwrap();
+    corrupted[at + 9] = b'A';
+    std::fs::write(p.0.join("saved.wasm"), corrupted).unwrap();
+    assert!(p.cli(&saved, 2).contains("invalid benchmark bit string"));
+
+    // Relabelling a valid i64 argument to i32 must not opt a scalar
+    // benchmark out of its seeded generator.
+    p.put(
+        "case.watt",
+        r#"(interface $Api (func $id (param i64) (result i32)))
+        (benchmark-suite $B (target $Api) (benchmark $id "case" (args 1)))"#,
+    );
+    p.cli(
+        &["bench", "case.watt", "--emit-wasm", "-o", "saved.wasm"],
+        0,
+    );
+    let mut changed = p.read("saved.wasm");
+    let at = changed.windows(3).position(|w| w == b"i64").unwrap();
+    changed[at..at + 3].copy_from_slice(b"i32");
+    std::fs::write(p.0.join("saved.wasm"), changed).unwrap();
+    assert!(p.cli(&saved, 2).contains("requires the v1 generator"));
+    assert_eq!(p.read("out"), prior);
+
+    p.put(
+        "empty.wat",
+        r#"(module (func (export "empty") (benchmark "nothing" (args) (expect)) unreachable))"#,
+    );
+    for iterations in ["0", "1000000"] {
+        let error = p.cli(
+            &[
+                "bench",
+                "empty.wat",
+                "--iterations",
+                iterations,
+                "--samples",
+                "11",
+            ],
+            2,
+        );
+        assert!(error.contains("invalid benchmark work budget"), "{error}");
+    }
+}
+
 #[test]
 fn profile_publishes_both_files_after_staging_each_report() {
     let p = Project::new("profile-pair");
@@ -2209,4 +2551,110 @@ fn profile_publishes_both_files_after_staging_each_report() {
     );
     check_pprof(&p.read("counts.pb"), &report);
     assert_eq!(std::fs::read_dir(&p.0).unwrap().count(), 3);
+}
+
+#[test]
+fn benchmark_v2_reserves_the_resolved_report_before_publication() {
+    let p = Project::new("bench-report");
+    p.put("target.wat", VALUES);
+    p.put("suite.watt", ADDITION);
+    p.put("result.json", "prior benchmark");
+    let dest = p.0.canonicalize().unwrap().join("result.json");
+    let key = Sha256::digest(dest.as_os_str().as_encoded_bytes());
+    let busy = format!(".watt-{key:x}.writing");
+    let keep = format!("{busy}/keep");
+    p.put(&keep, "other writer");
+    #[cfg(unix)]
+    let name = {
+        std::os::unix::fs::symlink("result.json", p.0.join("alias")).unwrap();
+        "alias"
+    };
+    #[cfg(not(unix))]
+    let name = "result.json";
+    let args = [
+        "bench",
+        "target.wat",
+        "--suite",
+        "suite.watt",
+        "--iterations",
+        "1",
+        "--samples",
+        "1",
+        "--report",
+        name,
+        "--json",
+    ];
+    let error = p.cli(&args, 2);
+    assert!(error.contains("reserve") && error.contains(name), "{error}");
+    assert_eq!(p.read("result.json"), b"prior benchmark");
+    assert_eq!(p.read(&keep), b"other writer");
+    std::fs::remove_file(p.0.join(&keep)).unwrap();
+    std::fs::remove_dir(p.0.join(&busy)).unwrap();
+    let output = p.cli(&args, 0);
+    assert_eq!(
+        p.read("result.json"),
+        output.strip_suffix('\n').unwrap().as_bytes()
+    );
+    assert!(!p.0.join(&busy).exists());
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::read_link(p.0.join(name)).unwrap(),
+        std::path::Path::new("result.json")
+    );
+}
+
+#[test]
+fn benchmark_result_budget_counts_all_fixed_rows_before_start() {
+    let p = project("bench-result-budget");
+    let source = r#"(module
+      (func (export "wide") (result i64) (benchmark "wide" (args)) i64.const 42)
+      (func (export "vector") (result v128) (benchmark "vector" (args))
+        v128.const i32x4 1 0 0 0))"#;
+    p.put("fixed.wat", source);
+    p.put(
+        "trap.wat",
+        &source.replacen("(module", "(module (func $bad unreachable) (start $bad)", 1),
+    );
+    let run = |file: &str, budget: &str, flags: &[&str], code| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_BENCH_RESULT_BYTES", budget)
+            .args(["bench", file, "--iterations", "3", "--samples", "2"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{budget}: {err}");
+        if code == 0 {
+            return String::from_utf8(out.stdout).unwrap();
+        }
+        assert!(out.stdout.is_empty());
+        assert!(
+            err.contains("WATT_BENCH_RESULT_BYTES") && !err.contains("unreachable"),
+            "{err}"
+        );
+        err.into_owned()
+    };
+    // Two cases share one budget. The fixture and warmups add no timed rows.
+    let flags = ["--json", "--report", "kept.json"];
+    let ok = run("fixed.wat", "144", &flags, 0);
+    let saved = p.read("kept.json");
+    assert_eq!(saved, ok.trim_end().as_bytes());
+    let report: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        report["runtime"][0]["results"],
+        json!(vec![["0x000000000000002a"]; 6])
+    );
+    assert_eq!(
+        report["runtime"][1]["results"],
+        json!(vec![["0x00000000000000000000000000000001"]; 6])
+    );
+    assert!(run("fixed.wat", "145", &[], 0).contains("PASS"));
+    run("fixed.wat", "143", &[], 2);
+    run("trap.wat", "143", &flags, 2);
+    for invalid in ["0", "+144", "0x90", "18446744073709551616"] {
+        assert!(run("fixed.wat", invalid, &flags, 2).contains("positive decimal"));
+    }
+    assert_eq!(p.read("kept.json"), saved);
+    assert!(run("square.watt", "0", &[], 0).contains("small result=1764"));
 }
