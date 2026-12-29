@@ -513,3 +513,91 @@ times exclude Node startup. The editor entry sums three session times.
 | Runtime | `843776fae3b6897651ef7a2ac115879611807ebc0a566c32ce49226ab62a3730` |
 | Adapter | `be50d639a98f4ba6d021d9e6f717cc64d79728c65c37a404e8b67eb1517e070a` |
 | Policy | `5092b59bbe6d13eee659e0fa98405f20165a5b85efc85ed5475eee6869a4cf08` |
+
+## Reproducing the scalar compiler checks
+
+For the [paired scalar checks](../../docs/guest-capacity-audit.md#compiler-capacity-after-the-typed-reference-changes)
+use the command under [sealed guest compiler capacity](#sealed-guest-compiler-capacity)
+with pin `8b5018f9c6f5e9f51a44ed43e42bc2c19bff832b475a91da796af1124855e870`.
+Verify the [inputs](../../docs/resource-boundaries.md#compiler-capacity-receipts)
+before running. For C1 and C3 separately, select `signature`, `stack`
+and `encoded-data`. Pass the verified `8b5018f` native CLI only for C1
+`signature`, C1 `encoded-data` and an additional C1 `stack-native` run.
+Save stdout outside each scratch directory as `c1-SCOPE.jsonl` or
+`c3-SCOPE.jsonl` and keep stderr separate. The records include elapsed
+times. Compare the case outcomes and artifact digests across runs.
+
+## Typed compiler page limits
+
+The [portable driver](typed-compiler-pages.mjs) compares approved WASI
+compiler modules from the [compiler capacity receipts](../../docs/resource-boundaries.md#compiler-capacity-receipts).
+Set `C1` and `C3` to those verified files. Use Node.js 24.24.0 and
+a new, empty private directory for `EMPTY_PRIVATE_DIR`. The process
+limit applies to this invocation of Node. The driver preopens a
+different private subdirectory for each compiler and page limit.
+
+```sh
+hash1=6139abb51f39d4a671919b8b9753a60e87049bfe6ba1c46ad9980b6a8cfd85ff
+hash3=6092569a7973ba1c9bfb47aceab5f113703adc7d5067f517dcf51e1bda902917
+for cap in 242 243 246 247 248 249; do
+  timeout -k 2s 25s node --wasm-max-mem-pages="$cap" \
+    tests/studio-io/typed-compiler-pages.mjs "$EMPTY_PRIVATE_DIR" \
+    "$C1" "$hash1" "$C3" "$hash3" \
+    > "$EMPTY_PRIVATE_DIR/$cap.jsonl" 2> "$EMPTY_PRIVATE_DIR/$cap.log" || exit 1
+done
+```
+
+The [68 recorded calls](../../docs/guest-capacity-audit.md#typed-reference-allocation)
+used the original `allocations.mjs` with six limits, two compiler
+generations and four fixtures. The 20 denied requests each added a
+scalar recovery. Expect 14 rows apiece at 242, 243 and 246 pages, 10 at
+247 and eight apiece at 248 and 249. The portable version accepts explicit
+paths and digests, reads the [same input](../typed-references/ordinary.txt)
+relative to the driver, and checks count and cross-generation equality
+in the process. The original run checked these separately. Both drivers
+use the first two fixture lines, derive the non-nullable local from the
+first, and use the same scalar control.
+
+| Retained file | SHA-256 |
+| --- | --- |
+| `allocations.mjs` | `31431aa6dc3c7338b7d3bb028c40c325eabda5389b2d48d26df5c64c718c457a` |
+| `ordinary.txt` | `359ffed843688479b18710e0a1f78fd62e70f9ea50402cdecc418f9ab339555b` |
+| `242.jsonl` | `61baddec0aeff8ce0b5add41e6fc00d8ccea8d658bc876d4d438601f2b9a41ea` |
+| `243.jsonl` | `e3aa9199df6003aa02d999d4c19ebcfd3b0a672cf3098b701e7d3208a56842a1` |
+| `246.jsonl` | `6083e8f671d30a357100e26c257d248d6a36c314fb89ae566c14d9323ebbfe7c` |
+| `247.jsonl` | `9812e2a0f2adbeb0dc5d970035c7af19bc965062499bb86da22481c1f1b5fa8c` |
+| `248.jsonl` | `8734327fa21dfbd29084a72cfe00bbfb741c92233caceb15a8cf7616df63f0f0` |
+| `249.jsonl` | `b586e3ddd09c639c82b5fce8f6a057447a2da0845b13e587864e95dc502f4744` |
+| `manifest.sha256` | `e3c91d97e08fba8f99d03f6dacceb8c0d9a59b448305842d413e615911b2c598` |
+
+## Source tool buffer boundaries
+
+Use the [verified stage](#sealed-shell-and-library-transport-boundaries)
+at `07fa0d1` and a fresh empty private directory. The [driver](borrowed.mjs)
+checks the exact manifest and `worker/source.wasm` hashes before loading
+the tool. Only a synthetic `draft.watt` is visible to the guest. The
+WASI adapter limits each transfer to 257 bytes.
+
+```sh
+for scope in fmt names helpers escaped; do
+  timeout -k 2s 30s node tests/studio-io/borrowed.mjs "$VERIFIED_STAGE" "$scope" \
+    > "$EMPTY_PRIVATE_DIR/$scope.jsonl" 2> "$EMPTY_PRIVATE_DIR/$scope.err" || exit 1
+done
+```
+
+Each JSONL file contains a header, four [boundary results](../../docs/guest-capacity-audit.md#formatter-names-and-expansion)
+and a final success record. Check the process exit status as well.
+Node.js 24.24.0 produced 12 successes, including four fresh recoveries,
+and four expected guest denials. These 16 requests are additional to the
+earlier 14 source queries. The `SHA256SUMS` digest identifies the original
+inventory including timings and runner inputs. The individual JSONL
+digests identify the results.
+
+| Retained file | SHA-256 |
+| --- | --- |
+| `borrowed.mjs` | `21a78bc85ff356f5273255f86477ad02f107e838bd712f8c13e6a8b0237eb27e` |
+| `fmt.jsonl` | `9ce5568bc0bfd3e403f83e57e34e79020b24a9a0b1574b3cfffb3e7e177f5b3e` |
+| `names.jsonl` | `52f4c2fac275ebf9d9dde38616a840278a347f928623a76ab16dc4684c47c952` |
+| `helpers.jsonl` | `cebcf8456c23ccc2fec845d8d5c719f131299119a7c6be63da9754a5990ccdfa` |
+| `escaped.jsonl` | `b2dd92f79444fd378144dd8e39aa4eb4feac6834c45a7185fbd7f1437ae2c04c` |
+| `SHA256SUMS` | `cd6be8e532017d8b95f6dcb6466433d300a1eaa3c68a5014313136698d36402b` |

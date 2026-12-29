@@ -27,6 +27,20 @@ coverage_jit_mode() {
     printf '%s\n' 1
 }
 
+coverage_four_mode() {
+    # Old JIT-only revisions retain their legacy gate. Once any new scope
+    # source/declaration exists or is tracked, four-mode preflight is required.
+    if grep -Eq '^[[:space:]]*(native-operator-profiles|native-threads)[[:space:]]*=' Cargo.toml ||
+       [ -e src/native_operator.rs ] || [ -L src/native_operator.rs ] ||
+       [ -e src/thread_pair/main.rs ] || [ -L src/thread_pair/main.rs ] ||
+       git ls-files --error-unmatch -- src/native_operator.rs >/dev/null 2>&1 ||
+       git ls-files --error-unmatch -- src/thread_pair/main.rs >/dev/null 2>&1; then
+        printf '%s\n' 1
+    else
+        printf '%s\n' 0
+    fi
+}
+
 coverage_evidence_begin() {
     coverage_evidence=
     requested=${WATT_COVERAGE_EVIDENCE_DIR:-}
@@ -39,8 +53,8 @@ coverage_evidence_begin() {
     # tree is unaffected. Check before spending time running the test gate.
     coverage_commit=$(git rev-parse HEAD) || return 1
     coverage_tree=$(git rev-parse 'HEAD^{tree}') || return 1
-    status=$(git status --porcelain --untracked-files=all) || return 1
-    [ -z "$status" ] || {
+    coverage_git_status=$(git status --porcelain --untracked-files=all) || return 1
+    [ -z "$coverage_git_status" ] || {
         echo 'Retaining coverage evidence requires a clean tracked checkout.' >&2
         return 1
     }
@@ -82,8 +96,8 @@ coverage_evidence_begin() {
     ) || return 1
     # Reject a nonignored destination inside the checkout now, not after
     # a long gate; it would break the source identity check.
-    status=$(git status --porcelain --untracked-files=all) || return 1
-    [ -z "$status" ] || {
+    coverage_git_status=$(git status --porcelain --untracked-files=all) || return 1
+    [ -z "$coverage_git_status" ] || {
         echo 'Coverage evidence destination must not dirty the checkout.' >&2
         return 1
     }
@@ -105,15 +119,20 @@ coverage_evidence_objects() {
     )
 }
 
+coverage_verify_publication() {
+    python3 -IB "$coverage_verifier" verify-publication "$work" "$coverage_evidence" \
+        --assessment-sha256 "$coverage_assessment" 9<&8
+}
+
 coverage_evidence_finish() {
     [ -n "$coverage_evidence" ] || return 0
     # Never label a receipt complete if the source changed while measuring.
     commit=$(git rev-parse HEAD) || return 1
     tree=$(git rev-parse 'HEAD^{tree}') || return 1
-    status=$(git status --porcelain --untracked-files=all) || return 1
+    coverage_git_status=$(git status --porcelain --untracked-files=all) || return 1
     if [ "$commit" != "$coverage_commit" ] ||
        [ "$tree" != "$coverage_tree" ] ||
-       [ -n "$status" ] ||
+       [ -n "$coverage_git_status" ] ||
        ! sha256sum --quiet -c "$coverage_evidence/source.sha256"; then
         echo 'Coverage evidence source changed during the run.' >&2
         return 1
@@ -121,10 +140,11 @@ coverage_evidence_finish() {
     (
         umask 077
         cd "$coverage_evidence" || exit 1
+        [ ! -e COMPLETE ] && [ ! -L COMPLETE ] || exit 1
         joint_status=$1
         printf 'coverage_gate_exit=%s\n' "$joint_status" > outcome.txt || exit 1
         set --
-        if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
+        if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "${four_gate:-0}" = 1 ]; then
             set -- reviewed-inventory.json shard-receipts.json build-profile-receipts.json
             for profile in build-profiles/*.profraw; do
                 [ -f "$profile" ] || continue
@@ -141,9 +161,42 @@ coverage_evidence_finish() {
                 set -- "$@" jit.measured jit/SHA256SUMS
             fi
         fi
+        if [ "${four_gate:-0}" = 1 ]; then
+            # A pending or failed extra gate must never become COMPLETE.
+            [ "$joint_status" = 0 ] && [ -f four-profile-final.json ] &&
+                [ -f base-seal.json ] && [ -f four-profile-spec.json ] || exit 1
+            set -- "$@" base-seal.json base-spec.json jit-cli-joint.profdata \
+                approved-extra-plan.json approved-extra-plan.sha256 four-profile-spec.json \
+                four-profile-review.log four-profile-status.json four-profile-final.json \
+                extra-operator/SHA256SUMS extra-threads/SHA256SUMS
+        fi
         sha256sum identity.txt source-files.nul source.sha256 watt.instrumented unit.instrumented \
             summary.profdata rust.lcov rust.txt tests.log outcome.txt "$@" > SHA256SUMS &&
-        sha256sum --quiet -c SHA256SUMS &&
-        printf '%s\n' watt-coverage-evidence-v1 > COMPLETE
+        sha256sum --quiet -c SHA256SUMS || exit 1
+        # Readers must never see a short marker or a replaced receipt.
+        marker=$(mktemp .complete.XXXXXXXX) || exit 1
+        printf '%s\n' watt-coverage-evidence-v1 > "$marker" || exit 1
+        if [ "${four_gate:-0}" = 1 ]; then
+            coverage_verify_publication || exit 1
+        fi
+        ln -T "$marker" COMPLETE || exit 1
+        rm -f "$marker" || echo 'Warning: retained temporary coverage marker.' >&2 || :
     )
+}
+
+# Run in the original shell. A subshell would keep the old descriptor alive
+# and make a surviving producer indistinguishable from our own caller.
+coverage_joint_finish() {
+    exec 8<"$work/.watt-test-lock"
+    [ /proc/self/fd/8 -ef /proc/self/fd/9 ] || return 2
+    exec 9>&-
+    flock -n 8 || { echo 'Coverage descendant still owns the run.' >&2; return 2; }
+    [ -d "$work" ] && [ ! -L "$work" ] &&
+        [ /proc/self/fd/8 -ef "$work/.watt-test-lock" ] &&
+        [ ! -L "$work/.watt-test-owner" ] &&
+        [ "$(cat "$work/.watt-test-owner")" = watt-sharded-retained-v1 ] || return 2
+    coverage_evidence_finish 0 || return 2
+    # COMPLETE commits the verified outcome. Keep this lease through
+    # collection and never invalidate a committed verdict on a cleanup error.
+    rm -rf "$work" || echo "Warning: coverage passed but scratch cleanup failed: $work" >&2 || :
 }

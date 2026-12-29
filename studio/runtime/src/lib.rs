@@ -327,7 +327,7 @@ fn instantiate(
     fuel: u64,
     trace: bool,
 ) -> Result<Session, Box<dyn std::error::Error>> {
-    // TODO WATT-070 Complete the independent staged-host and resource cost audit.
+    // WATT-070 Charge distinct memories against the host-selected program budget.
     // All fresh program, suite and measurement stores take the same host
     // grant. Private tools and editor stores retain their independent limits.
     let limits = ProgramLimits::new(PROGRAM_MEMORY_BYTES.get());

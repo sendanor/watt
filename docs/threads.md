@@ -205,7 +205,7 @@ instead of mistaking a reused PID for a surviving child.
 This local tool trusts the operator running under the same user ID.
 It exposes no server endpoint.
 
-The [process regressions](../tests/native-thread-pair/verify.rs#L117) use the
+The [process regressions](../tests/native-thread-pair/verify.rs#L125) use the
 [atomic rendezvous fixture](../tests/native-thread-pair/pair.wat.txt), including both wait widths, successful notify, contended RMW,
 misalignment, out-of-bounds, fuel, fixed-growth refusal, variable fixed
 page grants (one byte short), unsupported binding checks, and confirmed

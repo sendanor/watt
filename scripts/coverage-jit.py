@@ -59,14 +59,31 @@ def digest(path):
         return result.hexdigest()
 
 
+# Independently reviewed additions after the pinned 89-path inventory.
+# The separate four-mode classifier checks the actual Cargo declarations,
+# include-only body and exact source mapping of these optional scopes.
+OPERATOR_SOURCES = {"src/native_operator.rs", "src/native_profile_main.rs"}
+THREAD_SOURCES = {"src/thread_pair/main.rs", "src/thread_pair/engine.rs"}
+ORDINARY_ADDITIONS = {"src/host/gc_profile.rs"}
+OPTIONAL_SOURCES = OPERATOR_SOURCES | THREAD_SOURCES
+
+
+def ordinary_paths(paths):
+    return set(paths) - {GUARD} - OPTIONAL_SOURCES
+
+
 def inventory(expected, stock):
     paths = set(expected)
-    require(len(expected) == len(paths) == 89 and GUARD in paths,
+    additions = paths & (OPTIONAL_SOURCES | ORDINARY_ADDITIONS)
+    for group in (OPERATOR_SOURCES, THREAD_SOURCES):
+        require(not paths & group or group <= paths, "incomplete optional scope source inventory")
+    require(len(expected) == len(paths) == 89 + len(additions) and GUARD in paths,
             "review changed production inventory")
     require(JOB_SOURCES <= paths, "missing build job sources")
-    base = "".join(f"{path}\n" for path in sorted(paths - JOB_SOURCES))
+    base = "".join(f"{path}\n" for path in sorted(paths - JOB_SOURCES - additions))
     require(sha256(base.encode()).hexdigest() == BASE_PATHS_SHA256, "changed base source paths")
-    require(len(stock) == 88 and set(stock) == paths - {GUARD}, "expected exactly 88 stock paths")
+    require(len(stock) == len(set(stock)) and set(stock) == ordinary_paths(paths),
+            "ordinary mapped source inventory differs")
 
 
 def report(text, paths):
@@ -316,7 +333,7 @@ def pair_export(stage, groups):
         profile = stage / f"pair-{name}.profdata"
         raw = sorted(stage.glob(f"pair-{module}-*.profraw"))
         require(len(raw) == count, "pair inputs changed")
-        subprocess.run(["llvm-profdata", "merge", "-sparse", *raw, "-o", profile], check=True)
+        subprocess.run(["llvm-profdata", "merge", "-failure-mode=any", "-sparse", *raw, "-o", profile], check=True)
         data = subprocess.run(["llvm-cov", "export", "-format=lcov", stage / name,
                                f"-instr-profile={profile}", source], capture_output=True, check=True)
         require(not data.stderr, data.stderr.decode())
@@ -430,7 +447,7 @@ def export(stage, name, paths):
         p.is_file() and not p.is_symlink() and p.stat().st_size for p in raw
     ), f"incomplete {name} counters")
     profile = stage / f"{name}.profdata"
-    subprocess.run(["llvm-profdata", "merge", "-sparse", *raw, "-o", profile], check=True)
+    subprocess.run(["llvm-profdata", "merge", "-failure-mode=any", "-sparse", *raw, "-o", profile], check=True)
     data = subprocess.run(["llvm-cov", "export", "-format=lcov", stage / name,
                            f"-instr-profile={profile}", *paths], capture_output=True, check=True)
     require(not data.stderr, data.stderr.decode())
@@ -459,7 +476,7 @@ def main(work, receipt, args):
     require(sys.platform == "linux" and __debug__, "use Linux with Python assertions enabled")
     stock = (work / "measured").read_text().splitlines()
     inventory((work / "expected").read_text().splitlines(), stock)
-    require(set(stock + [GUARD]) == set(subprocess.check_output(
+    require(set((work / "expected").read_text().splitlines()) == set(subprocess.check_output(
         ["git", "ls-files", "src/*.rs"], text=True).splitlines()), "untracked Rust sources")
     before = identity(receipt)
     require(before["rust.lcov"] == digest(Path("target/coverage/rust.lcov")), "stock LCOV changed")

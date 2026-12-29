@@ -123,8 +123,18 @@ scripts/disk.sh
 scripts/environment.sh
 scripts/mcp.sh
 scripts/agent.sh
+# Set WATT_COVERAGE_INVENTORY and WATT_COVERAGE_INVENTORY_SHA256
+# to the independently reviewed full ordinary test inventory.
+# Set WATT_COVERAGE_SHARDS and CARGO_BUILD_JOBS within the actual reservation.
+export RUST_TEST_THREADS=1 RAYON_NUM_THREADS=1
 export WATT_COVERAGE_EVIDENCE_DIR="$(mktemp -d)/receipt"
 scripts/coverage.sh
+# On current four-mode revisions, the initial call exits 2 pending
+# exact feature case-list review. Resume with its retained work/receipt,
+# then finalize with the independently reviewed exact mapping digest:
+# scripts/coverage.sh --resume WORK RECEIPT PLAN PLAN_SHA256
+# scripts/coverage.sh --finalize WORK RECEIPT DELTA_SHA256
+# Only after final successful completion:
 (
   set -eu
   cd "$WATT_COVERAGE_EVIDENCE_DIR"
@@ -139,7 +149,7 @@ scripts/coverage.sh
 
 Run the coverage gate from a clean Git checkout on Linux. Use a new absolute receipt path outside the tracked sources. Keep this directory private because logs may include local paths. The gate requires `sha256sum`, matching `llvm-cov` and `llvm-profdata` for rustc, and the [private JIT check prerequisites](../docs/ephemeral-jit-cache-experiment.md). Install the LLVM tools with `rustup component add llvm-tools-preview` or put matching tools on PATH.
 
-The ordinary build must cover every production Rust line and function. After restoring the ordinary executable, the gate checks the feature-only guard and engine choices in a separate build. It checks the complete source inventory and keeps the objects and counters separate. Enabling this test has no effect on the default CLI.
+The ordinary build must cover every ordinary Rust line and function. The [four-mode coverage gate](../docs/native-profile-coverage.md) separately checks the private JIT guard, native operator and fixed shared-memory pair, with independent object/profile sets and exact case/producer inventories. The current gate refuses a missing or unreviewed scope. Review the actual optional inventories and resume on the same retained artifacts; finalization verifies the reviewed mapping and all four statuses without repeating the original suites. Enabling coverage instrumentation has no effect on the shipping CLI.
 
 Read `outcome.txt`, `ordinary.status` and `jit.status`. Both statuses must be zero. A `COMPLETE` marker records the end of evidence collection. A completed receipt can document a coverage miss. An interrupted attempt can leave incomplete evidence. Verify the checksums in both the receipt and its `jit` directory. Preserve the exact executables and profiles for diagnosis. Run `scripts/test-coverage-evidence.sh` for the focused retention regression.
 
