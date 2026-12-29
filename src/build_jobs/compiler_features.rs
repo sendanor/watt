@@ -526,7 +526,7 @@ struct SealedInput {
 }
 
 impl SealedInput {
-    fn new(path: std::path::PathBuf, sha: [u8; 32], executable: bool) -> io::Result<Self> {
+    fn new(path: std::path::PathBuf, sha: [u8; 32], executable: bool) -> anyhow::Result<Self> {
         let pin = format!("{:x}", sha2::digest::Output::<Sha256>::from(sha));
         let fd = super::admission::sealed_input(&path, &pin, executable)?;
         let input = Self {
@@ -535,7 +535,7 @@ impl SealedInput {
             executable,
             fd,
         };
-        input.verify()?;
+        input.verify(&|| Ok(()))?;
         Ok(input)
     }
 
@@ -552,15 +552,30 @@ impl SealedInput {
         Ok(())
     }
 
-    fn verify(&self) -> io::Result<()> {
+    fn verify(&self, check: &impl Fn() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        use std::io::Read;
         use std::os::fd::AsRawFd;
+        check()?;
         self.check()?;
         let mut file = std::fs::File::open(format!("/proc/self/fd/{}", self.fd.as_raw_fd()))?;
         let mut sha = Sha256::new();
-        if io::copy(&mut file, &mut sha)? == 0 || format!("{:x}", sha.finalize()) != self.pin {
-            return Err(invalid("compiler input digest mismatch"));
+        // Keep the entire hash within the operator's cancellation and time
+        // budget even for a large debug test executable.
+        let mut buffer = [0u8; 65536];
+        loop {
+            check()?;
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&buffer[..n]);
         }
-        self.check()
+        check()?;
+        anyhow::ensure!(
+            file.metadata()?.len() > 0 && format!("{:x}", sha.finalize()) == self.pin,
+            "compiler input digest mismatch"
+        );
+        Ok(self.check()?)
     }
 
     fn claim(&self) -> (&std::path::Path, &str) {
@@ -596,7 +611,7 @@ impl RustTarget {
         registry: std::sync::Arc<Registry>,
         artifact: RustArtifact,
         path: std::path::PathBuf,
-    ) -> io::Result<Self> {
+    ) -> anyhow::Result<Self> {
         let pinned = &registry.candidate;
         if !project.reserved_compiler
             || project.id != registry.project
@@ -612,7 +627,7 @@ impl RustTarget {
                 .iter()
                 .any(|dir| path.starts_with(dir))
         {
-            return Err(invalid("compiler project or build identity mismatch"));
+            anyhow::bail!("compiler project or build identity mismatch");
         }
         rust_test_names(&artifact.inventory)?;
         let executable = SealedInput::new(path, pinned.build, true)?;
@@ -720,9 +735,9 @@ impl BoundRust {
     pub(super) fn claims(&self) -> [(&std::path::Path, &str); 2] {
         [self.target.manifest.claim(), self.target.executable.claim()]
     }
-    pub(super) fn verify_file(&self) -> io::Result<()> {
-        self.target.manifest.verify()?;
-        self.target.executable.verify()
+    pub(super) fn verify_file(&self, check: impl Fn() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.target.manifest.verify(&check)?;
+        self.target.executable.verify(&check)
     }
 
     pub(super) fn verify_result(&self, cases: &[CaseResult], stdout: &[u8]) -> io::Result<()> {

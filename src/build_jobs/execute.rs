@@ -610,7 +610,7 @@ pub(super) fn run_rust(
     };
     let mut execute = |args: &[String], profile: &str| {
         resources.disk(&limits)?;
-        program.verify_file()?;
+        program.verify_file(|| limits.check())?;
         let mut command = Command::new(program.path());
         command
             .current_dir(&work)
@@ -619,12 +619,8 @@ pub(super) fn run_rust(
             .env("LLVM_PROFILE_FILE", profiles.0.join(profile))
             .stdin(Stdio::null())
             .args(args);
-        let outcome = run_monitored(command, &limits, Some(&resources), true, child_safe);
-        // Keep the original error (including typed cancellation or an
-        // unconfirmed reap) if execution failed.
-        let verified = program.verify_file();
-        let result = outcome?;
-        verified?;
+        let result = run_monitored(command, &limits, Some(&resources), true, child_safe)?;
+        program.verify_file(|| limits.check())?;
         limits.check()?;
         Ok::<_, anyhow::Error>(result)
     };

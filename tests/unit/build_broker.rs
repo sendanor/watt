@@ -1432,6 +1432,7 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
         "rust",
         Grants {
             test: true,
+            cancel: true,
             ..READER
         },
     )?;
@@ -1444,13 +1445,39 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
 
     let job = broker.submit_rust_feature(&session, &profile, &policy)?.job;
     assert!(broker.has_pending(&session)?);
-    broker.advance_pending(&session, &available)?;
-    let project = broker.projects.get_mut("rust").unwrap();
-    let receipt = project.result(&job)?;
+    let list = |job: &str| Request::List { job: job.into() };
+    assert!(broker.dispatch(&reader, list(&job)).is_err());
+    broker.maintain_pending(|| Ok(available.clone()))?;
+    let limit = Instant::now() + Duration::from_secs(30);
+    while broker.projects["rust"].jobs[&job]
+        .worker
+        .as_ref()
+        .is_some_and(|w| !w.is_finished())
+    {
+        assert!(Instant::now() < limit, "compiler job never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let Response::Result { receipt } =
+        broker.dispatch(&session, Request::Result { job: job.clone() })?
+    else {
+        panic!("missing compiler test result")
+    };
     assert_eq!(receipt.status, Status::Succeeded, "{receipt:?}");
     assert_eq!(receipt.exit_code, Some(0));
     assert!(receipt.queued_for.is_some());
-    let stdout = std::str::from_utf8(project.get(&job, "stdout")?)?;
+    assert!(
+        matches!(broker.dispatch(&reader, list(&job))?, Response::List { artifacts, .. } if artifacts.iter().any(|a| a.name == "stdout"))
+    );
+    let get = |job: &str| Request::Get {
+        job: job.into(),
+        artifact: "stdout".into(),
+        offset: 0,
+        length: CHUNK_BYTES,
+    };
+    let Response::Get { bytes, .. } = broker.dispatch(&reader, get(&job))? else {
+        panic!("missing compiler test output")
+    };
+    let stdout = std::str::from_utf8(&bytes)?;
     let passed: Vec<_> = stdout
         .lines()
         .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
@@ -1460,6 +1487,32 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
         "2 passed; 0 failed; 0 ignored; 0 measured; {} filtered out",
         count - 2
     )));
+    assert_eq!(
+        fs::read_to_string(ledger.join("ledger"))?.lines().count(),
+        1
+    );
+    let cancelled = broker.submit_rust_feature(&session, &profile, &policy)?.job;
+    assert!(matches!(
+        broker.dispatch(
+            &session,
+            Request::Cancel {
+                job: cancelled.clone()
+            }
+        )?,
+        Response::Cancel {
+            status: Status::Cancelled,
+            ..
+        }
+    ));
+    assert!(broker.dispatch(&reader, get(&cancelled)).is_err());
+    let stale = broker.submit_rust_feature(&session, &profile, &policy)?.job;
+    fs::rename(&snapshot, snapshot.with_extension("prior"))?;
+    fs::write(&snapshot, source)?;
+    fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o400))?;
+    broker.maintain_pending(|| Ok(available))?;
+    let project = &broker.projects["rust"];
+    assert_eq!(project.jobs[&stale].receipt.status, Status::Failed);
+    assert!(project.jobs[&stale].worker.is_none());
     assert_eq!(
         fs::read_to_string(ledger.join("ledger"))?.lines().count(),
         1
