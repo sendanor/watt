@@ -414,3 +414,147 @@ fn binary_locations_follow_section_items_and_offset_instructions() -> Result<()>
     assert_eq!(source::binary_location(raw, &bytes, 0), None);
     Ok(())
 }
+
+#[test]
+fn reencoder_remaps_entry_tags_and_hints_without_declaring_entry_references() -> Result<()> {
+    // Linking shifts both the tag signature and the hinted function by one.
+    // The exported entry already declares its own ref.func.
+    let library = wat::parse_str("(module (func (result i64) i64.const 0))")?;
+    let entry = wat::parse_str(
+        r#"(module
+        (type $signal (func (param i32)))
+        (tag $raised (type $signal))
+        (func $f (export "f")
+            ref.func $f drop i32.const 1
+            (@metadata.code.branch_hint "\01") if
+                i32.const 42 throw $raised
+            end))"#,
+    )?;
+    let mut linker = Linker::default();
+    let mut map = Indices {
+        type_base: 0,
+        functions: vec![0],
+    };
+    assert!(linker
+        .encode(&library, &BTreeMap::new(), &mut map, false)?
+        .is_empty());
+    let mut map = Indices {
+        type_base: linker.types.len(),
+        functions: vec![1],
+    };
+    let bytes = linker.encode(&entry, &BTreeMap::new(), &mut map, true)?;
+    validate_for_build(&bytes)?;
+    assert!(validate(&bytes).unwrap_err().is::<crate::host::Rejection>());
+    assert!(linker.library_references.is_empty());
+    let mut tags = Vec::new();
+    let mut hint = None;
+    for section in Parser::new(0).parse_all(&bytes) {
+        match section? {
+            Payload::TagSection(items) => {
+                for tag in items {
+                    tags.push(tag?.func_type_idx);
+                }
+            }
+            Payload::CustomSection(s) if s.name() == hints::NAME => {
+                assert!(hint.replace(s.data()).is_none());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(tags, [1]);
+    // One hint on function 1, at byte 6 including the local vector count.
+    assert_eq!(hint.context("missing entry hint")?, &[1, 1, 1, 6, 1, 1]);
+    Ok(())
+}
+
+#[test]
+fn code_section_prefixes_and_binary_text_have_no_instruction_site() -> Result<()> {
+    let raw = "(module (func $f i32.const 42 drop))";
+    let bytes = wat::parse_str(raw)?;
+    let mut found = false;
+    for section in Parser::new(0).parse_all(&bytes) {
+        if let Payload::CodeSectionEntry(body) = section? {
+            // The body size precedes the body. An immediate inside the body
+            // has a function fallback, whereas the opcode has a token.
+            let at = body.get_operators_reader()?.original_position();
+            assert_eq!(
+                source::binary_location(raw, &bytes, body.range().start - 1),
+                None
+            );
+            assert_eq!(
+                source::binary_location(raw, &bytes, at),
+                raw.find("i32.const")
+            );
+            assert_eq!(
+                source::binary_location(raw, &bytes, at + 1),
+                raw.find("func")
+            );
+            use std::fmt::Write;
+            let mut escaped = String::new();
+            for byte in &bytes {
+                write!(escaped, "\\{byte:02x}")?;
+            }
+            let binary = format!(r#"(module binary "{escaped}")"#);
+            assert_eq!(wat::parse_str(&binary)?, bytes);
+            assert_eq!(source::binary_location(&binary, &bytes, at), None);
+            found = true;
+        }
+    }
+    assert!(found);
+    Ok(())
+}
+
+#[test]
+fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() -> Result<()> {
+    // Scan past a complete function with unrelated type uses before the
+    // implicit try_table signature. Its type error precedes the code section.
+    let prefix = r#"(module (table 1 funcref)
+        (func block loop i32.const 0 if end end end
+            i32.const 1 i32.const 0 call_indirect (param i32) (result i32) drop
+            i32.const 1 i32.const 0 return_call_indirect (param i32))
+        (func "#;
+    for (body, bad, good) in [
+        (
+            "block (result anyref) unreachable end drop",
+            "anyref",
+            "i32",
+        ),
+        (
+            "try_table (result v128 anyref) unreachable end drop drop",
+            "anyref",
+            "i32",
+        ),
+        (
+            "v128.const i32x4 0 0 0 0 i32x4.extract_lane 4 drop",
+            "4 drop",
+            "3 drop",
+        ),
+    ] {
+        let raw = format!("{prefix}{body}))");
+        let bytes = wat::parse_str(&raw)?;
+        let error = validate_for_build(&bytes).unwrap_err();
+        let validator = &error
+            .downcast_ref::<ValidationError>()
+            .context("expected validator error")?
+            .0;
+        let at = validator.offset();
+        assert_eq!(
+            source::binary_location(&raw, &bytes, at),
+            raw.find(bad),
+            "{raw}"
+        );
+        if body.starts_with("try_table") {
+            // A stale spelling without the second result must not direct a
+            // diagnostic to the first result or to an unrelated signature.
+            let stale = raw.replace("v128 anyref", "v128");
+            assert_eq!(source::binary_location(&stale, &bytes, at), None);
+        }
+        if bad == "4 drop" {
+            assert_eq!(validator.message(), "invalid lane index");
+            // A decoding failure can only identify its own invalid immediate.
+            assert_eq!(source::binary_location(&raw, &bytes, at - 1), None);
+        }
+        validate_for_build(&wat::parse_str(raw.replace(bad, good))?)?;
+    }
+    Ok(())
+}

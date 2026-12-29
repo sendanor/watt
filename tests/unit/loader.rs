@@ -109,3 +109,47 @@ fn scalar_boundary_rejects_vectors_even_if_profile_expands() -> Result<()> {
         .contains("scalar result"));
     Ok(())
 }
+
+#[test]
+fn published_pair_proof_enters_scratch_once_and_expires_on_an_unrelated_launch() -> Result<()> {
+    let text = r#"(module (@custom "watt.tests.v1" "\ff")
+        (func (export "main") (result i32) (test (args) (expect 42)) i32.const 42))"#;
+    let mut input = Disk::new(std::path::Path::new(""))?;
+    input.insert("compiler.wasm", crate::host::bundled_compiler().to_vec())?;
+    input.insert("main.watt", text.as_bytes().to_vec())?;
+    let mut output = input.clone();
+    output.insert("app.wasm", crate::source::parse(text)?.wasm)?;
+    output.insert(
+        "cases.wasm",
+        wat::parse_str(
+            r#"(module (import "target" "main" (func $main (result i32)))
+            (func (export "test_main") (result i32) call $main i32.const 42 i32.eq))"#,
+        )?,
+    )?;
+    let args = [
+        "compiler.wasm",
+        "test",
+        "--emit-wasm",
+        "main.watt",
+        "-o",
+        "cases.wasm",
+        "--module",
+        "app.wasm",
+    ]
+    .map(String::from);
+    let pair = || origin::Product::after(None, &args, false, &input, &output);
+    let cover = ["compiler.wasm", "cover", "main.watt", "-o", "copy.wasm"].map(String::from);
+    let check =
+        |product| origin::minimum(product, &output, false, "cases.wasm", "app.wasm", &cover);
+    // The production section is opaque only for the matching source pair.
+    assert_eq!(check(pair())?, None);
+    let scratch = pair().and_then(origin::Product::into_scratch).unwrap();
+    assert!(scratch.into_scratch().is_none());
+    let expired = origin::Product::after(pair(), &["other.wasm".into()], false, &output, &output);
+    assert!(expired.is_none());
+    assert!(check(expired)
+        .unwrap_err()
+        .to_string()
+        .contains("ambiguous watt.tests.v1 in saved target"));
+    Ok(())
+}
