@@ -155,6 +155,17 @@ fills the last 16 bytes of a page. Shifting the base one byte higher makes
 the fourth store trap after the first three have changed memory. A single
 `v128.store` would trap before writing anything, so the linter skips that case.
 
+`SIMD_I8_STORE_GROUP` and `SIMD_I16_STORE_GROUP` apply the same proof to
+sixteen consecutive `i32.store8` or eight `i32.store16` operations. The
+folded stores must read named i32 parameters and use the same literal base
+with offsets increasing by one or two bytes, respectively. All 16 bytes
+must fit in the initial allocation of a single unshared memory32. Pack the
+low bits in address order with `i8x16.replace_lane` or `i16x8.replace_lane`.
+If every value is the same, use the matching `splat`. These operations keep
+the scalar stores' modulo truncation. Saturating narrowing changes bytes for
+some inputs. Keep the original base and first offset in `v128.store`, and
+include packing when measuring the cost.
+
 The native linter checks its source snapshot first and passes the same
 bytes to the bundled source tool. Its private `simd-hints` record contains
 only the suggestions. WATTLE and Studio use the same detector when rendering

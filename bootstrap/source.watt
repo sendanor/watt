@@ -1089,11 +1089,11 @@
 
   ;; A store must have a literal unsigned base and a pure parameter value.
   ;; Use -1 for a shape without a provable base.
-  (func $simd_store_lane (param $lane i32) (param $f i32) (param $body i32) (result i64 i64)
+  (func $simd_store_lane (param $lane i32) (param $f i32) (param $body i32) (param $op i32) (result i64 i64)
     (local $address i32) (local $value i32) (local $endp i32) (local $offset i64) (local $base i32)
     (block $reject
       (br_if $reject (i32.ge_u (local.get $lane) (call $after (local.get $f))))
-      (br_if $reject (i32.eqz (call $form (local.get $lane) (i32.const 53436))))
+      (br_if $reject (i32.eqz (call $form (local.get $lane) (local.get $op))))
       (local.set $endp (call $after (local.get $lane)))
       (call $simd_address (i32.add (local.get $lane) (i32.const 32)) (local.get $endp))
       local.set $offset
@@ -1111,18 +1111,39 @@
     (i64.const -1)
     (i64.const 0))
 
+  ;; Fall back to the full-width store pattern. Its exact opcode match
+  ;; still rejects non-stores and instructions outside these three shapes.
+  (func $simd_store_kind (param $site i32) (result i32)
+    (if (call $form (local.get $site) (i32.const 53602)) (then (return (i32.const 8))))
+    (select (i32.const 9) (i32.const 2) (call $form (local.get $site) (i32.const 53613))))
+
+  ;; All accepted groups cover exactly one vector of bytes.
+  (func $simd_store_width (param $kind i32) (result i32)
+    (select (i32.const 1)
+      (select (i32.const 2) (i32.const 4) (i32.eq (local.get $kind) (i32.const 9)))
+      (i32.eq (local.get $kind) (i32.const 8))))
+
   ;; A partial scalar write is observable if the next store traps. Require
-  ;; the complete range to fit the initial memory and each lane to cover
-  ;; four new bytes. The arithmetic stays wide even at the memory32 limit.
+  ;; the complete range to fit the initial memory. Each lane writes the
+  ;; same width at the next address. The arithmetic stays wide at the
+  ;; memory32 limit.
   (func $simd_store_group (param $f i32) (param $memory i32) (result i32)
     (local $body i32) (local $p i32) (local $count i32) (local $bound i64)
+    (local $kind i32) (local $width i32) (local $op i32) (local $lanes i32)
     (local $base i64) (local $original_base i64) (local $offset i64) (local $expected i64)
     (if (i32.or (call $child (local.get $f) (i32.const 5110)) (call $child (local.get $f) (i32.const 4290)))
       (then (return (i32.const 0))))
     (local.set $bound (i64.mul (i64.extend_i32_u (i32.sub (local.get $memory) (i32.const 1))) (i64.const 65536)))
     (local.set $p (local.tee $body (call $header_end (local.get $f))))
+    (if (i32.ge_u (local.get $p) (call $after (local.get $f))) (then (return (i32.const 0))))
+    (local.set $kind (call $simd_store_kind (local.get $body)))
+    (local.set $width (call $simd_store_width (local.get $kind)))
+    (local.set $lanes (i32.div_u (i32.const 16) (local.get $width)))
+    (local.set $op (select (i32.const 53602)
+        (select (i32.const 53613) (i32.const 53436) (i32.eq (local.get $kind) (i32.const 9)))
+        (i32.eq (local.get $kind) (i32.const 8))))
     (loop $lanes
-      (call $simd_store_lane (local.get $p) (local.get $f) (local.get $body))
+      (call $simd_store_lane (local.get $p) (local.get $f) (local.get $body) (local.get $op))
       local.set $offset
       local.set $base
       (if (i64.lt_s (local.get $base) (i64.const 0)) (then (return (i32.const 0))))
@@ -1134,10 +1155,10 @@
           (local.set $expected (local.get $offset))))
       (if (i32.or (i64.ne (local.get $base) (local.get $original_base)) (i64.ne (local.get $offset) (local.get $expected)))
         (then (return (i32.const 0))))
-      (local.set $expected (i64.add (local.get $expected) (i64.const 4)))
+      (local.set $expected (i64.add (local.get $expected) (i64.extend_i32_u (local.get $width))))
       (local.set $p (call $after (local.get $p)))
       (local.set $count (i32.add (local.get $count) (i32.const 1)))
-      (br_if $lanes (i32.lt_u (local.get $count) (i32.const 4))))
+      (br_if $lanes (i32.lt_u (local.get $count) (local.get $lanes))))
     local.get $body)
 
   ;; Check a direct result read in the same lane order as its assignment.
@@ -1260,9 +1281,31 @@
       (br_if $more (i32.lt_u (local.get $kind) (i32.const 8))))
     (i32.const 0))
 
+  ;; Narrow stores use the same record fields as the additional additions.
+  (data (i32.const 55700) "SIMD_I8_STORE_GROUP\00")
+  (data (i32.const 55724) "\22,\22op\22:\22i32.store8\22,\22lanes\22:16,\22message\22:\22\00")
+  (data (i32.const 55768) "Pack the low 8 bits in address order with i8x16.replace_lane, or i8x16.splat if all values match. \00")
+  (data (i32.const 54824) "SIMD_I16_STORE_GROUP\00")
+  (data (i32.const 54848) "\22,\22op\22:\22i32.store16\22,\22lanes\22:8,\22message\22:\22\00")
+  (data (i32.const 54892) "Pack the low 16 bits in address order with i16x8.replace_lane, or i16x8.splat if all values match. \00")
+  (data (i32.const 55880) "16 bytes fit initial memory. Use v128.store at the same base and first offset. Avoid saturation. Measure packing cost.\00")
+
   ;; Share the exact advice between the JSON and text renderers.
-  (func $simd_wide_row (param $kind i32) (result i32)
+  (func $simd_hint_row (param $kind i32) (result i32)
+    (if (i32.ge_u (local.get $kind) (i32.const 8))
+      (then (return (select (i32.const 55700) (i32.const 54824) (i32.eq (local.get $kind) (i32.const 8))))))
     (i32.add (i32.const 51200) (i32.mul (i32.sub (local.get $kind) (i32.const 5)) (i32.const 200))))
+
+  ;; Float arithmetic and narrow writes have different preconditions.
+  (func $simd_hint_suffix (param $kind i32) (result i32)
+    (if (i32.ge_u (local.get $kind) (i32.const 8)) (then (return (i32.const 55880))))
+    (select (i32.const 51800) (i32.const 0) (i32.ge_u (local.get $kind) (i32.const 6))))
+
+  ;; Count the exact top-level operations in the reported range.
+  (func $simd_hint_lanes (param $kind i32) (result i32)
+    (if (i32.ge_u (local.get $kind) (i32.const 8))
+      (then (return (i32.div_u (i32.const 16) (call $simd_store_width (local.get $kind))))))
+    (select (call $simd_wide_lanes (local.get $kind)) (i32.const 4) (i32.ge_u (local.get $kind) (i32.const 5))))
 
   (global $simd-hints (mut i32) (i32.const 0))
   (data (i32.const 65100) "--simd-hints\00")
@@ -1284,22 +1327,27 @@
       (select (local.get $load) (local.get $add) (local.get $kind))
       (i32.eq (local.get $kind) (i32.const 2))))
 
-  ;; Render the half-open range from the first to the last assignment.
+  ;; Render the half-open range from the first to the last operation.
   (func $simd_hint_json (param $site i32) (param $kind i32)
-    (local $start i32) (local $last i32) (local $endp i32) (local $row i32)
+    (local $start i32) (local $last i32) (local $endp i32) (local $row i32) (local $suffix i32) (local $lanes i32)
     (local.set $start (i32.load (local.get $site)))
-    (local.set $last (call $after (local.get $site)))
-    (if (i32.or (i32.lt_u (local.get $kind) (i32.const 5)) (i32.eq (call $simd_wide_lanes (local.get $kind)) (i32.const 4)))
-      (then (local.set $last (call $after (call $after (local.get $last))))))
+    (local.set $last (local.get $site))
+    (local.set $lanes (call $simd_hint_lanes (local.get $kind)))
+    (loop $span_lane
+      (if (i32.gt_u (local.get $lanes) (i32.const 1))
+        (then
+          (local.set $last (call $after (local.get $last)))
+          (local.set $lanes (i32.sub (local.get $lanes) (i32.const 1)))
+          (br $span_lane))))
     (local.set $endp (i32.add (i32.load (local.get $last)) (call $width (local.get $last))))
     (call $put (i32.const 55315))
     (if (i32.ge_u (local.get $kind) (i32.const 5))
       (then
-        (local.set $row (call $simd_wide_row (local.get $kind)))
+        (local.set $row (call $simd_hint_row (local.get $kind)))
         (call $put (local.get $row))
         (call $put (i32.add (local.get $row) (i32.const 24)))
         (call $put (i32.add (local.get $row) (i32.const 68)))
-        (if (i32.ge_u (local.get $kind) (i32.const 6)) (then (call $put (i32.const 51800)))))
+        (if (local.tee $suffix (call $simd_hint_suffix (local.get $kind))) (then (call $put (local.get $suffix)))))
       (else
         (call $put (call $simd_label (local.get $kind) (i32.const 65140) (i32.const 65360) (i32.const 64840)))
         (call $put (call $simd_label (local.get $kind) (i32.const 65160) (i32.const 65380) (i32.const 64860)))
@@ -1311,16 +1359,16 @@
     (call $put (i32.const 55047)))
 
   ;; Print a suggestion without changing the warning or diagnostic counts.
-  (func $simd_hint_text (param $site i32) (param $kind i32) (local $row i32)
+  (func $simd_hint_text (param $site i32) (param $kind i32) (local $row i32) (local $suffix i32)
     (call $location (i32.const 1) (local.get $site))
     (call $literal (i32.const 5280))
     (if (i32.ge_u (local.get $kind) (i32.const 5))
       (then
-        (local.set $row (call $simd_wide_row (local.get $kind)))
+        (local.set $row (call $simd_hint_row (local.get $kind)))
         (call $literal (local.get $row))
         (call $literal (i32.const 5280))
         (call $literal (i32.add (local.get $row) (i32.const 68)))
-        (if (i32.ge_u (local.get $kind) (i32.const 6)) (then (call $literal (i32.const 51800)))))
+        (if (local.tee $suffix (call $simd_hint_suffix (local.get $kind))) (then (call $literal (local.get $suffix)))))
       (else
         (call $literal (call $simd_label (local.get $kind) (i32.const 65140) (i32.const 65360) (i32.const 64840)))
         (call $literal (i32.const 5280))
@@ -1349,8 +1397,8 @@
                 (local.set $site (call $simd_group (local.get $p) (i32.const 1)))
                 (if (i32.eqz (local.get $site))
                   (then
-                    (local.set $kind (i32.const 2))
-                    (local.set $site (call $simd_store_group (local.get $p) (local.get $memory)))))))
+                    (local.set $site (call $simd_store_group (local.get $p) (local.get $memory)))
+                    (if (local.get $site) (then (local.set $kind (call $simd_store_kind (local.get $site)))))))))
             (if (i32.eqz (local.get $site))
               (then
                 (if (local.tee $kind (call $simd_wide_kind (local.get $p)))
