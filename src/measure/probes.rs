@@ -279,3 +279,50 @@ fn branch_hints_follow_profile_counters_and_opaque_payloads_stay_intact() -> Res
     assert_eq!(bytes[sites[1].offset], 0x04);
     Ok(())
 }
+
+#[test]
+fn branch_hints_follow_selected_memory_growth_probes() -> Result<()> {
+    use wasmparser::Operator;
+
+    let source = r#"(module (memory 1) (memory 1 2)
+        (func (export "f") i32.const 1 memory.grow 1
+            (@metadata.code.branch_hint "\01") if end))"#;
+    let bytes = wat::parse_str(source)?;
+    let expansion = crate::source::expand::lower(source, true)?;
+    let mut locations = Locations::default();
+    locations.record(0, Path::new("memory.wat"), source, source, &expansion)?;
+    let (copy, sites) = locations.instrument(&bytes, "__test_")?;
+    assert_eq!(sites.len(), 3);
+    assert_eq!(sites[1].growth_pages, Some(0));
+    assert_eq!(&bytes[sites[1].offset..sites[2].offset], &[0x40, 1]);
+    assert_eq!(bytes[sites[2].offset], 0x04);
+
+    // The original if at 5 moves past three seven-byte hit counters and
+    // two eight-byte page samples. Both samples must read memory one.
+    let mut hint = None;
+    let mut branch = None;
+    let mut accesses = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&copy) {
+        match payload? {
+            Payload::CustomSection(section) if section.name() == hints::NAME => {
+                assert!(hint.replace(section.data()).is_none());
+            }
+            Payload::CodeSectionEntry(body) => {
+                for entry in body.get_operators_reader()?.into_iter_with_offsets() {
+                    let (op, at) = entry?;
+                    match op {
+                        Operator::MemorySize { mem } => accesses.push(("size", mem)),
+                        Operator::MemoryGrow { mem } => accesses.push(("grow", mem)),
+                        Operator::If { .. } => branch = Some(at - body.range().start),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(accesses, [("size", 1), ("grow", 1), ("size", 1)]);
+    assert_eq!(branch, Some(42));
+    assert_eq!(hint.unwrap(), &[1, 0, 1, 42, 1, 1]);
+    Ok(())
+}
