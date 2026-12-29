@@ -560,7 +560,6 @@ fn loopback_build(case: Loopback) -> Result<()> {
             r#"#!/bin/sh
 set -eu
 [ "$*" = "build ./main.watt --root . --no-cache -o ../result.wasm" ]
-[ "$WATT_INTERNAL_KEEP_BUILD_ORDER" = "1" ]
 exec 3<>../../../gate
 IFS= read -r line <&3
 exit 1

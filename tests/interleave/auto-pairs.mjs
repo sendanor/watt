@@ -52,7 +52,7 @@ for (const [name, value] of Object.entries(expected)) {
     return { ns, bytes: read(target) };
   }
   const bytes = Object.fromEntries(order.map(p => [p, build(p).bytes]));
-  assert.deepEqual(build('implicit').bytes, bytes.auto);
+  assert.deepEqual(build('implicit').bytes, bytes.off);
   assert.deepEqual(build('1').bytes, bytes.off);
   assert.equal(bytes.off.length, bytes.auto.length);
   const selected = !bytes.off.equals(bytes.auto);

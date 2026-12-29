@@ -788,21 +788,11 @@ impl ReportOptions {
         let mut review = SimdReview::default();
         if let Err(error) = checked {
             view.compile_error(tree.input(), &error);
-        } else if self.simd_hints {
-            review = serde_json::from_slice(&host::simd_hint_record(&text)?)?;
-            for hint in &mut review.hints {
-                hint.file = file.to_owned();
-            }
-            for ignored in &mut review.lint_ignores {
-                ignored.file = file.to_owned();
-            }
+        } else if self.lint && self.external.is_none() && self.format != "tasks" {
+            review = hints::review(&tree, file, self.simd_hints)?;
         }
-        doc::render(
-            &view,
-            &self.format,
-            self.lint,
-            self.simd_hints.then_some(&review),
-        )?;
+        let show = self.simd_hints || !review.hints.is_empty() || !review.lint_ignores.is_empty();
+        doc::render(&view, &self.format, self.lint, show.then_some(&review))?;
         Ok(u8::from(
             view.diagnostics
                 .iter()

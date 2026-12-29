@@ -65,7 +65,7 @@ impl Fixture {
             .to_str()
             .context("test helper path")?
             .replace('\'', "'\\''");
-        fs::write(&compiler,format!("#!/bin/sh\nset -eu\n[ -z \"${{WATT_INTERNAL_KEEP_BUILD_ORDER+x}}\" ]\ncase \"$2\" in ./long.watt) '{helper}' ../ready; IFS= read -r line < ../ready;; esac\nprintf 'synthetic profile only' > \"$LLVM_PROFILE_FILE\"\nprintf 'PASS fixture\\n'\n"))?;
+        fs::write(&compiler,format!("#!/bin/sh\nset -eu\ncase \"$2\" in ./long.watt) '{helper}' ../ready; IFS= read -r line < ../ready;; esac\nprintf 'synthetic profile only' > \"$LLVM_PROFILE_FILE\"\nprintf 'PASS fixture\\n'\n"))?;
         fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
         Ok(Self {
             root: cleanup,

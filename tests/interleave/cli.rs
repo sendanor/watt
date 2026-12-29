@@ -90,9 +90,11 @@ fn auto_uses_true_depth_parallelism_and_simd_fraction() {
         run(&p, (depth * 7) as i32);
         let auto = build(&p, &source, "auto");
         assert_eq!(plain.len(), auto.len());
-        assert_eq!(auto, if accept { scheduled } else { plain });
-        assert_eq!(build(&p, &source, ""), auto);
-        assert_eq!(build(&p, &source, ""), auto);
+        assert_eq!(&auto, if accept { &scheduled } else { &plain });
+        assert_eq!(build(&p, &source, "auto"), auto);
+        run(&p, (depth * 7) as i32);
+        assert_eq!(build(&p, &source, ""), plain);
+        assert_eq!(build(&p, &source, ""), plain);
         run(&p, (depth * 7) as i32);
     }
 }
@@ -307,7 +309,7 @@ fn implicit_policy_preserves_certificate_and_verified_output() {
 }
 
 #[test]
-fn default_auto_respects_metadata_and_control_boundaries() {
+fn explicit_auto_respects_metadata_and_control_boundaries() {
     let p = Project::new("schedule-default-barriers");
     let source = vectors(3, 6, 0);
     let opaque = source.replace(
@@ -318,8 +320,24 @@ fn default_auto_respects_metadata_and_control_boundaries() {
     let plain = build(&p, &opaque, "off");
     assert_ne!(ordered, plain);
     assert_eq!(build(&p, &opaque, ""), plain);
+    assert_eq!(build(&p, &opaque, "auto"), plain);
+    let serial = build(&p, &source, "off");
+    assert_ne!(ordered, serial);
+    p.put("entry.wat", &opaque);
     p.cli(
         &["build", "entry.wat", "--strip-custom", "-o", "out.wasm"],
+        0,
+    );
+    assert_eq!(p.read("out.wasm"), serial);
+    p.cli(
+        &[
+            "build",
+            "entry.wat",
+            "--strip-custom",
+            "--interleave=auto",
+            "-o",
+            "out.wasm",
+        ],
         0,
     );
     assert_eq!(p.read("out.wasm"), ordered);
@@ -336,7 +354,9 @@ fn default_auto_respects_metadata_and_control_boundaries() {
             &format!("{barrier}\n(local.set 1 "),
             1,
         );
-        assert_eq!(build(&p, &split, ""), build(&p, &split, "off"));
+        let plain = build(&p, &split, "off");
+        assert_eq!(build(&p, &split, ""), plain);
+        assert_eq!(build(&p, &split, "auto"), plain);
         if barrier.contains("div_s") {
             assert!(p.cli(&["run", "out.wasm"], 2).contains("divide by zero"));
         } else {
@@ -347,25 +367,21 @@ fn default_auto_respects_metadata_and_control_boundaries() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn only_the_marked_service_recipe_keeps_the_legacy_order() {
+fn service_recipe_and_ordinary_build_both_default_to_off() {
     let p = Project::new("schedule-service");
     let source = vectors(3, 6, 0);
     let plain = build(&p, &source, "off");
     let scheduled = build(&p, &source, "auto");
     assert_ne!(scheduled, plain);
     p.put("input/entry.wat", &source);
-    for (marker, entry, expected) in [
-        (None, "./entry.wat", &scheduled),
-        (Some("1"), "./entry.wat", &plain),
-        (Some("1"), "entry.wat", &scheduled),
-        (Some("0"), "./entry.wat", &scheduled),
+    for (entry, option, expected) in [
+        ("./entry.wat", None, &plain),
+        ("entry.wat", None, &plain),
+        ("./entry.wat", Some("--interleave=off"), &plain),
+        ("./entry.wat", Some("--interleave=auto"), &scheduled),
     ] {
-        let key = "WATT_INTERNAL_KEEP_BUILD_ORDER";
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_watt"));
-        command.current_dir(p.0.join("input")).env_remove(key);
-        if let Some(value) = marker {
-            command.env(key, value);
-        }
+        command.current_dir(p.0.join("input"));
         let result = command
             .args([
                 "build",
@@ -376,9 +392,158 @@ fn only_the_marked_service_recipe_keeps_the_legacy_order() {
                 "-o",
                 "../result.wasm",
             ])
+            .args(option)
             .output()
             .unwrap();
         assert!(result.status.success(), "{result:?}");
         assert_eq!(&p.read("result.wasm"), expected);
+    }
+}
+
+const LINT: &str = include_str!("lint.wat");
+
+fn flat_lint_source() -> String {
+    let mut flat = LINT.replace(";; @license MIT", ";; @license MIT\n;; λ");
+    for id in ["$x", "$y", "$z"] {
+        flat = flat.replace(
+            &format!("(local.set {id} (v128.not (local.get {id})))"),
+            &format!("local.get {id} v128.not local.set {id}"),
+        );
+    }
+    flat.replace('\n', "\r\n")
+}
+
+#[test]
+fn lint_reports_the_original_simd_window_without_changing_the_program() {
+    use serde_json::{json, Value};
+
+    let p = Project::new("schedule-lint");
+    let file = "./entry.wat";
+    let args = ["lint", file, "--json", "--strict"];
+    let message = "Possible independent SIMD chains. Try --interleave=auto and compare with --interleave=off.";
+    p.put("out.wasm", "unpublished");
+
+    let flat = flat_lint_source();
+    for (source, marker, line) in [
+        (LINT, "(local.set $x", 6),
+        (flat.as_str(), "local.get $x", 7),
+    ] {
+        let start = source.find(marker).unwrap();
+        let end = source.find("    (i32x4.extract_lane").unwrap();
+        let end = source[..end].trim_end().len();
+        p.put(file, source);
+        let first = p.cli(&args, 0);
+        assert_eq!(p.cli(&args, 0), first);
+        let report: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(report["diagnostics"], json!([]));
+        assert_eq!(
+            report["hints"],
+            json!([{
+                "code":"SIMD_INTERLEAVE", "op":"local.set", "lanes":3,
+                "message":message, "file":file,
+                "span":{"start":start,"end":end,"line":line,"column":5}
+            }])
+        );
+        assert_eq!(
+            p.cli(&["lint", file], 0),
+            format!("{file}:{line}:5 SIMD_INTERLEAVE {message} [{start},{end})\n")
+        );
+        let explicit: Value =
+            serde_json::from_str(&p.cli(&["lint", file, "--json", "--simd-hints", "--strict"], 0))
+                .unwrap();
+        assert_eq!(explicit["hints"], report["hints"]);
+        assert_eq!(p.read(file), source.as_bytes());
+        assert_eq!(p.read("out.wasm"), b"unpublished");
+    }
+}
+
+#[test]
+fn lint_honors_local_suppression_and_rejects_unprofitable_windows() {
+    use serde_json::{json, Value};
+
+    let p = Project::new("schedule-ignore");
+    let lint = |source: &str| -> Value {
+        p.put("entry.wat", source);
+        let output = p.cli(&["lint", "entry.wat", "--json", "--strict"], 0);
+        assert_eq!(p.read("entry.wat"), source.as_bytes());
+        serde_json::from_str(&output).unwrap()
+    };
+    // Instantiation would trap. Lint may only inspect the source.
+    let trapped = LINT.replacen(
+        "(module",
+        "(module (func $fail unreachable) (start $fail)",
+        1,
+    );
+    assert_eq!(lint(&trapped)["hints"][0]["code"], "SIMD_INTERLEAVE");
+    let decorated = LINT.replacen(
+        "    (local.set $x",
+        "    ;; @lint-ignore SIMD_INTERLEAVE: measured slower\n    (local.set $x",
+        1,
+    );
+    let visible = lint(&decorated.replace("@lint-ignore", "@lint-offset"));
+    assert_eq!(visible["hints"][0]["code"], "SIMD_INTERLEAVE");
+    let ignored = lint(&decorated);
+    assert_eq!(ignored["hints"], json!([]));
+    let ignores = ignored["lint_ignores"].as_array().unwrap();
+    assert_eq!(ignores.len(), 1);
+    assert_eq!(ignores[0]["code"], "SIMD_INTERLEAVE");
+    assert_eq!(ignores[0]["status"], "suppressed");
+    assert_eq!(ignores[0]["reason"], "measured slower");
+    assert_eq!(ignores[0]["target"], visible["hints"][0]["span"]);
+
+    let assignments: Vec<_> = LINT
+        .lines()
+        .filter(|line| line.contains("(local.set"))
+        .collect();
+    assert_eq!(assignments.len(), 18);
+    let wave = [assignments[0], assignments[6], assignments[12]].join("\n");
+    let ordered = LINT.replace(&assignments.join("\n"), &[wave.as_str(); 6].join("\n"));
+    let plain = build(&p, LINT, "");
+    let scheduled = build(&p, &ordered, "off");
+    assert_ne!(scheduled, plain);
+    assert_eq!(build(&p, LINT, "auto"), scheduled);
+    assert_eq!(build(&p, &ordered, "auto"), scheduled);
+
+    // The leading write belongs to the same window, regardless of the
+    // literal's lane shape. Depth rises to seven, so 19 < 3 * 7. Dropping
+    // this write would expose a misleading 18-assignment suffix.
+    let flat = flat_lint_source();
+    for (source, first, prefix) in [
+        (
+            LINT,
+            "(local.set $x",
+            "(local.set $x (v128.const i64x2 0 0))",
+        ),
+        (
+            flat.as_str(),
+            "local.get $x",
+            "v128.const i64x2 0 0 local.set $x",
+        ),
+        (
+            LINT,
+            "(local.set $x",
+            "v128.const i32x4 0 0 0 0 local.set $x",
+        ),
+    ] {
+        let prefixed = source.replacen(first, &format!("{prefix}\n    {first}"), 1);
+        assert_ne!(prefixed, source);
+        let serial = build(&p, &prefixed, "off");
+        assert_eq!(build(&p, &prefixed, "auto"), serial);
+        let report = lint(&prefixed);
+        assert!(report.get("hints").is_none(), "{report}");
+    }
+
+    for source in [
+        ordered,
+        LINT.replacen(assignments[0], "", 1),
+        LINT.replacen(assignments[0], &format!(";; {}", assignments[0]), 1),
+        LINT.replacen(
+            assignments[6],
+            &format!("i32.const 1 i32.const 0 i32.div_s drop\n{}", assignments[6]),
+            1,
+        ),
+    ] {
+        let report = lint(&source);
+        assert!(report.get("hints").is_none(), "{report}");
     }
 }

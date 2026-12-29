@@ -1,0 +1,25 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (func (export "main") (result i32)
+    (local $x v128) (local $y v128) (local $z v128)
+    (local.set $x (v128.not (local.get $x)))
+    (local.set $x (v128.not (local.get $x)))
+    (local.set $x (v128.not (local.get $x)))
+    (local.set $x (v128.not (local.get $x)))
+    (local.set $x (v128.not (local.get $x)))
+    (local.set $x (v128.not (local.get $x)))
+    (local.set $y (v128.not (local.get $y)))
+    (local.set $y (v128.not (local.get $y)))
+    (local.set $y (v128.not (local.get $y)))
+    (local.set $y (v128.not (local.get $y)))
+    (local.set $y (v128.not (local.get $y)))
+    (local.set $y (v128.not (local.get $y)))
+    (local.set $z (v128.not (local.get $z)))
+    (local.set $z (v128.not (local.get $z)))
+    (local.set $z (v128.not (local.get $z)))
+    (local.set $z (v128.not (local.get $z)))
+    (local.set $z (v128.not (local.get $z)))
+    (local.set $z (v128.not (local.get $z)))
+    (i32x4.extract_lane 0
+      (v128.xor (local.get $x) (v128.xor (local.get $y) (local.get $z))))))

@@ -571,14 +571,14 @@ fn interleave_auto_and_off_share_the_unscheduled_simd_cache_entry() {
         assert_eq!(expect(output, 0, status).trim_end(), status, "{options:?}");
         p.read("out.wasm")
     };
-    let scheduled = compile(&automatic, &[], "build cache: miss");
+    let scheduled = compile(&automatic, &["--interleave=auto"], "build cache: miss");
     assert_eq!(p.cli(&["run", "out.wasm"], 0), "42\n");
     let plain = compile(&disabled, &["--interleave=off"], "build cache: miss");
     assert_eq!(p.cli(&["run", "out.wasm"], 0), "42\n");
     assert_ne!(scheduled, plain);
 
     // Even the cold automatic build must publish the unscheduled module
-    // under the same key as the cold opt-out.
+    // under the same key as the cold serial build.
     let record = |store: &Project| {
         let files = entries(&store.0);
         assert_eq!(files.len(), 1);
@@ -592,11 +592,19 @@ fn interleave_auto_and_off_share_the_unscheduled_simd_cache_entry() {
     let hit = "build cache: hit";
     assert_eq!(compile(&automatic, &["--interleave=off"], hit), plain);
     assert_eq!(compile(&automatic, &["--interleave=1"], hit), plain);
-    assert_eq!(compile(&disabled, &[], hit), scheduled);
+    assert_eq!(compile(&disabled, &[], hit), plain);
     assert_eq!(compile(&disabled, &["--interleave=auto"], hit), scheduled);
     assert_eq!(compile(&disabled, &["--interleave=3"], hit), scheduled);
     assert_eq!(
         compile(&disabled, &["--verify-cache"], "build cache: verified"),
+        plain
+    );
+    assert_eq!(
+        compile(
+            &disabled,
+            &["--interleave=auto", "--verify-cache"],
+            "build cache: verified"
+        ),
         scheduled
     );
     assert_eq!(

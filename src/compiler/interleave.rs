@@ -33,6 +33,7 @@ impl Policy {
 
 // These bounds limit compile-time scratch, not the number of chains.
 // Split only at assignment boundaries so a second pass sees the same windows.
+pub(crate) const AUTO_WIDTH: usize = 3;
 const WINDOW: usize = 256;
 const MAX_OPERATORS: usize = 128;
 
@@ -72,6 +73,10 @@ impl Expression {
             | I32x4ShrS => (2, true),
             _ => return false,
         };
+        self.effect(inputs, vector)
+    }
+
+    fn effect(&mut self, inputs: usize, vector: bool) -> bool {
         self.operators += 1;
         if self.depth < inputs || self.operators > MAX_OPERATORS {
             return false;
@@ -152,16 +157,16 @@ impl Window {
         self.schedule.record(&expr.reads, target, index + 1);
     }
 
+    fn eligible(&self) -> bool {
+        self.depth >= 6 && self.count >= 3 * self.depth && 4 * self.vectors >= 3 * self.count
+    }
+
     fn flush(&mut self, policy: &Policy, input: &[u8], output: &mut [u8]) {
         if self.count == 0 {
             return;
         }
         let window = std::mem::take(self);
-        if matches!(policy, Policy::Auto)
-            && (window.depth < 6
-                || window.count < 3 * window.depth
-                || 4 * window.vectors < 3 * window.count)
-        {
+        if matches!(policy, Policy::Auto) && !window.eligible() {
             return;
         }
         // Every slice ends in one local.set and consumes only its own stack.
@@ -173,6 +178,56 @@ impl Window {
             output[dest..end].copy_from_slice(&input[range]);
             dest = end;
         }
+    }
+}
+
+// Advisory source review shares the exact stack effects, dependencies,
+// window boundaries and automatic scheduling policy. Ranges here refer to
+// source bytes only. No Wasm buffer is needed or rewritten.
+#[derive(Default)]
+pub(crate) struct Review {
+    expr: Expression,
+    window: Window,
+}
+
+impl Review {
+    pub(crate) fn push(&mut self, op: Operator<'_>) -> bool {
+        self.expr.push(op)
+    }
+
+    pub(crate) fn literal(&mut self, vector: bool) -> bool {
+        self.expr.effect(0, vector)
+    }
+
+    pub(crate) fn shuffle(&mut self) -> bool {
+        self.expr.effect(2, true)
+    }
+
+    pub(crate) fn set(&mut self, target: u32, span: Range<usize>) -> bool {
+        if self.expr.depth != 1 {
+            return false;
+        }
+        let expr = std::mem::take(&mut self.expr);
+        self.window.add(&expr, target, span, AUTO_WIDTH);
+        self.window.count < WINDOW
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<Range<usize>> {
+        let window = std::mem::take(self).window;
+        if !window.eligible() {
+            return None;
+        }
+        // The first assignment always wins the first wave. Only an
+        // inversion can change source order. The final source assignment
+        // may move earlier, so retain the furthest end across all waves.
+        let first = window.waves[0][0].start;
+        let mut end = first;
+        let mut changed = false;
+        for range in window.waves.iter().flatten() {
+            changed |= range.start < end;
+            end = end.max(range.end);
+        }
+        changed.then_some(first..end)
     }
 }
 
@@ -198,7 +253,7 @@ fn schedule_body(
     }
     let width = match policy {
         Policy::Width(n) => usize::from(*n),
-        Policy::Auto => 3,
+        Policy::Auto => AUTO_WIDTH,
         Policy::Off => return Ok(()),
     };
     let mut ops = body.get_operators_reader()?;

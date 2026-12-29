@@ -1,13 +1,13 @@
 # Scheduling independent SIMD assignments in C0
 
-On this branch, ordinary native `watt build` uses `--interleave=auto`.
-It can change instruction order in the final linked Wasm. Select
-`--interleave=off` to reproduce the original byte order.
+Ordinary native `watt build` preserves instruction order. To try scheduling
+independent SIMD assignments, select `--interleave=auto` explicitly. Compare
+the result on the engine that runs your program.
 
 | Option | Effect on an ordinary native build |
 | --- | --- |
-| omitted or `--interleave=auto` | Consider width 3 for deep, parallel SIMD regions. |
-| `--interleave=off` or `--interleave=1` | Keep the unscheduled bytes. |
+| `--interleave=auto` | Consider width 3 for deep, parallel SIMD regions. |
+| omitted, `--interleave=off` or `--interleave=1` | Keep the unscheduled bytes. |
 | `--interleave=2` through `--interleave=255` | Limit each scheduling wave to the specified number of assignments. |
 
 Use one option with an equals sign. Numeric widths use decimal digits without
@@ -28,13 +28,9 @@ checks still apply.
   Any remaining custom section, including a branch hint, preserves the
   entire module because opaque data can contain instruction offsets.
   C0 already discards generated debug names in ordinary linked source builds.
-* The Linux build service retains the original recipe and byte order.
-  Its two launchers mark the fixed build invocation with
-  `WATT_INTERNAL_KEEP_BUILD_ORDER=1` in the worker's cleared environment.
-  The marker grants no capability. It selects the old order only for that
-  exact command layout. A normal `--no-cache` command still defaults to
-  auto. Upgrade the launcher and compiler together. An old launcher cannot
-  supply this marker to a newer CLI.
+* The Linux build service keeps its original fixed arguments and cleared
+  environment. Neither worker path requests scheduling. `--no-cache` alone
+  never selects a scheduling policy.
 * Guest compilation, WATTLE, WATT Studio and the native test and run
   commands use their existing paths.
 
@@ -77,6 +73,62 @@ checks for at least 14 SIMD prefix bytes before walking operators. No function w
 threshold of 18 assignments with at least 75% SIMD. Bytes in immediates
 can cause an extra scan, but only decoded operators qualify. Every changed
 output must pass validation. Failure returns the original bytes.
+
+## Review a source window
+
+Run ordinary native lint on checked source to look for independent chains.
+The following commands compare two builds of the same input.
+
+```sh
+watt lint program.wat --json
+watt build program.wat --interleave=off -o original.wasm
+watt build program.wat --interleave=auto -o scheduled.wasm
+```
+
+`SIMD_INTERLEAVE` suggests a possible opportunity. A finding means the
+source window met the automatic thresholds and at least one assignment
+would move under that ordering. Already interleaved chains stay silent.
+A finding cannot predict the final module or speed. The compiler makes
+its own decision on validated linked bytes. Compare the output, compilation
+time and runtime separately. Some measured builds below took longer even
+when the resulting module ran faster.
+
+Lint uses the existing checked syntax tree. The advisory performs no
+additional compilation, benchmarking or source transformation. Its
+dependency graph, stack accounting and scheduling use the same code as
+the compiler. It recognizes direct numeric signatures, named and numbered
+locals, flat instructions and folded assignments in functions, blocks
+and loops. The scanner handles all six lane layouts of `v128.const` and keeps
+each immediate with its instruction. It skips source imports, semantic
+type declarations and custom metadata. Only proven barriers such as a
+load, a trapping division or a loop boundary can split a window. An
+unrecognized instruction, a nested write or an ambiguous mixture of
+flat and folded operands discards the whole function's suggestions.
+This conservative choice can miss opportunities. For example, a vector
+initializer followed by three chains of six updates has 19 assignments
+at depth 7. The initializer counts toward the first chain, so the region
+falls short of the 21 assignments required at that depth. A comment or string cannot supply an instruction.
+
+The text report includes the original file, line, column and half-open
+UTF-8 byte interval. JSON places the finding in `hints` with `op` equal to
+`local.set`. For this rule `lanes` is the proposed scheduling width, 3.
+A range starts at the first folded assignment or the first flat operand
+and ends after the final write. Advice never consumes the warning budget
+or changes the `--strict` verdict. To dismiss one finding, insert a comment
+like this directly before its first token.
+
+```wat
+;; @lint-ignore SIMD_INTERLEAVE: The target engine already schedules these operations.
+```
+
+The existing [suppression policy](../bootstrap/source-tools.md#dismiss-one-reviewed-advisory-finding)
+applies. The CLI uses the bundled source tool to parse directives and
+validate reasons. The native rule associates the directive with the
+specific source range. A stale, ambiguous or malformed directive cannot
+suppress the hint. `--simd-hints` adds the shared SIMD rules. This native
+advisory does not run in style checks, external documentation reports,
+the language server, WATTLE or WATT Studio. Those guests retain their
+existing rule set and can report this new code as unknown.
 
 ## Check the experiment
 
@@ -125,14 +177,15 @@ precede twenty timed pairs with alternating order. Positive time changes
 indicate slowdowns. Check the module digests before attributing a timing
 difference to scheduling. Report unchanged outputs, all slowdowns and
 engine differences. Collect compilation, cold instantiation, interpreter
-and end-to-end timings separately. The default is under evaluation in this branch.
+and end-to-end timings separately. Scheduling remains opt-in.
 A guest implementation would require
 separate review of instruction emission in `$body` and `$seq`, offset
 tracking and both host interfaces.
 
 ## Auto versus off
 
-**Keep this default experimental.** On the measured developer build, all
+These historical measurements compare the two policies in the experimental
+build before the native advisory was added. All
 four selected programs took longer to compile at the median. Two ran faster
 on V8. The size of every module stayed the same. A program that runs often
 can amortize compilation differently from one built for a single call.
