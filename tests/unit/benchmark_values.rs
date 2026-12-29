@@ -55,7 +55,10 @@ fn benchmark_empty_results_are_distinct_from_an_omitted_check() -> Result<()> {
     assert_eq!(fixture.expected, Some(vec![]));
     let (case, ty) = declaration("(param i32) (result i64)", "(args 1)")?;
     assert_eq!(case.resolve(&ty)?.expected, None);
-    assert!(case.bind("f", &ty).is_err());
+    assert!(matches!(
+        case.bind("f", &ty)?,
+        Case::Fixed(Fixed { expected: None, .. })
+    ));
     Ok(())
 }
 
@@ -73,7 +76,9 @@ fn legacy_benchmark_defaults_keep_the_saved_case_layout() -> Result<()> {
 fn benchmark_binding_preserves_signed_ranges_and_rejects_narrowing() -> Result<()> {
     let signature = "(param i32) (result i32)";
     let (case, ty) = declaration(signature, "(args -1) (expect 0xffff_ffff) (range -4 3)")?;
-    let bound = case.bind("f", &ty)?;
+    let Case::Scalar(bound) = case.bind("f", &ty)? else {
+        panic!("lost the scalar generator");
+    };
     assert_eq!(bound.input, -1);
     assert_eq!(bound.expected, Some(-1));
     assert_eq!(bound.range, [-4, 3]);
@@ -90,8 +95,18 @@ fn benchmark_binding_preserves_signed_ranges_and_rejects_narrowing() -> Result<(
     // the particular fixture would fit in a signed 32-bit integer.
     for signature in ["(param i64) (result i32)", "(param i32) (result i64)"] {
         let (case, ty) = declaration(signature, "(args 1) (expect 1)")?;
-        let error = case.bind("f", &ty).err().unwrap();
-        assert_eq!(error.to_string(), "benchmark requires (i32) -> i32");
+        let Case::Fixed(bound) = case.bind("f", &ty)? else {
+            panic!("narrowed a wide fixture");
+        };
+        assert_eq!(bound.signature, Signature::from_wasm(&ty, true)?);
+        assert_eq!(
+            bound.args[0].len(),
+            2 + bound.signature.params()[0].width() * 2
+        );
+        assert_eq!(
+            bound.expected.unwrap()[0].len(),
+            2 + bound.signature.results()[0].width() * 2
+        );
     }
     Ok(())
 }

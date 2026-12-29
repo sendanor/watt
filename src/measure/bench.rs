@@ -1,9 +1,18 @@
 use super::*;
 use crate::output::{json_line, single_line};
+mod fixed;
 pub(super) mod guest;
 use wasmtime::{Instance, Module};
 
 const SECTION: &str = "watt.bench.v1";
+const FIXED: &str = "watt.bench.v2";
+
+fn version(cases: &[Case]) -> Option<&'static str> {
+    cases
+        .iter()
+        .any(|c| matches!(c, Case::Fixed(_)))
+        .then_some(FIXED)
+}
 
 // Each entry forwards a runtime parameter. No literal fixture, clock, seed,
 // or timing policy participates in the measured instructions.
@@ -12,22 +21,44 @@ fn harness(cases: &[Case]) -> Result<Vec<u8>> {
     validate(cases)?;
     ensure!(!cases.is_empty(), "no benchmark cases");
     let mut types = TypeSection::new();
-    types.function([ValType::I32], [ValType::I32]);
+    let version = version(cases);
+    if version.is_none() {
+        types.function([ValType::I32], [ValType::I32]);
+    }
     let mut imports = ImportSection::new();
     let mut funcs = FunctionSection::new();
     let mut exports = ExportSection::new();
     let mut code = CodeSection::new();
     for (i, c) in cases.iter().enumerate() {
-        imports.import("target", &c.target, EntityType::Function(0));
-        funcs.function(0);
+        // V1 shares one scalar type. V2 stores a type per case, in order.
+        let (index, arity) = match c {
+            Case::Scalar(_) if version.is_none() => (0, 1),
+            Case::Scalar(_) => {
+                types.function([ValType::I32], [ValType::I32]);
+                (i as u32, 1)
+            }
+            Case::Fixed(case) => {
+                case.validate()?;
+                let sig = &case.signature;
+                types.function(
+                    sig.params().iter().map(fixed::wasm_type),
+                    sig.results().iter().map(fixed::wasm_type),
+                );
+                (i as u32, u32::try_from(sig.params().len())?)
+            }
+        };
+        imports.import("target", c.target(), EntityType::Function(index));
+        funcs.function(index);
         exports.export(
-            &format!("bench_{}", c.name),
+            &format!("bench_{}", c.name()),
             ExportKind::Func,
             (cases.len() + i) as u32,
         );
         let mut func = Function::new([]);
-        func.instruction(&Instruction::LocalGet(0))
-            .instruction(&Instruction::Call(i as u32))
+        for param in 0..arity {
+            func.instruction(&Instruction::LocalGet(param));
+        }
+        func.instruction(&Instruction::Call(i as u32))
             .instruction(&Instruction::End);
         code.function(&func);
     }
@@ -39,7 +70,7 @@ fn harness(cases: &[Case]) -> Result<Vec<u8>> {
         .section(&exports)
         .section(&code)
         .section(&CustomSection {
-            name: SECTION.into(),
+            name: version.unwrap_or(SECTION).into(),
             data: serde_json::to_vec(cases)?.into(),
         });
     Ok(module.finish())
@@ -52,7 +83,7 @@ fn extract(path: &Path) -> Result<Vec<Case>> {
 fn decode(bytes: &[u8]) -> Result<Vec<Case>> {
     for item in wasmparser::Parser::new(0).parse_all(bytes) {
         if let wasmparser::Payload::CustomSection(section) = item? {
-            if section.name() == SECTION {
+            if matches!(section.name(), SECTION | FIXED) {
                 let cases: Vec<Case> = serde_json::from_slice(section.data())?;
                 ensure!(
                     harness(&cases)? == bytes,
@@ -73,10 +104,28 @@ struct Workload {
     seed: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum Answer {
+    Scalar(i32),
+    Tuple(Vec<String>),
+}
+
+impl std::fmt::Display for Answer {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scalar(n) => write!(out, "{n}"),
+            Self::Tuple(bits) => write!(out, "[{}]", bits.join(", ")),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct Timing {
     name: String,
-    result: i32,
+    result: Answer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    results: Option<fixed::Rows>,
     checksum: i64,
     samples_ns_per_op: Vec<f64>,
     median_ns_per_op: f64,
@@ -86,6 +135,8 @@ struct Timing {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Report {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<String>,
     target_sha256: String,
     harness_sha256: String,
     workload_sha256: String,
@@ -100,7 +151,7 @@ pub(crate) struct Report {
     comparisons: Vec<Value>,
 }
 
-fn inputs(case: &Case, work: &Workload) -> Vec<i32> {
+fn inputs(case: &Scalar, work: &Workload) -> Vec<i32> {
     let [lo, hi] = case.range.map(i64::from);
     let mut state = work.seed;
     (0..work.iterations)
@@ -133,18 +184,31 @@ impl Timing {
         Ok(())
     }
 
-    fn new(name: String, result: i32, checksum: i64, times: Vec<f64>) -> Self {
-        let center = median(times.clone());
-        let mad = median(times.iter().map(|t| (t - center).abs()).collect());
-        Self {
+    fn summarize(&mut self) {
+        let center = median(self.samples_ns_per_op.clone());
+        self.median_ns_per_op = center;
+        self.mad_ns_per_op = median(
+            self.samples_ns_per_op
+                .iter()
+                .map(|t| (t - center).abs())
+                .collect(),
+        );
+        self.ops_per_second = 1e9 / center;
+    }
+
+    fn new(name: String, result: Answer, checksum: i64, times: Vec<f64>) -> Self {
+        let mut timing = Self {
             name,
             result,
+            results: None,
             checksum,
             samples_ns_per_op: times,
-            median_ns_per_op: center,
-            mad_ns_per_op: mad,
-            ops_per_second: 1e9 / center,
-        }
+            median_ns_per_op: 0.0,
+            mad_ns_per_op: 0.0,
+            ops_per_second: 0.0,
+        };
+        timing.summarize();
+        timing
     }
 }
 
@@ -162,6 +226,11 @@ fn environment(setup_fuel: u64, fuel_per_case: u64) -> Value {
 }
 
 impl Workload {
+    // All callers have already checked the overall ten-million-call budget.
+    fn calls(&self) -> usize {
+        self.iterations as usize * self.samples as usize
+    }
+
     fn check(&self) -> Result<()> {
         validate(&self.cases)?;
         ensure!(
@@ -187,6 +256,11 @@ impl Workload {
         limit: Option<u64>,
         guest: bool,
     ) -> Result<Report> {
+        let version = version(&self.cases);
+        ensure!(
+            !guest || version.is_none(),
+            "WATTLE requires a v1 benchmark harness"
+        );
         compiler::validate(bytes)?;
         let bench = harness(&self.cases)?;
         let engine = host::engine()?;
@@ -194,6 +268,23 @@ impl Workload {
         let target = Module::from_binary(&engine, bytes)?;
         let compile = start.elapsed().as_nanos() as u64;
         let wrapper = Module::from_binary(&engine, &bench)?;
+        if version.is_some() {
+            // Validate every real binding before an initializer or earlier
+            // case can run. Comparing byte widths alone would accept f32
+            // in place of i32 or a result tuple in the wrong order.
+            for c in &self.cases {
+                let signature = native::signature(&target, c.target())?;
+                let matches = match c {
+                    Case::Scalar(_) => fixed::scalar(&signature),
+                    Case::Fixed(case) => case.signature == signature,
+                };
+                ensure!(
+                    matches,
+                    "incompatible benchmark signature for {}",
+                    single_line(c.target())
+                );
+            }
+        }
         let mut store =
             wasmtime::Store::new(&engine, host::execution_limits(if guest { 3 } else { 2 })?);
         store.limiter(|limits| limits);
@@ -216,16 +307,28 @@ impl Workload {
         for c in &self.cases {
             bindings.push(
                 instance
-                    .get_export(&mut store, &c.target)
+                    .get_export(&mut store, c.target())
                     .context("missing benchmark export")?,
             );
         }
         let runner = Instance::new(&mut store, &wrapper, &bindings).map_err(setup.on_error())?;
         let mut runtime = vec![];
         for case in &self.cases {
-            let func =
-                runner.get_typed_func::<i32, i32>(&mut store, &format!("bench_{}", case.name))?;
             store.set_fuel(per_case.limit)?;
+            let name = format!("bench_{}", case.name());
+            let case = match case {
+                Case::Fixed(case) => {
+                    let func = runner
+                        .get_func(&mut store, &name)
+                        .context("missing checked benchmark entry")?;
+                    let timing =
+                        fixed::sample(&mut store, func, self, case).map_err(per_case.on_error())?;
+                    runtime.push(timing);
+                    continue;
+                }
+                Case::Scalar(case) => case,
+            };
+            let func = runner.get_typed_func::<i32, i32>(&mut store, &name)?;
             let result = func
                 .call(&mut store, case.input)
                 .map_err(per_case.on_error())?;
@@ -247,6 +350,7 @@ impl Workload {
             passed &= ok;
         }
         let mut report = Report {
+            format: version.map(str::to_owned),
             target_sha256: sha(bytes),
             harness_sha256: sha(&bench),
             workload_sha256: sha(&serde_json::to_vec(self)?),
@@ -260,6 +364,14 @@ impl Workload {
             changes: vec![],
             comparisons: vec![],
         };
+        if version.is_some() {
+            report.environment["generator"] =
+                if self.cases.iter().any(|c| matches!(c, Case::Scalar(_))) {
+                    json!("lcg64-v1+fixed-v2")
+                } else {
+                    json!("fixed-v2")
+                };
+        }
         if guest {
             report.environment["driver"] = json!("watt.measure.v1");
             report.passed = passed;
@@ -273,7 +385,7 @@ impl Workload {
         &self,
         store: &mut wasmtime::Store<host::StoreLimits>,
         func: wasmtime::TypedFunc<i32, i32>,
-        case: &Case,
+        case: &Scalar,
         result: i32,
     ) -> Result<Timing> {
         let arguments = inputs(case, self);
@@ -292,7 +404,12 @@ impl Workload {
             }
             times.push(clock.elapsed().as_nanos().max(1) as f64 / f64::from(self.iterations));
         }
-        Ok(Timing::new(case.name.clone(), result, checksum, times))
+        Ok(Timing::new(
+            case.name.clone(),
+            Answer::Scalar(result),
+            checksum,
+            times,
+        ))
     }
 }
 
@@ -309,12 +426,7 @@ impl Report {
     fn load(path: &Path) -> Result<Self> {
         let mut r = Self::validated(&read(path)?)?;
         for t in &mut r.runtime {
-            *t = Timing::new(
-                t.name.clone(),
-                t.result,
-                t.checksum,
-                std::mem::take(&mut t.samples_ns_per_op),
-            );
+            t.summarize();
             t.check_statistics()?;
         }
         r.evaluate();
@@ -324,20 +436,21 @@ impl Report {
     // Decode raw observations before choosing the native or WATT statistics
     // implementation. Derived fields are never evidence of a passing run.
     fn validated(bytes: &[u8]) -> Result<Self> {
-        let r: Self = serde_json::from_slice(bytes)?;
+        let mut r: Self = serde_json::from_slice(bytes)?;
         r.workload.check()?;
         ensure!(
-            r.target_sha256.len() == 64
+            r.format.as_deref() == version(&r.workload.cases)
+                && r.target_sha256.len() == 64
                 && r.target_sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 && sha(&serde_json::to_vec(&r.workload)?) == r.workload_sha256
                 && sha(&harness(&r.workload.cases)?) == r.harness_sha256
                 && r.runtime.len() == r.workload.cases.len(),
             "invalid baseline workload"
         );
-        for (t, c) in r.runtime.iter().zip(&r.workload.cases) {
+        for (t, c) in r.runtime.iter_mut().zip(&r.workload.cases) {
+            t.check_results(c, r.workload.calls())?;
             ensure!(
-                t.name == c.name
-                    && c.expected.is_none_or(|v| v == t.result)
+                t.name == c.name()
                     && t.samples_ns_per_op.len() == r.workload.samples as usize
                     && t.samples_ns_per_op
                         .iter()
@@ -417,7 +530,26 @@ impl Report {
     }
 
     fn finish(&self, o: &Options) -> Result<u8> {
-        o.print(self)?;
+        if self.format.is_none() {
+            o.print(self)?;
+        } else {
+            // A v2 report can contain millions of rows. Do not construct
+            // an extra in-memory JSON copy, especially in text-only mode.
+            use std::io::{BufWriter, Write};
+            if let Some(path) = &o.report {
+                let file = std::fs::File::create(path)
+                    .with_context(|| format!("write {}", path.display()))?;
+                let mut out = BufWriter::new(file);
+                serde_json::to_writer_pretty(&mut out, self)?;
+                out.flush()?;
+            }
+            if o.json {
+                let mut out = BufWriter::new(std::io::stdout().lock());
+                serde_json::to_writer_pretty(&mut out, self)?;
+                writeln!(out)?;
+                out.flush()?;
+            }
+        }
         Ok(self.verdict(o.json))
     }
 
@@ -474,7 +606,7 @@ fn pair(base: &Report, new: &Report) -> Value {
         };
         let (amin, amax) = range(a);
         let (bmin, bmax) = range(b);
-        let status = if a.result != b.result || a.checksum != b.checksum {
+        let status = if a.result != b.result || a.checksum != b.checksum || a.results != b.results {
             "result_changed"
         } else if b.samples_ns_per_op.len() < 3 || a.samples_ns_per_op == b.samples_ns_per_op {
             "inconclusive"

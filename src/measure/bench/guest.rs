@@ -21,7 +21,7 @@ pub(super) fn sample(
     driver: Instance,
     func: TypedFunc<i32, i32>,
     work: &Workload,
-    case: &Case,
+    case: &Scalar,
     result: i32,
     limit: Option<u64>,
 ) -> Result<(Timing, bool)> {
@@ -58,7 +58,8 @@ pub(super) fn sample(
     };
     let timing = Timing {
         name: case.name.clone(),
-        result,
+        result: Answer::Scalar(result),
+        results: None,
         checksum,
         samples_ns_per_op: times,
         median_ns_per_op: stat("median")?,
@@ -221,6 +222,10 @@ impl Policy {
 
 fn saved(bytes: &[u8]) -> Result<(Report, Policy)> {
     let mut report = Report::validated(bytes)?;
+    ensure!(
+        report.format.is_none(),
+        "WATTLE requires a v1 benchmark report"
+    );
     let mut policy = Policy::new(&report.workload)?;
     policy
         .evaluate(&mut report)
@@ -288,4 +293,30 @@ pub(crate) fn measure_guest(
             .map_err(policy.series_fuel.on_error())?;
     }
     Ok(report)
+}
+
+#[test]
+fn benchmark_guest_requires_its_scalar_driver_abi() -> Result<()> {
+    let source = include_str!("../../../tests/measurement-bench.wat.txt");
+    let cases = spec::benchmarks(source)?;
+    let suite = harness(&cases)?;
+    let target = wat::parse_str(include_str!("../../../tests/measurement-args.wat.txt"))?;
+    let error = measure_guest(&target, &suite, None, ["1", "1", "42", ""], None, None)
+        .err()
+        .unwrap();
+    assert!(error
+        .to_string()
+        .contains("requires a v1 benchmark harness"));
+    let work = Workload {
+        cases,
+        iterations: 1,
+        samples: 1,
+        seed: 42,
+    };
+    let report = work.measure(&target, None, None)?;
+    let error = recheck_guest(&serde_json::to_vec(&report)?, "42")
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("requires a v1 benchmark report"));
+    Ok(())
 }
