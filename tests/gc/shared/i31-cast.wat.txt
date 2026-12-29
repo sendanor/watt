@@ -1,0 +1,6 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (rec (type $Cell (struct (field i32))))
+  (func (export "main") (result i32)
+    (i31.get_s (ref.cast (ref i31) (ref.i31 (i32.const 42))))))

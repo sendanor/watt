@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import { WASI } from "node:wasi"
@@ -11,6 +11,18 @@ import { guestSources } from "./guest-source.mjs"
 
 const cli = process.env.WATT
 assert.ok(cli && isAbsolute(cli), "set WATT to the absolute path of the reviewed seed CLI")
+const args = process.argv.slice(2)
+const operator = args[1]
+const keep = args[3]
+if (args.length) {
+  assert.ok(args.length === 2 || args.length === 4)
+  assert.equal(args[0], "--compare-operator")
+  assert.ok(isAbsolute(operator), "use an absolute path to watt-native-profile")
+  if (args.length === 4) {
+    assert.equal(args[2], "--keep-guest-pair")
+    assert.ok(isAbsolute(keep), "use a new absolute directory for private compiler artifacts")
+  }
+}
 const { source, privateSource, instrumented } = guestSources()
 const root = mkdtempSync(join(tmpdir(), "watt-gc-dispatch-"))
 const read = name => readFileSync(join(root, name))
@@ -50,11 +62,21 @@ function generations(label, program) {
   if (build.error) throw build.error
   assert.equal(build.status, 0, build.stderr.toString())
   const bytes = read(label + ".wasm")
+  // Only the explicit comparison reuses the 443923d private compiler proof.
+  if (operator) assert.equal(digest(bytes), "d1a9a823d9d7e13e463cc74bab853dd76570489426c673c570e3268a7dc68a73")
   const c1 = new WebAssembly.Module(bytes)
   const c2 = compile(c1, program)
+  if (operator) assert.equal(digest(c2), "abd455a118582d34ab3971dc2a3c50d12f9a471392aa6e5477005a448951666a")
   const c3 = compile(new WebAssembly.Module(c2), program)
   assert.deepEqual(c2, c3)
   console.log(label, "C1", digest(bytes), "C2=C3", digest(c3))
+  if (keep && label === "private") {
+    mkdirSync(keep, { mode: 0o700 })
+    for (const [file, data] of [["c1.wasm", bytes], ["c3.wasm", c3]]) {
+      writeFileSync(join(keep, file), data, { mode: 0o600, flag: "wx" })
+      assert.deepEqual(readFileSync(join(keep, file)), data)
+    }
+  }
   return [c1, new WebAssembly.Module(c3)]
 }
 
@@ -69,21 +91,16 @@ function checkIdentities(compilers) {
   console.log("PASS canonical A/B/A identities, nullability and raw remapping", digest(copies[0]))
 }
 
-const entry = `(module
-  (rec (type $Cell (struct (field (mut i32))))
-       (type $Cells (array (ref $Cell))))
-  (func (export "main") (result i32)
-    (call $read (array.new_fixed $Cells 1 (struct.new $Cell (i32.const 42)))))
-  (func $read (param (ref $Cells)) (result i32)
-    (struct.get $Cell 0 (array.get $Cells (local.get 0) (i32.const 0)))))`
-const packed = `(module
-  (rec (type $A (array (mut i8))))
-  (func (export "main") (result i32) (local (ref null $A))
-    (local.set 0 (array.new_fixed $A 1 (i32.const 0)))
-    (call $put (local.get 0))
-    (array.get_u $A (local.get 0) (i32.const 0)))
-  (func $put (param (ref null $A))
-    (array.set $A (local.get 0) (i32.const 0) (i32.const 298))))`
+const fixture = name => readFileSync(new URL("./shared/" + name + ".wat.txt", import.meta.url), "utf8")
+const entry = fixture("cells")
+const packed = fixture("packed")
+const immutable = fixture("immutable")
+const nullable = fixture("nullable")
+const mutable = fixture("mutable")
+const nullTrap = fixture("null-trap")
+assert.equal(immutable, packed.replace("(mut i8)", "i8"))
+assert.equal(nullable, entry.replace("(struct.new $Cell (i32.const 42))", "(ref.null $Cell)"))
+assert.equal(nullTrap, mutable.replace("(struct.new $Cell (i32.const 0))", "(ref.null $Cell)"))
 const scalar = '(module (func (export "main") (result i32) i32.const 42))'
 const typed = `(module (type $F (func (result i32)))
   (func $answer (type $F) i32.const 42) (elem declare func $answer)
@@ -97,7 +114,7 @@ const invalid = [
   entry.replace("struct.get $Cell 0", "array.len"),
   entry.replace("(i32.const 42)", "(i64.const 42)"),
   entry.replace("(ref $Cells)", "(ref $Cell)"),
-  entry.replace("(struct.new $Cell (i32.const 42))", "(ref.null $Cell)"),
+  nullable,
   entry.replace("call $read", "call $readMore"),
   entry.replace("(func $read", '(import "env" "in" (func)) (func $read'),
   entry.replace("(func $read", '(import-source "entry.watt" "main" (func $bad)) (func $read'),
@@ -109,7 +126,53 @@ const invalid = [
   entry + " (module)",
   entry.replace("(func $read", Array.from({ length: 430 }, (_, i) => "(func $x" + i + ")").join(" ") + "(func $read"),
 ]
-try {
+// Both routes receive identical source text. The operator reads a .watt
+// file directly, never the guest's output. Compilation failures and a
+// successfully validated module that traps must remain distinguishable.
+function compareOperator(compilers) {
+  const cases = [
+    ["cells", entry, "42"],
+    ["packed", packed, "42"],
+    ["mutable", mutable, "42"],
+    ["immutable", immutable, "reject", /array is immutable/],
+    ["nullable", nullable, "reject", /type mismatch/],
+    ["null-trap", nullTrap, "trap", /null reference/i],
+    ["i31-cast", fixture("i31-cast"), "native-only"],
+  ]
+  for (const [name, text, expected, reason] of cases) {
+    const file = name + ".watt"
+    write(file, text)
+    const result = spawnSync(operator, ["run", file, "--wasm-profile", "gc"], {
+      cwd: root, env: defaultHostEnv, encoding: "utf8", timeout: 15000,
+    })
+    if (result.error) throw result.error
+    const context = name + ": " + result.stderr
+    assert.equal(read(file).toString(), text)
+    assert.equal(result.status, reason ? 2 : 0, context)
+    assert.equal(result.stdout, reason ? "" : "42\n", context)
+    if (reason) {
+      assert.match(result.stderr, reason)
+      if (expected === "trap") assert.match(result.stderr, /execution failed/)
+      else assert.doesNotMatch(result.stderr, /execution failed|wasm trap/)
+    } else assert.equal(result.stderr, "", context)
+
+    const denied = expected === "reject" || expected === "native-only"
+    const pair = compilers.map(c => compile(c, text, denied ? 2 : 0))
+    assert.deepEqual(pair[0], pair[1], name)
+    if (!denied) {
+      for (const bytes of pair) {
+        const { main } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports
+        if (expected === "trap") {
+          assert.throws(main, error => error instanceof WebAssembly.RuntimeError && /null/i.test(error.message))
+        } else assert.equal(main(), Number(result.stdout), name)
+      }
+    }
+    console.log("PASS", name, "source", digest(text), "C0", reason ? expected : "42",
+      "C1=C3", denied ? "reject" : expected, denied ? "prior preserved" : digest(pair[0]))
+  }
+}
+
+function checkDispatch() {
   const ordinary = generations("ordinary", source)
   const authorized = generations("private", privateSource)
   checkIdentities(authorized)
@@ -130,7 +193,7 @@ try {
     const bytes = compile(c, packed)
     answer(bytes)
     packedOutputs.push(bytes)
-    compile(c, packed.replace("(mut i8)", "i8"), 2)
+    compile(c, immutable, 2)
     outputs.push(compile(c, entry))
     for (const mode of ["check", "target", "cover", "mapped", "bound"]) compile(c, entry, 2, mode)
     for (const input of [...invalid, dependent]) compile(c, input, 2)
@@ -141,4 +204,9 @@ try {
   console.log("PASS C1/C3 packed mutation returns 42 and immutable rejection preserves output", digest(packedOutputs[0]))
   answer(outputs[0])
   console.log("PASS private GC dispatch, scalar and typed parity, ordinary and private denials", digest(outputs[0]))
+}
+
+try {
+  if (operator) compareOperator(generations("private", privateSource))
+  else checkDispatch()
 } finally { rmSync(root, { recursive: true, force: true }) }

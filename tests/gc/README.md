@@ -161,3 +161,35 @@ The instruction checker handles prefix `0xfb` and its subcode separately
 from ordinary numeric and bulk instructions. The guest still refuses
 `mapped`, `bound` and `cover` for aggregate entries. Profiling and replay
 require independent recursion-group support in the measurement reader.
+
+## Compare source execution with the native GC operator
+
+Use a reviewed seed CLI, a separately authorized operator executable and
+an unused absolute directory in private scratch. The comparison mode skips
+the unrelated ordinary compiler and layout probe checks.
+
+```sh
+WATT="$PWD/target/debug/watt" node tests/gc/guest-dispatch.mjs \
+  --compare-operator "$PWD/target/debug/watt-native-profile" \
+  --keep-guest-pair "$PRIVATE_SCRATCH/guest-pair"
+```
+
+The optional last argument pair retains the private C1 and C3 modules.
+The driver checks the private compiler digests from `443923d` and verifies
+C2 and C3 byte equality. It passes identical [fixture](shared/) bytes to
+the isolated guests and to `watt-native-profile run FILE.watt --wasm-profile gc`.
+Each valid guest output must validate independently in V8.
+
+| Fixture | Native GC operator | Private C1 and C3 |
+| --- | --- | --- |
+| `cells`, `packed`, `mutable` | 42 | 42 |
+| `immutable`, `nullable` | Validation error | Rejected before replacing output |
+| `null-trap` | Execution fails on null | Valid module traps on null |
+| `i31-cast` | 42 | Unsupported instruction, prior output preserved |
+
+The first two successes and both static rejections preserve the exact
+source bytes of the earlier private trial. A null element cannot satisfy
+a non-nullable array element type. A nullable struct local may hold null,
+and its field access then traps at runtime. The private guest supports
+neither `ref.i31`, `i31.get_s` nor `ref.cast`. The operator comparison
+does not extend the ordinary source profile or grant guest execution.
