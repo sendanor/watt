@@ -42,11 +42,13 @@ impl std::error::Error for ValidationError {}
 // and instructions even without tags, and keeps malformed module diagnostics.
 // The opt-in is private to the dedicated native operator path. Ordinary
 // CLI, WATTLE and Studio do not carry that authority. No global setting.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecutionProfile {
     Deterministic,
     #[cfg(any(test, feature = "native-operator-profiles"))]
     RelaxedSimd,
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    Exceptions,
 }
 
 fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
@@ -58,9 +60,17 @@ fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
         | WasmFeatures::EXTENDED_CONST
         | WasmFeatures::MULTI_MEMORY;
     match profile {
-        ExecutionProfile::Deterministic => base - WasmFeatures::RELAXED_SIMD,
+        ExecutionProfile::Deterministic => {
+            base - WasmFeatures::RELAXED_SIMD - WasmFeatures::EXCEPTIONS
+        }
         #[cfg(any(test, feature = "native-operator-profiles"))]
-        ExecutionProfile::RelaxedSimd => base | WasmFeatures::RELAXED_SIMD,
+        ExecutionProfile::RelaxedSimd => {
+            (base - WasmFeatures::EXCEPTIONS) | WasmFeatures::RELAXED_SIMD
+        }
+        #[cfg(any(test, feature = "native-operator-profiles"))]
+        ExecutionProfile::Exceptions => {
+            (base - WasmFeatures::RELAXED_SIMD) | WasmFeatures::EXCEPTIONS
+        }
     }
 }
 

@@ -165,6 +165,7 @@ fn module_name(path: &Path) -> Result<&str> {
 enum RequestedWasmProfile {
     Deterministic,
     RelaxedSimd,
+    Exceptions,
 }
 
 impl RequestedWasmProfile {
@@ -172,7 +173,8 @@ impl RequestedWasmProfile {
         match value {
             "deterministic" => Ok(Self::Deterministic),
             "relaxed-simd" => Ok(Self::RelaxedSimd),
-            _ => bail!("expected --wasm-profile deterministic or relaxed-simd"),
+            "exceptions" => Ok(Self::Exceptions),
+            _ => bail!("expected --wasm-profile deterministic, relaxed-simd or exceptions"),
         }
     }
 }
@@ -387,6 +389,15 @@ fn cli(args: Vec<String>) -> Result<u8> {
             "relaxed-simd requires a pure native .wasm run without host or disk grants"
         );
         bail!("relaxed-simd is not authorized by the native host operator");
+    }
+    if wasm_profile == RequestedWasmProfile::Exceptions {
+        ensure!(
+            image.is_none() && root.is_none() && !shell && !git && ai.is_none()
+                && ai_command.is_none() && requests.is_none()
+                && (!wasi || (binary(&path) && invoke.is_none())),
+            "exceptions require a native pure run or direct WASI command without host or disk grants"
+        );
+        bail!("exceptions are not authorized by the native host operator");
     }
     ensure!(
         requests.is_none() || matches!(ai_command.as_deref(), Some("generate" | "optimize")),

@@ -10,23 +10,33 @@ use std::process::ExitCode;
 #[derive(Clone, Copy)]
 pub(crate) enum OperatorProfile {
     RelaxedSimd,
+    Exceptions,
+}
+
+pub(crate) enum OperatorOperation<'a> {
+    Pure { name: &'a str },
+    Wasi { name: &'a Path, args: &'a [String] },
+}
+pub(crate) enum OperatorResult {
+    Scalar(i32),
+    Command(u8),
 }
 
 // No constructor outside this module, serialization, clone or ambient
 // global. Consume exactly these validated operation inputs once.
 pub(crate) struct OperatorRun<'a> {
     bytes: &'a [u8],
-    name: &'a str,
+    operation: OperatorOperation<'a>,
     profile: OperatorProfile,
 }
 
 impl<'a> OperatorRun<'a> {
-    pub(crate) fn into_parts(self) -> (&'a [u8], &'a str, OperatorProfile) {
-        (self.bytes, self.name, self.profile)
+    pub(crate) fn into_parts(self) -> (&'a [u8], OperatorOperation<'a>, OperatorProfile) {
+        (self.bytes, self.operation, self.profile)
     }
 }
 
-const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n\nUses a fresh native engine and store, existing fuel and memory grants, and no host, disk, WASI, Git or AI capabilities. Relaxed results are not reusable deterministic evidence. No build, test, proof, benchmark or profiling transport.";
+const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. No build, test, proof, benchmark or profiling transport.";
 
 fn execute(args: &[String]) -> Result<u8> {
     // This identity is fixed by Cargo at compilation, never by argv[0], a
@@ -40,36 +50,59 @@ fn execute(args: &[String]) -> Result<u8> {
         return Ok(0);
     }
     let [command, file, option, requested, rest @ ..] = args else {
-        bail!("expected a pure native .wasm run with an explicit operator profile");
+        bail!("expected a native run with an explicit operator profile");
     };
     ensure!(
-        command == "run"
-            && !file.starts_with('-')
-            && option == "--wasm-profile"
-            && crate::binary(Path::new(file)),
-        "expected a pure native .wasm run with an explicit operator profile"
+        command == "run" && !file.starts_with('-') && option == "--wasm-profile",
+        "expected a native run with an explicit operator profile"
     );
+    let path = Path::new(file);
     let profile = match RequestedWasmProfile::parse(requested)? {
-        RequestedWasmProfile::RelaxedSimd => OperatorProfile::RelaxedSimd,
+        RequestedWasmProfile::RelaxedSimd => {
+            ensure!(
+                crate::binary(path),
+                "expected a pure native .wasm run with an explicit operator profile"
+            );
+            OperatorProfile::RelaxedSimd
+        }
+        RequestedWasmProfile::Exceptions => OperatorProfile::Exceptions,
         RequestedWasmProfile::Deterministic => {
             bail!("use ordinary watt for the deterministic profile")
         }
     };
-    let name = match rest {
-        [] => "main",
-        [flag, name] if flag == "--invoke" => name,
-        _ => bail!("operator profile requires a pure native .wasm run without host or disk grants"),
+    let operation = match rest {
+        [] => OperatorOperation::Pure { name: "main" },
+        [flag, name] if flag == "--invoke" => OperatorOperation::Pure { name },
+        [flag] if flag == "--wasi" && matches!(profile, OperatorProfile::Exceptions) && crate::binary(path) => {
+            OperatorOperation::Wasi { name: path, args: &[] }
+        }
+        [flag, delimiter, guest @ ..] if flag == "--wasi" && delimiter == "--"
+            && matches!(profile, OperatorProfile::Exceptions) && crate::binary(path) => {
+            OperatorOperation::Wasi { name: path, args: guest }
+        }
+        _ => bail!("operator profile requires a pure native run or approved direct WASI command without host or disk grants"),
     };
     // Parse the entire closed operation before reading bytes, creating an
-    // engine, loading a workspace or entering any ordinary cache.
-    let bytes = crate::read(Path::new(file))?;
+    // engine, loading a workspace or entering any ordinary cache. The
+    // existing source compiler stays deterministic and receives no operator
+    // execution capability; only its exact result is authorized for this run.
+    let bytes = if crate::binary(path) {
+        crate::read(path)?
+    } else {
+        crate::load(path, Path::new("."))?
+    };
     let grant = OperatorRun {
         bytes: &bytes,
-        name,
+        operation,
         profile,
     };
-    println!("{}", crate::host::run_operator(grant)?);
-    Ok(0)
+    match crate::host::run_operator(grant)? {
+        OperatorResult::Scalar(value) => {
+            println!("{value}");
+            Ok(0)
+        }
+        OperatorResult::Command(status) => Ok(status),
+    }
 }
 
 pub(crate) fn main() -> ExitCode {

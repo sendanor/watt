@@ -68,9 +68,11 @@ fn runtime_config_for(profile: ExecutionProfile) -> Config {
     let base =
         Features::WASM2 | Features::TAIL_CALL | Features::EXTENDED_CONST | Features::MULTI_MEMORY;
     let allowed = match profile {
-        ExecutionProfile::Deterministic => base - Features::RELAXED_SIMD,
+        ExecutionProfile::Deterministic => base - Features::RELAXED_SIMD - Features::EXCEPTIONS,
         #[cfg(any(test, feature = "native-operator-profiles"))]
-        ExecutionProfile::RelaxedSimd => base | Features::RELAXED_SIMD,
+        ExecutionProfile::RelaxedSimd => (base - Features::EXCEPTIONS) | Features::RELAXED_SIMD,
+        #[cfg(any(test, feature = "native-operator-profiles"))]
+        ExecutionProfile::Exceptions => (base - Features::RELAXED_SIMD) | Features::EXCEPTIONS,
     };
     let mut config = Config::new();
     config
@@ -204,6 +206,39 @@ pub(crate) fn entry_point(
         })
 }
 
+#[derive(Debug)]
+struct UncaughtException {
+    pending: bool,
+}
+impl std::fmt::Display for UncaughtException {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.pending {
+            out.write_str("uncaught WebAssembly exception")
+        } else {
+            out.write_str("uncaught WebAssembly exception (missing pending object)")
+        }
+    }
+}
+impl std::error::Error for UncaughtException {}
+
+fn execution_error<T: 'static>(
+    profile: ExecutionProfile,
+    store: &mut Store<T>,
+    error: wasmtime::Error,
+) -> anyhow::Error {
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    if profile == ExecutionProfile::Exceptions
+        && error.downcast_ref::<wasmtime::ThrownException>().is_some()
+    {
+        // Only consume the owning store's pending exception. Do not log
+        // guest payloads or conflate this typed signal with a Trap.
+        let pending = store.take_pending_exception().is_some();
+        return anyhow::Error::from(error).context(UncaughtException { pending });
+    }
+    let _ = (profile, store);
+    error.into()
+}
+
 fn run_module(bytes: &[u8], profile: ExecutionProfile) -> Result<(Engine, Module)> {
     match profile {
         ExecutionProfile::Deterministic => {
@@ -212,7 +247,7 @@ fn run_module(bytes: &[u8], profile: ExecutionProfile) -> Result<(Engine, Module
             Ok((engine, module))
         }
         #[cfg(any(test, feature = "native-operator-profiles"))]
-        ExecutionProfile::RelaxedSimd => {
+        ExecutionProfile::RelaxedSimd | ExecutionProfile::Exceptions => {
             // Validate before creating an engine. The experimental lane is
             // fresh and never enters the ordinary module/JIT/result caches.
             crate::compiler::validate_with_profile(bytes, profile)?;
@@ -230,11 +265,42 @@ pub fn run(bytes: &[u8], name: &str) -> Result<i32> {
 // Only the separate trusted operator entrypoint can construct this grant.
 // A request to the ordinary CLI, Studio, MCP or a child never receives it.
 #[cfg(feature = "native-operator-profiles")]
-pub(crate) fn run_operator(grant: crate::native_operator::OperatorRun<'_>) -> Result<i32> {
-    let (bytes, name, profile) = grant.into_parts();
-    match profile {
-        crate::native_operator::OperatorProfile::RelaxedSimd => {
-            run_with_profile(bytes, name, ExecutionProfile::RelaxedSimd)
+pub(crate) fn run_operator(
+    grant: crate::native_operator::OperatorRun<'_>,
+) -> Result<crate::native_operator::OperatorResult> {
+    use crate::native_operator::{OperatorOperation, OperatorProfile, OperatorResult};
+    let (bytes, operation, profile) = grant.into_parts();
+    match (profile, operation) {
+        (OperatorProfile::RelaxedSimd, OperatorOperation::Pure { name }) => {
+            Ok(OperatorResult::Scalar(run_with_profile(
+                bytes,
+                name,
+                ExecutionProfile::RelaxedSimd,
+            )?))
+        }
+        (OperatorProfile::Exceptions, OperatorOperation::Pure { name }) => Ok(
+            OperatorResult::Scalar(run_with_profile(bytes, name, ExecutionProfile::Exceptions)?),
+        ),
+        (OperatorProfile::Exceptions, OperatorOperation::Wasi { name, args }) => {
+            // The token owns the exact already-read bytes; name is only argv[0].
+            // No second path read or host capability selection is possible.
+            let (status, mount) = execute_command_with_profile(
+                name,
+                args,
+                Workspace::Isolated(bytes),
+                Role::Plain,
+                None,
+                false,
+                ExecutionProfile::Exceptions,
+            )?;
+            ensure!(
+                mount.is_none(),
+                "operator exception command must not mount a disk"
+            );
+            Ok(OperatorResult::Command(status))
+        }
+        (OperatorProfile::RelaxedSimd, OperatorOperation::Wasi { .. }) => {
+            bail!("relaxed-simd does not authorize WASI")
         }
     }
 }
@@ -242,11 +308,12 @@ pub(crate) fn run_operator(grant: crate::native_operator::OperatorRun<'_>) -> Re
 fn run_with_profile(bytes: &[u8], name: &str, profile: ExecutionProfile) -> Result<i32> {
     let (engine, module) = run_module(bytes, profile)?;
     let (mut store, fuel) = pure_store(&engine, "WATT_RUN_FUEL")?;
-    let instance = Instance::new(&mut store, &module, &[]).map_err(fuel.on_error())?;
+    let instance = Instance::new(&mut store, &module, &[])
+        .map_err(|error| fuel.diagnose(execution_error(profile, &mut store, error), None))?;
     let function = entry_point(&instance, &mut store, name)?;
     function
         .call(&mut store, ())
-        .map_err(anyhow::Error::from)
+        .map_err(|error| execution_error(profile, &mut store, error))
         .context("execution failed")
         .map_err(fuel.on_error())
 }
@@ -846,7 +913,42 @@ fn execute_command(
     grant: Option<ai::Grant>,
     git: bool,
 ) -> Result<(u8, Option<Mount>)> {
+    execute_command_with_profile(
+        path,
+        args,
+        workspace,
+        role,
+        grant,
+        git,
+        ExecutionProfile::Deterministic,
+    )
+}
+
+fn execute_command_with_profile(
+    path: &Path,
+    args: &[String],
+    workspace: Workspace<'_>,
+    role: Role,
+    grant: Option<ai::Grant>,
+    git: bool,
+    profile: ExecutionProfile,
+) -> Result<(u8, Option<Mount>)> {
     use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
+    // Only the operator's already-read exception bytes may carry a native
+    // profile into a production WASI command. The private prior host tests
+    // additionally exercise Host(None); no public caller can select it.
+    if profile != ExecutionProfile::Deterministic {
+        #[cfg(any(test, feature = "native-operator-profiles"))]
+        ensure!(
+            profile == ExecutionProfile::Exceptions
+                && (matches!(&workspace, Workspace::Isolated(_))
+                    || (cfg!(test) && matches!(&workspace, Workspace::Host(None))))
+                && role == Role::Plain
+                && grant.is_none()
+                && !git,
+            "native exception execution requires a direct WASI command without host or disk grants"
+        );
+    }
     // The WATTLE loader resolves its built-in compiler at the disk root.
     // A standalone WASI file with the same name is still a plain command.
     let compiler =
@@ -871,12 +973,45 @@ fn execute_command(
         _ => (None, None),
     };
     let (module, mount) = match workspace {
-        Workspace::Isolated(bytes) => (load(&cache::engine(true)?, bytes)?, None),
+        Workspace::Isolated(bytes) => {
+            let module = match profile {
+                ExecutionProfile::Deterministic => load(&cache::engine(true)?, bytes)?,
+                #[cfg(any(test, feature = "native-operator-profiles"))]
+                ExecutionProfile::Exceptions => {
+                    crate::compiler::validate_with_profile(bytes, profile)?;
+                    let mut config = runtime_config_for(profile);
+                    config.epoch_interruption(true);
+                    Module::from_binary(&Engine::new(&config)?, bytes)?
+                }
+                #[cfg(any(test, feature = "native-operator-profiles"))]
+                ExecutionProfile::RelaxedSimd => bail!("relaxed-simd does not authorize WASI"),
+            };
+            (module, None)
+        }
         Workspace::Host(root) => {
             if let Some(dir) = root {
                 builder.preopened_dir(dir, "/home", FsPerms::ReadWrite)?;
             }
-            (load(&cache::engine(true)?, &crate::read(path)?)?, None)
+            let module = match profile {
+                ExecutionProfile::Deterministic => {
+                    load(&cache::engine(true)?, &crate::read(path)?)?
+                }
+                #[cfg(test)]
+                ExecutionProfile::Exceptions => {
+                    let bytes = crate::read(path)?;
+                    crate::compiler::validate_with_profile(&bytes, profile)?;
+                    let mut config = runtime_config_for(profile);
+                    config.epoch_interruption(true);
+                    Module::from_binary(&Engine::new(&config)?, &bytes)?
+                }
+                #[cfg(all(feature = "native-operator-profiles", not(test)))]
+                ExecutionProfile::Exceptions => {
+                    bail!("operator exception WASI requires exact authorized bytes")
+                }
+                #[cfg(any(test, feature = "native-operator-profiles"))]
+                ExecutionProfile::RelaxedSimd => bail!("relaxed-simd does not authorize WASI"),
+            };
+            (module, None)
         }
         Workspace::Image(disk) | Workspace::Scoped(disk, _, _) => {
             let bytes = match executable {
@@ -1027,7 +1162,7 @@ fn execute_command(
     let budget_error = fuel.on_error();
     let instance = linker
         .instantiate(&mut store, &module)
-        .map_err(budget_error)?;
+        .map_err(|error| budget_error(execution_error(profile, &mut store, error)))?;
     // A compiler opts into the case grant through a mutable i32 export.
     // Keep ordinary commands and older compiler binaries unchanged.
     if let Some(setting) = instance.get_global(&mut store, "watt_test_cases") {
@@ -1068,9 +1203,14 @@ fn execute_command(
         }
     }
     let start = instance.get_typed_func::<(), ()>(&mut store, "_start")?;
-    let status = match start.call(&mut store, ()).map_err(budget_error) {
+    let status = match start
+        .call(&mut store, ())
+        .map_err(|error| budget_error(execution_error(profile, &mut store, error)))
+    {
         Ok(()) => 0,
-        Err(error) if error.is::<FuelExhausted>() => return Err(error),
+        Err(error) if error.is::<FuelExhausted>() || error.is::<UncaughtException>() => {
+            return Err(error)
+        }
         Err(error) => {
             // A typed lookup may have a lower-level Wasmtime cause. The
             // rejection carries the user-facing name and expected operation.
@@ -1121,3 +1261,13 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests/unit/relaxed_simd.rs"]
 mod relaxed_simd_tests;
+
+// Exact previous native exception raw and semantic probe sources.
+#[cfg(test)]
+type NativeExecutionProfile = ExecutionProfile;
+#[cfg(test)]
+#[path = "../tests/unit/exception_native_host.rs"]
+mod exception_native_host_tests;
+#[cfg(test)]
+#[path = "../tests/unit/exception_runtime.rs"]
+mod exception_runtime_tests;
