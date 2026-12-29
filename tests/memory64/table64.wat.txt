@@ -1,0 +1,7 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module (table i64 1 2 funcref)
+  (func (export "main") (result i32) i64.const 0 table.get 0 ref.is_null i32.const 41 i32.add)
+  (func (export "far") (result i32) i64.const 4294967296 table.get 0 drop i32.const 42)
+  (func (export "grow") (result i64) ref.null func i64.const 1 table.grow 0)
+  (func (export "huge") (result i64) ref.null func i64.const 4294967296 table.grow 0))

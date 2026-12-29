@@ -66,7 +66,7 @@ pub(crate) fn runtime_config() -> Config {
     runtime_config_for(ExecutionProfile::Deterministic)
 }
 
-fn runtime_config_for(profile: ExecutionProfile) -> Config {
+pub(crate) fn runtime_config_for(profile: ExecutionProfile) -> Config {
     use wasmtime::WasmFeatures as Features;
     let base =
         Features::WASM2 | Features::TAIL_CALL | Features::EXTENDED_CONST | Features::MULTI_MEMORY;
@@ -175,6 +175,24 @@ pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {
     store.limiter(|limits| limits);
     store.set_fuel(1_000_000)?;
     Ok(store)
+}
+
+// The trusted measurement driver stays on its ordinary engine. Its store
+// still has to parse the selected byte grant, including values above 2^32,
+// before the fixed private driver scratch allowance is substituted.
+pub(crate) fn store_for_profile(
+    engine: &Engine,
+    profile: ExecutionProfile,
+) -> Result<Store<StoreLimits>> {
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    if profile == ExecutionProfile::Memory64 {
+        let mut store = Store::new(engine, execution_limits_for(2, true)?);
+        store.limiter(|limits| limits);
+        store.set_fuel(1_000_000)?;
+        return Ok(store);
+    }
+    let _ = profile;
+    store(engine)
 }
 
 // Keep user exports and individual suite cases independent from compiler,
@@ -286,19 +304,19 @@ pub(crate) fn run_operator(
     grant: crate::native_operator::OperatorRun<'_>,
 ) -> Result<crate::native_operator::OperatorResult> {
     use crate::native_operator::{OperatorOperation, OperatorProfile, OperatorResult};
-    let (bytes, operation, profile) = grant.into_parts();
-    match (profile, operation) {
-        (OperatorProfile::RelaxedSimd, OperatorOperation::Pure { name }) => {
+    let (bytes, operation) = grant.into_parts();
+    match operation {
+        OperatorOperation::Pure { name, profile } => {
+            let profile = match profile {
+                OperatorProfile::RelaxedSimd => ExecutionProfile::RelaxedSimd,
+                OperatorProfile::Exceptions => ExecutionProfile::Exceptions,
+                OperatorProfile::Memory64 => ExecutionProfile::Memory64,
+            };
             Ok(OperatorResult::Scalar(run_with_profile(
-                bytes,
-                name,
-                ExecutionProfile::RelaxedSimd,
+                bytes, name, profile,
             )?))
         }
-        (OperatorProfile::Exceptions, OperatorOperation::Pure { name }) => Ok(
-            OperatorResult::Scalar(run_with_profile(bytes, name, ExecutionProfile::Exceptions)?),
-        ),
-        (OperatorProfile::Exceptions, OperatorOperation::Wasi { name, args }) => {
+        OperatorOperation::ExceptionWasi { name, args } => {
             // The token owns the exact already-read bytes; name is only argv[0].
             // No second path read or host capability selection is possible.
             let (status, mount) = execute_command_with_profile(
@@ -310,22 +328,31 @@ pub(crate) fn run_operator(
                 false,
                 ExecutionProfile::Exceptions,
             )?;
-            ensure!(
-                mount.is_none(),
-                "operator exception command must not mount a disk"
-            );
-            Ok(OperatorResult::Command(status))
+            Ok(OperatorResult::Command(operator_command_status(
+                status, mount,
+            )?))
         }
-        (OperatorProfile::RelaxedSimd, OperatorOperation::Wasi { .. }) => {
-            bail!("relaxed-simd does not authorize WASI")
-        }
-        (OperatorProfile::Memory64, OperatorOperation::Pure { name }) => Ok(
-            OperatorResult::Scalar(run_with_profile(bytes, name, ExecutionProfile::Memory64)?),
-        ),
-        (OperatorProfile::Memory64, OperatorOperation::Wasi { .. }) => {
-            bail!("memory64 does not authorize WASI")
-        }
+        OperatorOperation::Memory64Profile {
+            name,
+            args,
+            iterations,
+            sample,
+        } => Ok(OperatorResult::Profile(
+            crate::measure::profile_operator_memory64(bytes, name, &args, iterations, sample)?,
+        )),
     }
+}
+
+#[cfg(feature = "native-operator-profiles")]
+fn operator_command_status(status: u8, mount: Option<Mount>) -> Result<u8> {
+    // This is a defensive postcondition of the production isolated path.
+    // Test the same function with a real in-memory Mount; the parser still
+    // has no workspace or grant selection.
+    ensure!(
+        mount.is_none(),
+        "operator exception command must not mount a disk"
+    );
+    Ok(status)
 }
 
 fn run_with_profile(bytes: &[u8], name: &str, profile: ExecutionProfile) -> Result<i32> {
@@ -972,20 +999,27 @@ fn execute_command_with_profile(
 ) -> Result<(u8, Option<Mount>)> {
     use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
     // Only the operator's already-read exception bytes may carry a native
-    // profile into a production WASI command. The private prior host tests
-    // additionally exercise Host(None); no public caller can select it.
-    if profile != ExecutionProfile::Deterministic {
+    // profile into WASI. Unit tests use the exact same isolated byte route.
+    enum CommandProfile {
+        Deterministic,
         #[cfg(any(test, feature = "native-operator-profiles"))]
-        ensure!(
-            profile == ExecutionProfile::Exceptions
-                && (matches!(&workspace, Workspace::Isolated(_))
-                    || (cfg!(test) && matches!(&workspace, Workspace::Host(None))))
-                && role == Role::Plain
-                && grant.is_none()
-                && !git,
-            "native exception execution requires a direct WASI command without host or disk grants"
-        );
+        Exceptions,
     }
+    let command_profile = match profile {
+        ExecutionProfile::Deterministic => CommandProfile::Deterministic,
+        #[cfg(any(test, feature = "native-operator-profiles"))]
+        _ => {
+            ensure!(
+                profile == ExecutionProfile::Exceptions
+                    && matches!(&workspace, Workspace::Isolated(_))
+                    && role == Role::Plain
+                    && grant.is_none()
+                    && !git,
+                "native exception execution requires a direct WASI command without host or disk grants"
+            );
+            CommandProfile::Exceptions
+        }
+    };
     // The WATTLE loader resolves its built-in compiler at the disk root.
     // A standalone WASI file with the same name is still a plain command.
     let compiler =
@@ -1011,19 +1045,15 @@ fn execute_command_with_profile(
     };
     let (module, mount) = match workspace {
         Workspace::Isolated(bytes) => {
-            let module = match profile {
-                ExecutionProfile::Deterministic => load(&cache::engine(true)?, bytes)?,
+            let module = match command_profile {
+                CommandProfile::Deterministic => load(&cache::engine(true)?, bytes)?,
                 #[cfg(any(test, feature = "native-operator-profiles"))]
-                ExecutionProfile::Exceptions => {
+                CommandProfile::Exceptions => {
                     crate::compiler::validate_with_profile(bytes, profile)?;
                     let mut config = runtime_config_for(profile);
                     config.epoch_interruption(true);
                     Module::from_binary(&Engine::new(&config)?, bytes)?
                 }
-                #[cfg(any(test, feature = "native-operator-profiles"))]
-                ExecutionProfile::RelaxedSimd => bail!("relaxed-simd does not authorize WASI"),
-                #[cfg(any(test, feature = "native-operator-profiles"))]
-                ExecutionProfile::Memory64 => bail!("memory64 does not authorize WASI"),
             };
             (module, None)
         }
@@ -1031,27 +1061,8 @@ fn execute_command_with_profile(
             if let Some(dir) = root {
                 builder.preopened_dir(dir, "/home", FsPerms::ReadWrite)?;
             }
-            let module = match profile {
-                ExecutionProfile::Deterministic => {
-                    load(&cache::engine(true)?, &crate::read(path)?)?
-                }
-                #[cfg(test)]
-                ExecutionProfile::Exceptions => {
-                    let bytes = crate::read(path)?;
-                    crate::compiler::validate_with_profile(&bytes, profile)?;
-                    let mut config = runtime_config_for(profile);
-                    config.epoch_interruption(true);
-                    Module::from_binary(&Engine::new(&config)?, &bytes)?
-                }
-                #[cfg(all(feature = "native-operator-profiles", not(test)))]
-                ExecutionProfile::Exceptions => {
-                    bail!("operator exception WASI requires exact authorized bytes")
-                }
-                #[cfg(any(test, feature = "native-operator-profiles"))]
-                ExecutionProfile::RelaxedSimd => bail!("relaxed-simd does not authorize WASI"),
-                #[cfg(any(test, feature = "native-operator-profiles"))]
-                ExecutionProfile::Memory64 => bail!("memory64 does not authorize WASI"),
-            };
+            // The precheck excludes every selected profile from Host.
+            let module = load(&cache::engine(true)?, &crate::read(path)?)?;
             (module, None)
         }
         Workspace::Image(disk) | Workspace::Scoped(disk, _, _) => {

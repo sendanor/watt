@@ -7,6 +7,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn fixture(id: &str) -> Result<(Scratch, Project)> {
+    fixture_with_compiler(id, None)
+}
+
+fn fixture_with_compiler(id: &str, cli: Option<std::path::PathBuf>) -> Result<(Scratch, Project)> {
     let dir = std::env::var_os("WATT_TEST_SCRATCH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
@@ -24,10 +28,14 @@ fn fixture(id: &str) -> Result<(Scratch, Project)> {
     for path in [&root, &storage, &output] {
         DirBuilder::new().mode(0o700).create(path)?;
     }
-    // The routing tests never launch a real compiler. A small immutable
-    // identity fixture avoids hashing or building a second toolchain.
-    let compiler = dir.join("compiler");
-    fs::write(&compiler, b"broker fixture")?;
+    let compiler = if let Some(path) = cli {
+        path
+    } else {
+        // Routing-only tests need just a small immutable identity.
+        let path = dir.join("compiler");
+        fs::write(&path, b"broker fixture")?;
+        path
+    };
     let project = Project::with_compiler(
         id.into(),
         root,
@@ -896,6 +904,101 @@ fn pull(id: &str, name: &str) -> Request {
         artifact: "module.wasm".into(),
         destination: name.into(),
     }
+}
+
+#[test]
+fn broker_delivers_memory64_without_granting_ordinary_run_or_test() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    // Use the ordinary CLI next to deps/. The broker supplies --no-cache.
+    let cli = std::env::current_exe()?
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("watt");
+    let (_keep, project) = fixture_with_compiler("wide", Some(cli))?;
+    let source = include_str!("../memory64/access.wat.txt");
+    fs::write(project.root.join("wide.wat"), source)?;
+    let installed = project.output.join("wide.wasm");
+    let mut broker = Broker::new(1, 1)?;
+    let editor = broker.register_coordinated(project)?;
+    let session = broker.authorize_pull(
+        &editor,
+        Grants {
+            build: true,
+            ..READER
+        },
+    )?;
+    let Response::Submit { identity } = broker.dispatch(
+        &session,
+        Request::Submit {
+            recipe: Recipe::Build,
+            entry: "wide.wat".into(),
+        },
+    )?
+    else {
+        anyhow::bail!("expected build submission");
+    };
+    let job = identity.job;
+    // Join this test's one worker without polling or synthesizing a receipt.
+    let result = broker.projects.get_mut("wide").unwrap().result(&job)?;
+    assert_eq!(result.status, Status::Succeeded, "{result:?}");
+    assert_eq!(result.exit_code, Some(0));
+    let Response::List { artifacts, .. } =
+        broker.dispatch(&session, Request::List { job: job.clone() })?
+    else {
+        anyhow::bail!("expected artifact list");
+    };
+    let item = artifacts
+        .iter()
+        .find(|a| a.name == "module.wasm")
+        .context("missing module")?;
+    let Response::Get {
+        artifact, bytes, ..
+    } = broker.dispatch(
+        &session,
+        Request::Get {
+            job: job.clone(),
+            artifact: item.name.into(),
+            offset: 0,
+            length: CHUNK_BYTES,
+        },
+    )?
+    else {
+        anyhow::bail!("expected module bytes");
+    };
+    // Omit generated debug names from the WAT reference as C0 does.
+    // Compare every core byte, including the 2^32 offset.
+    let expected = crate::compiler::hints::strip_custom(&wat::parse_str(source)?)?;
+    assert_eq!(bytes, expected);
+    assert_eq!(&artifact, item);
+    assert_eq!(item.length, bytes.len() as u64);
+    assert_eq!(item.sha256, format!("{:x}", Sha256::digest(&bytes)));
+    assert!(matches!(
+        broker.dispatch(&session, pull(&job, "wide.wasm"))?,
+        Response::Pull { artifact, .. } if &artifact == item
+    ));
+    let saved = fs::read(&installed)?;
+    assert_eq!(saved, bytes);
+
+    let suite = wat::parse_str(
+        r#"(module
+        (import "target" "main" (func (result i32)))
+        (func (export "test_main") (result i32) call 0 i32.const 42 i32.eq))"#,
+    )?;
+    for error in [
+        crate::host::run(&saved, "main").unwrap_err(),
+        crate::host::test(&suite, &saved).unwrap_err(),
+    ] {
+        assert!(error.is::<crate::host::Rejection>(), "{error:#}");
+        assert_eq!(
+            error.to_string(),
+            "WebAssembly memory64 is not supported by the Wasmtime runtime"
+        );
+    }
+    assert_eq!(fs::read(installed)?, bytes);
+    Ok(())
 }
 
 #[test]

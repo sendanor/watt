@@ -852,6 +852,10 @@ pub struct Pool {
     budget: Budget,
 }
 impl Pool {
+    pub(super) fn mount_id(&self) -> u64 {
+        self.mount
+    }
+
     pub(super) fn check_epoch(&self, expected: &str) -> Result<()> {
         check(
             self.epoch
