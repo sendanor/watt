@@ -32,6 +32,7 @@ pub(super) struct Execution {
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
     pub(super) wasm: Option<Vec<u8>>,
+    pub(super) profile_manifest: Option<Vec<u8>>,
 }
 
 /// Numeric operator settings for the sealed build and test recipes. Omitted
@@ -584,6 +585,7 @@ pub(super) fn run(
         stdout,
         stderr,
         wasm,
+        profile_manifest: None,
     })
 }
 
@@ -595,7 +597,7 @@ pub(super) fn run_rust(
     identity: &Identity,
     deadline: Instant,
     cancelled: &AtomicBool,
-    profiles: (&Path, &Resources),
+    profiles: (&Path, &super::reserved::Placement),
     child_safe: &mut bool,
 ) -> Result<Execution> {
     let limits = Limits {
@@ -619,8 +621,13 @@ pub(super) fn run_rust(
     let resources = ResourceMonitor {
         work: WatchedTree::new(&work)?,
         profiles: WatchedTree::new(profiles.0)?,
-        budget: profiles.1,
+        budget: &profiles.1.limit,
     };
+    let mut coverage = program.profiles(identity, profiles.0, profiles.1)?;
+    let [list_slot, run_slot] = coverage
+        .as_ref()
+        .map(|plan| plan.slots())
+        .unwrap_or_else(|| ["rust-list-%p.profraw".into(), "rust-test-%p.profraw".into()]);
     let mut execute = |args: &[String], profile: &str| {
         resources.disk(&limits)?;
         program.verify_file(|| limits.check())?;
@@ -635,23 +642,42 @@ pub(super) fn run_rust(
         let result = run_monitored(command, &limits, Some(&resources), true, child_safe)?;
         program.verify_file(|| limits.check())?;
         limits.check()?;
-        Ok::<_, anyhow::Error>(result)
+        // run_monitored returns a code only after a normal wait, both
+        // readers reached EOF and the service unit passed its final check.
+        let completion = super::profile_manifest::Completion::Exited {
+            code: result.0,
+            reaped: *child_safe,
+            output_closed: true,
+        };
+        Ok::<_, anyhow::Error>((result, completion))
     };
     let invocation = program.invocation();
     let inventory = program.inventory();
     let listing = ["--list", "--format", "pretty"].map(str::to_owned);
-    let (status, listed, stderr) = execute(&listing, "rust-list-%p.profraw")?;
+    let ((status, listed, stderr), completion) = execute(&listing, &list_slot)?;
     ensure!(
         status == 0 && stderr.is_empty(),
         "Rust test inventory process failed"
     );
     invocation.verify_inventory(&listed, inventory)?;
     drop(listed);
-    let (status, stdout, stderr) = execute(&invocation.arguments(), "rust-test-%p.profraw")?;
+    let check = || limits.check().map_err(io::Error::other);
+    if let Some(plan) = &mut coverage {
+        let captured = plan.listed(completion, &check);
+        limits.check()?;
+        captured?;
+    }
+    let ((status, stdout, stderr), completion) = execute(&invocation.arguments(), &run_slot)?;
+    let mut profile_manifest = None;
     if status == 0 {
         ensure!(stderr.is_empty(), "unexpected Rust test stderr");
         let results = invocation.verify_passed(&stdout, inventory.len())?;
-        program.verify_result(&results, &stdout)?;
+        if let Some(plan) = coverage {
+            let verified = plan.finish(completion, &results, &check);
+            limits.check()?;
+            profile_manifest = Some(limits.collect(verified?.manifest())?);
+        }
+        program.verify_result(&results, &stdout, profile_manifest.as_deref())?;
     }
     limits.check()?;
     Ok(Execution {
@@ -659,6 +685,7 @@ pub(super) fn run_rust(
         stdout,
         stderr,
         wasm: None,
+        profile_manifest,
     })
 }
 

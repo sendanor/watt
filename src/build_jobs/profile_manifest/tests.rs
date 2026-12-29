@@ -319,11 +319,38 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let scratch = Scratch(root);
     let (cases, producers, mut observed) = fixtures();
-    let expected = Expected::new(job(), &cases, producers, 4096)?;
+    let expected = Expected::new(job(), &cases, producers.clone(), 4096)?;
     let bytes = b"same bytes can come from independent producers";
+    let pin = pin_path(&scratch.0)?;
+    let store = ProfileDirectory::for_worker(&scratch.0, &pin)?;
+    let listing = |check: &dyn Fn() -> Result<()>| {
+        store.capture(
+            &expected,
+            &producers[0],
+            &[],
+            observed[0].completion,
+            vec![],
+            check,
+        )
+    };
+    assert!(listing(&|| Ok(())).is_err());
+    let first = scratch
+        .0
+        .join(slot_name(producers[0].id, producers[0].format));
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&first)?
+        .write_all(bytes)?;
+    assert!(ProfileDirectory::for_worker(&scratch.0, &pin).is_err());
+    assert!(listing(&|| Err(invalid("cancelled"))).is_err());
+    let discovery = listing(&|| Ok(()))?;
+    assert_eq!(discovery.sha256, observed[0].sha256);
+    fs::remove_file(first)?;
     for record in &mut observed {
         let path = scratch.0.join(slot_name(record.producer, record.format));
-        use std::io::Write;
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -332,7 +359,21 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
             .write_all(bytes)?;
         record.file = file_id(&fs::metadata(path)?);
     }
-    let store = ProfileDirectory::open(&scratch.0)?;
+    // A later child cannot supply a discovery record or replace earlier
+    // profile bytes, even if the filename and file length are unchanged.
+    assert!(store
+        .capture(
+            &expected,
+            &producers[0],
+            &[],
+            observed[0].completion,
+            vec![],
+            &|| Ok(())
+        )
+        .is_err());
+    assert!(store
+        .verify_monitored(&expected, observed.clone(), &|| Err(invalid("cancelled")))
+        .is_err());
     assert!(store.verify_successful(&expected, observed.clone()).is_ok());
     fs::write(scratch.0.join("unexpected"), b"extra")?;
     assert!(store
@@ -345,6 +386,10 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
     let rest = scratch
         .0
         .join(slot_name(observed[1].producer, observed[1].format));
+    fs::write(&first, vec![b'X'; bytes.len()])?;
+    assert!(store
+        .verify_successful(&expected, observed.clone())
+        .is_err());
     fs::remove_file(&first)?;
     assert!(store
         .verify_successful(&expected, observed.clone())
@@ -359,7 +404,6 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
         .verify_successful(&expected, observed.clone())
         .is_err());
     fs::remove_file(&first)?;
-    use std::io::Write;
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
