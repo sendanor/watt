@@ -328,3 +328,18 @@ memory/disk enforcement, verified process-tree containment/recovery, queue
 persistence and real profile collection. Do not expose the pilot as a public
 operation or bypass current run locks until those gates and all cooperating
 controllers are migrated.
+
+### Immutable in-process artifact reads (candidate)
+
+A completed product owns the fixed manifest row and immutable boxed bytes
+inside a private module. The first authorized read verifies the exact digest,
+length and, for Wasm, the complete build-profile module validation; the result
+is cached only for that object, including a failure. A new or replaced product
+cannot inherit another product's validation even when names or digests match.
+Every bounded broker chunk still checks the current authenticated session,
+project, read grant, completed receipt/manifest and offset/length before
+copying at most 64 KiB. No full-size rehash or payload copy is needed per chunk.
+Local and remote installation continue to revalidate before publishing; the
+wire protocol and remote client verification are unchanged. This scope is
+in-process immutable lifetime only, not durable artifact storage or a remote
+streaming protocol; persistence across service restart remains separate.

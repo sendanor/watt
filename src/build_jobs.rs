@@ -9,12 +9,14 @@ pub mod admission;
 pub mod broker;
 pub mod client;
 mod execute;
+mod product;
 pub mod reserved;
 mod snapshot;
 pub mod wire;
 
 use anyhow::{ensure, Context, Result};
 pub use execute::HostLimits;
+use product::Product;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -168,28 +170,6 @@ fn check_manifest(receipt: &Receipt, manifest: &[Artifact], max_bytes: u64) -> R
         ensure!(names.contains("stdout"), "missing test output");
     }
     Ok(())
-}
-
-struct Product {
-    info: Artifact,
-    bytes: Vec<u8>,
-}
-
-impl Product {
-    fn new(name: &'static str, media_type: &'static str, bytes: Vec<u8>) -> Self {
-        let info = Artifact {
-            name,
-            media_type,
-            length: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
-        };
-        Self { info, bytes }
-    }
-
-    fn verified(&self) -> Result<&[u8]> {
-        self.info.verify_bytes(&self.bytes)?;
-        Ok(&self.bytes)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, serde::Deserialize)]
@@ -836,7 +816,7 @@ impl Project {
         );
         // Apply the same manifest contract as the worker client before a
         // local reader sees a receipt, list or product. Only copy metadata.
-        let manifest: Vec<_> = job.products.iter().map(|p| p.info.clone()).collect();
+        let manifest: Vec<_> = job.products.iter().map(|p| p.info().clone()).collect();
         check_manifest(&job.receipt, &manifest, self.limits.output_bytes)?;
         Ok(job)
     }
@@ -846,7 +826,7 @@ impl Project {
             .completed(id)?
             .products
             .iter()
-            .map(|p| &p.info)
+            .map(Product::info)
             .collect())
     }
 
@@ -854,7 +834,7 @@ impl Project {
         self.completed(id)?
             .products
             .iter()
-            .find(|p| p.info.name == name)
+            .find(|p| p.info().name == name)
             .context("unknown build artifact")
     }
 
@@ -896,7 +876,7 @@ impl Project {
             })
             .context("stale build generation")?;
         let product = self.product(id, name)?;
-        self.install(id, local, &product.info, &product.bytes, destination)
+        self.install(id, local, product.info(), product.verified()?, destination)
     }
 
     /// Install one explicitly requested artifact. Listing or retrieving it

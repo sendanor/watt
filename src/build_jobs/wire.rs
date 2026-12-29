@@ -74,7 +74,7 @@ fn dispatch(p: &mut Project, grant: &Permit, request: Request) -> Result<Value> 
         Request::List { job } => json!({"job":job,"artifacts":p.list(&job)?}),
         Request::Get { job, artifact } => {
             let product = p.product(&job, &artifact)?;
-            json!({"job":job,"artifact":product.info,"bytes":product.verified()?})
+            json!({"job":job,"artifact":product.info(),"bytes":product.verified()?})
         }
     })
 }
