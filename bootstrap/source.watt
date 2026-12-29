@@ -1901,7 +1901,7 @@
   (data (i32.const 64860) "\22,\22op\22:\22i32.store\22,\22lanes\22:4,\22message\22:\22\00")
   (data (i32.const 64905) "Four contiguous i32 stores fit in initial memory. Consider v128.store with packed lanes.\00")
 
-  ;; TODO(WATT-073): independently verify all eleven implemented advisory
+  ;; TODO WATT-073 Independently verify all eleven implemented advisory
   ;; rules and exact audit spans in CLI/WATTLE/Studio and current coverage.
   ;; Advisory suppression is deliberately tied to the next original token.
   ;; Comment text is obtained from the existing scanner, never from strings
@@ -2029,8 +2029,8 @@
         (local.set $c (i32.load8_u (local.get $p)))
         (br_if $code (i32.or (i32.eq (local.get $c) (i32.const 58)) (call $space (local.get $c))))
         (if (i32.eqz (i32.or (i32.eq (local.get $c) (i32.const 95))
-            (i32.or (i32.lt_u (i32.sub (local.get $c) (i32.const 65)) (i32.const 26))
-              (i32.lt_u (i32.sub (local.get $c) (i32.const 48)) (i32.const 10)))))
+              (i32.or (i32.lt_u (i32.sub (local.get $c) (i32.const 65)) (i32.const 26))
+                (i32.lt_u (i32.sub (local.get $c) (i32.const 48)) (i32.const 10)))))
           (then (return (i32.const -1))))
         (local.set $p (i32.add (local.get $p) (i32.const 1)))
         (br $more)))
