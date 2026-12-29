@@ -1,0 +1,8 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (rec (type $Cell (struct (field (mut i32)))))
+  (func (export "main") (result i32) (local (ref null $Cell))
+    (local.set 0 (struct.new $Cell (i32.const 0)))
+    (struct.set $Cell 0 (local.get 0) (i32.const 42))
+    (struct.get $Cell 0 (local.get 0))))

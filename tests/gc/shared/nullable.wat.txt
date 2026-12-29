@@ -1,0 +1,7 @@
+(module
+  (rec (type $Cell (struct (field (mut i32))))
+       (type $Cells (array (ref $Cell))))
+  (func (export "main") (result i32)
+    (call $read (array.new_fixed $Cells 1 (ref.null $Cell))))
+  (func $read (param (ref $Cells)) (result i32)
+    (struct.get $Cell 0 (array.get $Cells (local.get 0) (i32.const 0)))))

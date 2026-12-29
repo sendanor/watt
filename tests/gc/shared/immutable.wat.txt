@@ -1,0 +1,8 @@
+(module
+  (rec (type $A (array i8)))
+  (func (export "main") (result i32) (local (ref null $A))
+    (local.set 0 (array.new_fixed $A 1 (i32.const 0)))
+    (call $put (local.get 0))
+    (array.get_u $A (local.get 0) (i32.const 0)))
+  (func $put (param (ref null $A))
+    (array.set $A (local.get 0) (i32.const 0) (i32.const 298))))
