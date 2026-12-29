@@ -1928,7 +1928,7 @@
   (global $ignore-code-end (mut i32) (i32.const 0))
   (global $ignore-reason (mut i32) (i32.const 0))
   (global $ignore-reason-end (mut i32) (i32.const 0))
-
+  ;; Skip whitespace without reading beyond the current comment.
   (func $ignore_space (param $p i32) (param $endp i32) (result i32)
     (block $done
       (loop $more
@@ -2097,7 +2097,7 @@
           (else (local.set $prev (i32.const 0))))
         (local.set $p (call $next (local.get $p)))
         (br $more))))
-
+  ;; Bind one unambiguous directive to its matching finding in source order.
   (func $ignore_site (param $site i32) (param $kind i32) (result i32)
     (local $p i32) (local $start i32) (local $parsed i32)
     (local.set $start (i32.load (local.get $site)))
@@ -2121,7 +2121,7 @@
     (if (i32.ne (local.get $parsed) (i32.add (local.get $kind) (i32.const 1))) (then (return (i32.const 0))))
     (i32.store offset=12 (local.get $p) (local.get $site))
     i32.const 1)
-
+  ;; Select the audit label from the parsed rule and the recorded target.
   (func $ignore_status (param $parsed i32) (param $site i32) (result i32)
     (if (i32.eq (local.get $parsed) (i32.const -1)) (then (return (i32.const 53249))))
     (if (i32.eq (local.get $parsed) (i32.const -2)) (then (return (i32.const 53241))))
@@ -2198,7 +2198,7 @@
           (br $span_lane))))
     (local.set $endp (i32.add (i32.load (local.get $last)) (call $width (local.get $last))))
     (call $span (i32.load offset=8 (local.get $site)) (local.get $start) (i32.sub (local.get $endp) (local.get $start))))
-
+  ;; Write the active rule, its message and the same span used by the audit.
   (func $simd_hint_json (param $site i32) (param $kind i32) (local $row i32) (local $suffix i32)
     (call $put (i32.const 55315))
     (if (i32.ge_u (local.get $kind) (i32.const 5))
