@@ -474,7 +474,13 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
         )
         .map(|p| p.tasks(4))
     };
-    let policy = make_policy()?.enforce()?;
+    let products = make("products")?;
+    let policy = make_policy()?
+        .enforce()?
+        .retained_products(products.clone())?;
+    assert!(make_policy()?.retained_products(products.clone()).is_err());
+    assert!(make_policy()?.retained_products(profiles.clone()).is_err());
+    assert!(policy.journal_separate(&products).is_err());
     let project = new_project()?;
     let epoch = policy.journal_binding(&project)?;
     let mut journal = Journal::initialize(&journal_root, epoch, LIMIT)?;
@@ -544,7 +550,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
     };
     let bytes = b"\0asm\x01\0\0\0";
     let module = Product::new("module.wasm", "application/wasm", bytes.to_vec());
-    let root = make("storage/receipt-saved")?;
+    let root = make("products/receipt-saved")?;
     let manifest = [module.info().clone()];
     retained_products::seal(&root, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
     let (dev, ino) = admission::checked_private_root(&root)?;
@@ -630,7 +636,8 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
 
     // Replacing an authorized workspace or storage root at the same path
     // must not transfer its history even to an otherwise correct policy.
-    for dir in [&source, &storage] {
+    assert!(fs::read_dir(&storage)?.next().is_none());
+    for dir in [&source, &storage, &products] {
         let original = scratch.0.join("original");
         fs::rename(dir, &original)?;
         fs::DirBuilder::new().mode(0o700).create(dir)?;
@@ -641,6 +648,24 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
         fs::remove_dir(dir)?;
         fs::rename(original, dir)?;
     }
+    // Equal validated bytes under a replacement inode do not describe
+    // the product directory sealed for this exact generation.
+    let saved_root = products.join("original");
+    fs::rename(&root, &saved_root)?;
+    let replacement = make("products/receipt-saved")?;
+    retained_products::seal(&replacement, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
+    let mut swapped = new_project()?;
+    swapped.attach_durable_queue(&policy, reopen()?)?;
+    assert!(swapped
+        .restore_durable_history(&policy)
+        .unwrap_err()
+        .to_string()
+        .contains("retained product directory replaced"));
+    assert!(swapped.jobs.is_empty());
+    drop(swapped);
+    fs::rename(&replacement, products.join("replacement"))?;
+    fs::rename(saved_root, &root)?;
+
     let mut recovered = new_project()?;
     recovered.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
     recovered.restore_durable_history(&policy)?;

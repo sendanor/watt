@@ -1023,6 +1023,17 @@ impl Pool {
         no_nested_mount(&self.root, &points)?;
         Ok(points)
     }
+    pub(super) fn retention_identity(&self, path: &Path) -> Result<Identity> {
+        trusted_ancestors(path)?;
+        let identity = private_directory(path)?;
+        check(
+            mount_probe(path, identity)?.1 == self.mount,
+            "retained store crosses admission mount",
+        )?;
+        no_nested_mount(path, &self.mount_view()?)?;
+        Ok(identity)
+    }
+
     fn lock(&self, initialize: bool, wait: std::time::Duration) -> Result<(File, bool)> {
         trusted_ancestors(&self.root)?;
         self.mount_view()?;

@@ -1032,8 +1032,15 @@ and both stream closures. The named generation must also retire under the
 same supervisor. A failed command can publish its bounded diagnostics,
 never a module.
 
-The broker verifies and flushes products under a separate private
-`receipt-JOB` directory in project storage. The existing journal format
+The operator assigns a dedicated mode-0700 directory on the admission
+mount with `Policy::retained_products`. This store has its own exclusive
+lock. Its path, device, inode and mount identity bind the journal. Keep it
+disjoint from the ledger, journal, source tree, compiler, output, scratch
+and profile roots. The broker flushes each job's products to a fresh private
+`receipt-JOB` directory there. Both scratch and profiles can then pass the
+ordinary empty-directory check at shutdown and on restart. A queue-only
+journal keeps its existing binding and cannot authorize supervised builds.
+The existing journal format
 adds unresolved `Starting` and `Bound` states and a distinct
 `WorkerTerminal` state. It records the product directory identity, child
 PID, generation proof, receipt and exact manifest. The writer validates the

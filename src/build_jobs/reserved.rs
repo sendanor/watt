@@ -129,6 +129,7 @@ pub struct Policy {
     disk: u64,
     profile_root: PathBuf,
     profile_identity: (u64, u64),
+    retained: Option<(PathBuf, File)>,
     service_unit: Option<Arc<ServiceUnit>>,
 }
 impl Policy {
@@ -153,9 +154,41 @@ impl Policy {
             disk,
             profile_root,
             profile_identity,
+            retained: None,
             service_unit: None,
         })
     }
+    /// One owner-provisioned store per supervised project. Keep its lock
+    /// separate from scratch, which must be empty at every clean restart.
+    pub fn retained_products(mut self, root: PathBuf) -> Result<Self> {
+        ensure!(self.retained.is_none(), "product store already assigned");
+        self.journal_separate(&root)?;
+        let expected = self.pool.retention_identity(&root)?;
+        let file = File::open(descriptor(&pin_path(&root)?))?;
+        let meta = file.metadata()?;
+        ensure!(
+            (meta.dev(), meta.ino()) == expected && fd_mount_id(&file)? == self.pool.mount_id(),
+            "retained store changed"
+        );
+        file.try_lock().context("claim retained build products")?;
+        self.retained = Some((root, file));
+        self.retained_root()?;
+        Ok(self)
+    }
+
+    pub(super) fn retained_root(&self) -> Result<&Path> {
+        let (root, pin) = self
+            .retained
+            .as_ref()
+            .context("missing separate retained product store")?;
+        let meta = pin.metadata()?;
+        ensure!(
+            self.pool.retention_identity(root)? == (meta.dev(), meta.ino()),
+            "retained store replaced"
+        );
+        Ok(root)
+    }
+
     pub(super) fn service_unit(mut self, unit: ServiceUnit) -> Result<Self> {
         ensure!(
             unit.volume.0 == self.pool.mount_id(),
@@ -219,6 +252,20 @@ impl Policy {
                 "profile root overlaps project directory"
             );
         }
+        if self.retained.is_some() {
+            let store = self.retained_root()?;
+            ensure!(
+                [
+                    &project.root,
+                    &project.storage,
+                    &project.output,
+                    &project.compiler
+                ]
+                .iter()
+                .all(|path| !store.starts_with(path) && !path.starts_with(store)),
+                "retained store overlaps project resources"
+            );
+        }
         if let Some(unit) = &self.service_unit {
             unit.verify_paths(&project.storage, &self.profile_root)?;
             for path in [&project.root, &project.output, &project.compiler] {
@@ -277,8 +324,23 @@ impl Policy {
             self.profile_identity,
             unit,
         );
-        Ok(Sha256::new_with_prefix(b"watt-durable-queue-binding-v1\0")
+        let binding = Sha256::new_with_prefix(b"watt-durable-queue-binding-v1\0")
             .chain_update(serde_json::to_vec(&(project_config, policy_config))?)
+            .finalize();
+        // Keep queue-only journals compatible. Product-capable journals
+        // also require this exact retained root, even before the first job.
+        let Some((path, pin)) = &self.retained else {
+            return Ok(binding.into());
+        };
+        let metadata = pin.metadata()?;
+        Ok(Sha256::new_with_prefix(b"watt-retained-policy-v1\0")
+            .chain_update(binding)
+            .chain_update(serde_json::to_vec(&(
+                path,
+                metadata.dev(),
+                metadata.ino(),
+                fd_mount_id(pin)?,
+            ))?)
             .finalize()
             .into())
     }
@@ -316,7 +378,8 @@ impl Policy {
     pub(super) fn journal_separate(&self, root: &Path) -> Result<()> {
         ensure!(
             [self.profile_root.as_path(), self.pool.journal_root()]
-                .iter()
+                .into_iter()
+                .chain(self.retained.as_ref().map(|(root, _)| root.as_path()))
                 .all(|other| !root.starts_with(other) && !other.starts_with(root)),
             "journal overlaps reservation roots"
         );

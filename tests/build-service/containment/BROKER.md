@@ -33,8 +33,8 @@ settings and retain the original configuration for the whole run.
   by the approved host budget. Free space alone never qualifies. Allow space
   for the sealed CLI, source, ledger, journal and retained products as well
   as the active worker. Keep the scratch and profile roots empty.
-- Set `WATT_BROKER_JOURNAL` to a separate fresh mode-0700 directory on the
-  same approved mount. Use fresh private output storage. Keep the journal,
+- Set `WATT_BROKER_JOURNAL` and `WATT_BROKER_PRODUCTS` to separate fresh
+  mode-0700 directories on the same approved mount. Use fresh private output storage. Keep the journal,
   ledger, tools, source, output and worker paths disjoint.
 - Set `WATT_SYSTEMCTL`, `WATT_SYSTEMD_RUN`, `WATT_BUILD_CLI` and `WATT_GATE`
   to the canonical approved executables, each with a matching variable

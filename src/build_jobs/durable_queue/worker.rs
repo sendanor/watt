@@ -20,9 +20,9 @@ use std::time::Instant;
 
 type Directory = (u64, u64, u64);
 
-fn product_root(project: &Project, job: &str) -> PathBuf {
+fn product_root(policy: &reserved::Policy, job: &str) -> Result<PathBuf> {
     // Only journal-validated or locally generated identifiers reach here.
-    project.storage.join(format!("receipt-{job}"))
+    Ok(policy.retained_root()?.join(format!("receipt-{job}")))
 }
 
 fn root_identity(path: &Path) -> Result<Directory> {
@@ -77,13 +77,19 @@ pub(super) fn envelope(
 
 pub(super) fn restore(
     project: &Project,
+    policy: &reserved::Policy,
     record: &journal::Record,
-    leaf: &LeafIdentity,
-    directory: Directory,
-    child_pid: u32,
-    status: TerminalStatus,
-    bytes: &[u8],
 ) -> Result<Job> {
+    let journal::State::WorkerTerminal {
+        leaf,
+        products: directory,
+        child_pid,
+        status,
+        envelope: bytes,
+    } = &record.state
+    else {
+        anyhow::bail!("missing supervised build history")
+    };
     let (saved, items, _, _, _): (
         SavedReceipt,
         Vec<client::Item>,
@@ -96,20 +102,20 @@ pub(super) fn restore(
         .into_iter()
         .map(client::Item::checked)
         .collect::<Result<Vec<_>>>()?;
-    let (expected, encoded) = envelope(&receipt, &manifest, leaf, child_pid)?;
+    let (expected, encoded) = envelope(&receipt, &manifest, leaf, *child_pid)?;
     ensure!(
-        leaf.binding == record.binding && expected == status && encoded == bytes,
+        leaf.binding == record.binding && expected == *status && encoded == *bytes,
         "supervised terminal envelope differs"
     );
-    let root = product_root(project, &record.job);
+    let root = product_root(policy, &record.job)?;
     ensure!(
-        root_identity(&root)? == directory,
+        root_identity(&root)? == *directory,
         "retained product directory replaced"
     );
     let verified =
         retained_products::verify(&root, &receipt, &manifest, project.limits.output_bytes)?;
     ensure!(
-        root_identity(&root)? == directory,
+        root_identity(&root)? == *directory,
         "retained product directory changed"
     );
     Ok(Job {
@@ -246,6 +252,7 @@ impl Project {
         let queue = self.durable.as_ref().context("missing durable queue")?;
         queue.check_policy(self, owner.policy)?;
         owner.policy.require_enforced()?;
+        owner.policy.retained_root()?;
         let pending = self
             .pending
             .as_ref()
@@ -392,7 +399,7 @@ impl Project {
             .iter()
             .map(|product| Ok((product.info().clone(), product.verified()?)))
             .collect::<Result<Vec<_>>>()?;
-        let root = product_root(self, id);
+        let root = product_root(approval.owner.policy, id)?;
         DirBuilder::new().mode(0o700).create(&root)?;
         let directory = root_identity(&root)?;
         let sealed = retained_products::seal(&root, &receipt, &data, self.limits.output_bytes)?;

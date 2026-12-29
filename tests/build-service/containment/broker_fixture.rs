@@ -86,9 +86,10 @@ pub fn run() -> Result<()> {
     let (policy, budget) = config.admission.policy(&config.profiles)?;
     let policy = policy
         .service_unit(unit.capture(host, worker_policy, &config.scratch, &config.profiles)?)?
-        .enforce()?;
+        .enforce()?
+        .retained_products(PathBuf::from(env::var("WATT_BROKER_PRODUCTS")?))?;
     let scratch = claim_scratch(&config.scratch)?;
-    let _profiles = claim_scratch(&config.profiles)?;
+    let profiles = claim_scratch(&config.profiles)?;
     let make = || {
         Project::open_reserved(
             config.project.clone(),
@@ -282,6 +283,8 @@ pub fn run() -> Result<()> {
         identities.push(receipt);
     }
     drop(broker);
+    check_empty(&scratch, &config.scratch)?;
+    check_empty(&profiles, &config.profiles)?;
     verify()?;
     let journal = Journal::open(&journal_root, binding, limit)?;
     let records = journal.records()?;

@@ -273,6 +273,7 @@ impl Project {
                 .any(|r| matches!(r.state, journal::State::WorkerTerminal { .. }))
             {
                 policy.require_enforced()?;
+                policy.retained_root()?;
                 let tickets = records.iter().map(|r| r.binding.ticket).collect();
                 policy.pool().check_retired(&tickets)?;
                 journal.records()?;
@@ -305,17 +306,9 @@ impl Project {
         );
         let mut jobs = BTreeMap::new();
         for record in records {
-            if let journal::State::WorkerTerminal {
-                leaf,
-                products,
-                child_pid,
-                status,
-                envelope,
-            } = &record.state
-            {
+            if matches!(record.state, journal::State::WorkerTerminal { .. }) {
                 policy.require_enforced()?;
-                let restored =
-                    worker::restore(self, record, leaf, *products, *child_pid, *status, envelope)?;
+                let restored = worker::restore(self, policy, record)?;
                 jobs.insert(record.job.clone(), restored);
                 continue;
             }
