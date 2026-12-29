@@ -1735,6 +1735,31 @@ test("index checks only selected saved sources and publishes complete reports", 
   assert.deepEqual(await local("workspace"), before);
 });
 
+test("a private index confines each dependency to the explicitly selected paths", async () => {
+  const folder = "watt/bootstrap";
+  const local = (action, params) => post({ action, ...params }, "linked-index");
+  const names = ["compiler", "shell", "source", "tools", "library"].map(
+    (name) => name + ".watt",
+  );
+  const entries = names.map((name) => [
+    folder + "/" + name,
+    read("bootstrap/" + name, "utf8"),
+  ]);
+  const linked = ["src/main.watt", "lib/math.watt"];
+  for (const name of linked) entries.push(["demo/" + name, read("examples/link/" + name, "utf8")]);
+  assert.equal((await local("install", { revision: 0, entries })).revision, 1);
+  const active = await local("set_toolset", { revision: 1, folder });
+  assert.equal(active.revision, 2, active.error);
+  const index = paths => local("shell", { raw: "index --json --root demo " + paths.join(" "), revision: 2 });
+  const pair = await index(linked);
+  assert.equal(pair.passed, true, pair.error);
+  assert.deepEqual(JSON.parse(pair.output).entries.map(entry => entry.file), linked);
+  const missing = await index(linked.slice(0, 1));
+  assert.match(missing.error, /compiler:/);
+  assert(!missing.output);
+  assert.equal((await local("workspace")).revision, 2);
+});
+
 test("a private toolset indexes the entire bootstrap and installs the complete examples catalog", async () => {
   const folder = "watt/bootstrap";
   const local = (action, params) => post({ action, ...params }, "big-index");
@@ -4144,6 +4169,7 @@ test("a profile toolset and an MCP compiler override measure the same starter so
     owner,
   );
   assert.equal(JSON.parse(query.output).symbols[0].name, "square");
+  assert.deepEqual(JSON.parse(query.output).diagnostics, []);
   // Reload a profile saved before query preparation. Its source tool
   // deliberately rejects the new verb, so a call to it would fail.
   const stored = storedDisk(owner);

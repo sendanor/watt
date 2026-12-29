@@ -1,7 +1,7 @@
 // Only the trusted shell plan selects files. A profile may change its
 // report, but cannot add an import, open another disk or publish artifacts.
 import { directory } from "./paths.mjs";
-import { pathOf, loadSources, loadTools } from "./disk.mjs";
+import { pathOf, loadSources, loadTools, projectSources } from "./disk.mjs";
 import { compiler, tool } from "./toolset.mjs";
 
 export async function indexSources(modules, disk, cwd, [, mode, root, selection]) {
@@ -21,8 +21,7 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
       pins.set(file, pin || old || "");
     }
   }
-  // The entire disk already fits the native 1 MiB source budget. Keep
-  // imports relative to the selected root, without implicit dependencies.
+  // Keep the index and its pins in selection order, relative to the root.
   await loadSources(disk, Array.from(pins.keys(), file => prefix + file));
   if (snapshot) await loadTools(disk, ["source", "compiler"]);
   const files = Object.create(null);
@@ -30,6 +29,14 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
     if (!Object.hasOwn(disk.files, prefix + file)) throw Error("File not found.");
     files[file] = disk.files[prefix + file];
   }
+  // A private compiler shares a 1 MiB frame with its inputs. Resolve each
+  // entry with the bundled parser on a view containing only selected files.
+  // This view has no backing store from which to fetch an unselected import.
+  const selected = {
+    files,
+    directories: disk.directories.filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length)),
+  };
+  const inputs = file => snapshot ? projectSources(selected, modules, [file]) : files;
   if (mode === "duplicates") {
     if (selection.includes("@") || pins.size !== selection.split("\n").length)
       throw Error("Select distinct source paths without pins.");
@@ -40,7 +47,7 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
       const args = ["compiler.wasm", "bound", file, "-o", "result.wasm"];
       let result;
       try {
-        result = compiler(modules, snapshot, args, files, ["result.wasm"]);
+        result = compiler(modules, snapshot, args, await inputs(file), ["result.wasm"]);
       } catch (error) {
         // Unlinked drafts can still contain comparable local functions.
         if (error instanceof WebAssembly.RuntimeError || !error.message.includes("compiler:")) throw error;
@@ -62,7 +69,7 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
     parts.push(output);
     if (mode !== "list") {
       const args = ["compiler.wasm", "check", file, "-o", "result.wasm"];
-      const { writes } = compiler(modules, snapshot, args, files, ["result.wasm"]);
+      const { writes } = compiler(modules, snapshot, args, await inputs(file), ["result.wasm"]);
       if (!WebAssembly.validate(writes.get("result.wasm"))) throw Error("Invalid index module.");
     }
   }

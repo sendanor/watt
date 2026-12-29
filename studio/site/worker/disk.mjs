@@ -394,7 +394,8 @@ export async function commit(db, owner, original, preview) {
 
 // Resolve imports with the bundled WATT parser, never by matching comments
 // or strings. Pin every frontier to the manifest used for the entry.
-export async function projectSources(disk, modules, roots, root = "") {
+// An editor buffer may replace the first saved entry for this read only.
+export async function projectSources(disk, modules, roots, root = "", buffer) {
   const sources = Object.create(null);
   let pending = roots;
   const inside = path => !root || path.startsWith(root + "/");
@@ -404,7 +405,7 @@ export async function projectSources(disk, modules, roots, root = "") {
     const next = new Set();
     for (const path of pending) {
       if (!Object.hasOwn(disk.files, path) || Object.hasOwn(sources, path)) continue;
-      const text = sources[path] = disk.files[path];
+      const text = sources[path] = path === roots[0] && buffer !== undefined ? buffer : disk.files[path];
       try {
         const { output } = executeWasi(modules.source, ["source.wasm", "dependency-input", path],
           { [path]: text }, "", null, { outputs: [] });
