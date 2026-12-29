@@ -13,10 +13,9 @@ The validator must reject the module when typed calls are disabled.
 [Four invalid modules](invalid.txt) must fail validation with the feature
 enabled, both in WABT and in V8.
 
-This is an external reference for WATT-061 and WATT-058. The text fixture
-uses the same suffix as other inputs outside the current WATT execution
-profile. The script always assembles and checks the original input. Running
-it does not enable these instructions in WATT or WATT Studio.
+This external reference for WATT-061 and WATT-058 uses the original
+text directly. WABT and V8 run independently of the WATT compilers
+and the Studio interpreter.
 
 ## Native experiment
 
@@ -56,14 +55,32 @@ only that engine probe.
 
 ## Combined source candidate
 
-[The native tests](../typed_references.rs) cover dispatch, tail calls,
-fuel, effects, linking, diagnostics and measured execution. The guest
-compiler checks [calls](../../scripts/check-c1-typed-calls.mjs),
-[nullable branches](../../scripts/check-c1-typed-branches.mjs) and
-[nominal boundaries](../../scripts/check-c1-typed-boundary.mjs). Both
-compiler paths now expect the [three former denials](ordinary.txt)
-to produce 42, 42 and 1. Concrete references in globals and tables and
-non-nullable local declarations remain outside this guest source subset.
+The [native tests](../typed_references.rs) compare source and saved
+binaries, including null traps, 20,000 typed tail calls, a fuel refusal
+and exact diagnostic positions. Removing a required effect must fail
+even if the fixture never calls the imported function. The [guest call check](../../scripts/check-c1-typed-calls.mjs) exercises linked and
+type-only imports with different local numbering. Both paths expect the
+[three former denials](ordinary.txt) to produce 42, 42 and 1.
+
+The [guest subset](../../bootstrap/compatibility.md#typed-function-references)
+has focused checks for [nullable branches](../../scripts/check-c1-typed-branches.mjs),
+[branch order and result types](../../scripts/check-c1-typed-covariance.mjs),
+[abstract references](../../scripts/check-c1-typed-abstract.mjs) and
+[nominal boundaries](../../scripts/check-c1-typed-boundary.mjs). Check
+[local initialization](../../scripts/check-c1-typed-local-init.mjs),
+[globals](../../scripts/check-c1-typed-globals.mjs),
+[table operations](../../scripts/check-c1-typed-tables.mjs) and
+[table initializers](../../scripts/check-c1-typed-table-init.mjs) separately.
+The [raw hint comparison](../../scripts/check-c1-typed-raw-hints.mjs) covers
+offset changes during linking and coverage, malformed offsets and the
+unsupported import order.
+
+For [profile.wat.txt](profile.wat.txt), the native tests compare source
+and binary site counts with sampling off. The [guest rewriter check](../../scripts/check-c1-typed-profile.mjs)
+checks exact offsets and trace events across the 127/128 index boundary.
+The call through a reference suspends its caller. The typed tail transfer
+adds no suspended frame. A trace sequence alone cannot establish sampled
+stack attribution on a running host.
 
 The deterministic native candidate keeps fuel enabled and grants no GC,
 exceptions, memory64, threads or relaxed SIMD at runtime. Separate native
