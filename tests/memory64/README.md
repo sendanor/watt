@@ -85,6 +85,13 @@ the existing MCP compiler override returns those same bytes. The memory32
 control uses the staged compiler. MCP still requires a source path.
 Both routes check results, traps and byte grants without changing the disk.
 
+The source controls use the bundled compiler in both the editor shell
+and MCP. They compare the binary output of the access and mixed fixtures
+with the same C1 bytes, run the saved module alongside the original
+source, and check one through four pages of aggregate memory. A wrong
+address width or a table64 declaration must preserve the previous output
+and disk revision.
+
 Wasmi couples table64 to its memory64 validation flag. The
 [table64 fixture](table64.wat.txt) checks small raw tables, wide indices
 and growth. WABT encodes the [overflow fixture](table64-overflow.wat.txt)

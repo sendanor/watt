@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 // Actual C1-emitted reference binaries, not a reconstruction or a mock
 // interpreter. Compiler source SHA e75fdd4459cbcf5ca5dc06681f94cc9416c7f352b53104629cb54c9e8da36bf5
 // (WATT-065 7a517d8/9eea011). Keep the original text and byte identities.
-// A future staged wide C1 source build gets its own acceptance test.
+// Separate source tests exercise the staged compiler without an override.
 const fixtures = {
   access: {
     source: "tests/memory64/access.wat.txt",
@@ -205,6 +205,52 @@ export function memory64Tests({ test, env, post, rpc, tool, commit, storedDisk, 
         assert.equal(mcp.isError, !passed);
         assert.deepEqual(mcp.structuredContent, { revision, path, passed, output: run.output });
         assert.deepEqual(storedDisk(owner), saved);
+      }
+    } finally {
+      delete env[key];
+    }
+  });
+
+  test("Studio bundled compiler preserves the previous .wat output after a width error", async () => {
+    const owner = "memory64-width";
+    const key = "WATT_STUDIO_PROGRAM_MEMORY_BYTES";
+    const invalid = readFileSync("tests/memory64/invalid.txt", "utf8")
+      .split("\n").find(line => line.startsWith("(module "));
+    assert.ok(invalid.includes("(memory i64 1)") && invalid.includes("i32.const 0 i32.load"));
+    const files = {
+      "access.wat": readFileSync(fixtures.access.source, "utf8"),
+      "mixed.wat": readFileSync(fixtures.mixed.source, "utf8"),
+      "invalid.wat": invalid,
+    };
+    await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
+    let revision = 1;
+    const shell = raw => post({ action: "shell", raw, revision }, owner);
+    for (const name of ["access", "mixed"]) {
+      const path = name + ".wat";
+      const result = await shell("build " + path);
+      assert.equal(result.passed, true, result.error);
+      assert.equal(result.revision, ++revision);
+      assert.equal(result.download.wasm, Buffer.from(fixtures[name].hex, "hex").toString("base64"));
+      const answer = await tool("run", { path, call: "main" }, owner);
+      assert.deepEqual(answer.structuredContent, { revision, path, passed: true, output: "42" });
+    }
+    const before = storedDisk(owner);
+    assert.equal(before.artifacts["out.wasm"], Buffer.from(fixtures.mixed.hex, "hex").toString("base64"));
+    const bad = await shell("build invalid.wat");
+    assert.equal(bad.passed, false);
+    assert.match(bad.error, /invalid\.wat: compiler:/);
+    assert.equal((await tool("build", { path: "invalid.wat" }, owner)).isError, true);
+    assert.deepEqual(storedDisk(owner), before);
+    assert.equal(Object.hasOwn(env, key), false);
+    try {
+      for (const [size, output] of [[196608, "1 -1"], [262144, "1 1"]]) {
+        env[key] = String(size);
+        const saved = await shell("run out.wasm grow");
+        assert.equal(saved.passed, true, saved.error);
+        assert.equal(saved.output, output);
+        const run = await tool("run", { path: "mixed.wat", call: "grow" }, owner);
+        assert.deepEqual(run.structuredContent, { revision, path: "mixed.wat", passed: true, output });
+        assert.deepEqual(storedDisk(owner), before);
       }
     } finally {
       delete env[key];
