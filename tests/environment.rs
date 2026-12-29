@@ -2707,6 +2707,50 @@ fn guest_benchmark_harness_roundtrips_with_the_native_runner() {
         2,
     );
     assert_eq!(p.read("wide.wasm"), p.read("dev/files/wide.wasm"));
+    // A non-i32 input is valid for a fixed fixture. Only the original
+    // unary i32 case may also request a generated range.
+    let fixed = suite.replace("param i32", "param i64");
+    put(&p, "fixed.watt", &fixed);
+    p.cli(
+        &[
+            "bench",
+            "dev/files/fixed.watt",
+            "--emit-wasm",
+            "-o",
+            "fixed.wasm",
+        ],
+        0,
+    );
+    shell(
+        &p,
+        &["bench", "fixed.watt", "--emit-wasm", "-o", "fixed.wasm"],
+        0,
+    );
+    // A reference result is invalid even with no expect clause. Both
+    // compilers must blame the benchmark opening and keep the last output.
+    let prior = p.read("fixed.wasm");
+    assert_eq!(p.read("dev/files/fixed.wasm"), prior);
+    let source =
+        r#"(module (func (export "ref") (result funcref) (benchmark "ref" (args)) ref.null func))"#;
+    p.put("ref.watt", source);
+    put(&p, "ref.watt", source);
+    let args = ["bench", "ref.watt", "--emit-wasm", "-o", "fixed.wasm"];
+    let at = source.find("(benchmark").unwrap();
+    let native = p.cli(&args, 2);
+    assert!(
+        native.contains(&format!(
+            "ref.watt: 1:{}: invalid inline benchmark: unsupported measurement value type funcref",
+            at + 1
+        )),
+        "{native}"
+    );
+    let guest = shell(&p, &args, 2);
+    assert_eq!(
+        guest.trim(),
+        format!("ref.watt: compiler: invalid or unsupported source near byte {at}")
+    );
+    assert_eq!(p.read("fixed.wasm"), prior);
+    assert_eq!(p.read("dev/files/fixed.wasm"), prior);
     for bad in [
         square.replace("small", "other"),
         square.replace("small", ""),
@@ -2721,7 +2765,7 @@ fn guest_benchmark_harness_roundtrips_with_the_native_runner() {
         square.replace("args 43", "args nope"),
         square.replace("args 43", "other 1"),
         square.replace("(export \"square\")", ""),
-        suite.replace("param i32", "param i64"),
+        fixed.replace("(args 42)", "(args 42) (range 0 42)"),
         suite.replace("benchmark $square", "benchmark $missing"),
         suite.replace("benchmark $square", "test $square"),
     ] {
@@ -7413,8 +7457,8 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
     use serde_json::{json, Value};
     for directory in [true, false] {
         let p = empty_workspace("measure-fixed", directory);
-        // No compiler on the disk. Source emission and the on-disk driver
-        // are independent, and only the native CLI emits this harness.
+        // First run the harness emitted by the native CLI without a
+        // compiler on the disk. Source emission and execution are independent.
         std::fs::write(p.0.join("shell.wasm"), &bootstrap_modules()[1]).unwrap();
         p.put("target.wat", include_str!("measurement-args.wat.txt"));
         p.put("suite.watt", include_str!("measurement-bench.wat.txt"));
@@ -7493,6 +7537,35 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
         assert_eq!(p.cli(&["disk", "cat", "dev", "saved.json"], 0), saved);
 
         if !directory {
+            // Flip only the lowest checksum bit. At this magnitude both
+            // integers round to the same f64, but replay compares exact i64s.
+            let checksum = run["runtime"][0]["checksum"].as_i64().unwrap();
+            let changed = saved.replacen(&checksum.to_string(), &(checksum ^ 1).to_string(), 1);
+            assert_ne!(saved, changed);
+            put(&p, "changed.json", &changed);
+            let before = p.read("dev");
+            let err = shell_benchmark_budget(
+                &p,
+                "48",
+                &[
+                    "bench",
+                    "--recheck",
+                    "changed.json",
+                    "--max-ns",
+                    "1",
+                    "--json",
+                    "--report",
+                    "saved.json",
+                ],
+                2,
+            );
+            assert_eq!(
+                err.lines().next(),
+                Some("error: invalid benchmark checksum")
+            );
+            assert!(!err.contains("wasm backtrace"), "{err}");
+            assert_eq!(p.read("dev"), before);
+
             // A v1 harness on the same host ignores the v2 result budget.
             command(
                 &p,
@@ -7541,6 +7614,39 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
                 assert!(err.contains(reason), "{err}");
                 assert_eq!(p.read("dev"), before);
             }
+
+            // Now build both modules on this same disk. The guest harness must
+            // drive the same six calls and reject the wrong signature before start.
+            std::fs::write(p.0.join("compiler.wasm"), &bootstrap_modules()[0]).unwrap();
+            for file in ["compiler.wasm", "suite.watt", "target.wat"] {
+                p.cli(&["disk", "put", "dev", file, file], 0);
+            }
+            script(
+                &p,
+                "build target.wat app.wasm\n\
+                 bench suite.watt --emit-wasm -o guest.wasm\n\
+                 bench guest.wasm --target app.wasm --iterations 3 --samples 2 --report guest.json\n",
+                0,
+            );
+            let saved = p.cli(&["disk", "cat", "dev", "guest.json"], 0);
+            let guest: Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(guest["format"], "watt.bench.v2");
+            assert_eq!(guest["harness_sha256"], native["harness_sha256"]);
+            assert_eq!(
+                guest["runtime"][0]["results"],
+                json!(vec![["0x0000000000000029"]; 6])
+            );
+            let before = p.read("dev");
+            let mut wrong = args;
+            wrong[1] = "guest.wasm";
+            wrong[3] = "wrong.wasm";
+            let err = shell(&p, &[&wrong[..], &["--report", "guest.json"]].concat(), 2);
+            assert!(err.contains("incompatible benchmark signature"), "{err}");
+            assert!(
+                !err.contains("command trapped") && !err.contains("unreachable"),
+                "{err}"
+            );
+            assert_eq!(p.read("dev"), before);
         }
     }
 }

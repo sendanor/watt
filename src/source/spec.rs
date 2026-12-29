@@ -342,6 +342,23 @@ pub fn review(text: &str) -> Result<serde_json::Value> {
     )
 }
 
+// A vector form retains its original source between lanes. Hide only
+// annotations the source lexer classified as trivia before the strict
+// argument parser sees them. CLI --arg values bypass source parsing.
+fn benchmark_operand(operand: &Form<'_>) -> Result<String> {
+    let text = operand.text;
+    if operand.head() != "v128.const" || !text.contains("(@") {
+        return Ok(text.to_owned());
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    for token in lex(text)? {
+        if token.kind == TokenKind::Whitespace && token.src(text).starts_with("(@") {
+            super::blank(&mut bytes[token.offset..token.offset + token.len as usize]);
+        }
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
 pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::Declaration> {
     let name = form
         .children
@@ -363,12 +380,12 @@ pub(super) fn benchmark(form: &Form<'_>, at: usize) -> Result<crate::measure::De
         let words = || {
             field.children[1..]
                 .iter()
-                .map(|operand| operand.text.to_owned())
-                .collect()
+                .map(benchmark_operand)
+                .collect::<Result<Vec<_>>>()
         };
         match (field.head(), field.children.len()) {
-            ("args", _) if args.is_none() => args = Some(words()),
-            ("expect", _) if expected.is_none() => expected = Some(words()),
+            ("args", _) if args.is_none() => args = Some(words()?),
+            ("expect", _) if expected.is_none() => expected = Some(words()?),
             ("range", 3) if range.is_none() => range = Some([number(1)?, number(2)?]),
             _ => bail!("invalid benchmark clause {}", field.text),
         }
