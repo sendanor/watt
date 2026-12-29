@@ -167,7 +167,11 @@ Use Git and Python 3.11 or newer to audit a specific commit with `scripts/seed.s
 
 The distribution gate runs as a regular Linux user. Put the installed Rust toolchain from [rust-toolchain.toml](../rust-toolchain.toml), Cargo, a C compiler and linker, Git, Python, Node.js 24, `sh`, `mkfifo`, `unshare` and `ip` on a trusted PATH. Use the actual toolchain binaries so changing HOME cannot trigger a toolchain download. The test scripts also require an executable `/bin/sh`. On Nix, keep the system `/bin/sh` link and include the approved `sh` on PATH.
 
-The host must provide `/proc`, nested unprivileged user namespaces, private network namespaces and executable scratch storage. The build service tests use both pathname and Linux abstract Unix sockets with peer credentials. Keep the [shared host reservation](../docs/build-tools.md) for all children. The script respects the allocated Cargo, test and Rayon limits, defaulting to one each.
+The host must provide `/proc`, nested unprivileged user namespaces, private network namespaces and executable scratch storage. The build service tests use both pathname and Linux abstract Unix sockets with peer credentials. Keep the [shared host reservation](../docs/build-tools.md) for all children. Keep `RUST_TEST_THREADS=1` and `RAYON_NUM_THREADS=1`. Every limit defaults to one.
+
+Only on an explicitly reserved worker, check the available memory, disk, process limits and pressure for the whole process tree before opting in. Set `CARGO_BUILD_JOBS` for compilation and `WATT_SEED_TEST_THREADS` for test execution independently. Each must be a positive integer within the inherited CPU affinity. Keep the reservation through verification.
+
+Cargo runs one test executable at a time. Only the ordinary `ai`, `cli`, `environment`, `guest_coverage`, `measure` and `source_tools` targets can use more than one test thread. Their cases have private mutable workspaces and can share immutable setup in the same process. For these targets, the runner takes the smaller of the requested thread count and the reviewed case count. Above one, it adds `--test-threads=N --show-output --color never` and checks the complete terminal success list as well as executed names and totals. Other invocations stay serial with no arguments.
 
 ### Prepare immutable dependency sources
 
@@ -183,7 +187,7 @@ Preparation checks each compressed archive against Cargo.lock, then copies only 
 
 ### Test a candidate
 
-Set `INVENTORY` and `INVENTORY_SHA256` from the independently reviewed ordinary [test inventory](../scripts/coverage-shards.py) for the exact final Git tree. Its JSON fields are `tree`, `targets` (target names mapped to sorted, unique case names) and `total`. Keep the absolute scratch path short for Unix sockets. Use a private path without whitespace or ancestor Cargo configuration. The optional smoke command checks the namespace, both shell paths, FIFO creation and both Unix socket forms before Cargo. Its two-test dependency-free fixture also invokes the freshly built executable.
+Set `INVENTORY` and `INVENTORY_SHA256` from the independently reviewed ordinary [test inventory](../scripts/coverage-shards.py) for the exact final Git tree. Its JSON fields are `tree`, `targets` (target names mapped to sorted, unique case names) and `total`. Keep the absolute scratch path short for Unix sockets. Use a private path without whitespace or ancestor Cargo configuration. The optional smoke command checks the namespace, both shell paths, FIFO creation and both Unix socket forms before Cargo. Its two-test dependency-free fixture also invokes the freshly built executable. With `WATT_SEED_TEST_THREADS` above one, two additional cases must overlap, including direct output and an expected panic.
 
 ```sh
 scratch=$(mktemp -d /tmp/ws.XXXXXXXX)
@@ -202,7 +206,7 @@ The script verifies the store again and packages committed public blobs and depe
 
 Cargo supplies the matching local CLI to integration tests. The runner excludes host CLI overrides, agent credentials and endpoints, cache settings, compiler wrappers, coverage settings and external test executables. The agent tests use scripted responses and local fixtures. The separate coverage and adapter gates still require their own evidence.
 
-Every extracted file must match the manifest before and after the tests. The script rechecks the archive hash before replacing `target/watt-c0.tar.gz`. Failures preserve the private scratch and the previous archive. On success, keep the private `target/seed-evidence-*/` directory with its platform, command logs, status, timings, inventory, per-command product and test executable digests and `SHA256SUMS`. Compare the archive digest in `result.json` before using the archive. This local check grants no release or deployment authority.
+Every extracted file must match the manifest before and after the tests. The script rechecks the archive hash before replacing `target/watt-c0.tar.gz`. Failures preserve the private scratch and the previous archive. On success, keep the private `target/seed-evidence-*/` directory with its platform, command logs, status, timings, inventory, per-command product and test executable digests and `SHA256SUMS`. The retained `plan.json` records `affinity` (CPU IDs), `build_jobs`, `seed_test_threads` and `parallel_targets` (ordinary target to applied count above one). The `test_threads` string in `platform.json` records the serial environment default. Each `<mode>/<target>.json` contains `names` (sorted), `binary_sha256`, `argv` (absolute executable and any flags), `threads`, `elapsed_ns` (execution only) and `exit`. Compare the archive digest in `result.json` before using the archive. This local check grants no release or deployment authority.
 
 ### Build from the extracted archive
 
