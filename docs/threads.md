@@ -21,10 +21,10 @@ outside this review.
 [WASM2](https://github.com/bytecodealliance/wasm-tools/blob/5d72003c4857150ed8176bcab12c050d8b135b27/crates/wasmparser/src/features.rs#L240-L247),
 tail calls, extended constants and multiple memories. [Build validation](../src/compiler.rs#L68)
 also accepts standard exceptions. Both exclude `THREADS`. The
-[guest compiler](../bootstrap/compiler.watt#L3991) accepts up to 100 memory32
+[guest compiler](../bootstrap/compiler.watt#L3995) accepts up to 100 memory32
 declarations per module, including imports. A memory index selects an
 allocation without granting permission to share it. Neither the
-[instruction encoder](../bootstrap/compiler.watt#L3759) nor the
+[instruction encoder](../bootstrap/compiler.watt#L3763) nor the
 [measurement decoder](../bootstrap/measure.watt#L433) handles atomic instructions.
 
 **Native execution.** [Cargo.toml](../Cargo.toml#L19) pins Wasmtime and
