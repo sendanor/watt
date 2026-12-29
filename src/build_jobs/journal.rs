@@ -154,6 +154,31 @@ pub enum State {
     },
 }
 
+impl State {
+    // Every live worker must have room for the largest possible stop
+    // record, even when another job writes to the journal first. Measure
+    // the actual codec so changes to the evidence stay within the grant.
+    fn stop_reserve(&self) -> Result<usize> {
+        let Self::Bound {
+            leaf,
+            worker: Some(worker),
+        } = self
+        else {
+            return Ok(0);
+        };
+        let maximum = Self::Stopped {
+            leaf: leaf.clone(),
+            evidence: Box::new(StopEvidence {
+                worker: worker.as_ref().clone(),
+                elapsed: std::time::Duration::MAX,
+                captured: Some((u32::MAX, i32::MIN)),
+            }),
+        };
+        let bytes = |state: &Self| serde_json::to_vec(state).map_err(io::Error::other);
+        Ok(bytes(&maximum)?.len().saturating_sub(bytes(self)?.len()))
+    }
+}
+
 /// A terminal envelope contains the caller's canonical receipt and product
 /// manifest. The same bytes must be decoded and checked again by the broker
 /// before granting a read; this component deliberately knows no wire ACL.
@@ -462,12 +487,26 @@ impl Journal {
             .checked_add(32)
             .and_then(|n| n.checked_add(json.len()))
             .ok_or_else(|| invalid("journal size overflow"))?;
-        if length as u64 > self.budget.bytes {
+        let mut charged = length;
+        for record in &next.records {
+            charged = charged
+                .checked_add(record.state.stop_reserve()?)
+                .ok_or_else(|| invalid("journal stop evidence size overflow"))?;
+        }
+        if charged as u64 > self.budget.bytes {
             return Err(refused_before_write(invalid(
                 "journal metadata byte budget exceeded",
             )));
         }
         Ok(json)
+    }
+
+    // A restart may use a smaller metadata grant. Observe an older
+    // binding under that grant, but do not stop the gate without room
+    // to persist its retirement.
+    pub(super) fn check_stop_capacity(&self) -> Result<()> {
+        self.usable()?;
+        self.encode(&self.contents).map(|_| ())
     }
 
     fn commit(&mut self, next: Contents) -> Result<()> {

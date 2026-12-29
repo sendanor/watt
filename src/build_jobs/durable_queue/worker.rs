@@ -290,6 +290,7 @@ impl Project {
             "recovery policy differs"
         );
         let (worker, leaf) = journal.bound_worker(job, expected)?;
+        journal.check_stop_capacity()?;
         let saved: super::SavedInput = serde_json::from_slice(&worker.identity)?;
         let identity = saved.restore(self, journal.record(job, expected)?)?;
         let seal = &worker.seal;

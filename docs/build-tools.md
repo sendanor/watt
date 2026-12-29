@@ -1047,6 +1047,8 @@ The broker records `Admitting` under the ledger lock before activating
 the reservation. A crash during preparation leaves the original submission
 and ticket available for reconciliation. `Starting` records the prepared
 seal before the manager starts. `Bound` adds the observed live generation.
+The metadata budget must leave room for every bound worker's largest
+stop record before dispatch and again before a recovery stop.
 After a verified stop, `Stopped` preserves both records and the retirement
 evidence even when capture fails or a late cancellation prevents publication.
 All four states block queue activation on restart. A complete

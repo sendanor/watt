@@ -362,6 +362,77 @@ fn staged_drift_leaves_prior_journal_and_evidence_intact() -> Result<()> {
 }
 
 #[test]
+fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let input = b"control".to_vec();
+    let mut ticket = binding("generation", journal.allocate_generation()?);
+    ticket.submission = Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+        .chain_update(&input)
+        .finalize()
+        .into();
+    let leaf = LeafIdentity {
+        binding: ticket,
+        plan: Some([5; 32]),
+        unit: "expected.service".into(),
+        invocation: "a".repeat(32),
+        cgroup: "/fixture/expected.service".into(),
+        device: 1,
+        inode: 2,
+        mount: 3,
+        gate_mount: 4,
+        main_pid: 4,
+    };
+    let seal = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
+    journal.queue("generation", ticket)?;
+    journal.admitting("generation", ticket, input.clone())?;
+    journal.plan_worker("generation", &seal, input)?;
+    let planned = journal.contents.clone();
+    journal.bind_worker("generation", &leaf)?;
+    let bound = fs::metadata(scratch.0.join(STATE))?.len();
+    let extra = journal.record("generation", ticket)?.state.stop_reserve()? as u64;
+    assert!(extra > 0);
+    journal.commit(planned)?;
+    let prior = fs::read(scratch.0.join(STATE))?;
+    journal.budget.bytes = bound + extra - 1;
+    let err = journal.bind_worker("generation", &leaf).unwrap_err();
+    assert!(rejected_before_write(&err));
+    assert_eq!(fs::read(scratch.0.join(STATE))?, prior);
+    journal.budget.bytes += 1;
+    journal.bind_worker("generation", &leaf)?;
+    let exact = journal.budget;
+    // Generation ten adds exactly one byte to the journal. That byte
+    // fits in the current snapshot but belongs to the stop reserve.
+    for expected in 2..=9 {
+        assert_eq!(journal.allocate_generation()?, expected);
+    }
+    assert!(rejected_before_write(
+        &journal.allocate_generation().unwrap_err()
+    ));
+    drop(journal);
+
+    let reduced = Journal::open(
+        &scratch.0,
+        B,
+        Budget {
+            bytes: bound,
+            ..LIMIT
+        },
+    )?;
+    reduced.bound_worker("generation", ticket)?;
+    assert!(rejected_before_write(
+        &reduced.check_stop_capacity().unwrap_err()
+    ));
+    drop(reduced);
+    let mut journal = Journal::open(&scratch.0, B, exact)?;
+    journal.check_stop_capacity()?;
+    let retired = Retired::fixture(leaf, std::time::Duration::MAX);
+    journal.mark_retired("generation", &retired, None)?;
+    journal.stopped_worker("generation", &retired)?;
+    Ok(())
+}
+
+#[test]
 fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
     let scratch = Scratch::new()?;
     let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
