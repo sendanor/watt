@@ -100,27 +100,37 @@ COMMANDS
         watt.wasm -- optimize src/main.watt --use lib/math.watt > "$work/optimize"
     grep -Fq '"suite":"checks.watt"' "$work/generate"
     grep -Fq '"file":"lib/math.watt"' "$work/optimize"
-    for operation in generate optimize; do
+    # Keep each selection within 1 MiB and check every tool with the
+    # disk's own compiler, without a Node host.
+    set -- compiler.watt editor.watt shell.watt tools.watt source.watt library.watt
+    index_batch bootstrap index.json "$1" "$2" "$3" "$4"
+    index_batch bootstrap index-source.json "$5" "$6"
+    total=0
+    for file in "$@"; do
+        bytes=$(wc -c < "bootstrap/$file")
+        total=$((total + bytes))
+    done
+    if [ "$total" -gt 1048576 ]; then
+        index_too_large "$@"
+    fi
+    for operation in generate optimize index.json index-source.json; do
         if [ -f "$work/$operation.first" ]; then
             cmp "$work/$operation.first" "$work/$operation"
         else
             cp "$work/$operation" "$work/$operation.first"
         fi
     done
-    # Check every tool with the disk's own compiler, without a Node host.
-    shell index compiler.watt editor.watt shell.watt tools.watt source.watt library.watt --json > "$work/index.json"
-    for name in compiler editor shell tools source library; do
-        digest=$(sha256sum "bootstrap/$name.watt" | cut -d' ' -f1)
-        grep -Fq "\"$name.watt\":\"$digest\"" "$work/index.json"
-    done
-    shell test checks.watt --impl math.watt | grep -Fx 'PASS test_add#2 (1)'
+    shell test checks.watt --impl math.watt > "$work/impl"
+    grep -Fx 'PASS test_add#2 (1)' "$work/impl"
     shell test --emit-wasm checks.watt -o checks.wasm
     "$watt" disk cat "$disk" checks.wasm > "$work/checks.wasm"
-    "$watt" test "$work/checks.wasm" --target examples/agent/math.watt | grep -Fx 'PASS test_add#2 (1)'
+    "$watt" test "$work/checks.wasm" --target examples/agent/math.watt > "$work/native"
+    grep -Fx 'PASS test_add#2 (1)' "$work/native"
     shell cat square.json > "$work/report.json"
     grep -Fq '"test_square"' "$work/report.json"
     shell test --emit-wasm copy.watt -o separate.wasm --report separate.json
-    shell test separate.wasm --target square.wasm | grep -Fx 'PASS test_square (1)'
+    shell test separate.wasm --target square.wasm > "$work/target"
+    grep -Fx 'PASS test_square (1)' "$work/target"
     shell cat separate.json > "$work/separate.json"
     cmp "$work/report.json" "$work/separate.json"
     "$watt" disk cat "$disk" square-tests.wasm > "$work/paired.wasm"
@@ -141,6 +151,47 @@ COMMANDS
     echo 'PASS mutant rejected'
 }
 
+# Compare the guest pins with the exact bytes selected for this batch.
+index_batch() (
+    dir=$1
+    report=$2
+    shift 2
+    shell index "$@" --json > "$work/$report"
+    for file in "$@"; do
+        digest=$(sha256sum "$dir/$file")
+        grep -Fq "\"$file\":\"${digest%% *}\"" "$work/$report"
+    done
+)
+
+index_too_large() (
+    # The revision covers the entire disk, including non-source files.
+    "$watt" disk snapshot "$disk" --paths > "$work/index.before"
+    status=0
+    shell index "$@" --json > "$work/index.out" 2> "$work/index.err" || status=$?
+    test "$status" = 2
+    test ! -s "$work/index.out"
+    grep -Fq 'workspace exceeds 1 MiB' "$work/index.err"
+    "$watt" disk snapshot "$disk" --paths > "$work/index.after"
+    cmp "$work/index.before" "$work/index.after"
+)
+
+# Keep synthetic files off the two restart paths. Only the combined
+# selection crosses 1 MiB when one space is appended to the second file.
+index_boundary() (
+    disk="$work/index-limit.wdisk"
+    cp "$work/image.wdisk" "$disk"
+    for name in left right; do
+        printf '%-524288s' "(module (func (export \"$name\")))" > "$work/$name.watt"
+        test "$(wc -c < "$work/$name.watt")" -eq 524288
+        "$watt" disk put "$disk" "$name.watt" "$work/$name.watt"
+    done
+    index_batch "$work" index-limit.json left.watt right.watt
+    printf ' ' >> "$work/right.watt"
+    test "$(wc -c < "$work/right.watt")" -eq 524289
+    "$watt" disk put "$disk" right.watt "$work/right.watt"
+    index_too_large left.watt right.watt
+)
+
 disk="$work/image.wdisk"
 seed_disk "$disk"
 exercise
@@ -148,6 +199,7 @@ cp "$disk" "$work/restarted.wdisk"
 disk="$work/restarted.wdisk"
 exercise
 cmp "$work/image.wdisk" "$disk"
+index_boundary
 
 disk="$work/tree"
 seed_disk --dir "$disk"
@@ -161,5 +213,6 @@ disk="$work/checkout"
 test "$(shell run linked.wasm)" = 8
 exercise
 diff -r "$work/tree/files" "$disk/files"
+(cd "$work" && sha256sum index.json index-source.json index-limit.json)
 cp "$work/inputs.sha256" target/mvp2-inputs.sha256
 echo "PASS offline guest bootstrap, shell, local linking, suites and both restarts"
