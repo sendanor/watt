@@ -54,6 +54,7 @@ def report(text, paths):
         require(path in paths and path not in records, f"unexpected source: {path}")
         totals, hits = {}, {}
         functions, counts = Counter(), Counter()
+        called = 0
         for row in lines[1:]:
             key, _, value = row.partition(":")
             if key in ("LF", "LH", "FNF", "FNH"):
@@ -63,6 +64,8 @@ def report(text, paths):
                 value, name = value.split(",", 1)
                 require(name and int(value) >= 0, f"invalid function: {path}")
                 (functions if key == "FN" else counts)[name] += 1
+                if key == "FNDA" and int(value) > 0:
+                    called += 1
             if key == "DA":
                 line, count, *_ = value.split(",")
                 require(int(line) not in hits, f"duplicate line: {path}")
@@ -71,7 +74,7 @@ def report(text, paths):
                 f"incomplete totals: {path}")
         # LLVM totals combine instantiations and co-located functions.
         # FN and FNDA still have to pair exactly, including duplicates.
-        require(functions and functions == counts and
+        require(functions and functions == counts and totals["FNH"] <= called and
                 0 <= totals["FNH"] <= totals["FNF"] <= sum(functions.values()) and
                 0 <= totals["LH"] <= totals["LF"], f"invalid counters: {path}")
         if paths[path]:
@@ -279,29 +282,52 @@ def pair_export(stage, groups):
 
 
 def run_pair(binary, stage, settings):
-    # The test runner launches its own CLI children. Keep the whole family
-    # in the dedicated process group until it exits or the guard fires.
+    # A Python signal handler that raises inside Popen can lose the new
+    # process before it is assigned. Latch cancellation from before spawn
+    # through wait, then tear down the new session from the owning thread.
+    pending = None
+
+    def cancel(signum, _frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum
+
+    def check_cancelled():
+        if pending is not None:
+            raise SystemExit(128 + pending)
+
     deadline = time.monotonic() + 90
-    with (stage / "pair.log").open("xb") as log:
-        proc = subprocess.Popen([binary, "--exact", *CASES, "--test-threads=1", "--show-output"],
-                                stdout=log, env=settings, start_new_session=True, pass_fds=(9,))
-        try:
-            while True:
-                resource_guard(Path.cwd(), stage)
-                require(time.monotonic() < deadline, "environment deadline")
-                try:
-                    code = proc.wait(timeout=.25)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-        except BaseException:
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
-            raise
+    previous = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            previous[sig] = signal.signal(sig, cancel)
+        with (stage / "pair.log").open("xb") as log:
+            check_cancelled()
+            proc = subprocess.Popen([binary, "--exact", *CASES, "--test-threads=1", "--show-output"],
+                                    stdout=log, env=settings, start_new_session=True, pass_fds=(9,))
+            try:
+                while True:
+                    check_cancelled()
+                    resource_guard(Path.cwd(), stage)
+                    require(time.monotonic() < deadline, "environment deadline")
+                    try:
+                        code = proc.wait(timeout=.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                # The unreaped session leader keeps this group ID reserved.
+                # Never target a PID after a successful wait.
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    check_cancelled()
     (stage / "pair.status").write_text(f"{code}\n")
     require(code == 0 and time.monotonic() < deadline, "environment failure or deadline")
     return proc.pid

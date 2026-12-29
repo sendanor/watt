@@ -29,6 +29,7 @@ class Admission(unittest.TestCase):
             self.assertEqual(gate["report"](one + two, paths)[path], {1: 1})
             for bad in ("", two, one + one, one.replace("FNH:1", "FNH:0"),
                         one.replace("LH:1", "LH:0"), one.replace("DA:1,1", "DA:1,0"),
+                        one.replace("FNDA:1,fixture", "FNDA:0,fixture"),
                         one.replace("FNDA:1,fixture\n", ""), one.replace("FN:1,fixture", "FN:1,stale"),
                         one.replace("FNF:1\n", ""), one.replace("LF:1\n", "")):
                 with self.assertRaises(ValueError):

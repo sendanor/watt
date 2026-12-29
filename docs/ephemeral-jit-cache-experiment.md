@@ -117,6 +117,9 @@ It never runs the full 36-launch original integration test.
 The integration gate requires two independently compiled scopes for one
 clean revision. Run the synthetic admission tests with
 `python3 -IB scripts/test-coverage-jit.py` before allocating a worker.
+Run `python3 -IB scripts/test-coverage-jit-lifecycle.py` on Linux to check
+that an interrupted launcher reaps its child and releases the scratch lock
+both during startup and while a job is active.
 The supplementary driver is designed to run inside the coverage
 launcher with its private scratch lock, ordinary receipt and fresh
 feature target. Integration requires the launcher to call both the
