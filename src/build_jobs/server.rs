@@ -711,3 +711,9 @@ pub fn serve(path: &Path) -> Result<()> {
 #[cfg(test)]
 #[path = "../../tests/unit/build_server.rs"]
 mod tests;
+
+// Shared test helper. The only entry point lives in a separate, explicitly
+// selected operator test. No production binary includes this module.
+#[cfg(test)]
+#[path = "../../tests/build-service/containment/broker_fixture.rs"]
+pub mod broker_fixture;

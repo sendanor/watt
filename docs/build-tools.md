@@ -1054,9 +1054,10 @@ reopen, generation high-water after an unused allocation, exclusive lock,
 conflicting transitions, different project/epoch binding, malformed and
 interrupted state, live state replacement, symlink/root replacement and
 explicit metadata limits. Run the `journal::tests` native unit filter on a
-matching candidate. Operational acceptance still needs the actual broker,
-supervisor and product store integration, a process-crash/restart test with
-real worker receipts, and independent exact profile inventory checks.
+matching candidate. The [separate operator proof](../tests/build-service/containment/BROKER.md)
+requires a verified capped service volume. It checks broker reconstruction
+in one process. Operational acceptance still needs this physical proof,
+real process-crash recovery and independent exact profile inventory checks.
 
 ### Required external worker containment (operator contract; not implemented)
 
