@@ -35,7 +35,7 @@ export function d1(database) {
   }
   return {
     prepare,
-    async batch(statements) {
+    async batch(statements, signal) {
       // As in D1, either every statement commits or none does. Reject
       // statements from another connection before starting a transaction.
       const actions = statements.map(statement => {
@@ -43,6 +43,8 @@ export function d1(database) {
         if (!action) throw Error("Invalid database batch statement");
         return action;
       });
+      // Once begun, the synchronous transaction owns commit or rollback.
+      signal?.throwIfAborted();
       return transaction(database, () => actions.map(action => action()));
     },
   };

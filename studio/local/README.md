@@ -142,6 +142,10 @@ bearer grants expire after 24 hours and remain independent of browser
 sessions. The local server has no OAuth discovery or callbacks for cloud
 clients. Do not forward the local port to the Internet.
 
+When the local listener detects a disconnect, it discards a pending disk
+write before SQLite starts its transaction. An active transaction completes
+atomically. Reload the workspace revision before retrying an interrupted write.
+
 ### Check saved source from a local MCP client
 
 Use a read-only token and call the `check` tool with a saved `.watt` or
