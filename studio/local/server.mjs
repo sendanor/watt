@@ -114,13 +114,26 @@ export function listener(context) {
         return;
       }
       const origin = "http://" + host;
-      const options = { method: incoming.method, headers: incoming.headers };
+      const controller = new AbortController();
+      outgoing.once("close", () => {
+        if (!outgoing.writableFinished) controller.abort();
+      });
+      const options = { method: incoming.method, headers: incoming.headers, signal: controller.signal };
       if (!["GET", "HEAD"].includes(incoming.method)) {
         options.body = Readable.toWeb(incoming);
         options.duplex = "half";
       }
       const request = new Request(origin + incoming.url, options);
-      const response = await localHandler({ ...context, origin })(request);
+      const { DB } = context.env;
+      const env = {
+        ...context.env,
+        DB: { ...DB, batch: statements => DB.batch(statements, request.signal) },
+      };
+      const response = await localHandler({ ...context, env, origin })(request);
+      if (outgoing.destroyed) {
+        await response.body?.cancel();
+        return;
+      }
       outgoing.writeHead(response.status, Object.fromEntries(response.headers));
       if (response.body) {
         const stream = Readable.fromWeb(response.body);

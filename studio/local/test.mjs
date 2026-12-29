@@ -224,6 +224,138 @@ test("real loopback HTTP listener preserves login and shared Studio API over res
   }
 });
 
+test("disconnecting a Studio or MCP write before SQLite begins leaves the revision available", { timeout: 10000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-disconnect-"));
+  const statePath = join(root, "state");
+  const token = initialize(statePath);
+  const state = openState(statePath);
+  const { DB } = state.env;
+  let nextBatch;
+  let pending;
+  const env = {
+    ...state.env,
+    DB: {
+      ...DB,
+      async batch(statements, signal) {
+        const batch = nextBatch;
+        if (!batch) return DB.batch(statements, signal);
+        nextBatch = undefined;
+        batch.waiting.resolve();
+        await batch.resume.promise;
+        try {
+          const result = await DB.batch(statements, signal);
+          batch.finished.resolve(null);
+          return result;
+        } catch (error) {
+          batch.finished.resolve(error);
+          throw error;
+        }
+      },
+    },
+  };
+  const server = listener({ ...state, env, modules: {}, publicRoot: root });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const port = server.address().port;
+    const base = "http://127.0.0.1:" + port;
+    const jsonHeaders = { Origin: base, "Content-Type": "application/json", Connection: "close" };
+    const call = (path, body, headers = {}) => fetch(base + path, {
+      method: "POST", headers: { ...jsonHeaders, ...headers }, body: JSON.stringify(body),
+    });
+    const login = await call("/api/local/sign-in", { token });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    const session = await fetch(base + "/api/local/session", { headers: { Cookie: cookie, Connection: "close" } });
+    assert.equal(session.status, 200);
+    const { profile } = await session.json();
+    const browser = { Cookie: cookie, "X-Watt-Studio": "1", "X-Watt-Profile": profile };
+    const issue = await call("/api/studio", { action: "connect", label: "Disconnect fixture", writable: true }, browser);
+    assert.equal(issue.status, 200);
+    const bearer = { Authorization: "Bearer " + (await issue.json()).token };
+    const workspace = async () => {
+      const response = await call("/api/studio", { action: "workspace" }, browser);
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const write = (source, revision) => ({ path: "disconnect.wat", source, revision });
+    const endpoints = [
+      { path: "/api/studio", headers: browser, body: args => ({ action: "write_source", ...args }) },
+      { path: "/api/mcp", headers: bearer, body: args => ({
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "write_source", arguments: args },
+      }) },
+    ];
+    const initial = "(module)";
+    const seed = await call("/api/studio", endpoints[0].body(write(initial, 0)), browser);
+    assert.equal(seed.status, 200);
+    assert.equal((await seed.json()).revision, 1);
+
+    for (const [index, endpoint] of endpoints.entries()) {
+      const before = await workspace();
+      const source = `(module (func (result i32) i32.const ${index + 1}))`;
+      const body = endpoint.body(write(source, before.revision));
+      const bytes = Buffer.from(JSON.stringify(body));
+      // Send syntactically complete JSON, but close before the declared HTTP
+      // body ends. A received JSON prefix must never authorize a disk write.
+      await new Promise((resolve, reject) => {
+        let aborting = false;
+        server.once("request", (incoming, outgoing) => {
+          let received = 0;
+          incoming.on("data", chunk => {
+            received += chunk.length;
+            if (received !== bytes.length) return;
+            aborting = true;
+            request.destroy();
+          });
+          outgoing.once("close", () => {
+            if (aborting) resolve();
+            else reject(Error("Connection closed before the complete JSON prefix reached the server"));
+          });
+        });
+        const request = httpRequest({ host: "127.0.0.1", port, path: endpoint.path,
+          method: "POST", headers: { ...jsonHeaders, ...endpoint.headers, "Content-Length": bytes.length + 1 } });
+        request.on("error", error => { if (!aborting) reject(error); });
+        request.end(bytes);
+      });
+
+      assert.deepEqual(await workspace(), before);
+
+      // Send a complete request this time. The shared service has prepared
+      // a write batch, but the real SQLite adapter has not started it.
+      pending = { waiting: Promise.withResolvers(), resume: Promise.withResolvers(), finished: Promise.withResolvers() };
+      nextBatch = pending;
+      const closed = Promise.withResolvers();
+      server.once("request", (_incoming, outgoing) => outgoing.once("close", closed.resolve));
+      const request = httpRequest({ host: "127.0.0.1", port, path: endpoint.path,
+        method: "POST", headers: { ...jsonHeaders, ...endpoint.headers, "Content-Length": bytes.length } });
+      request.on("error", () => {});
+      request.end(bytes);
+      await pending.waiting.promise;
+      request.destroy();
+      await closed.promise;
+      pending.resume.resolve();
+      const cancellation = await pending.finished.promise;
+      assert.equal(cancellation?.name, "AbortError");
+      assert.deepEqual(await workspace(), before);
+
+      const recovered = await call(endpoint.path, body, endpoint.headers);
+      assert.equal(recovered.status, 200);
+      const result = await recovered.json();
+      const revision = index === 0 ? result.revision : result.result?.structuredContent?.revision;
+      assert.equal(revision, before.revision + 1);
+      const after = await workspace();
+      assert.equal(after.revision, revision);
+      assert.equal(after.files["disconnect.wat"], source);
+    }
+  } finally {
+    pending?.resume.resolve();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    state.database.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("normal-host nobody UID is denied; restricted namespace requires exact mapping and a canonical mapped-user private anchor", () => {
   const owner = 1000, nobody = 65534;
   const entry = (path, uid, mode, canonical = path) => ({
