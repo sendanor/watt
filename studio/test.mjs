@@ -6973,3 +6973,45 @@ test("Studio's fixed benchmark report allowance counts UTF-8 bytes", () => {
 
 import { indexTransferTests } from "./test-index-transfer.mjs";
 indexTransferTests({ modules, env, post, dir });
+
+test("only the host grants program memory to Studio and MCP runs", async () => {
+  const key = "WATT_STUDIO_PROGRAM_MEMORY_BYTES";
+  const owner = "memory-grant";
+  const path = "grow.wat";
+  const files = {
+    "grow.wat": '(module (memory 0) (func (export "main") (result i32) i32.const 1 memory.grow))',
+  };
+  const bytes = compile(modules.compiler, files, "grow.wat");
+  await commit(env.DB, owner, {
+    revision: 0, files, directories: [], artifacts: { "grow.wasm": encode(bytes) },
+  });
+  const before = storedDisk(owner);
+  assert.throws(() => hostPolicy(modules, { [key]: 65536 }), new RegExp(key));
+  const empty = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
+  assert.throws(() => runtimeExports({ module: empty, programMemoryBytes: 65536 }),
+    /Runtime does not support WATT_STUDIO_PROGRAM_MEMORY_BYTES/);
+  const action = { action: "shell", raw: "run grow.wasm", revision: 1, [key]: "65537" };
+  const invalid = await rpc("tools/call", {
+    name: "run", arguments: { path, [key]: "65537" },
+  }, owner);
+  assert.equal(invalid.error.code, -32602);
+  async function check(output) {
+    const shell = await post(action, owner, "/api/studio", { [key]: "65537" });
+    assert.deepEqual(shell, { revision: 1, passed: true, output });
+    const run = await tool("run", { path }, owner);
+    assert.equal(run.isError, false);
+    assert.equal(run.structuredContent.revision, 1);
+    assert.equal(run.structuredContent.output, output);
+    assert.deepEqual(storedDisk(owner), before);
+  }
+  assert.equal(Object.hasOwn(env, key), false);
+  try {
+    for (const limit of [65535, 65536, 65537, 65535]) {
+      env[key] = String(limit);
+      await check(limit < 65536 ? "-1" : "0");
+    }
+  } finally {
+    delete env[key];
+  }
+  await check("0");
+});
