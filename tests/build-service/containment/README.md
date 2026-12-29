@@ -271,3 +271,40 @@ Keep the private ledger, charged copy, journal, pre-stop bound copy, starting
 seal, dispatch identity, scratch, output and process status for review. Never
 reuse this disposable ledger, infer release from the manager disappearing or
 treat the unverified scratch module as a successful job.
+
+### Opt-in settlement of a freshly recovered loss
+
+A separate experiment tests the journal and ledger transition after a
+**confirmed** controller loss. Keep the same physical reservation and
+all of the loss probe prerequisites above. Use a new disposable private
+directory with exclusive operator access and enough additional storage for
+the archive. Authorize moving the new synthetic source and provisional
+module into its private archive before starting the probe. Never point
+this experiment at historical work, retained products or an existing
+ledger. The original loss-only mode still leaves its reservation charged.
+
+Pin the exact provisional scalar module as `WATT_LOSS_MODULE_SHA256` using
+a reviewed independent build of the same `main.watt` source. The controller
+checks its bytes for evidence retention. This does not certify a successful
+build. With that variable exported, run only the coordinator.
+
+```sh
+WATT_SUPERVISOR_PROOF=1 WATT_CONTROLLER_LOSS_PROOF=1 \
+  WATT_LOSS_SETTLEMENT_PROOF=1 "$PROOF"
+```
+
+The replacement process must still hold the original in-memory stop proof
+and the same exclusive journal. It preserves both journal snapshots, the
+charged ledger, launch seal, dispatch identity, input and provisional result
+in `archive`. It verifies the complete inventory, file identities, mount,
+ownership and digests before disposition. A wrong archive digest must leave
+the stopped journal and ledger unchanged. Two successful authorization
+checks permit recording one failed job and removing only its original
+active claim. A second attempt must fail. The coordinator independently
+reopens the journal and ledger and verifies the archive, empty work, profiles
+and product store, unchanged store charge and one failed receipt with no
+exit code or artifacts. Require the final events `verified-loss-settlement`
+and `verified-loss-reopen`, status zero and retained private evidence.
+
+This probe uses a fixture-specific failed envelope and the internal journal
+and pool APIs. It does not expose a broker command or restore client grants.
