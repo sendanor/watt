@@ -1,0 +1,466 @@
+//! Operator-selected durable local source builds. No client can create or
+//! reopen a journal, choose a tool or authorize a different generation.
+use super::*;
+use crate::build_jobs::{
+    broker::Flight, generation_supervisor as manager, journal, local::Connection, Identity,
+    SupervisedBuild,
+};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::Ordering;
+use std::thread;
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Tool {
+    path: PathBuf,
+    sha256: String,
+}
+
+fn hash(text: &str) -> Result<[u8; 32]> {
+    ensure!(
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|v| v.is_ascii_digit() || matches!(v, b'a'..=b'f')),
+        "expected lowercase SHA-256"
+    );
+    let mut out = [0; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(out)
+}
+
+impl Tool {
+    fn open(&self) -> Result<manager::Tool> {
+        Ok(manager::Tool::open(&self.path, hash(&self.sha256)?)?)
+    }
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Settings {
+    // Changing initialize to open does not change the authorized worker.
+    #[serde(skip_serializing)]
+    action: String,
+    journal: PathBuf,
+    journal_bytes: u64,
+    products: PathBuf,
+    #[serde(deserialize_with = "object")]
+    systemctl: Tool,
+    #[serde(deserialize_with = "object")]
+    systemd_run: Tool,
+    cpu_percent: u32,
+    control_ms: u64,
+    stop_ms: u64,
+    trust: String,
+}
+
+pub(super) fn settings<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<Settings>, D::Error> {
+    object(input).map(Some)
+}
+
+impl Settings {
+    fn limits(&self, config: &Config) -> Result<manager::Limits> {
+        let grants = &config.grants;
+        ensure!(
+            self.trust == "cooperative-user-manager"
+                && matches!(self.action.as_str(), "initialize" | "open")
+                && config.immutable_source
+                && config.saved_test.is_none()
+                && !grants.test
+                && !grants.pull
+                && grants.read
+                && grants.build == grants.cancel
+                && (grants.build || self.action == "open"),
+            "expected explicit supervised source-build or read-only restart authority"
+        );
+        let time = config.limits.time_ms;
+        let worker = &config.admission.worker;
+        let cpus = cpus(&worker.cpus)?;
+        // The sealed companion gate bounds its own exchange to one minute.
+        ensure!(
+            time <= 60_000
+                && self.stop_ms > 0
+                && self.stop_ms <= time
+                && self.control_ms > 0
+                && self.control_ms <= time
+                && self.cpu_percent > 0
+                && u64::from(self.cpu_percent) <= u64::try_from(cpus.len())? * 100
+                && self.journal_bytes > 0,
+            "invalid supervised worker or journal budget"
+        );
+        Ok(manager::Limits {
+            cpu_percent: self.cpu_percent,
+            memory_bytes: worker.memory_bytes,
+            tasks: config.admission.host.tasks,
+            runtime: Duration::from_millis(time),
+            stop: Duration::from_millis(self.stop_ms),
+        })
+    }
+
+    fn binding(&self) -> Result<journal::Binding> {
+        Ok(Sha256::new_with_prefix(b"watt-local-generation-gate-v1\0")
+            .chain_update(serde_json::to_vec(self)?)
+            .finalize()
+            .into())
+    }
+
+    fn separate(&self, config: &Config, path: &Path, compiler: &Path) -> Result<()> {
+        let mount = fd_mount_id(&pin_path(&config.scratch)?)?;
+        let roots = [&self.journal, &self.products];
+        let tools = [&self.systemctl.path, &self.systemd_run.path];
+        for (i, root) in roots.iter().enumerate() {
+            checked_private_root(root)?;
+            ensure!(
+                fd_mount_id(&pin_path(root)?)? == mount,
+                "durable storage crosses the admission mount"
+            );
+            for other in roots[..i].iter().copied().chain([
+                &config.scratch,
+                &config.output,
+                &config.profiles,
+                &config.source,
+                &config.admission.ledger,
+                &config.socket,
+                &self.systemctl.path,
+                &self.systemd_run.path,
+            ]) {
+                disjoint(root, other)?;
+            }
+            disjoint(root, path)?;
+            disjoint(root, compiler)?;
+        }
+        for tool in tools {
+            for root in [
+                &config.scratch,
+                &config.output,
+                &config.profiles,
+                &config.source,
+                &config.admission.ledger,
+            ] {
+                disjoint(root, tool)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn attach(&self, project: &mut Project, policy: &Policy) -> Result<()> {
+        let binding = policy.journal_binding(project)?;
+        let budget = journal::Budget {
+            bytes: self.journal_bytes,
+            jobs: project.limits.jobs,
+        };
+        let products = policy.retained_root()?;
+        let store = match self.action.as_str() {
+            "initialize" => {
+                ensure!(
+                    fs::read_dir(products)?.next().is_none(),
+                    "retained store must be empty"
+                );
+                journal::Journal::initialize(&self.journal, binding, budget)?
+            }
+            "open" => journal::Journal::open(&self.journal, binding, budget)?,
+            _ => anyhow::bail!("unknown durable action"),
+        };
+        let expected = store
+            .records()?
+            .iter()
+            .filter(|record| matches!(record.state, journal::State::WorkerTerminal { .. }))
+            .map(|record| std::ffi::OsString::from(format!("receipt-{}", record.job)))
+            .collect::<BTreeSet<_>>();
+        let actual = fs::read_dir(products)?
+            .map(|item| item.map(|entry| entry.file_name()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
+        ensure!(actual == expected, "retained store differs from journal");
+        // Attach verifies retirement against the original ledger. Never
+        // replay, release or synthesize a receipt on unresolved history.
+        project.attach_durable_queue(policy, store)?;
+        project.restore_durable_history(policy)
+    }
+}
+
+fn disjoint(left: &Path, right: &Path) -> Result<()> {
+    ensure!(
+        !left.starts_with(right) && !right.starts_with(left),
+        "overlapping durable service paths"
+    );
+    Ok(())
+}
+
+// The file must keep both its contents and inode throughout this service
+// lifetime. A restart gets an independently authorized session.
+struct Authority<'a> {
+    path: &'a Path,
+    pin: File,
+    original: Vec<u8>,
+    changed: (i64, i64),
+}
+
+impl<'a> Authority<'a> {
+    fn open(path: &'a Path) -> Result<(Self, Config)> {
+        let pin = pin_path(path)?;
+        let meta = pin.metadata()?;
+        let original = private_config_bytes(path)?;
+        let mut json = serde_json::Deserializer::from_slice(&original);
+        let config = object(&mut json)?;
+        json.end()?;
+        let this = Self {
+            path,
+            pin,
+            original,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        };
+        this.check()?;
+        Ok((this, config))
+    }
+    fn check(&self) -> Result<()> {
+        let metadata = pin_path(self.path)?.metadata()?;
+        ensure!(
+            id(&metadata) == id(&self.pin.metadata()?)
+                && (metadata.ctime(), metadata.ctime_nsec()) == self.changed
+                && private_config_bytes(self.path)? == self.original,
+            "durable build authority changed"
+        );
+        Ok(())
+    }
+}
+
+struct Controller<'a> {
+    config: &'a Config,
+    authority: Authority<'a>,
+    policy: Policy,
+    budget: Budget,
+    worker: manager::Tool,
+    manager: Option<manager::Supervisor>,
+    limits: manager::Limits,
+    socket: Connection,
+}
+
+impl Controller<'_> {
+    fn observe(&self) -> Result<Available> {
+        self.config
+            .admission
+            .host
+            .available(&self.budget, &self.config.scratch)
+    }
+
+    fn authorize(&self, flight: &Flight, identity: &Identity, pipe: &mut File) -> Result<()> {
+        self.authority.check()?;
+        self.socket.check()?;
+        ensure!(
+            self.config.grants.build
+                && serde_json::to_vec(identity)? == serde_json::to_vec(&flight.identity)?,
+            "supervised build identity changed"
+        );
+        let input = snapshot::capture(
+            &self.config.source,
+            Path::new(&identity.entry),
+            identity.limits.files,
+            identity.limits.input_bytes,
+        )?;
+        ensure!(
+            input.entry == identity.entry && input.digest == identity.snapshot,
+            "supervised source changed"
+        );
+        // Policy checks the service limits and quota. Recheck free space
+        // for cooperative storage without touching the locked journal.
+        self.observe()?;
+        self.authority.check()?;
+        self.socket.check()?;
+        ensure!(connected(pipe)?, "service supervisor disconnected");
+        Ok(())
+    }
+
+    fn attempt(&self, worker: &mut Project, flight: &Flight, mut pipe: File) -> Result<bool> {
+        let available = self.observe()?;
+        let mut grant = |identity: &Identity| self.authorize(flight, identity, &mut pipe);
+        let mut run = SupervisedBuild {
+            policy: &self.policy,
+            supervisor: self
+                .manager
+                .as_ref()
+                .context("missing supervised launch grant")?,
+            worker: &self.worker,
+            gate: &self.worker,
+            limits: self.limits,
+            cancelled: &flight.cancelled,
+            check_grant_and_quota: &mut grant,
+        };
+        flight.attempt(worker, &available, &mut run)
+    }
+
+    fn poll(
+        &self,
+        pipe: &mut File,
+        endpoint: &mut Endpoint,
+        broker: &mut Broker,
+        session: &Session,
+    ) -> Result<()> {
+        while connected(pipe)? {
+            self.authority.check()?;
+            match endpoint.tick(broker, session, &self.policy, || self.observe()) {
+                Ok(()) => {}
+                Err(error) if busy(&error) => {
+                    pause();
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            if let Some((flight, mut worker)) = broker.begin_flight(session, &self.policy)? {
+                let pending = thread::scope(|scope| -> Result<_> {
+                    let control = pipe.try_clone()?;
+                    let task = thread::Builder::new()
+                        .spawn_scoped(scope, || self.attempt(&mut worker, &flight, control))?;
+                    let serving = (|| -> Result<bool> {
+                        while !task.is_finished() {
+                            if !connected(pipe)? {
+                                return Ok(false);
+                            }
+                            self.authority.check()?;
+                            endpoint.tick_with(
+                                broker,
+                                session,
+                                &self.policy,
+                                || self.observe(),
+                                Some(&flight),
+                            )?;
+                            pause();
+                        }
+                        Ok(true)
+                    })();
+                    if !matches!(serving, Ok(true)) {
+                        flight.interrupt();
+                    }
+                    let outcome = task
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("supervised build thread failed"))?;
+                    Ok((serving?, outcome))
+                });
+                let queued = worker.pending.is_some();
+                broker.finish_flight(&flight, worker)?;
+                let (serving, outcome) = pending?;
+                if !serving {
+                    break;
+                }
+                match outcome {
+                    Ok(_) => {}
+                    Err(error)
+                        if queued && (busy(&error) || flight.cancelled.load(Ordering::Acquire)) => {
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            pause();
+        }
+        Ok(())
+    }
+}
+
+fn busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+}
+fn pause() {
+    thread::sleep(Duration::from_millis(2));
+}
+
+pub(super) fn serve(path: &Path) -> Result<()> {
+    let (authority, config) = Authority::open(path)?;
+    let settings = config.durable.as_ref().context("missing durable grant")?;
+    let limits = settings.limits(&config)?;
+    config.settings().check()?;
+    let mut pipe = supervisor(io::stdin())?;
+    ensure!(
+        connected(&mut pipe)?,
+        "build supervisor disconnected at startup"
+    );
+    let compiler = std::env::current_exe()?;
+    config.paths(path, &compiler)?;
+    settings.separate(&config, path, &compiler)?;
+    // A generation inherits this exact affinity. Decline an impossible
+    // service before a client can leave a ticket in its journal.
+    let affinity = rustix::thread::sched_getaffinity(None)?;
+    let actual = (0..rustix::thread::CpuSet::MAX_CPU)
+        .filter(|&cpu| affinity.is_set(cpu))
+        .map(u32::try_from)
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+    ensure!(
+        actual == cpus(&config.admission.worker.cpus)?,
+        "service affinity differs from the supervised reservation"
+    );
+    let worker = manager::Tool::open(&compiler, hash(&config.compiler_sha256)?)?;
+    let mut project = config.project(compiler)?;
+    let (policy, budget) = config.admission.policy(&config.profiles)?;
+    let host = &config.admission.host;
+    let unit = host
+        .service_unit
+        .as_ref()
+        .context("durable service requires a capped controller")?;
+    let policy = policy
+        .service_unit(unit.capture(
+            host,
+            &config.admission.worker,
+            &config.scratch,
+            &config.profiles,
+            &budget,
+        )?)?
+        .enforce()?
+        .retained_products(settings.products.clone())?
+        .bind_activation(settings.binding()?)?;
+    let scratch = claim_scratch(&config.scratch)?;
+    let profiles = claim_scratch(&config.profiles)?;
+    host.available(&budget, &config.scratch)?;
+    let ctl = settings.systemctl.open()?;
+    let launcher = settings.systemd_run.open()?;
+    let manager = if config.grants.build {
+        authority.check()?;
+        Some(manager::Supervisor::connect(
+            manager::Trust::CooperativeUserManager,
+            ctl,
+            launcher,
+            Duration::from_millis(settings.control_ms),
+        )?)
+    } else {
+        None
+    };
+    authority.check()?;
+    ensure!(
+        connected(&mut pipe)?,
+        "build supervisor disconnected before activation"
+    );
+    settings.attach(&mut project, &policy)?;
+    let mut broker = Broker::new(1, 1)?;
+    let session = session(&mut broker, &config, project)?;
+    let mut endpoint = Endpoint::bind(&config.socket, config.settings())?;
+    let controller = Controller {
+        config: &config,
+        authority,
+        policy,
+        budget,
+        worker,
+        manager,
+        limits,
+        socket: endpoint.witness()?,
+    };
+    let result = controller.poll(&mut pipe, &mut endpoint, &mut broker, &session);
+    drop(endpoint);
+    let revoked = broker.revoke(&session);
+    drop(broker);
+    result?;
+    revoked?;
+    check_empty(&scratch, &config.scratch)?;
+    check_empty(&profiles, &config.profiles)?;
+    ensure!(
+        matches!(fs::symlink_metadata(&config.socket), Err(e) if e.kind() == io::ErrorKind::NotFound),
+        "cannot confirm build socket removal"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/build_activation.rs"]
+mod tests;

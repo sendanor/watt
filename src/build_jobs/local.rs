@@ -6,7 +6,7 @@
 //! Each connection sends exactly one JSON document and half-closes.
 //! Requests are never automatically retried after an ambiguous disconnect.
 use super::admission::{checked_private_root, descriptor, pin_path, Available};
-use super::broker::{Broker, Request, Response, Session};
+use super::broker::{Broker, Flight, Request, Response, Session};
 use super::reserved::Policy;
 use super::Unconfirmed;
 use anyhow::{ensure, Context, Result};
@@ -29,7 +29,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         ensure!(
             self.message_bytes > 0
                 && self.clients > 0
@@ -113,7 +113,7 @@ impl Connection {
         Ok(client)
     }
 
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         ensure!(
             parent(&self.path)? == self.parent && socket_id(&self.path)? == self.socket,
             "build endpoint changed"
@@ -315,12 +315,30 @@ impl Endpoint {
         })
     }
 
+    pub(super) fn witness(&self) -> Result<Connection> {
+        self.connection.check()?;
+        let witness = Connection::open(&self.connection.path, self.connection.settings)?;
+        self.connection.check()?;
+        Ok(witness)
+    }
+
     pub fn tick(
         &mut self,
         broker: &mut Broker,
         session: &Session,
         policy: &Policy,
+        observer: impl FnMut() -> Result<Available>,
+    ) -> Result<()> {
+        self.tick_with(broker, session, policy, observer, None)
+    }
+
+    pub(super) fn tick_with(
+        &mut self,
+        broker: &mut Broker,
+        session: &Session,
+        policy: &Policy,
         mut observer: impl FnMut() -> Result<Available>,
+        flight: Option<&Flight>,
     ) -> Result<()> {
         // Check the broker incarnation and session before touching its
         // ledger. Only the original binding may retire work after revocation.
@@ -375,6 +393,7 @@ impl Endpoint {
             client
                 .advance(settings, |request, limit| match request {
                     Request::Submit { recipe, entry } => {
+                        ensure!(flight.is_none(), "project worker busy");
                         let identity = broker.submit_checked(
                             session,
                             recipe,
@@ -398,6 +417,11 @@ impl Endpoint {
                         // The uncertain reply must also fit before cancellation.
                         if matches!(request, Request::Cancel { .. }) {
                             encode(None, Some(Unconfirmed::Cancel), limit)?;
+                        }
+                        if let Some(active) = flight {
+                            if let Some(reply) = broker.flight_request(session, active, &request)? {
+                                return Ok(reply);
+                            }
                         }
                         broker.dispatch_checked(session, request, |reply| {
                             encode(Some(reply), None, limit).map(drop)

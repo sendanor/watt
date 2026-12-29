@@ -7,7 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn fixture() -> Result<(Scratch, Value)> {
+pub(super) fn fixture() -> Result<(Scratch, Value)> {
     let home = PathBuf::from(std::env::var_os("HOME").context("private HOME")?).canonicalize()?;
     let path = home.join(format!(
         "watt-server-{}-{}",
