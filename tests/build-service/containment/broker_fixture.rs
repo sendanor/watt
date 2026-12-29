@@ -1,4 +1,4 @@
-//! A separate operator test for a verified private volume. Refuse missing
+//! A separate operator test for a verified storage grant. Refuse missing
 //! configuration or evidence before asking the manager to create a worker.
 //! The operator alone chooses the original shared ledger and explicit caps.
 use super::*;
@@ -132,6 +132,41 @@ fn opt_in() -> Result<()> {
     Ok(())
 }
 
+// Provision once in the controller's mount namespace. Neither the live
+// broker nor the restart reader may replace a missing or damaged epoch.
+pub fn provision() -> Result<()> {
+    opt_in()?;
+    let plan = config(Path::new(&env::var("WATT_BROKER_PLAN")?))?;
+    let admission = &plan.admission;
+    ensure!(
+        admission.epoch == "0".repeat(32),
+        "expected an unprovisioned plan"
+    );
+    let spec = &admission.budget;
+    let budget = Budget {
+        cpus: cpus(&spec.cpus)?,
+        tasks: spec.tasks,
+        memory: spec.memory_bytes,
+        disk: spec.disk_bytes,
+        jobs: spec.jobs,
+    };
+    let host = &admission.host;
+    let unit = host
+        .service_unit
+        .as_ref()
+        .context("missing capped controller")?;
+    unit.check(host, &admission.worker, &budget)?;
+    unit.capture(
+        host,
+        &admission.worker,
+        &plan.scratch,
+        &plan.profiles,
+        &budget,
+    )?;
+    Pool::initialize_new(&admission.ledger, budget)?;
+    Ok(())
+}
+
 pub fn produce() -> Result<()> {
     opt_in()?;
     let parent = env::var("WATT_BROKER_PARENT")?.parse::<u32>()?.to_string();
@@ -176,6 +211,16 @@ pub fn run() -> Result<()> {
         live.producer == pid && live.jobs.len() == 3 && lines.next().is_none(),
         "wrong or duplicate live witness"
     );
+    ensure!(
+        !Path::new(&format!("/proc/{pid}")).try_exists()?,
+        "producer still visible after wait"
+    );
+    std::println!(
+        "\nWATT_BROKER_REAP {}",
+        serde_json::json!({
+            "producer":pid, "reader":std::process::id(), "exit":output.status.code()
+        })
+    );
     exercise(Some(live))
 }
 
@@ -218,7 +263,13 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
     let worker_policy = &config.admission.worker;
     let (policy, budget) = config.admission.policy(&config.profiles)?;
     let policy = policy
-        .service_unit(unit.capture(host, worker_policy, &config.scratch, &config.profiles)?)?
+        .service_unit(unit.capture(
+            host,
+            worker_policy,
+            &config.scratch,
+            &config.profiles,
+            &budget,
+        )?)?
         .enforce()?
         .retained_products(PathBuf::from(env::var("WATT_BROKER_PRODUCTS")?))?;
     let scratch = claim_scratch(&config.scratch)?;
@@ -265,13 +316,26 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
             "operator grant changed"
         );
         let volume = rustix::fs::fstatvfs(&scratch)?;
-        ensure!(
-            volume
+        let within_grant = match (unit.volume_bytes, unit.free_floor_bytes) {
+            (Some(cap), None) => volume
                 .f_blocks
                 .checked_mul(volume.f_frsize)
-                .is_some_and(|total| total > 0 && total <= unit.volume_bytes)
-                && fd_mount_id(&pin_path(&config.scratch)?)? == mount,
-            "private volume exceeds grant"
+                .is_some_and(|total| total > 0 && total <= cap),
+            (None, Some(floor)) if floor > 0 => {
+                let need = floor
+                    .checked_add(budget.disk)
+                    .context("storage reserve overflow")?;
+                host.scratch_available_bytes >= budget.disk
+                    && volume
+                        .f_bavail
+                        .checked_mul(volume.f_frsize)
+                        .is_some_and(|free| free >= need)
+            }
+            _ => false,
+        };
+        ensure!(
+            within_grant && fd_mount_id(&pin_path(&config.scratch)?)? == mount,
+            "storage grant no longer satisfied"
         );
         Ok(())
     };
@@ -545,6 +609,7 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
             cancel: false,
         },
     )?;
+    let mut recovered = Vec::new();
     for live in &observed.jobs {
         let job = &live.job;
         if let Some(session) = &old {
@@ -574,6 +639,7 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
             )
             .is_err());
         std::println!("{}", serde_json::to_string(&receipt)?);
+        recovered.push(found);
     }
     verify()?;
     assert!(!config.output.join("stale.wasm").try_exists()?);
@@ -583,6 +649,15 @@ fn exercise(prior: Option<Evidence>) -> Result<()> {
     if old.is_some() {
         std::println!("\n{WITNESS}{}", serde_json::to_string(&observed)?);
     } else {
+        // The second byte witness comes from fresh Result/List/Get requests.
+        std::println!(
+            "\nWATT_BROKER_RESTART {}",
+            serde_json::to_string(&Evidence {
+                producer: observed.producer,
+                config: config_hash,
+                jobs: recovered,
+            })?
+        );
         std::println!(
             "{}",
             serde_json::json!({"event":"restored", "producer":observed.producer, "reader":std::process::id()})
