@@ -499,3 +499,6 @@ fn main() -> ExitCode {
         Err(error) => ExitCode::from(output::command_error(&error, hint.as_deref())),
     }
 }
+
+#[cfg(target_os = "linux")]
+pub mod build_jobs;

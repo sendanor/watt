@@ -11,6 +11,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
+pub(super) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("WATT job cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+#[derive(Debug)]
 pub(super) struct Execution {
     pub(super) status: i32,
     pub(super) stdout: Vec<u8>,
@@ -29,10 +40,7 @@ struct Limits<'a> {
 
 impl Limits<'_> {
     fn check(&self) -> Result<()> {
-        ensure!(
-            !self.cancelled.load(Ordering::Acquire),
-            "WATT job cancelled"
-        );
+        ensure!(!self.cancelled.load(Ordering::Acquire), Cancelled);
         ensure!(Instant::now() < self.deadline, "WATT job timed out");
         ensure!(
             self.used.load(Ordering::Relaxed) <= self.limit,
