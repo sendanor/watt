@@ -112,7 +112,7 @@ impl VolumeWatch {
     /// (stdout, stderr and module). Each may need its own last fragment.
     /// Filesystem metadata and compression make this an estimate. Recheck
     /// actual allocated blocks after syncing the copies, before publication.
-    pub fn reserve_products(&self, logical_bytes: u64) -> Result<()> {
+    pub fn reserve_products(&self, logical_bytes: u64, retained: u64) -> Result<()> {
         require(self.roots.len() == 3, "missing retained product root")?;
         let volume = rustix::fs::fstatvfs(File::open(descriptor(&self.roots[2].pin))?)?;
         let fragment = volume.f_frsize;
@@ -126,7 +126,9 @@ impl VolumeWatch {
                 .and_then(|n| n.checked_mul(fragment))
                 .ok_or_else(|| invalid("retained product estimate overflow"))?
         };
-        self.sample(extra)
+        // The active claim must fit both the staging peak and the later
+        // ledger reservation before the first retained file is created.
+        self.sample(extra.max(retained))
     }
 
     fn check_roots(&self, extra: u64) -> Result<()> {
@@ -1481,12 +1483,14 @@ mod tests {
         };
         assert_eq!(error.to_string(), "insufficient volume headroom");
         let monitor = VolumeWatch::open(&work, &profiles, cap, 1, cap)?;
-        assert!(monitor.reserve_products(1).is_err());
+        assert!(monitor.reserve_products(1, 0).is_err());
         let monitor = monitor.with_products(&products)?;
-        monitor.reserve_products(0)?;
-        monitor.reserve_products(65536)?;
-        assert!(monitor.reserve_products(cap).is_err());
-        assert!(monitor.reserve_products(u64::MAX).is_err());
+        monitor.reserve_products(0, 0)?;
+        monitor.reserve_products(65536, 0)?;
+        monitor.reserve_products(1, 12288)?;
+        assert!(monitor.reserve_products(1, cap).is_err());
+        assert!(monitor.reserve_products(cap, 0).is_err());
+        assert!(monitor.reserve_products(u64::MAX, 0).is_err());
         let output = work.join("result.wasm");
         let temp = nested.join("temporary");
         let profile = profiles.join("worker.profraw");
@@ -1513,7 +1517,7 @@ mod tests {
         monitor.observe()?;
         let exact = VolumeWatch::quota(&work, &profiles, total)?.with_products(&products)?;
         exact.observe()?;
-        assert!(exact.reserve_products(1).is_err());
+        assert!(exact.reserve_products(1, 0).is_err());
         assert!(VolumeWatch::quota(&work, &profiles, total - 1)?
             .with_products(&products)
             .is_err());

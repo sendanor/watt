@@ -105,6 +105,17 @@ def configuration(root, pins, cpu, unit, floor):
     }
 
 
+def product_reserve(length):
+    require(type(length) is int and 0 <= length < 2**64, "invalid retained length")
+    return 4096 * (1 + max(1, (length + 4095) // 4096))
+
+
+def retention_reserve(lengths):
+    total = 4096 + sum(product_reserve(length) for length in lengths)
+    require(total < 2**64, "retained reservation overflow")
+    return total
+
+
 def ledger(root, plan, ticket):
     # No pending or active jobs. Enrollment replaces the v3 header and
     # leaves exactly the authenticated store and its retained charge.
@@ -137,7 +148,7 @@ def ledger(root, plan, ticket):
             names.add(directory.name)
             require([*identity(directory), mount(directory)] == state["products"],
                     "different retained directory")
-            amount = directory.stat().st_blocks * 512
+            require(directory.stat().st_blocks * 512 <= 4096, "retained directory over reservation")
             manifest = json.loads(bytes(state["envelope"]))[1]
             require(set(d.name for d in directory.iterdir()) == {item["name"] for item in manifest},
                     "different retained product inventory")
@@ -147,10 +158,18 @@ def ledger(root, plan, ticket):
                 require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
                         and [*identity(artifact), mount(artifact)] == pin,
                         "different retained file identity")
-                amount += max(metadata.st_size, metadata.st_blocks * 512)
+                require(metadata.st_size == item["length"]
+                        and metadata.st_blocks * 512 <= product_reserve(item["length"])
+                        and stat.S_IMODE(metadata.st_mode) == 0o400
+                        and hashlib.sha256(artifact.read_bytes()).hexdigest() == item["sha256"],
+                        "retained artifact differs or exceeds reservation")
+            amount = retention_reserve([item["length"] for item in manifest])
+            require(amount <= plan["admission"]["worker"]["disk_bytes"], "retention exceeds job grant")
             require(amount == state["retained_bytes"], "different retained charge")
             total += amount
         require(names == {d.name for d in store.iterdir()}, "unaccounted retained directory")
+        if total:
+            expected[0] = "watt-admission-v5"
         rows.append(["store", os.fsencode(store).hex(), *identity(store),
                      bytes(journal["binding"]).hex(), total])
     require(data == "".join("\t".join(map(str, row)) + "\n" for row in rows).encode(),

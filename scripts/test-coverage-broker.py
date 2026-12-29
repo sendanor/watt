@@ -21,6 +21,11 @@ def encode(obj):
     return list(json.dumps(obj).encode())
 
 
+def journal_bytes(record):
+    payload = json.dumps(record).encode()
+    return b"WATT build journal v2\n" + hashlib.sha256(payload).digest() + payload
+
+
 class BrokerEvidence(unittest.TestCase):
     def setUp(self):
         session = tempfile.TemporaryDirectory()
@@ -57,17 +62,13 @@ class BrokerEvidence(unittest.TestCase):
         save(root / "ledger-1.tsv", f"watt-admission-v3\t{budget}\t1\n".encode())
         binding = b"x" * 32
         products = str(root / "products").encode().hex()
-        final = (f"watt-admission-v4\t{budget}\t4\n"
-                 f"store\t{products}\t3\t4\t{binding.hex()}\t300\n").encode()
+        final = (f"watt-admission-v5\t{budget}\t4\n"
+                 f"store\t{products}\t3\t4\t{binding.hex()}\t32768\n").encode()
         (root / "ledger").mkdir()
         save(root / "ledger-4.tsv", final)
         save(root / "ledger/ledger", final)
         (root / "journal").mkdir()
-        states = [dict(state="Terminal", status="Cancelled"),
-                  dict(state="WorkerTerminal", status="Succeeded", retained_bytes=100),
-                  dict(state="WorkerTerminal", status="Failed", retained_bytes=200)]
-        journal = json.dumps(dict(binding=list(binding), records=[dict(state=s) for s in states])).encode()
-        save(root / "journal/journal", b"WATT build journal v2\n" + hashlib.sha256(journal).digest() + journal)
+        journal = dict(binding=list(binding), records=[])
         module = b"module"
         (root / "reference").mkdir()
         save(root / "reference/reference.wasm", module)
@@ -79,6 +80,12 @@ class BrokerEvidence(unittest.TestCase):
             artifacts = [dict(name=k, length=len(v), sha256=sha(v)) for k, v in items.items()]
             jobs.append(dict(job=status, receipt=encode(receipt), manifest=encode(artifacts),
                              products={k: list(v) for k, v in items.items()}))
+            state = dict(state="Terminal", status=status)
+            if items:
+                state.update(state="WorkerTerminal", retained_bytes=20480 if code == 0 else 12288,
+                             envelope=encode([receipt, artifacts, "supervised-build-v1", {}, 55]))
+            journal["records"].append(dict(job=status, state=state))
+        save(root / "journal/journal", journal_bytes(journal))
         config = list(bytes.fromhex(broker["digest"](root / "service.json")))
         witness = json.dumps(dict(producer=33, config=config, jobs=jobs))
         reap = json.dumps(dict(producer=33, reader=22, exit=0))
@@ -129,8 +136,8 @@ class BrokerEvidence(unittest.TestCase):
                 self.verify()
 
     def test_missing_or_changed_controller_ledger_and_journal(self):
-        for name, old, bad in [("ledger-1.tsv", b"v3", b"v4"), ("ledger-4.tsv", b"300", b"301"),
-                               ("ledger/ledger", b"v4", b"v3"), ("controller.json", b"50000", b"50001"),
+        for name, old, bad in [("ledger-1.tsv", b"v3", b"v4"), ("ledger-4.tsv", b"32768", b"32769"),
+                               ("ledger/ledger", b"v5", b"v3"), ("controller.json", b"50000", b"50001"),
                                ("journal/journal", b"Succeeded", b"Cancelled")]:
             path = self.root / name
             data = path.read_bytes()
@@ -141,6 +148,39 @@ class BrokerEvidence(unittest.TestCase):
             with self.subTest(changed=name), self.assertRaises(ValueError):
                 self.verify()
             path.write_bytes(data)
+
+    def test_reserved_ledger_requires_v5_and_exact_total_in_both_copies(self):
+        copies = [self.root / name for name in ("ledger-4.tsv", "ledger/ledger")]
+        original = copies[0].read_bytes()
+        for old, bad in ((b"v5", b"v4"), (b"32768", b"32767"), (b"32768", b"32769")):
+            for path in copies:
+                path.write_bytes(original.replace(old, bad))
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "retained ledger"):
+                self.verify()
+
+    def test_reserves_are_exact_per_receipt_even_if_total_is_unchanged(self):
+        path = self.root / "journal/journal"
+        journal = json.loads(path.read_bytes().split(b"\n", 1)[1][32:])
+        _, success, failure = journal["records"]
+        success["state"]["retained_bytes"] -= 4096
+        failure["state"]["retained_bytes"] += 4096
+        path.write_bytes(journal_bytes(journal))
+        with self.assertRaisesRegex(ValueError, "retained storage reserve"):
+            self.verify()
+
+    def test_same_block_length_change_must_match_live_manifest(self):
+        path = self.root / "journal/journal"
+        journal = json.loads(path.read_bytes().split(b"\n", 1)[1][32:])
+        state = journal["records"][2]["state"]
+        envelope = json.loads(bytes(state["envelope"]))
+        envelope[1][0]["length"] += 1
+        state["envelope"] = encode(envelope)
+        path.write_bytes(journal_bytes(journal))
+        with self.assertRaisesRegex(ValueError, "retained manifest"):
+            self.verify()
+
+    def test_reserve_rounds_each_file_separately(self):
+        self.assertEqual(proof["retention_reserve"]([0, 1, 4096, 4097]), 40960)
 
     def test_strict_operator_policy(self):
         for changed in (dict(tree="other"), dict(trust="implicit"), dict(storage="auto"),

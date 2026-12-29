@@ -1148,6 +1148,7 @@ fn retained_charges_survive_reopen_and_block_overlapping_cache_writes() -> Resul
         })
     };
     let prior = pool.load()?.encode();
+    assert!(prior.starts_with("watt-admission-v4\t"));
     assert!(lease
         .with_retention(issued.journal_digest(), &work, update(61), || panic!(
             "overclaim"
@@ -1161,10 +1162,12 @@ fn retained_charges_survive_reopen_and_block_overlapping_cache_writes() -> Resul
     assert_eq!(pool.load()?.encode(), prior);
     lease.with_retention(issued.journal_digest(), &work, update(40), || Ok(true))?;
     let retained = pool.load()?.encode();
-    assert!(retained.starts_with("watt-admission-v4\t"));
+    assert!(retained.starts_with("watt-admission-v5\t"));
     assert!(retained.ends_with("\t40\n"));
     assert!(Ledger::decode(&retained.replace("\t40\n", "\t101\n")).is_err());
-    assert!(Ledger::decode(&retained.replace("admission-v4", "admission-v3")).is_err());
+    for version in ["admission-v4", "admission-v3"] {
+        assert!(Ledger::decode(&retained.replacen("admission-v5", version, 1)).is_err());
+    }
     assert!(pool.bind_store(&store, owner, 0).is_err());
     let blocked = pool.submit(f.light("too-large", &artifact, &[1], 10, 61))?;
     for (name, view) in [
@@ -1191,5 +1194,154 @@ fn retained_charges_survive_reopen_and_block_overlapping_cache_writes() -> Resul
     fs::rename(&store, parent.join("old"))?;
     f.dir("parent/store");
     assert!(Pool::open(&f.0.join("ledger"), budget()).is_err());
+    Ok(())
+}
+
+#[test]
+fn two_projects_keep_charges_across_uncertain_release_and_reopen() -> anyhow::Result<()> {
+    use crate::build_jobs::{
+        digest, reserved::Policy, retained_products, Identity as JobIdentity, Limits, Product,
+        Project, Receipt, Recipe, Status,
+    };
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let compiler = f.0.join("compiler");
+    fs::write(&compiler, b"sealed fixture")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let pin = digest(&compiler)?;
+    let ledger = f.0.join("ledger");
+    let budget = Budget {
+        disk: 1 << 20,
+        ..budget()
+    };
+    let mut pool = Pool::initialize_new(&ledger, budget.clone())?;
+    let available = Available {
+        disk: budget.disk,
+        ..free()
+    };
+    let short = Available {
+        disk: budget.disk - 1,
+        ..available.clone()
+    };
+    let mut remaining = budget.disk;
+    for (name, length) in [("first", 31), ("second", 4097)] {
+        f.dir(name);
+        let dir = |path: &str| f.dir(&format!("{name}/{path}"));
+        let source = dir("source");
+        fs::write(source.join("main.watt"), "(module)")?;
+        let project = Project::open_reserved(
+            name.into(),
+            source,
+            dir("scratch"),
+            dir("out"),
+            Limits {
+                files: 1,
+                input_bytes: 4096,
+                output_bytes: 8192,
+                jobs: 1,
+                time: Duration::from_secs(8),
+            },
+            compiler.clone(),
+            &pin,
+        )?;
+        let store = dir("products");
+        let policy = Policy::new(pool.clone(), cpu(&[0]), 10, remaining, dir("profiles"))?
+            .retained_products(store.clone())?;
+        let owner = policy.journal_binding(&project)?;
+        pool.bind_store(&store, owner, 0)?;
+        let claim = Claim::isolated(
+            cpu(&[0]),
+            10,
+            remaining,
+            &[(&compiler, &pin)],
+            &dir("scratch/saved"),
+            &dir("profiles/saved"),
+        )?;
+        let ticket = pool.submit(claim.clone())?;
+        assert!(pool.try_start(ticket, &short)?.is_none());
+        let mut lease = pool
+            .try_start(ticket, &available)?
+            .expect("exact host budget");
+        let receipt = Receipt {
+            identity: JobIdentity {
+                version: 1,
+                project: project.id.clone(),
+                job: "saved".into(),
+                generation: 1,
+                recipe: Recipe::Build,
+                entry: "main.watt".into(),
+                snapshot: project.capture(Path::new("main.watt"))?.digest,
+                compiler_sha256: pin.clone(),
+                os: std::env::consts::OS,
+                arch: std::env::consts::ARCH,
+                limits: project.limits,
+                host_limits: project.host_limits.clone(),
+            },
+            status: Status::Failed,
+            exit_code: Some(2),
+            elapsed: Duration::from_millis(1),
+            queued_for: Some(Duration::ZERO),
+            error: None,
+        };
+        let stderr = Product::new("stderr", "application/octet-stream", vec![b'x'; length]);
+        let root = dir("products/receipt-saved");
+        let sealed = retained_products::seal(
+            &root,
+            &receipt,
+            &[(stderr.info().clone(), stderr.verified()?)],
+            project.limits.output_bytes,
+        )?;
+        let charge = sealed.retained_bytes(&root)?;
+        assert_eq!(charge, 4096 * (2 + stderr.info().length.div_ceil(4096)));
+        let reservation = Retention {
+            root: &store,
+            owner,
+            previous: 0,
+            additional: charge,
+        };
+        let uncertain = name == "second";
+        pool.inject_sync_failure(uncertain);
+        let outcome =
+            lease.with_retention(ticket.journal_digest(), &claim, Some(reservation), || {
+                Ok(true)
+            });
+        if uncertain {
+            assert!(may_be_published(&outcome.unwrap_err()));
+            assert!(pool.bound_store(&store).is_err());
+            assert!(lease.release().is_err());
+            pool.inject_sync_failure(false);
+        } else {
+            outcome?;
+        }
+
+        // A stale release can finish the interrupted sync, but it cannot
+        // refund the retained bytes or shrink them to a new observation.
+        let published = fs::read(ledger.join("ledger"))?;
+        pool = Pool::open(&ledger, budget.clone())?;
+        sealed.verify_after_grant(&root, &receipt, charge, || Ok(()))?;
+        assert_eq!(pool.bound_store(&store)?, (owner, charge));
+        assert!(pool.bind_store(&store, owner, charge - 1).is_err());
+        lease.release()?;
+        assert_eq!(fs::read(ledger.join("ledger"))?, published);
+        remaining -= charge;
+    }
+    let scratch = f.dir("probe-scratch");
+    let profiles = f.dir("probe-profiles");
+    for request in [remaining - 1, remaining, remaining + 1] {
+        let ticket = pool.submit(Claim::isolated(
+            cpu(&[1]),
+            10,
+            request,
+            &[(&compiler, &pin)],
+            &scratch,
+            &profiles,
+        )?)?;
+        match pool.try_start(ticket, &available)? {
+            Some(mut lease) if request <= remaining => lease.release()?,
+            None if request > remaining => pool.cancel(ticket)?,
+            _ => panic!("incorrect aggregate retained charge for {request}"),
+        }
+    }
     Ok(())
 }

@@ -142,15 +142,29 @@ def verify_ledger(root, original, config, controller):
     require(len(binding) == 32 and [(s["state"], s["status"]) for s in states] ==
             [("Terminal", "Cancelled"), ("WorkerTerminal", "Succeeded"), ("WorkerTerminal", "Failed")],
             "incomplete broker retirement")
-    charges = [s["retained_bytes"] for s in states[1:]]
-    require(all(type(charge) is int and 0 < charge <= config["admission"]["worker"]["disk_bytes"]
-                for charge in charges), "invalid retained storage charge")
+    # Bind each reserve to the live manifest. The retained copy's physical
+    # allocation cannot recover the original filesystem's block counts.
+    prefix = b"WATT_BROKER_WITNESS "
+    witness, = [decode(line[len(prefix):]) for line in (root / "restart.stdout").read_bytes().splitlines()
+                if line.startswith(prefix)]
+    total = 0
+    for record, job in zip(journal["records"][1:], witness["jobs"][1:], strict=True):
+        state = record["state"]
+        envelope = decode(bytes(state["envelope"]))
+        require(len(envelope) == 5 and envelope[2] == "supervised-build-v1"
+                and record["job"] == job["job"] and envelope[1] == decode(bytes(job["manifest"])),
+                "retained manifest differs from live broker")
+        reserve = PROOF["retention_reserve"]([item["length"] for item in envelope[1]])
+        require(type(state["retained_bytes"]) is int and state["retained_bytes"] == reserve
+                and 0 < reserve <= config["admission"]["worker"]["disk_bytes"],
+                "invalid retained storage reserve")
+        total += reserve
     rows = final.decode().splitlines()
     require(len(rows) == 2, "unexpected surviving ticket")
     store = rows[1].split("\t")
     require(len(store) == 6 and all(v.isdecimal() and int(v) > 0 for v in store[2:4])
-            and final == row("watt-admission-v4", *same, 4)
-            + row("store", os.fsencode(original / "products").hex(), *store[2:4], binding.hex(), sum(charges)),
+            and final == row("watt-admission-v5", *same, 4)
+            + row("store", os.fsencode(original / "products").hex(), *store[2:4], binding.hex(), total),
             "broker retained ledger differs")
 
 

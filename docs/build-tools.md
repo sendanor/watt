@@ -116,10 +116,11 @@ directories. Access to a socket conveys its entire grant set.
 | `admission.host` | Set `cgroup_root`, `memory_floor` in bytes, `pid_floor`, `pid_headroom`, `scratch_available_bytes`, `tasks` and `pressure`. The latter has `cpu`, `memory` and `io` ceilings in hundredths of a percent for the 10-second pressure average. |
 
 The host ledger counts concurrent tasks, memory, disk and disjoint CPU
-sets. A ledger without retained stores uses version 3. Version 4 adds
-pinned product roots, their owners and storage charges. Both encodings
-preserve the epoch. Drain and archive any older unsupported ledger before
-provisioning a fresh epoch. For each job, `admission.host.tasks` includes a launcher, two
+sets. Version 3 has no retained stores. Version 4 binds stores with zero
+charges. Any positive reservation requires version 5, with the same epoch.
+A positive version 4 charge blocks the whole pool. Preserve its evidence,
+drain and reconcile all projects under the old policy, then provision a
+fresh epoch. Never relabel or reset a live ledger. For each job, `admission.host.tasks` includes a launcher, two
 pipe readers and at least one child thread. Reserve the service itself
 and other host users separately when setting headroom.
 
@@ -1099,6 +1100,16 @@ and profile roots. The broker flushes each job's products to a fresh private
 `receipt-JOB` directory there. Both scratch and profiles can then pass the
 ordinary empty-directory check at shutdown and on restart. A queue-only
 journal keeps its existing binding and cannot authorize supervised builds.
+
+Reserve 4 KiB per receipt directory. For each file reserve 4 KiB plus
+its length rounded up to a minimum of one 4 KiB unit. While staging, charge
+the existing directory as well as the larger of this full reservation and
+the estimated copy cost. Commit the reservation under the ledger lock with
+the journal before releasing the active ticket. Recheck the file identities,
+manifest, contents and allocation on restart. A file can gain allocated
+blocks after a successful sync. Keep the reservation on shrinkage and
+refuse publication or import if any allocation exceeds its allowance.
+
 The broker records `Admitting` under the ledger lock before activating
 the reservation. A crash during preparation leaves the original submission
 and ticket available for reconciliation. `Starting` records the prepared

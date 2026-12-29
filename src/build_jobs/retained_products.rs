@@ -14,6 +14,36 @@ use std::path::Path;
 
 type FileIdentity = (u64, u64, u64);
 
+// A synced, immutable file can acquire more allocated blocks later.
+// Use a stable allowance for the directory, and a metadata allowance plus
+// rounded payload space per file. These are policy units, not an assertion
+// about filesystem block size. Refuse any observation outside the grant.
+const UNIT: u64 = 4096;
+
+fn file_reserve(length: u64) -> Result<u64> {
+    length
+        .max(1)
+        .div_ceil(UNIT)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(UNIT))
+        .context("retained product reservation overflow")
+}
+
+pub(super) fn reservation<'a>(items: impl IntoIterator<Item = &'a Artifact>) -> Result<u64> {
+    items.into_iter().try_fold(UNIT, |sum, item| {
+        sum.checked_add(file_reserve(item.length)?)
+            .context("retained reservation overflow")
+    })
+}
+
+fn check_allocation(blocks: u64, reserve: u64) -> Result<()> {
+    ensure!(
+        blocks <= reserve / 512,
+        "retained allocation exceeds reservation"
+    );
+    Ok(())
+}
+
 /// Owns the exact bytes that passed validation. A later change on disk
 /// cannot affect an existing result or be served through that result.
 pub struct Verified {
@@ -28,35 +58,28 @@ impl Verified {
         &self.files
     }
 
-    /// Keep each receipt's directory blocks and sealed payloads charged
-    /// after releasing the active job. Inline or compressed files still
-    /// consume their logical byte allowance. The empty store itself was
-    /// provisioned by the operator outside this job.
+    /// Recompute the same conservative reservation at publication and
+    /// recovery. Never return apparent savings to the shared ledger.
     pub(super) fn retained_bytes(&self, root: &Path) -> Result<u64> {
         self.recheck_files(root)?;
         let directory = checked_private_root(root)?;
-        let blocks = |meta: &Metadata| {
-            meta.blocks()
-                .checked_mul(512)
-                .context("retained allocation overflow")
-        };
-        let mut bytes = blocks(&pin_path(root)?.metadata()?)?;
+        check_allocation(pin_path(root)?.metadata()?.blocks(), UNIT)?;
         for (product, expected) in self.products.iter().zip(&self.files) {
-            let file = pin_path(&root.join(product.info().name))?;
+            let item = product.info();
+            let file = pin_path(&root.join(item.name))?;
             let meta = file.metadata()?;
             ensure!(
-                (meta.dev(), meta.ino(), fd_mount_id(&file)?) == *expected,
+                (meta.dev(), meta.ino(), fd_mount_id(&file)?) == *expected
+                    && meta.len() == item.length,
                 "retained product file replaced"
             );
-            bytes = bytes
-                .checked_add(blocks(&meta)?.max(meta.len()))
-                .context("retained charge overflow")?;
+            check_allocation(meta.blocks(), file_reserve(item.length)?)?;
         }
         ensure!(
             checked_private_root(root)? == directory,
             "retained product directory replaced"
         );
-        Ok(bytes)
+        reservation(self.manifest())
     }
 
     pub(super) fn recheck_files(&self, root: &Path) -> Result<()> {
@@ -336,6 +359,29 @@ mod tests {
             .open(path)?;
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        Ok(())
+    }
+
+    #[test]
+    fn retained_reservation_covers_delayed_blocks_without_crediting_shrinkage() -> Result<()> {
+        let diagnostic = Product::new("stderr", "application/octet-stream", vec![1; 334]);
+        let grant = reservation([diagnostic.info()])?;
+        assert_eq!(grant, 12_288);
+        for blocks in [1, 9, 1, 0, 16] {
+            check_allocation(blocks, file_reserve(334)?)?;
+            assert_eq!(reservation([diagnostic.info()])?, grant);
+        }
+        assert!(check_allocation(17, file_reserve(334)?).is_err());
+        assert!(check_allocation(u64::MAX, UNIT).is_err());
+        check_allocation(8, UNIT)?;
+        assert!(check_allocation(9, UNIT).is_err());
+        assert_eq!(file_reserve(0)?, 8192);
+        assert_eq!(file_reserve(4096)?, 8192);
+        assert_eq!(file_reserve(4097)?, 12_288);
+        assert!(file_reserve(u64::MAX).is_err());
+        let mut huge = diagnostic.info().clone();
+        huge.length = u64::MAX - 8191;
+        assert!(reservation([&huge]).is_err());
         Ok(())
     }
 

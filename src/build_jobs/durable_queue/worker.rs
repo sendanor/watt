@@ -858,7 +858,8 @@ impl Project {
                 .checked_add(bytes.len() as u64)
                 .context("retained product size overflow")
         })?;
-        approval.watch.reserve_products(additional)?;
+        let reserved = retained_products::reservation(&manifest)?;
+        approval.watch.reserve_products(additional, reserved)?;
         let sealed = retained_products::seal(&root, &receipt, &data, self.limits.output_bytes)?;
         approval.watch.observe()?;
         ensure!(
@@ -869,6 +870,10 @@ impl Project {
         approval.check()?;
         let mut journal = queue.journal()?;
         let charge = sealed.retained_bytes(&root)?;
+        ensure!(
+            charge == reserved,
+            "retained reservation changed while sealing"
+        );
         let store = approval.owner.policy.retained_root()?.to_owned();
         let retention = admission::Retention {
             root: &store,

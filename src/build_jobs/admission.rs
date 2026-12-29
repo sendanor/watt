@@ -745,7 +745,16 @@ impl Ledger {
         let b = &self.budget;
         let mut text = format!(
             "watt-admission-v{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            if self.stores.is_empty() { 3 } else { 4 },
+            // v4 recorded a transient block count. Its uncharged stores
+            // remain valid. A positive charge requires the v5 reservation
+            // policy, even when another project opens the pool first.
+            if self.stores.is_empty() {
+                3
+            } else if self.stores.values().all(|store| store.bytes == 0) {
+                4
+            } else {
+                5
+            },
             self.gate.0,
             self.gate.1,
             hex(&self.epoch),
@@ -808,7 +817,7 @@ impl Ledger {
             .ok_or_else(|| invalid("missing ledger"))?
             .split('\t')
             .collect();
-        let ["watt-admission-v3" | "watt-admission-v4", dev, ino, epoch, nsdev, nsino, mount, c, m, d, t, j, n] =
+        let ["watt-admission-v3" | "watt-admission-v4" | "watt-admission-v5", dev, ino, epoch, nsdev, nsino, mount, c, m, d, t, j, n] =
             head[..]
         else {
             return Err(invalid("invalid ledger header"));

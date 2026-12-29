@@ -179,15 +179,19 @@ Never reset an unsettled ledger or reuse the test's private directories.
 ## Persistent product reservations
 
 An empty, newly provisioned ledger uses v3. Enrolling the first private
-product store switches that ledger to v4. Each store row includes its
+product store switches that ledger to v4. Charging a store requires v5.
+Reject v4 with positive charges across all projects. Each store row includes its
 encoded path, device, inode, owning journal binding and retained byte
 charge. No active ticket remains after a clean proof. The store row stays
 in the ledger when the broker exits, including when a later broker chooses
 to skip history import. Older readers must reject the new ledger.
 
-The launcher compares each receipt directory's allocated blocks and the
-larger of allocated or logical bytes for each sealed file with the journal,
-then checks the aggregate against the ledger. The operator provisions the
+The launcher checks the original directory and file identities, exact
+contents and allocated bytes against the recorded manifest and journal.
+Reserve one 4096-byte unit for the directory and one per file plus its payload
+rounded up to at least one unit. The two-file success and one-file rejection
+reserve 20480 and 12288 bytes. The ledger must retain 32768 bytes even when
+the actual blocks change within these bounds after sync. The operator provisions the
 empty parent directory separately. A job that cannot fit alongside retained
 products must wait. A cache or other job may not claim the store, a parent
 directory or any descendant. This proof provides no store reclamation API.
