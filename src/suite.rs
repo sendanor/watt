@@ -231,7 +231,7 @@ fn automatic_id(name: &str, args: &[i64]) -> String {
 impl Case {
     pub fn failure(
         &self,
-        store: &mut wasmtime::Store<wasmtime::StoreLimits>,
+        store: &mut wasmtime::Store<crate::host::StoreLimits>,
         instance: wasmtime::Instance,
     ) -> Result<serde_json::Value> {
         use wasmtime::Val;

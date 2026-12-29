@@ -1,0 +1,9 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (memory 1)
+  (memory 1)
+  (func
+    i32.const 0
+    v128.const i32x4 0 0 0 0
+    v128.store8_lane 1 align=2 15))

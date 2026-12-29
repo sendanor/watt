@@ -26,6 +26,8 @@
   (global $suite (mut i32) (i32.const 0))
   (global $functions (mut i32) (i32.const 0))
   (global $tables (mut i32) (i32.const 0))
+  ;; After 100 table slots, 100 memory32 slots hold names and initial page counts.
+  (global $memory-base i32 (i32.const 3990808))
   (global $memories (mut i32) (i32.const 0))
   (global $imported-globals (mut i32) (i32.const 0))
   (global $globals (mut i32) (i32.const 0))
@@ -1589,6 +1591,7 @@
   ;; to this invocation while nested operand expressions compile recursively.
   (func $simd (param $t i32) (param $desc i32) (param $folded i32) (result i32)
     (local $p i32) (local $op i32) (local $align i32) (local $offset i32) (local $mem i32)
+    (local $index i32)
     (local $lanes i32) (local $lane i32) (local $shuffle i32) (local $i i32) (local $ty i32)
     (local.set $op (i32.load8_u (local.get $desc)))
     (local.set $p (call $next (local.get $t)))
@@ -1596,12 +1599,14 @@
     (local.set $mem (i32.ne (local.get $align) (i32.const 45)))
     (if (local.get $mem)
       (then
-        (call $require (i32.and (global.get $memories) (i32.eqz (global.get $owner))) (local.get $t))
+        (call $require (call $entry-memory) (local.get $t))
         (local.set $align (i32.sub (local.get $align) (i32.const 48)))
         (if (call $range (local.get $op) (i32.const 84) (i32.const 91))
           (then (local.set $lanes (i32.shr_u (i32.const 16) (local.get $align)))))
         (if (call $vector-memory-index (local.get $p) (local.get $lanes))
-          (then (local.set $p (call $memory-index (local.get $p)))))
+          (then
+            (local.set $index (call $state-number (local.get $p) (i32.const 0)))
+            (local.set $p (call $next (local.get $p)))))
         (if (call $vector-attribute (local.get $p) (i32.const 5360) (i32.const 7))
           (then
             (local.set $offset (call $attribute (local.get $p) (i32.const 7)))
@@ -1650,7 +1655,7 @@
     (call $uleb (local.get $op))
     (if (i32.eq (local.get $op) (i32.const 12))
       (then (return (call $vector-constant (local.get $p)))))
-    (if (local.get $mem) (then (call $uleb (local.get $align)) (call $uleb (local.get $offset))))
+    (if (local.get $mem) (then (call $memarg (local.get $index) (local.get $align) (local.get $offset))))
     (if (local.get $lanes) (then (call $byte (local.get $lane))))
     (if (local.get $shuffle)
       (then
@@ -1788,7 +1793,6 @@
   (global $needs-count (mut i32) (i32.const 0))
   (global $library-references (mut i32) (i32.const 0))
   (global $type-only-depth (mut i32) (i32.const 0))
-  (global $inline-memory (mut i32) (i32.const 0))
   ;; Lay out the module header and populated sections in Wasm order.
   (func $assemble (local $id i32) (local $p i32)
     (call $select (i32.const 0))
@@ -2329,14 +2333,13 @@
   ;; grow its memory but cannot shrink the initial pages. An object address
   ;; has no scalar type, so it cannot be saved, returned or forged. The
   ;; surrounding block must discharge all borrows before its scope ends.
-  (global $pages (mut i32) (i32.const 0))
   (global $objects (mut i32) (i32.const 0))
   ;; Validate a named borrow and its exclusive memory bound.
   (func $object (param $t i32) (param $p i32) (local $name i32) (local $id i32)
     (local $base i32) (local $bytes i32) (local $size i32) (local $endp i64)
     (local.set $name (local.get $p))
     (call $require (call $id (local.get $name)) (local.get $p))
-    (call $require (i32.and (global.get $memories) (i32.eqz (global.get $owner))) (local.get $p))
+    (call $require (call $entry-memory) (local.get $p))
     (local.set $p (call $next (local.get $p)))
     (local.set $id (call $record (local.get $p)))
     (local.set $size (i32.load offset=12 (call $desc (local.get $id))))
@@ -2346,7 +2349,9 @@
     (local.set $bytes (call $nat (local.get $p)))
     (local.set $endp (i64.add (i64.extend_i32_u (local.get $base)) (i64.extend_i32_u (local.get $bytes))))
     (call $check (i64.le_u (local.get $endp) (i64.const 4294967296)) (i32.const 6500) (local.get $p))
-    (call $check (i64.le_u (local.get $endp) (i64.shl (i64.extend_i32_u (global.get $pages)) (i64.const 16)))
+    ;; Borrowed addresses and generated field accesses still name memory zero.
+    (call $check (i64.le_u (local.get $endp)
+        (i64.shl (i64.extend_i32_u (i32.load offset=4 (global.get $memory-base))) (i64.const 16)))
       (i32.const 6460) (local.get $p))
     (call $check (i32.ge_u (local.get $bytes) (local.get $size)) (i32.const 6460) (local.get $p))
     (global.set $objects (call $bind (i32.const 13710000) (global.get $objects) (local.get $name) (local.get $id)))
@@ -2405,7 +2410,7 @@
   ;; Select a field load or store from its type and write permission.
   (func $access (param $id i32) (param $f i32) (param $write i32) (param $t i32)
     (local $ty i32) (local $ref i32) (local $op i32)
-    (call $require (i32.and (global.get $memories) (i32.eqz (global.get $owner))) (local.get $t))
+    (call $require (call $entry-memory) (local.get $t))
     (local.set $ty (call $field-type (local.get $f)))
     (if (local.get $write) (then (call $pop (local.get $ty) (local.get $t))))
     (local.set $ref (call $pop-any (local.get $t)))
@@ -2442,7 +2447,7 @@
   ;; the original module after generic specialization.
   (func $borrow-scratch (param $p i32) (result i32)
     (local $depth i32) (local $tag i32)
-    (if (i32.and (global.get $memories) (i32.gt_u (global.get $semantic) (i32.const 2)))
+    (if (i32.and (i32.ne (global.get $memories) (i32.const 0)) (i32.gt_u (global.get $semantic) (i32.const 2)))
       (then
         (block $done
           (loop $tokens
@@ -3559,15 +3564,22 @@
         (call $push (local.get $t) (call $reference-constant (local.get $op) (local.get $arg) (i32.const 0)))))
     local.get $p)
 
-  ;; Preserve the actual table index, even when supplied as a name.
+  ;; A source library cannot use the entry module's linear memories.
+  (func $entry-memory (result i32)
+    (i32.and (i32.ne (global.get $memories) (i32.const 0)) (i32.eqz (global.get $owner))))
+
+  ;; Names and numeric indices select the same table or memory slot.
   (func $state-number (param $p i32) (param $table i32) (result i32)
-    (call $resolve (select (i32.const 3990008) (i32.const 3990000) (local.get $table))
+    (call $resolve (select (i32.const 3990008) (global.get $memory-base) (local.get $table))
       (select (global.get $tables) (global.get $memories) (local.get $table)) (local.get $p)))
 
-  ;; A memory instruction only accepts the single memory.
-  (func $memory-index (param $p i32) (result i32)
-    (drop (call $state-number (local.get $p) (i32.const 0)))
-    (call $next (local.get $p)))
+  ;; Bit 6 introduces an index before the byte offset. Keep the compact
+  ;; encoding for memory zero, even when explicitly named.
+  (func $memarg (param $index i32) (param $align i32) (param $offset i32)
+    (if (local.get $index)
+      (then (call $byte (i32.or (local.get $align) (i32.const 64))) (call $uleb (local.get $index)))
+      (else (call $byte (local.get $align))))
+    (call $uleb (local.get $offset)))
 
   ;; Tables have independent element types even when their limits agree.
   (func $table-type (param $i i32) (result i32)
@@ -3711,7 +3723,11 @@
         (local.set $p (call $next (local.get $p)))))
     (if (local.get $imm) (then (local.set $p (call $next (local.get $p)))))
     (if (call $range (local.get $op) (i32.const 40) (i32.const 64))
-      (then (if (call $index-token (local.get $p)) (then (local.set $p (call $memory-index (local.get $p)))))))
+      (then
+        (if (call $index-token (local.get $p))
+          (then
+            (local.set $dst (call $state-number (local.get $p) (i32.const 0)))
+            (local.set $p (call $next (local.get $p)))))))
     (if (call $range (local.get $op) (i32.const 40) (i32.const 62))
       (then
         (call $require (global.get $memories) (local.get $t))
@@ -3766,14 +3782,14 @@
     (if (local.get $indirect)
       (then (call $uleb (i32.sub (call $count (i32.const 1)) (i32.const 1))) (call $uleb (local.get $dst))))
     (if (call $range (local.get $op) (i32.const 63) (i32.const 64))
-      (then (call $require (global.get $memories) (local.get $t)) (call $byte (i32.const 0))))
+      (then (call $require (global.get $memories) (local.get $t)) (call $uleb (local.get $dst))))
     (if (i32.eq (local.get $imm) (i32.const 1)) (then (call $uleb (local.get $i))))
     (if (i32.eq (local.get $imm) (i32.const 3))
       (then (call $float (local.get $arg) (i32.eq (local.get $op) (i32.const 68)))))
     (if (i32.eq (local.get $imm) (i32.const 2))
       (then (call $literal (local.get $arg) (i32.eq (local.get $op) (i32.const 66)))))
     (if (call $range (local.get $op) (i32.const 40) (i32.const 62))
-      (then (call $byte (local.get $align)) (call $uleb (local.get $i))))
+      (then (call $memarg (local.get $dst) (local.get $align) (local.get $i))))
     local.get $p)
 
   ;; Require exactly one operand following the form keyword.
@@ -3851,27 +3867,33 @@
   ;; Encode limits for a resource with a known size.
   (func $fixed-limits (param $n i32)
     (call $byte (i32.const 1)) (call $uleb (local.get $n)) (call $uleb (local.get $n)))
-  ;; Process a memory declaration or import and its inline data.
+  ;; Imports and definitions share one index space. The pinned validator
+  ;; admits at most 100 memories. Check capacity before using a symbol slot.
   (func $memory (param $t i32) (param $mode i32) (local $p i32) (local $q i32) (local $n i32)
-    (call $require (i32.eqz (global.get $memories)) (local.get $t))
-    (global.set $memories (call $bind (i32.const 3990000) (i32.const 0) (call $first (local.get $t)) (i32.const 0)))
-    (local.set $p (call $descriptor-body (local.get $t) (local.get $mode) (i32.const 2) (i32.const 0)))
+    (call $require (i32.lt_u (global.get $memories) (i32.const 100)) (local.get $t))
+    (local.set $p (call $descriptor-body (local.get $t) (local.get $mode) (i32.const 2) (global.get $memories)))
     (if (i32.eqz (local.get $mode)) (then (call $item (i32.const 5))))
     (if (call $form (local.get $p) (i32.const 5100))
       (then
         (call $require (i32.eqz (local.get $mode)) (local.get $p))
         (call $finish (call $next (local.get $p)))
-        (global.set $inline-memory (local.get $p))
+        ;; As for inline table elements, keep the segment and its owner in
+        ;; the two list tokens until the late pass visits them in source order.
+        (i32.store offset=4 (local.get $t) (local.get $p))
+        (i32.store offset=4 (local.get $p) (global.get $memories))
         (local.set $q (call $first (local.get $p)))
         (loop $bytes
           (if (call $kind (local.get $q))
             (then
               (local.set $n (i32.add (local.get $n) (call $size (local.get $q))))
               (local.set $q (call $next (local.get $q))) (br $bytes))))
-        (global.set $pages (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16)))
-        (call $fixed-limits (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16))) (return)))
-    (global.set $pages (call $nat (local.get $p)))
-    (call $finish (call $limits (local.get $p) (i32.const 65536))))
+        (local.set $n (i32.shr_u (i32.add (local.get $n) (i32.const 65535)) (i32.const 16)))
+        (call $fixed-limits (local.get $n)))
+      (else
+        (local.set $n (call $nat (local.get $p)))
+        (call $finish (call $limits (local.get $p) (i32.const 65536)))))
+    (global.set $memories
+      (call $bind (global.get $memory-base) (global.get $memories) (call $first (local.get $t)) (local.get $n))))
 
   ;; Each of the 100 table slots at 3990008 holds a name and a type.
   ;; The binary stores the type before its limits, opposite to regular WAT.
@@ -3918,22 +3940,32 @@
       (then (call $finish (call $init (call $first (local.get $p)) (i32.const 127) (i32.const 0))))
       (else (drop (call $init (local.get $p) (i32.const 127) (i32.const 1))))))
 
-  ;; Data uses only memory zero, with either an explicit or implicit index.
-  (func $data-header (param $t i32) (param $inline i32) (result i32) (local $p i32)
+  ;; Active segments use flag 0 for memory zero and flag 2 plus the index
+  ;; otherwise. Passive segments have flag 1 and no memory or offset.
+  (func $data-header (param $t i32) (param $inline i32) (result i32)
+    (local $p i32) (local $index i32) (local $offset i32)
     (local.set $p (call $first (local.get $t)))
     (drop (call $bind (i32.const 3950000) (call $count (i32.const 11))
         (select (i32.const 0) (local.get $p) (local.get $inline)) (i32.const 0)))
     (call $item (i32.const 11))
     (if (local.get $inline)
-      (then (call $byte (i32.const 0)) (call $offset (i32.const 0)) (return (local.get $p))))
-    (local.set $p (call $after-name (local.get $p)))
-    (if (i32.eqz (call $list (local.get $p)))
-      (then (call $byte (i32.const 1)) (return (local.get $p))))
-    (call $require (global.get $memories) (local.get $p))
-    (if (call $form (local.get $p) (i32.const 5080))
-      (then (drop (call $memory-index (call $one (local.get $p)))) (local.set $p (call $next (local.get $p)))))
-    (call $byte (i32.const 0)) (call $offset (local.get $p))
-    (call $next (local.get $p)))
+      (then (local.set $index (call $size (local.get $t))))
+      (else
+        (local.set $p (call $after-name (local.get $p)))
+        (if (i32.eqz (call $list (local.get $p)))
+          (then (call $byte (i32.const 1)) (return (local.get $p))))
+        (call $require (global.get $memories) (local.get $p))
+        (if (call $form (local.get $p) (i32.const 5080))
+          (then
+            (local.set $index (call $state-number (call $one (local.get $p)) (i32.const 0)))
+            (local.set $p (call $next (local.get $p)))))
+        (local.set $offset (local.get $p))
+        (local.set $p (call $next (local.get $p)))))
+    (if (local.get $index)
+      (then (call $byte (i32.const 2)) (call $uleb (local.get $index)))
+      (else (call $byte (i32.const 0))))
+    (call $offset (local.get $offset))
+    local.get $p)
 
   ;; Wasm tables compare erased machine types. Allow only plain
   ;; signatures at that boundary, including passive element segments.
@@ -5550,7 +5582,7 @@
           (call $resolve (i32.const 3178496) (global.get $globals) (call $one (local.get $def)))) (return)))
     (if (call $form (local.get $def) (i32.const 5080))
       (then (call $export (local.get $name) (i32.const 2)
-          (call $resolve (i32.const 3990000) (global.get $memories) (call $one (local.get $def)))) (return)))
+          (call $state-number (call $one (local.get $def)) (i32.const 0))) (return)))
     (call $require (call $form (local.get $def) (i32.const 5440)) (local.get $t))
     (call $export (local.get $name) (i32.const 1)
       (call $resolve (i32.const 3990008) (global.get $tables) (call $one (local.get $def)))))
@@ -5714,12 +5746,14 @@
         (br_if $resolved (i32.eqz (call $kind (local.get $t))))
         (if (call $form (local.get $t) (i32.const 5480)) (then (call $elements (local.get $t) (i32.const 0))))
         (if (call $form (local.get $t) (i32.const 5100)) (then (call $data (local.get $t) (i32.const 0))))
-        ;; An inline abbreviation stores its element list token (above 1 MiB),
-        ;; unlike the small nonzero marker used for an inline table import.
-        (if (i32.and (i32.ge_u (call $size (local.get $t)) (i32.const 1048576)) (call $form (local.get $t) (i32.const 5440)))
-          (then (call $elements (call $size (local.get $t)) (i32.const 1))))
-        (if (i32.and (i32.ne (global.get $inline-memory) (i32.const 0)) (call $form (local.get $t) (i32.const 5080)))
-          (then (call $data (global.get $inline-memory) (i32.const 1))))
+        ;; Inline segments retain a list token at or above 1 MiB. Inline
+        ;; imports have only a small nonzero marker in the same field.
+        (if (i32.ge_u (call $size (local.get $t)) (i32.const 1048576))
+          (then
+            (if (call $form (local.get $t) (i32.const 5440))
+              (then (call $elements (call $size (local.get $t)) (i32.const 1))))
+            (if (call $form (local.get $t) (i32.const 5080))
+              (then (call $data (call $size (local.get $t)) (i32.const 1))))))
         (if (call $form (local.get $t) (i32.const 5500)) (then (call $start (local.get $t))))
         (if (call $form (local.get $t) (i32.const 5060)) (then (call $external (local.get $t))))
         (local.set $t (call $next (local.get $t)))

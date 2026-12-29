@@ -42,7 +42,10 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
     // references. Typed references, Wasm GC and relaxed SIMD remain disabled.
     // Extended constants add integer add/sub/mul. Reading a defined global
     // would require GC, which remains outside this profile.
-    let profile = WasmFeatures::WASM2 | WasmFeatures::TAIL_CALL | WasmFeatures::EXTENDED_CONST;
+    let profile = WasmFeatures::WASM2
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::EXTENDED_CONST
+        | WasmFeatures::MULTI_MEMORY;
     Validator::new_with_features(profile)
         .validate_all(bytes)
         .map_err(ValidationError)
@@ -1426,11 +1429,11 @@ impl Linker<'_> {
                     })
                 }
                 Payload::ElementSection(r) => map.parse_element_section(&mut elements, r)?,
-                // TODO WATT-060 Preserve table indices and reference element types through linking and validation.
+                // WATT-060 Preserve table indices and reference element types through linking and validation.
                 Payload::TableSection(r) => map.parse_table_section(&mut tables, r)?,
                 // TODO WATT-063 Retain memory indices for operations, segments, ownership and limits.
                 Payload::MemorySection(r) => map.parse_memory_section(&mut memories, r)?,
-                // TODO WATT-062 Validate extended initializer operands and remap imported globals.
+                // WATT-062 Validate extended initializer operands and remap imported globals.
                 Payload::GlobalSection(r) => map.parse_global_section(&mut globals, r)?,
                 Payload::DataCountSection { count: n, .. } => {
                     count = Some(enc::DataCountSection { count: n })

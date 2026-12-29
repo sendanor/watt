@@ -295,9 +295,7 @@ const stub = [
 ].join("\r\n")
 const conflicting = stub.replace("Euros.", "Cents.")
 
-function checkExternal(prefix, file, status) {
-  const args = [...prefix, "doc", "prices.wat", "--external", file, "--json", "--strict"]
-  const report = JSON.parse(utf8.decode(run(args, undefined, status)))
+function checkExternal(report, file, status) {
   const fields = report.symbols[0].fields.filter(f => f.id.includes("/doc/param/"))
   assert.deepEqual(fields.map(f => [f.id, f.value, f.ty]), [
     ["pay/doc/param/cost", "Euros.", "i32"], ["pay/doc/param/$cost", "Literal.", "i64"],
@@ -326,14 +324,14 @@ const dollars = {
   "tax-ambiguous.wat": `(module $prices ${alias} ${literal})`,
 }
 
-function checkDollar(prefix) {
-  const doc = file => [...prefix, "doc", file, "--external", "tax-doc.wat", "--json", "--strict"]
-  for (const file of ["tax-missing.wat", "tax-ambiguous.wat"]) run(doc(file), undefined, 2)
+function checkDollar(doc) {
+  for (const file of ["tax-missing.wat", "tax-ambiguous.wat"]) doc(file, "tax-doc.wat", 2)
   for (const [file, name] of [["tax-both.wat", "$tax"], ["tax-alias.wat", "tax"]]) {
-    const report = JSON.parse(utf8.decode(run(doc(file))))
-    const fields = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
-      .map(f => [s.name, f.file, f.value]))
-    assert.deepEqual(fields, [[name, "tax-doc.wat", "Amount for the literal dollar."]])
+    doc(file, "tax-doc.wat", 0, report => {
+      const fields = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
+        .map(f => [s.name, f.file, f.value]))
+      assert.deepEqual(fields, [[name, "tax-doc.wat", "Amount for the literal dollar."]])
+    })
   }
 }
 
@@ -382,8 +380,7 @@ const functionDocs = {
   "zero-doc.wat": describe('$"co\\u{0}py"').replace("$m", '$"\\6d"'),
 }
 
-function checkFunctionDocs(prefix) {
-  const doc = (file, stub) => [...prefix, "doc", file, "--external", stub, "--json", "--strict"]
+function checkFunctionDocs(prefix, doc) {
   for (const [file, stub, target] of [
     ["amount.wat", "quoted-doc.wat", "intended"],
     ["amount.wat", "escaped-doc.wat", "intended"],
@@ -396,14 +393,15 @@ function checkFunctionDocs(prefix) {
     ["collision.wat", "alias-doc.wat", "value"],
     ["empty-export.wat", "empty-doc.wat", ""],
   ]) {
-    const report = JSON.parse(utf8.decode(run(doc(file, stub))))
-    const docs = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
-      .map(f => [s.exports, f.file, f.value]))
-    assert.deepEqual(docs, [[[target], stub, "Return the amount."]], file + " " + stub)
+    doc(file, stub, 0, report => {
+      const docs = report.symbols.flatMap(s => s.fields.filter(f => f.kind === "doc")
+        .map(f => [s.exports, f.file, f.value]))
+      assert.deepEqual(docs, [[[target], stub, "Return the amount."]], file + " " + stub)
+    })
   }
-  for (const file of ["unrelated.wat", "ambiguous.wat"]) run(doc(file, "quoted-doc.wat"), undefined, 2)
-  for (const file of ["ordinal-only.wat", "ordinal-both.wat"]) run(doc(file, "ordinal-doc.wat"), undefined, 2)
-  run(doc("real-name.wat", "missing-name.wat"), undefined, 2)
+  for (const file of ["unrelated.wat", "ambiguous.wat"]) doc(file, "quoted-doc.wat", 2)
+  for (const file of ["ordinal-only.wat", "ordinal-both.wat"]) doc(file, "ordinal-doc.wat", 2)
+  doc("real-name.wat", "missing-name.wat", 2)
   const query = run([...prefix, "query", "ordinal-only.wat", "--symbol", "#0"])
   const symbols = JSON.parse(utf8.decode(query)).symbols
   assert.deepEqual(symbols.map(s => [s.name, s.exports]), [["#0", []]])
@@ -522,53 +520,100 @@ const declarations = {
   (func $g (param $T i32) (result i32) local.get $T)
   (func $plain (param $T i32) (result i32) local.get $T))`,
 }
-function checkDeclaration(prefix) {
-  const doc = file => [...prefix, "doc", "invoice.wat", "--external", file, "--json", "--strict"]
-  const report = JSON.parse(utf8.decode(run(doc("decl.wat"))))
-  assert.deepEqual(report.symbols[0].params, [["cost", "i32"], ['"fee"', "i32"]])
-  assert.deepEqual(report.symbols[0].fields.filter(f => f.kind === "doc").map(f => [f.file, f.value]),
-    [["decl.wat", "Payment in cents."]])
+function checkDeclaration(doc) {
+  doc("invoice.wat", "decl.wat", 0, report => {
+    assert.deepEqual(report.symbols[0].params, [["cost", "i32"], ['"fee"', "i32"]])
+    assert.deepEqual(report.symbols[0].fields.filter(f => f.kind === "doc").map(f => [f.file, f.value]),
+      [["decl.wat", "Payment in cents."]])
+  })
   for (const file of ["unnamed.wat", "reordered.wat", "different.wat", "wrong-type.wat"]) {
-    run(doc(file), undefined, 2)
+    doc("invoice.wat", file, 2)
   }
-  const bind = (file, stub) => [...prefix, "doc", file, "--external", stub, "--json", "--strict"]
   for (const [status, stub] of ["equal-types.watt", "changed-prose.watt"].entries()) {
-    const merged = JSON.parse(utf8.decode(run(bind("annotated.watt", stub), undefined, status)))
-    const tags = merged.symbols[0].fields.filter(f => f.ty)
-    assert.deepEqual(tags.map(f => [f.id, f.ty, f.value, f.file]), [
-      ["read/doc/param/v", "$Age", "Years.", undefined],
-      ["read/doc/returns", "$Age $i32", "Pair.", undefined],
-      ["read/doc/param/w", escapedCode, "Code.", stub],
-    ])
-    assert.deepEqual(merged.diagnostics.map(d => d.code), status ? ["DOC_CONFLICT"] : [])
-    if (status) {
-      const [d] = merged.diagnostics
-      assert.equal(d.file, stub)
-      assert.equal(read(stub).subarray(d.span.start, d.span.end).toString(), "Both values.")
-      assert.deepEqual(d.related, ["annotated.watt", tags[1].span])
-    }
+    doc("annotated.watt", stub, status, merged => {
+      const tags = merged.symbols[0].fields.filter(f => f.ty)
+      assert.deepEqual(tags.map(f => [f.id, f.ty, f.value, f.file]), [
+        ["read/doc/param/v", "$Age", "Years.", undefined],
+        ["read/doc/returns", "$Age $i32", "Pair.", undefined],
+        ["read/doc/param/w", escapedCode, "Code.", stub],
+      ])
+      assert.deepEqual(merged.diagnostics.map(d => d.code), status ? ["DOC_CONFLICT"] : [])
+      if (status) {
+        const [d] = merged.diagnostics
+        assert.equal(d.file, stub)
+        assert.equal(read(stub).subarray(d.span.start, d.span.end).toString(), "Both values.")
+        assert.deepEqual(d.related, ["annotated.watt", tags[1].span])
+      }
+    })
   }
   for (const [file, stub, first, second] of [
     ["access.watt", "escaped-arg.watt", "$Age", "$i32"],
     ["access.watt", "escaped-results.watt", "$Age", "$i32"],
     ["escaped-access.watt", "access-doc.watt", escapedAge, escapedCode],
   ]) {
-    const { symbols } = JSON.parse(utf8.decode(run(bind(file, stub))))
-    const reader = symbols.find(symbol => symbol.name === "read")
-    assert.deepEqual(reader.params, [["v", first], ["w", "$i32"]])
-    assert.deepEqual(reader.results, [first, second])
-    assert.ok(reader.fields.some(field => field.file === stub && field.value === "Read an age and code."))
+    doc(file, stub, 0, ({ symbols }) => {
+      const reader = symbols.find(symbol => symbol.name === "read")
+      assert.deepEqual(reader.params, [["v", first], ["w", "$i32"]])
+      assert.deepEqual(reader.results, [first, second])
+      assert.ok(reader.fields.some(field => field.file === stub && field.value === "Read an age and code."))
+    })
   }
   for (const stub of ["other-arg.watt", "other-result.watt", "primitive.watt", "reversed.watt"]) {
-    run(bind("access.watt", stub), undefined, 2)
+    doc("access.watt", stub, 2)
   }
-  const generic = JSON.parse(utf8.decode(run(bind("generic.watt", "generic-doc.watt"))))
-  assert.deepEqual(generic.symbols.map(s => s.params), [
-    [["", '$"T"'], ["", "i32"]], [["T", "i32"]],
-  ])
-  assert.ok(generic.symbols[0].fields.some(f => f.file === "generic-doc.watt" && f.value === "Return the second value."))
-  run(bind("generic.watt", "single.wat"), undefined, 2)
-  run(bind("single.wat", "generic.watt"), undefined, 2)
+  doc("generic.watt", "generic-doc.watt", 0, generic => {
+    assert.deepEqual(generic.symbols.map(s => s.params), [
+      [["", '$"T"'], ["", "i32"]], [["T", "i32"]],
+    ])
+    assert.ok(generic.symbols[0].fields.some(f => f.file === "generic-doc.watt" && f.value === "Return the second value."))
+  })
+  doc("generic.watt", "single.wat", 2)
+  doc("single.wat", "generic.watt", 2)
+}
+
+function checkExternalDocs(prefix, before) {
+  const pending = []
+  let first = true
+  function doc(file, stub, status, check) {
+    const args = ["doc", file, "--external", stub, "--json", "--strict"]
+    // Keep a cold positive argv control. A conflict or rejection terminates
+    // a shell session, so always check its original status and streams alone.
+    if (prefix === guest && !first && status === 0) {
+      // These fixture paths must be single literal words on the shell line.
+      for (const word of args) assert.match(word, /^[a-z0-9.-]+$/)
+      pending.push({ command: args.join(" "), file, check })
+      return
+    }
+    first = false
+    const output = run([...prefix, ...args], undefined, status)
+    if (status !== 2) check(JSON.parse(utf8.decode(output)))
+  }
+  checkDeclaration(doc)
+  checkDollar(doc)
+  checkFunctionDocs(prefix, doc)
+  for (const [status, file] of ["same-doc.wat", "conflict.wat"].entries()) {
+    doc("prices.wat", file, status, report => checkExternal(report, file, status))
+  }
+
+  // Split the 18 successful reports evenly under the ordinary shell limits.
+  // Each command still checks its source and merges its own declaration.
+  const perSession = 9
+  assert.equal(pending.length, prefix === guest ? 18 : 0)
+  for (let start = 0; start < pending.length; start += perSession) {
+    const group = pending.slice(start, start + perSession)
+    const commands = group.map(item => item.command)
+    const output = run(guest.slice(0, -1), [...commands, "exit", ""].join("\n"))
+    const lines = utf8.decode(output).split("\n")
+    assert.equal(lines.pop(), "", "Expected a final newline after the last doc report")
+    assert.equal(lines.length, group.length, commands.join("\n"))
+    for (const [i, { command, file, check }] of group.entries()) {
+      const report = JSON.parse(lines[i])
+      assert.equal(report.file, file, command)
+      assert.equal(report.revision, createHash("sha256").update(read(file)).digest("hex"), command)
+      check(report)
+    }
+    assert.ok(read("qa.disk").equals(before), "doc modified the disk")
+  }
 }
 
 // Validate the decoded name, not the ASCII spelling. Data may contain arbitrary bytes.
@@ -633,13 +678,7 @@ try {
   const before = read("qa.disk")
   run(["build", "slots.watt", "-o", "slots.wasm"])
   const slots = new WebAssembly.Instance(new WebAssembly.Module(read("slots.wasm"))).exports
-  for (const prefix of [[], guest]) {
-    checkDeclaration(prefix)
-    checkDollar(prefix)
-    checkFunctionDocs(prefix)
-    checkExternal(prefix, "same-doc.wat", 0)
-    checkExternal(prefix, "conflict.wat", 1)
-  }
+  for (const prefix of [[], guest]) checkExternalDocs(prefix, before)
   const duplicates = ["lint", "--duplicates", ...Object.keys(copies), "--json"]
   for (const prefix of [[], guest]) checkCopies(JSON.parse(utf8.decode(run([...prefix, ...duplicates]))))
   const lint = file => ["lint", file, "--json", "--strict"]
