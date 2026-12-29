@@ -163,7 +163,9 @@ class ManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             lock = b"lock"
-            store = root / seed.sha(lock)
+            destination = root / seed.sha(lock)
+            store = seed.vendor_stage(destination)
+            self.assertEqual(store.parent, destination.parent)
             vendor = store / "vendor"
             crate = vendor / "example-1"
             checksum = seed.sha(b"archive")
@@ -179,6 +181,11 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsealed"):
                 seed.verify_vendor(store, lock, registry, digest)
             seed.seal_vendor(store)
+            self.assertEqual(seed.verify_vendor(store, lock, registry, digest), record)
+            store.rename(destination)
+            store = destination
+            vendor = store / "vendor"
+            crate = vendor / "example-1"
             self.assertEqual(seed.verify_vendor(store, lock, registry, digest), record)
             for bad_lock, bad_digest in ((b"other", digest), (lock, "0" * 64)):
                 with self.assertRaisesRegex(ValueError, "differs"):

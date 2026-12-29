@@ -327,14 +327,20 @@ def verify_vendor(directory, lock, registry, digest):
     return record
 
 
+def vendor_stage(destination):
+    # Rename across parents needs write access to change the directory's
+    # ".." entry on Linux. Keep the final 0500 directory a sibling throughout.
+    return Path(tempfile.mkdtemp(prefix=".vendor-", dir=destination.parent))
+
+
 def prepare_vendor(repo, store, selected, info, registry):
     lock = selected["Cargo.lock"]
     destination = store_root(store, repo) / sha(lock)
     require(not os.path.lexists(destination), "vendor store already contains this lock")
     source = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve(strict=True)
     with retained_work(store) as work:
-        home, stage, ready = work / "cargo", work / "source", work / "ready"
-        for directory in (home, stage, ready):
+        home, stage = work / "cargo", work / "source"
+        for directory in (home, stage):
             directory.mkdir(mode=0o700)
         copy_cache(source, home, registry)
         for name, data in selected.items():
@@ -345,6 +351,8 @@ def prepare_vendor(repo, store, selected, info, registry):
         command = ["cargo", "vendor", "--frozen", "--quiet", "--versioned-dirs", "vendor"]
         subprocess.run(command, cwd=stage, env=env, check=True, stdout=subprocess.DEVNULL)
         require((stage / "Cargo.lock").read_bytes() == lock, "vendor changed Cargo.lock")
+        ready = vendor_stage(destination)
+        print(f"Vendor staging directory: {ready}", file=sys.stderr, flush=True)
         (stage / "vendor").rename(ready / "vendor")
         files = file_inventory(ready / "vendor")
         vendor_inventory(ready, registry)
