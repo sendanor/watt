@@ -943,7 +943,7 @@ fn prepare_imports(
                     return Ok(Some(format!(
                         "{path}: {}\nvia import-source #{via}",
                         compiler_message(detail)
-                    )))
+                    )));
                 }
                 [b'T', text @ ..] => disk.insert(&path, text.to_vec())?,
                 _ => ensure!(body.is_empty(), "invalid query preparation record"),
@@ -1413,9 +1413,10 @@ pub(super) fn install(linker: &mut Linker<Command>, role: Role) -> Result<()> {
             linker.func_wrap(ABI, "launch", launch_host)?;
         }
         Role::Child => {
-            linker.func_wrap(ABI, "name", |caller: Caller<'_, Command>, index, out| {
+            let name_host = |caller: Caller<'_, Command>, index, out| {
                 name(caller, index, out).map_err(wasmtime::Error::from_anyhow)
-            })?;
+            };
+            linker.func_wrap(ABI, "name", name_host)?;
         }
     }
     Ok(())
