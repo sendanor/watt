@@ -384,3 +384,102 @@ test("local stage and complete sealed UI inventory reject changed/added/missing/
     assert.doesNotThrow(() => loadStage(stage, revision));
   } finally { rmSync(stage, { recursive: true, force: true }); }
 });
+
+// No guest runtime is needed to exercise the real local ingress, shared service
+// and persisted D1-shaped SQLite transaction. Do not mark execution/cancellation
+// accepted on the strength of this fixture.
+test("independent local installations isolate grants and roll back real service writes after a mid-batch failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-isolation-"));
+  const publicRoot = join(root, "public");
+  mkdirSync(publicRoot);
+  writeFileSync(join(publicRoot, "index.html"), "<h1>Local fixture</h1>");
+  const assets = inventory(publicRoot);
+  const states = [];
+  try {
+    async function installation(name) {
+      const dir = join(root, name);
+      const token = initialize(dir);
+      const state = openState(dir);
+      states.push(state);
+      // Same listener origin deliberately: a foreign bearer must be rejected
+      // by the independent grant database, not just by the audience check.
+      const handler = localHandler({ origin, ...state, modules: {}, publicRoot, assets });
+      const call = async (path, body, headers = {}, method = "POST") => {
+        const response = await handler(new Request(origin + path, { method,
+          headers: { Host: new URL(origin).host, Origin: origin, "Content-Type": "application/json", ...headers },
+          ...(method === "GET" ? {} : { body: JSON.stringify(body) }) }));
+        return { status: response.status, headers: response.headers, body: await response.json() };
+      };
+      const login = await call("/api/local/sign-in", { token });
+      assert.equal(login.status, 200);
+      const cookie = login.headers.get("set-cookie").split(";")[0];
+      const session = await call("/api/local/session", undefined, { Cookie: cookie }, "GET");
+      assert.equal(session.status, 200);
+      const profile = session.body.profile;
+      const studio = body => call("/api/studio", body, { Cookie: cookie, "X-Watt-Studio": "1", "X-Watt-Profile": profile });
+      const grant = (await studio({ action: "connect", label: "Disposable fixture", writable: true })).body;
+      assert.match(grant.token, /^watt_[a-f0-9]{64}$/);
+      const mcp = (tool, args, bearer = grant.token, headers = {}) => call("/api/mcp", {
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: tool, arguments: args},
+      }, { Authorization: "Bearer " + bearer, ...headers });
+      return { state, call, studio, mcp, grant, cookie, profile, token };
+    }
+    const a = await installation("a"), b = await installation("b");
+    const sourceA = "(module (func))", sourceB = "(module (func (result i32) i32.const 5))";
+    assert.notEqual(a.profile, b.profile);
+    const write = (source, revision) => ({action: "write_source", path: "isolated.watt", source, revision});
+    assert.equal((await a.studio(write(sourceA, 0))).status, 200);
+    assert.equal((await b.studio(write(sourceB, 0))).status, 200);
+    assert.equal((await b.call("/api/local/sign-in", {token: a.token})).status, 401);
+    assert.equal((await b.call("/api/local/session", undefined, {Cookie: a.cookie}, "GET")).status, 401);
+    for (const [target, outsider] of [[a,b], [b,a]]) {
+      const foreign = { "oai-authenticated-user-id": outsider.profile, "x-forwarded-user": outsider.profile };
+      assert.equal((await target.mcp("read_source", {path: "isolated.watt"}, outsider.grant.token, foreign)).status, 401);
+      assert.equal((await target.call("/api/studio", {action:"workspace"}, {
+        ...foreign, Cookie: outsider.cookie, "X-Watt-Studio":"1", "X-Watt-Profile": outsider.profile,
+      })).status, 401);
+    }
+    assert.equal((await a.mcp("read_source", {path: "isolated.watt"})).body.result.structuredContent.source, sourceA);
+    assert.equal((await b.mcp("read_source", {path: "isolated.watt"})).body.result.structuredContent.source, sourceB);
+    const db = a.state.database;
+    const rows = () => ({ head: db.prepare("SELECT owner,revision,files FROM disks ORDER BY owner").all(),
+      parts: db.prepare("SELECT owner,path,body FROM disk_parts ORDER BY owner,path").all() });
+    const before = rows();
+    // Shared service updates the disk head, then parts in one D1 batch. Make
+    // the parts insert fail, after that head update, for both front doors.
+    db.exec("CREATE TRIGGER reject_fixture_part BEFORE INSERT ON disk_parts WHEN NEW.path = 's/isolated.watt' BEGIN SELECT RAISE(ABORT,'fixture batch failure'); END");
+    const failedUI = await a.studio(write(sourceB, 1));
+    assert.equal(failedUI.status, 400);
+    assert.deepEqual(rows(), before);
+    const failedMCP = await a.mcp("write_source", {path:"isolated.watt", source:sourceB, revision:1});
+    assert.equal(failedMCP.body.result.isError, true);
+    assert.deepEqual(rows(), before);
+    db.exec("DROP TRIGGER reject_fixture_part");
+    const recovery = await a.mcp("write_source", {path:"isolated.watt", source:sourceB, revision:1});
+    assert.equal(recovery.body.result.isError, false);
+    assert.equal((await a.studio({action:"workspace"})).body.revision, 2);
+    assert.equal((await b.studio({action:"workspace"})).body.revision, 1);
+    assert.equal((await a.studio({action:"disconnect", id:a.grant.id})).status, 200);
+    assert.equal((await a.mcp("read_source", {path:"isolated.watt"})).status, 401);
+    assert.equal((await b.mcp("read_source", {path:"isolated.watt"})).body.result.structuredContent.source, sourceB);
+    // Force the existing general day bucket to its documented cap. The
+    // two entry points must deny the same owner's request, while the other
+    // installation remains operational. No expensive guest invocation.
+    const owner = db.prepare("SELECT id FROM watt_local_owner").get().id;
+    const bucket = "general:day:user:" + await digest("limits:" + owner);
+    const day = 86400000;
+    db.prepare("UPDATE limits SET until=?, used=3000 WHERE bucket=?")
+      .run((Math.floor(Date.now()/day)+1)*day, bucket);
+    assert.equal((await a.studio({action:"workspace"})).status, 429);
+    const secondGrant = (await b.studio({action:"connect", label:"Second fixture", writable:false})).body.token;
+    const bOwner = b.state.database.prepare("SELECT id FROM watt_local_owner").get().id;
+    const bBucket = "general:day:user:" + await digest("limits:" + bOwner);
+    b.state.database.prepare("UPDATE limits SET until=?, used=3000 WHERE bucket=?")
+      .run((Math.floor(Date.now()/day)+1)*day, bBucket);
+    assert.equal((await b.mcp("read_source", {path:"isolated.watt"}, secondGrant)).body.error.code, -32029);
+    assert.equal((await b.studio({action:"workspace"})).status, 429);
+  } finally {
+    for (const state of states) state.database.close();
+    rmSync(root, {recursive:true, force:true});
+  }
+});
