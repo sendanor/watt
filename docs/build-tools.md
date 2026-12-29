@@ -218,3 +218,61 @@ no fresh coverage.
 No MCP server, generic adapter, distributed worker, project manifest
 format or artifact retrieval service is implemented by this design.
 The existing local libtest proof is intentionally separate.
+
+### Host resource admission component (candidate)
+
+`src/build_jobs/admission.rs` provides the native coordinator's host-local
+reservation core, separately from the project/wire broker. The operator must
+provision one canonical, owner-private ledger for **all** cooperating
+worktrees and workers on a physical host. Explicit `Pool::initialize_new`
+creates a previously nonexistent directory; reopening never initializes
+missing controls. Tickets bind a kernel-generated persisted epoch and gate
+inode, so a stale ticket cannot address a replacement pool. It binds a durable FIFO ticket to
+explicit CPU IDs, RAM/disk maxima, verified read-only artifact roots with
+manifest digests, declared mutable directories, and independent private
+scratch and raw-profile directories. The aggregate budget and live available
+capacity are host inputs, not public job parameters. Resource overlap includes
+canonical ancestry and inode identity; incompatible seals cannot share a root.
+The local primitive requires the same actual kernel mount ID and mount namespace
+for ledger and resource roots, rejects nested mounts and untrusted ancestors,
+and revalidates every active root before further admission. Ancestor trust is
+checked before and after each probe; the mount ID and mode are obtained from
+an inode-checked, no-follow O_PATH descriptor, never by opening a resource
+for I/O. Cross-mount and
+cross-namespace resources require a future physical-host coordinator, not a
+lexical alias exception. The short ledger lock serializes only state transactions;
+contention retries are bounded at 250 ms, then the caller may reschedule. A compatible light
+job may start while an earlier heavy job holds independent resources. A blocked
+older request may be passed only when the newcomer will not consume the older
+request's future capacity or resources. The scheduler ranks older requests
+against earlier reservations, then reserves aggregate currently eligible older
+capacity, including eligible jobs compatible with each blocked older future
+reservation. A nominally runnable middle ticket blocked by an older reservation
+cannot become a global barrier for a disjoint light job.
+There is no fixed two-job cap in the component.
+
+The controller must enforce actual CPU affinity, resource ceilings, verified
+immutable snapshots and recipe restrictions, feed current host capacity after
+safety floors, and retain every output/profile/test result. It must release a
+reservation explicitly after its complete process tree is reaped and output
+flushes finish. A transient busy lock returns an error without consuming the
+lease; retry the same exact token. A completed exact-token release is idempotent.
+Cancel a pending reservation without launching it. Lost active
+reservations are durable and fail closed; this candidate does not automatically
+reclaim them, and recovery requires an independently verified process-tree
+reconciler before operational use. The coordinator is cooperative, not a
+sandbox against same-UID mutation. One machine-local ledger does not coordinate
+other VMs on the same physical host; the owning admission service must include
+those reservations in its capacity policy. Existing global locks and gates
+continue to apply until all overlapping actions are migrated to the shared
+admission service. This component is not yet attached to the public broker,
+remote worker, or developer acceptance runs.
+
+The focused std-only unit fixture can be checked without rebuilding WATT:
+compile `src/build_jobs/admission.rs` as a Rust test executable, then run that
+executable. The tests cover admission while an active heavy reservation remains,
+a distinct worker process using the same ledger, same mutable path/CPU denial,
+RAM and disk admission, queue fairness, cancellation/release, private resource
+identity changes, active-root drift, epoch replacement, bounded contention,
+and fail-closed orphan/corruption handling. The full native
+acceptance and coverage gates still apply when integrated.
