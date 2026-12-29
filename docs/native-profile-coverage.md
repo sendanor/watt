@@ -165,14 +165,20 @@ The ordinary test
 checks refusal without authorization. The [supplement](../scripts/coverage-broker.py)
 rechecks the plan after sharding and invokes this exact case on the same
 instrumented unit executable inside the capped service. The provisioner,
-live producer and restart reader must each exit successfully. Each needs
-its own raw profile, actual PID, unit module ID and matching discovery
-schema. The merge takes only those three additional records. Keep
+live producer, restart reader and gate control must each exit successfully.
+The fourth process runs an isolated protocol check against the controller's
+own Unix socket inside its actual service. It accepts and rejects operator
+permits, refuses a malformed plan, and builds the reference module under a
+10 s gate deadline. It exits normally so its counters can flush. Require
+the bound receipt and the same reference bytes. Each process needs its own
+raw profile, actual PID, unit module ID and matching discovery schema.
+The merge takes only those four additional records. Keep
 `broker/SHA256SUMS`, the byte witnesses, journal, ledger and raw profiles
 with the ordinary receipt. The base seal and final publication verify
 the manifest again. The operator proof's standalone test executable cannot
-substitute for these unit profiles. Gate-side coverage still requires its
-own normal-exit executions. Every original line and function gate applies.
+substitute for these unit profiles. No profile is attributed to the stopped
+CLI gate. The hidden CLI dispatch and full line and function thresholds
+remain separate requirements.
 
 ## Extra-scope runner prototype
 

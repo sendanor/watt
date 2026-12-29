@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -150,6 +152,109 @@ def witnesses(output, config, module, pid):
     return live["producer"]
 
 
+def gate_request(unit, invocation, pid, work, profiles, compiler):
+    # Independent canonical encoding of the fixed one-file wire fixture.
+    # This fixture has no broker claim and never issues a retirement.
+    def encode(obj):
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+
+    def field(data):
+        return len(data).to_bytes(8, "little") + data
+
+    name = b"accept.watt"
+    snapshot = hashlib.sha256(b"watt-source-snapshot-v1\0" + field(name) + (1).to_bytes(8, "little")
+                              + field(name) + len(ACCEPT).to_bytes(8, "little")
+                              + hashlib.sha256(ACCEPT).digest()).hexdigest()
+    plan = dict(compiler=list(bytes.fromhex(compiler)), snapshot=snapshot, files=1,
+                input_limit=4096, entry=name.decode(), work=str(work), profiles=str(profiles),
+                work_id=identity(work), profile_id=identity(profiles), output_limit=65536, host_limits={})
+    binding = dict(generation=1, submission=[1] * 32, ticket=[2] * 32)
+    dev, ino = identity(unit)
+    leaf = dict(binding=binding, unit=unit.name, invocation=invocation, cgroup=str(unit),
+                device=dev, inode=ino, mount=mount(unit), gate_mount=mount(unit), main_pid=pid,
+                plan=list(hashlib.sha256(b"watt-gated-build-plan-v1\0" + encode(plan)).digest()))
+    return encode(dict(leaf=leaf, plan=plan))
+
+
+def gate_frame(frame, request, module):
+    require(len(frame) >= 5 and frame[0] == 2, "missing build receipt")
+    end = 5 + int.from_bytes(frame[1:5], "little")
+    header = json.loads(frame[5:end])
+    streams = [b"", DIAGNOSTIC, module]
+    seal = hashlib.sha256(b"watt-gated-build-v1\0" + request).digest()
+    require(type(header["child_pid"]) is int and header["child_pid"] > 0
+            and header == dict(request=list(seal), child_pid=header["child_pid"], exit_code=0,
+                               streams=list(map(len, streams)),
+                               hashes=[list(hashlib.sha256(data).digest()) for data in streams])
+            and frame[end:] == b"".join(streams), "gate result differs")
+    return header["child_pid"]
+
+
+def exercise_gate(root, unit, pins, env, module, run):
+    # A separate, sequential peer of the real gate inside this service.
+    # It never talks to a live manager worker or installs a job result.
+    work, profiles = root / "gate-work", root / "gate-profiles"
+    work.mkdir(mode=0o700)
+    profiles.mkdir(mode=0o700)
+    (work / "input").mkdir(mode=0o700)
+    save(work / "input/accept.watt", ACCEPT)
+    invocation = os.environ["INVOCATION_ID"]
+    env.update(WATT_BROKER_COVERAGE_ROLE="gate", LLVM_PROFILE_FILE=str(root / "raw" / "%m-%p.profraw"),
+               INVOCATION_ID=invocation, WATT_GENERATION_PARENT=str(os.getpid()),
+               WATT_GENERATION_UNIT=unit.name)
+
+    def exact(channel, count):
+        data = bytearray()
+        while len(data) < count:
+            chunk = channel.recv(count - len(data))
+            require(chunk, "truncated gate handshake")
+            data.extend(chunk)
+        return bytes(data)
+
+    def connected(proc):
+        channel, _ = listener.accept()
+        channel.settimeout(12)
+        peer = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        require(struct.unpack("3i", peer)[:2] == (proc.pid, os.getuid()), "unexpected gate peer")
+        require(exact(channel, 32) == invocation.encode(), "wrong gate invocation")
+        return channel
+
+    def exchange(proc):
+        for permit in (b"\x01", b"\x00"):
+            with connected(proc) as channel:
+                channel.sendall(permit)
+                require(not channel.recv(1), "operator gate sent unexpected data")
+        with connected(proc) as channel:
+            channel.sendall(b"\0")
+            expected = b"gated build read plan: missing build plan"
+            with channel.makefile("rb") as source:
+                require(source.read(1024) == b"\0" + struct.pack("<H", len(expected)) + expected,
+                        "malformed plan did not produce the expected refusal")
+        with connected(proc) as channel:
+            request = gate_request(unit, invocation, proc.pid, work, profiles, pins["WATT_BUILD_CLI_SHA256"])
+            save(root / "gate-request.bin", request)
+            channel.sendall(b"\x03" + struct.pack("<I", len(request)) + request)
+            seal = hashlib.sha256(b"watt-gated-build-v1\0" + request).digest()
+            require(exact(channel, 33) == b"\x01" + seal, "wrong gate readiness")
+            channel.sendall(struct.pack("<Q", 10_000_000_000) + b"\x01")
+            with channel.makefile("rb") as source:
+                frame = source.read(131072)
+            save(root / "gate-result.bin", frame)
+            child = gate_frame(frame, request, module)
+            require(child != proc.pid and not Path(f"/proc/{child}").exists(),
+                    "compiler child not reaped by the gate")
+
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind("\0" + unit.name)
+        listener.listen()
+        listener.settimeout(20)
+        args = [pins["BROKER_PROOF"], "--exact", COVERAGE_CASE, "--nocapture", "--test-threads=1"]
+        out, err, _ = run("gate", args, work, exchange)
+    require(not err and out.count(b"test result: ok. 1 passed; 0 failed;") == 1
+            and not any(profiles.iterdir()) and (work / "result.wasm").read_bytes() == module,
+            "incomplete normal-exit gate control")
+
+
 def controller(root, request):
     require(identity(root) == request["root"] and root == Path.cwd(), "changed proof directory")
     pins, floor, cpu = request["pins"], request["floor"], request["cpu"]
@@ -176,15 +281,19 @@ def controller(root, request):
                WATT_BROKER_PROOF="1", WATT_BROKER_JOURNAL=str(root / "journal"),
                WATT_BROKER_PRODUCTS=str(root / "products"))
 
-    def run(label, argv, cwd=root):
+    def run(label, argv, cwd=root, exchange=None):
         start = time.monotonic_ns()
         with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-            out, err = proc.communicate()
-        save(root / f"{label}.stdout", out)
-        save(root / f"{label}.stderr", err)
-        save(root / f"{label}.json", dict(pid=proc.pid, argv=argv, status=proc.returncode,
-                                         elapsed_ns=time.monotonic_ns() - start))
+            try:
+                if exchange:
+                    exchange(proc)
+            finally:
+                out, err = proc.communicate()
+                save(root / f"{label}.stdout", out)
+                save(root / f"{label}.stderr", err)
+                save(root / f"{label}.json", dict(pid=proc.pid, argv=argv, status=proc.returncode,
+                                                 elapsed_ns=time.monotonic_ns() - start))
         if label == "restart":
             sys.stdout.buffer.write(out)
             sys.stdout.flush()
@@ -204,7 +313,7 @@ def controller(root, request):
 
     def execute(label, cases):
         if coverage:
-            # Only the three instrumented unit processes receive this profile
+            # Only the instrumented unit processes receive this profile
             # destination. The ordinary CLI and both worker leaves stay sealed.
             env.update(WATT_BROKER_COVERAGE_ROLE=label,
                        LLVM_PROFILE_FILE=str(root / "raw" / "%m-%p.profraw"))
@@ -246,6 +355,9 @@ def controller(root, request):
     witnesses(out, policy, module, pid)
     for name in ("output", "scratch", "profiles"):
         require(not any((root / name).iterdir()), f"nonempty {name} after proof")
+    if coverage:
+        capacity(root, floor)
+        exercise_gate(root, unit, pins, env, module, run)
     verify_tools(pins, root)
     save(root / "verified.json", dict(event="verified", free=capacity(root, floor),
          module=env["WATT_BROKER_MODULE_SHA256"], output_sha256=hashlib.sha256(out).hexdigest()))

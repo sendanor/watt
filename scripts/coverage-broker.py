@@ -62,7 +62,7 @@ def producer_records(root, unit, proof_binary):
     cases = unit["names"]
     require(cases.count(CASE) == 1, "operator case missing from ordinary discovery")
     results = {}
-    for step, count in (("provision", 1), ("restart", 2)):
+    for step, count in (("provision", 1), ("restart", 2), ("gate", 1)):
         record = decode((root / (step + ".json")).read_bytes())
         out = (root / (step + ".stdout")).read_bytes()
         summary = (f"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
@@ -76,7 +76,17 @@ def producer_records(root, unit, proof_binary):
     output = (root / "restart.stdout").read_bytes()
     module = (root / "reference/reference.wasm").read_bytes()
     results["producer"] = PROOF["witnesses"](output, root / "service.json", module, results["restart"])
-    require(len(set(results.values())) == 3 and all(type(pid) is int and pid > 0 for pid in results.values()),
+    gate = (root / "gate-request.bin").read_bytes()
+    leaf = decode(gate)["leaf"]
+    controller = decode((root / "controller.json").read_bytes())
+    require(leaf["main_pid"] == results["gate"] and leaf["cgroup"] == controller["unit"]
+            and leaf["invocation"] == controller["invocation"]
+            and bytes(decode(gate)["plan"]["compiler"]).hex() ==
+            decode((root / "request.json").read_bytes())["pins"]["WATT_BUILD_CLI_SHA256"],
+            "gate identity differs")
+    child = PROOF["gate_frame"]((root / "gate-result.bin").read_bytes(), gate, module)
+    require(child not in results.values(), "reused gate worker identity")
+    require(len(set(results.values())) == 4 and all(type(pid) is int and pid > 0 for pid in results.values()),
             "reused or invalid operator PID")
     return results
 
@@ -161,7 +171,7 @@ def run(work, receipt):
     require(profiles(kept, unit["discovery"], producer_records(kept, unit, str(binary))) == records,
             "changed broker profiles during merge")
 
-    print("Verified operator broker restart on three ordinary unit producers.")
+    print("Verified operator broker restart on four ordinary unit producers.")
 
 
 if __name__ == "__main__":

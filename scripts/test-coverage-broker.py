@@ -57,7 +57,7 @@ class BrokerEvidence(unittest.TestCase):
         reap = json.dumps(dict(producer=33, reader=22, exit=0))
         data = (f"WATT_BROKER_WITNESS {witness}\nWATT_BROKER_REAP {reap}\n"
                 f"WATT_BROKER_RESTART {witness}\n")
-        for label, count, pid in (("provision", 1, 11), ("restart", 2, 22)):
+        for label, count, pid in (("provision", 1, 11), ("restart", 2, 22), ("gate", 1, 44)):
             args = ["/unit", "--exact", case, "--nocapture", "--test-threads=1"]
             save(root / (label + ".json"), dict(argv=args, pid=pid, status=0))
             save(root / (label + ".stderr"), b"")
@@ -66,9 +66,18 @@ class BrokerEvidence(unittest.TestCase):
                 out += data
             out += "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n" * count
             save(root / (label + ".stdout"), out.encode())
-        save(root / "verified.json", dict(output_sha256=sha(out.encode())))
+        save(root / "verified.json", dict(output_sha256=broker["digest"](root / "restart.stdout")))
+        save(root / "controller.json", dict(unit=str(root), invocation="1" * 32))
+        request = proof["gate_request"](root, "1" * 32, 44, root, root, pins["WATT_BUILD_CLI_SHA256"])
+        save(root / "gate-request.bin", request)
+        streams = [b"", proof["DIAGNOSTIC"], module]
+        header = dict(request=list(hashlib.sha256(b"watt-gated-build-v1\0" + request).digest()),
+                      child_pid=55, exit_code=0, streams=list(map(len, streams)),
+                      hashes=[list(hashlib.sha256(stream).digest()) for stream in streams])
+        data = json.dumps(header).encode()
+        save(root / "gate-result.bin", b"\x02" + len(data).to_bytes(4, "little") + data + b"".join(streams))
         (root / "raw").mkdir()
-        for pid in (11, 22, 33):
+        for pid in (11, 22, 33, 44):
             save(root / "raw" / f"57_0-{pid}.profraw", broker["SHARDS"]["RAW_MAGIC"] + bytes(64))
         schema = patch.dict(broker["SHARDS"], profile_schema=lambda path: "schema")
         schema.start()
@@ -86,9 +95,9 @@ class BrokerEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             broker["decode"](b'{"cpu":1,"cpu":2}')
 
-    def test_three_producers_separate_from_both_cli_images(self):
+    def test_four_producers_separate_from_both_cli_images(self):
         records = self.verify()
-        self.assertEqual({k: v["pid"] for k, v in records.items()}, dict(provision=11, restart=22, producer=33))
+        self.assertEqual({k: v["pid"] for k, v in records.items()}, dict(provision=11, restart=22, producer=33, gate=44))
         self.unit["cli_sha256"] = self.plan["tools"]["WATT_BUILD_CLI_SHA256"]
         with self.assertRaisesRegex(ValueError, "approved normal CLI"):
             self.verify()
@@ -98,7 +107,7 @@ class BrokerEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "schema"):
                 self.verify()
         source = self.root / "raw/57_0-33.profraw"
-        for name in ("64_0-33.profraw", "57_0-44.profraw"):
+        for name in ("64_0-33.profraw", "57_0-66.profraw"):
             alt = source.with_name(name)
             source.rename(alt)
             with self.assertRaisesRegex(ValueError, "wrong real libtest"):
@@ -112,6 +121,9 @@ class BrokerEvidence(unittest.TestCase):
         for name, old, bad in (("launch-status.json", b"0", b"2"),
                                ("provision.json", b'"status": 0', b'"status": 1'),
                                ("provision.json", b"--exact", b"--ignored"),
+                               ("gate-result.bin", b'"exit_code": 0', b'"exit_code": 2'),
+                               ("gate-result.bin", b"module", b"modulX"),
+                               ("gate-request.bin", b'"main_pid":44', b'"main_pid":55'),
                                ("provision.stdout", b"1 filtered", b"0 filtered")):
             path = self.root / name
             data = path.read_bytes()
