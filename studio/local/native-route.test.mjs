@@ -61,7 +61,9 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
   // Cross a real function boundary to trigger the next fuel check.
   const fuelProgram = '(module (func $id (param i32) (result i32) local.get 0) ' +
       '(func (export "main") (result i32) i32.const 0 ' + 'i32.const 1 i32.add '.repeat(fuel) + 'call $id))';
+  const grow = '(module (memory 0) (func (export "main") (result i32) i32.const 1 memory.grow))';
   const artifacts = {
+    "grow.wasm": moduleArtifact(grow),
     "answer.wasm": moduleArtifact(square),
     "alt.wasm": alternate.toString("base64"),
     "argument.wasm": moduleArtifact('(module (func (export "main") (param i32) (result i32) local.get 0))'),
@@ -72,6 +74,7 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
   };
   const files = {
     "answer.watt": square,
+    "grow.watt": grow,
     "trap.watt": '(module (func (export "main") (result i32) unreachable))',
     "fuel.watt": fuelProgram,
     "negative.watt": '(module (func (export "main") (result i32) i32.const -2147483648))',
@@ -148,10 +151,22 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
     assert.deepEqual(direct.body, { revision: 1, path: "answer.watt", output: "42", passed: true });
     assert.equal(spawn.mock.callCount(), 0);
   }
-  spawn.mock.restore();
+  // The trusted host setting applies to interpreted programs, even
+  // when this listener also admits native memoryless programs.
+  state.env.WATT_STUDIO_PROGRAM_MEMORY_BYTES = "65535";
   const answer = { revision: 1, output: "42", passed: true, executionProfile };
   assert.deepEqual(await shell("run answer.wasm", { nativeConfig: { enabled: false, fuel: 1 } }, headers), answer);
   assert.deepEqual(await run({ path: "answer.watt" }, headers), { ...answer, path: "answer.watt" });
+  assert.equal(spawn.mock.callCount(), 2);
+  for (const [limit, output] of [["65535", "-1"], ["65536", "0"]]) {
+    state.env.WATT_STUDIO_PROGRAM_MEMORY_BYTES = limit;
+    const interpreted = { revision: 1, passed: true, output };
+    assert.deepEqual(await shell("run grow.wasm"), interpreted);
+    assert.deepEqual(await run({ path: "grow.watt" }), { ...interpreted, path: "grow.watt" });
+    assert.equal(spawn.mock.callCount(), 2);
+  }
+  delete state.env.WATT_STUDIO_PROGRAM_MEMORY_BYTES;
+  spawn.mock.restore();
   assert.deepEqual(await run({ path: "negative.watt" }), { ...answer, path: "negative.watt", output: "-2147483648" });
   assert.deepEqual(await shell("--compiler alt.wasm run answer.wasm"), answer);
 
@@ -190,7 +205,7 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
     assert.deepEqual(reply.body.result.structuredContent, { ...result, path });
   }
 
-  assert.equal(chargedRuns, 14);
+  assert.equal(chargedRuns, 18);
   const after = await ui({ action: "workspace" });
   assert.equal(after.status, 200);
   assert.deepEqual(after.body, before.body);

@@ -171,6 +171,12 @@ supplied with the flag prevents startup.
 | `active` | Concurrent native admissions across all clients |
 | `retained` | Completed receipts to retain in memory, oldest evicted first |
 
+For example, the Studio shell can select the native profile for
+`run answer.wasm` when the saved module is eligible. The shell command
+`run answer.watt` includes a compilation step and stays on Wasmi.
+The direct editor Run action also stays on Wasmi. MCP can select a
+native run for saved source compiled with the bundled compiler.
+
 For a selected `main() -> i32` run, both the UI response and MCP result
 include `executionProfile` with the engine, version, effective fuel and
 unit. A lower host limit wins. The two engines count work differently.
