@@ -361,6 +361,11 @@ pub struct Retired {
     elapsed: Duration,
 }
 impl Retired {
+    /// Synthetic token for journal codec tests only.
+    #[cfg(test)]
+    pub(crate) fn fixture(identity: LeafIdentity, elapsed: Duration) -> Self {
+        Self { identity, elapsed }
+    }
     pub fn identity(&self) -> &LeafIdentity {
         &self.identity
     }
