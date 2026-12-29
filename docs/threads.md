@@ -22,8 +22,8 @@ outside this review.
 
 **Validation.** [C0 execution](../src/compiler.rs#L75) uses wasmparser 0.217.1 with
 [WASM2](https://github.com/bytecodealliance/wasm-tools/blob/5d72003c4857150ed8176bcab12c050d8b135b27/crates/wasmparser/src/features.rs#L240-L247),
-tail calls, extended constants, multiple memories and, in the [WATT-061 candidate](wasm-features.md#typed-function-reference-candidate),
-typed function references. [Build validation](../src/compiler.rs#L199)
+tail calls, extended constants, multiple memories and
+[typed function references](wasm-features.md#typed-function-references). [Build validation](../src/compiler.rs#L199)
 also accepts standard exceptions and validates eligible memory64 modules.
 Both exclude `THREADS`. The
 [guest compiler](../bootstrap/compiler.watt#L4056) accepts up to 100 memory32

@@ -25,8 +25,8 @@ Use `run` for direct execution or `profile` for a saved Memory64 module on Linux
 and binds a single-use grant to the operation, profile and exact bytes.
 The [native host](../src/host.rs) validates the exact bytes for that one
 profile and starts a fresh engine and store with fuel and memory limits.
-No profile implies another. The [typed calls](wasm-features.md#typed-function-reference-candidate)
-in the deterministic candidate are unavailable in all three operator profiles.
+No profile implies another. The [typed calls](wasm-features.md#typed-function-references)
+in the deterministic profile are unavailable in all three operator profiles.
 A pure run invokes a zero-argument i32 export
 (`main` by default) without host imports. There is no fallback, test
 verdict reuse, proof, replay, coverage or benchmark transport.
