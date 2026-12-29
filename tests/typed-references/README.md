@@ -61,8 +61,22 @@ rewriting. Its seven integration tests live in `tests/typed_references.rs`
 at that revision. Keep fuel enabled. The raw engine result above covers
 only that engine probe.
 
-The guest compiler at that revision still rejects the typed forms. Keep
-the three negative controls until C1 and C3 accept the intended sources.
-Verify that Studio reports unsupported typed calls separately from malformed
-input on Wasmi 0.46.0. Shared compiler compatibility, affected coverage
-and independent review remain prerequisites for integration.
+The guest compiler at that revision still rejected the three typed forms.
+The separately scoped C1/C3 candidate at `26addb8` now accepts those
+exact fixtures, concrete calls, globals, tables, non-defaultable locals,
+nullable branches, tail-result covariance and abstract non-null function,
+extern and exception references. Its focused abstract test passed the
+full 65536-word stack layout and prior ordinary byte parity (receipt
+manifest SHA-256 `796aaccf10a823b7546c72f2545789c7cac5a2cf98226e7518ba0ee4530b6fc4`).
+Typed raw branch hints are verified in native-before-source import order;
+interleaved typed raw imports remain explicitly rejected.
+The source-only merge candidate preserves the existing C0 disabled fixture
+list until the native owner accepts the corresponding profile. Guest
+validation uses an explicit typed-reference target profile, not a shipping
+runtime change. Shared compatibility, affected coverage, Studio Wasmi
+explicit rejection and independent review remain prerequisites.
+
+The stage-specific layout and bootstrap scripts retain the exact historical
+inputs used at their respective candidate commits; they are not a second
+ordinary acceptance gate. The final focused typed profile script tests the
+current guest compiler and measurement driver without a fresh Rust build.

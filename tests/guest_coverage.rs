@@ -2,16 +2,16 @@
 //! line lives on a separate page beyond all production memory arenas.
 #[path = "common/project.rs"]
 mod project;
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use project::Project as Scratch;
 use std::collections::BTreeSet;
 use std::fs;
 use wasmparser::Validator;
 use wasmtime::{Engine, Linker, Module, Store};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
-use wasmtime_wasi::{p1, FsPerms, I32Exit, WasiCtxBuilder};
+use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder, p1};
 use wast::core::{FuncKind, Instruction, MemArg, MemoryKind, ModuleField, ModuleKind};
-use wast::parser::{parse, ParseBuffer};
+use wast::parser::{ParseBuffer, parse};
 use wast::token::Index;
 
 const SOURCE: &str = include_str!("../bootstrap/compiler.watt");
@@ -75,6 +75,7 @@ fn instrument(source: &str) -> Result<(Vec<u8>, usize, BTreeSet<usize>)> {
 enum Host {
     Normal,
     CompileWideMemory,
+    CompileTypedReference,
     ReturningExit,
     ExpandedCases,
     WriteError,
@@ -236,6 +237,16 @@ fn compiler_source_lines() -> Result<()> {
                         WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64,
                     )
                     .validate_all(&fs::read(&output)?)?;
+                } else if host == Host::CompileTypedReference {
+                    use wasmparser::WasmFeatures;
+                    Validator::new_with_features(
+                        WasmFeatures::WASM2
+                            | WasmFeatures::MULTI_MEMORY
+                            | WasmFeatures::FUNCTION_REFERENCES
+                            | WasmFeatures::TAIL_CALL
+                            | WasmFeatures::EXTENDED_CONST,
+                    )
+                    .validate_all(&fs::read(&output)?)?;
                 } else {
                     Validator::new().validate_all(&fs::read(&output)?)?;
                 }
@@ -325,7 +336,9 @@ fn compiler_source_lines() -> Result<()> {
         ("off) (runtime-assertions on", "(local.get 0)"),
     ] {
         run(
-            &format!("(module (record $R (field $id i32)) (runtime-assertions {policy}) (func (param i32) (assert {expression})))"),
+            &format!(
+                "(module (record $R (field $id i32)) (runtime-assertions {policy}) (func (param i32) (assert {expression})))"
+            ),
             &build,
             2,
             Host::Normal,
@@ -847,8 +860,12 @@ fn compiler_source_lines() -> Result<()> {
         .map(|i| format!("(distinct $D{i} i64)"))
         .collect::<String>();
     run(
-        &format!("(module {distinct} (func (param $D122 v128) (result $D122 v128) local.get 0 local.get 1))"),
-        &build, 0, Host::Normal,
+        &format!(
+            "(module {distinct} (func (param $D122 v128) (result $D122 v128) local.get 0 local.get 1))"
+        ),
+        &build,
+        0,
+        Host::Normal,
     )?;
     run(
         "(module (func (result v128) v128.const i32x4 0 0 0 0))",
@@ -973,11 +990,39 @@ fn compiler_source_lines() -> Result<()> {
           (table 1 externref) (elem $empty externref (ref.null extern))
           (func i32.const 0 i32.const 0 i32.const 1 table.init $empty call $get drop))"#,
     ] {
-        run(wat, &["mapped", "input.watt", "-o", "output.wasm"], 0, Host::Normal)?;
+        run(
+            wat,
+            &["mapped", "input.watt", "-o", "output.wasm"],
+            0,
+            Host::Normal,
+        )?;
+    }
+    for wat in include_str!("typed-references/ordinary.txt")
+        .lines()
+        .chain([
+            include_str!("typed-references/calls.wat.txt"),
+            include_str!("typed-references/profile.wat.txt"),
+        ])
+    {
+        run(
+            wat,
+            &["mapped", "input.watt", "-o", "output.wasm"],
+            0,
+            Host::CompileTypedReference,
+        )?;
     }
     for wat in include_str!("references/invalid.txt")
         .lines()
-        .chain(include_str!("references/disabled.txt").lines())
+        .chain(include_str!("typed-references/invalid.txt").lines())
+        .chain(
+            include_str!("references/disabled.txt")
+                .lines()
+                .filter(|wat| {
+                    !include_str!("typed-references/ordinary.txt")
+                        .lines()
+                        .any(|typed| typed == *wat)
+                }),
+        )
         .chain([
             "(module (func (param funcref)) (func ref.null extern call 0))",
             "(module (func (param externref)) (func ref.null func call 0))",
@@ -1960,11 +2005,13 @@ fn duplicate_regions(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     let row = &view["functions"][0];
     assert_eq!(row["symbol"], "$square");
     assert_eq!(row["values"], serde_json::json!([]));
-    assert!(row["shape"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|op| op == "i32.mul"));
+    assert!(
+        row["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op == "i32.mul")
+    );
 
     // The guest indexes drafts too. Never accept a conversion suffix
     // with an incompatible destination just because the suffix is known.
@@ -1979,11 +2026,13 @@ fn duplicate_regions(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         (9, "i32.trunc_f32_s"),
         (13, "f64.convert_i64_s"),
     ] {
-        assert!(functions[slot]["shape"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|op| op == opcode));
+        assert!(
+            functions[slot]["shape"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|op| op == opcode)
+        );
     }
     fs::write(
         &file,
@@ -2107,7 +2156,7 @@ fn private_indices(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
 }
 
 fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     let file = dir.0.join("simd-probe.wat");
     let add = r#"(module
@@ -2262,21 +2311,44 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         }
     }
     for (directive, status) in [
-        (";; @lint-ignore SIMD_I32_LOAD_QUAD: wrong rule", "unmatched"),
+        (
+            ";; @lint-ignore SIMD_I32_LOAD_QUAD: wrong rule",
+            "unmatched",
+        ),
         (";; @lint-ignore SIMD_UNKNOWN: unknown rule", "unknown"),
         (";; @lint-ignore SIMD_I32_STORE_QUAD: ", "malformed"),
         (";; @lint-ignore", "malformed"),
         (";; @lint-ignore SIMD_I32_STORE_QUAD", "malformed"),
-        (";; @lint-ignore SIMD_I32_STORE_QUAD: first\n    ;; @lint-ignore SIMD_I32_STORE_QUAD: second", "duplicate"),
-        (";; @lint-ignore SIMD_I32_STORE_QUAD: stale\n    ;; intervening comment", "unmatched"),
+        (
+            ";; @lint-ignore SIMD_I32_STORE_QUAD: first\n    ;; @lint-ignore SIMD_I32_STORE_QUAD: second",
+            "duplicate",
+        ),
+        (
+            ";; @lint-ignore SIMD_I32_STORE_QUAD: stale\n    ;; intervening comment",
+            "unmatched",
+        ),
         (";; @lint-ignore SIMD_I32_STORE_QUAD: \u{0085}", "malformed"),
-        (";; @lint-ignore SIMD_I32_STORE_QUAD: visible\u{009b}prose", "malformed"),
-        (";; @lint-ignore SIMD_I32_STORE_QUAD: visible\u{202e}prose", "malformed"),
-        (";; @lint-ignore SIMD_I32_STORE_QUAD: \u{200b}\u{fe0f}", "malformed"),
+        (
+            ";; @lint-ignore SIMD_I32_STORE_QUAD: visible\u{009b}prose",
+            "malformed",
+        ),
+        (
+            ";; @lint-ignore SIMD_I32_STORE_QUAD: visible\u{202e}prose",
+            "malformed",
+        ),
+        (
+            ";; @lint-ignore SIMD_I32_STORE_QUAD: \u{200b}\u{fe0f}",
+            "malformed",
+        ),
     ] {
-        let annotated = stores.replacen("    (i32.store (", &format!("    {directive}\n    (i32.store ("), 1);
+        let annotated = stores.replacen(
+            "    (i32.store (",
+            &format!("    {directive}\n    (i32.store ("),
+            1,
+        );
         fs::write(&file, annotated.as_bytes())?;
-        let report: Value = serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
+        let report: Value =
+            serde_json::from_slice(&run(&["simd-review", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(report["hints"][0]["code"], "SIMD_I32_STORE_QUAD");
         assert_eq!(report["lint_ignores"][0]["status"], status);
     }
@@ -2384,11 +2456,13 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         1,
     )?)?;
     assert_eq!(failure["hints"], json!([]));
-    assert!(failure["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|issue| issue["code"] == "INVALID_SOURCE"));
+    assert!(
+        failure["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["code"] == "INVALID_SOURCE")
+    );
 
     // The private analysis receives immutable source after the host check.
     // Probe malformed drafts here as well so skipped shapes stay inert.
@@ -2553,18 +2627,22 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(hints, json!([]), "{source}");
     }
-    assert!(run(
-        &["lint", "simd-probe.wat", "--simd-hints", "--style"],
-        "",
-        2
-    )?
-    .is_empty());
-    assert!(run(
-        &["lint", "simd-probe.wat", "--simd-hints", "--simd-hints"],
-        "",
-        2
-    )?
-    .is_empty());
+    assert!(
+        run(
+            &["lint", "simd-probe.wat", "--simd-hints", "--style"],
+            "",
+            2
+        )?
+        .is_empty()
+    );
+    assert!(
+        run(
+            &["lint", "simd-probe.wat", "--simd-hints", "--simd-hints"],
+            "",
+            2
+        )?
+        .is_empty()
+    );
     Ok(())
 }
 
@@ -2723,7 +2801,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
             );
             assert_eq!(
                 requests.try_recv()?,
-                ["profile2", "", "x", "sum", "1", "json", "", "", "", "", "42", "-1"]
+                [
+                    "profile2", "", "x", "sum", "1", "json", "", "", "", "", "42", "-1"
+                ]
             );
             run(
                 &[],
@@ -2744,7 +2824,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 "bench --recheck a.json --max-ns 1",
                 "bench --baseline b.json x --baseline-target prev --root src",
                 "bench x --root src --emit-wasm -o test.wasm",
-            ] { run(&[], &format!("{line}\n"),0)?; }
+            ] {
+                run(&[], &format!("{line}\n"), 0)?;
+            }
             for command in [
                 "build x -o",
                 "build x -o --json",
@@ -3050,7 +3132,11 @@ fn shell_and_tools_source_lines() -> Result<()> {
             run(&["run", "--wasi", "a.wat"], "", 2)?;
             run(&["run", "--wasi", "a.wasm", "--invoke"], "", 2)?;
             run(&["run", "a.wasm"], "", 1)?;
-            run(&[], "watt check 'a b'\nbuild x -o y\nwatt run x --invoke f 1\ntest x\ncd dir\nrun\nbuild\n",0)?;
+            run(
+                &[],
+                "watt check 'a b'\nbuild x -o y\nwatt run x --invoke f 1\ntest x\ncd dir\nrun\nbuild\n",
+                0,
+            )?;
             run(&["--editor", "a.watt"], "test\n", 0)?;
             run(&["run", "x", "--invoke"], "", 2)?;
             run(&["check", "--root", "src", "src/main.watt"], "", 0)?;
@@ -3357,7 +3443,9 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 r#"(module (import-source "lib.watt" "foo" (func $f)))"#,
             )?;
             let report = run(&["isolated-query", "example", ""], "", 0)?;
-            assert!(String::from_utf8_lossy(&report).contains("source imports require a workspace"));
+            assert!(
+                String::from_utf8_lossy(&report).contains("source imports require a workspace")
+            );
             let failed = "lib.watt: bad macro\nvia import-source #1";
             let located = run(&["expand", "example", failed], "", 0)?;
             assert!(located.starts_with(b"example:1:9\n"));
@@ -3531,7 +3619,10 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 2,
             )?;
             run(&merge[..3], "", 2)?;
-            fs::write(&file, "(module $m\n(macro $broken (result i32) (bad.op))\n(func $f (result i32) ($broken)))")?;
+            fs::write(
+                &file,
+                "(module $m\n(macro $broken (result i32) (bad.op))\n(func $f (result i32) ($broken)))",
+            )?;
             fs::write(&stub, "(module $m\n;; Describe f.\n(func $f (result i32)))")?;
             let prepared = run(&["query-input", "example"], "", 0)?;
             let expanded = prepared.strip_prefix(b"T").unwrap();
@@ -3556,8 +3647,14 @@ fn shell_and_tools_source_lines() -> Result<()> {
                 1,
             )?;
             assert!(String::from_utf8_lossy(&report).contains("Describe f."));
-            fs::write(&file, "(module $m\n;; @todo Local\n;; @param bad Local\n;; @returns {i32} First\n(func $f (result i32) i32.const 1))")?;
-            fs::write(&stub, "(module $m\n;; @todo Other\n;; @param bad Different\n;; @returns {i64} First\n;; @since 1\n(func $f (result i32)))")?;
+            fs::write(
+                &file,
+                "(module $m\n;; @todo Local\n;; @param bad Local\n;; @returns {i32} First\n(func $f (result i32) i32.const 1))",
+            )?;
+            fs::write(
+                &stub,
+                "(module $m\n;; @todo Other\n;; @param bad Different\n;; @returns {i64} First\n;; @since 1\n(func $f (result i32)))",
+            )?;
             run(
                 &["lint", "example", "--external", "external", "--strict"],
                 "",
@@ -4043,22 +4140,32 @@ i32.add))"#
             for (program, token, expected) in [
                 (calls, "$missing", None),
                 (calls, "0x0", Some("a [] -> []\n")),
-                (r#"(module
+                (
+                    r#"(module
                     ;; First "quoted" line.
                     ;; @param {i32} $v Input.
                     ;; @returns Output.
                     ;; @example Demo.
                     ;; Next λ.
                     (func $echo (param $v i32) (param f64) (result i32 i64)))"#,
-                 "$echo", Some("echo [(\"v\", \"i32\"), (\"\", \"f64\")] -> [\"i32\", \"i64\"]\nFirst \"quoted\" line.\nInput.\nOutput.\nDemo.\nNext λ.")),
-                ("(module (; Wrapper ;) (generic $id (param $T scalar) (; Inner ;) (func $id (param $x $T) (result $T))))",
-                 "$id", Some("id [(\"x\", \"$T\")] -> [\"$T\"]\nWrapper\nInner")),
+                    "$echo",
+                    Some(
+                        "echo [(\"v\", \"i32\"), (\"\", \"f64\")] -> [\"i32\", \"i64\"]\nFirst \"quoted\" line.\nInput.\nOutput.\nDemo.\nNext λ.",
+                    ),
+                ),
+                (
+                    "(module (; Wrapper ;) (generic $id (param $T scalar) (; Inner ;) (func $id (param $x $T) (result $T))))",
+                    "$id",
+                    Some("id [(\"x\", \"$T\")] -> [\"$T\"]\nWrapper\nInner"),
+                ),
             ] {
                 fs::write(&file, program)?;
                 let at = (program.rfind(token).unwrap() + 1).to_string();
                 let bytes = run(&["query", "example", "--hover-text", &at], "", 0)?;
                 let view: serde_json::Value = serde_json::from_slice(&bytes)?;
-                let wanted = expected.map(|value| serde_json::json!({"contents":{"kind":"plaintext","value":value}}));
+                let wanted = expected.map(
+                    |value| serde_json::json!({"contents":{"kind":"plaintext","value":value}}),
+                );
                 assert_eq!(view, serde_json::json!(wanted), "{program}");
             }
             let sum = r#"(module (func $f (export "sum") (param i32) (result i32) nop (i32.add (local.get 0) (i32.const 2))))"#;
@@ -4295,7 +4402,10 @@ i32.add))"#
             }
             fs::write(&file, "(interface $A)\n(test-suite $T (target $A))")?;
             run(&["fmt", "example", "--check"], "", 0)?;
-            fs::write(&file, "(module ;; trailing\r\n  ;; TODO: describe\r\n  (func $a)\r\n  (; Prose. ;)\r\n  ;;\r\n  (func $b))")?;
+            fs::write(
+                &file,
+                "(module ;; trailing\r\n  ;; TODO: describe\r\n  (func $a)\r\n  (; Prose. ;)\r\n  ;;\r\n  (func $b))",
+            )?;
             let style = run(&["lint", "example", "--style", "--strict"], "", 1)?;
             assert_eq!(String::from_utf8(style)?.matches("MISSING_DOC").count(), 1);
             fs::write(&file, format!("(module {})", "(func)".repeat(101)))?;
@@ -4993,6 +5103,143 @@ fn check_profile_hints(store: &mut Store<()>, driver: &wasmtime::Instance) -> Re
     Ok(())
 }
 
+fn check_typed_profile(store: &mut Store<()>, driver: &wasmtime::Instance) -> Result<()> {
+    use wasmparser::{Operator, Parser, Payload};
+
+    // Type 128 and both padded label indices occupy two bytes. In the
+    // trace copy the tick import moves the initializer target 127 to 128.
+    let text = include_str!("typed-references/profile.wat.txt")
+        .replacen(
+            "(module",
+            &format!("(module {}", "(type (func))".repeat(128)),
+            1,
+        )
+        .replacen(
+            "(func $value",
+            &format!("{}(func $value", "(func)".repeat(127)),
+            1,
+        )
+        .replace("br_on_null $missing", "br_on_null $missing nop")
+        .replace("br_on_non_null $ready", "br_on_non_null $ready nop");
+    let mut input = wat::parse_str(text)?;
+    for op in [0xd5, 0xd6] {
+        let at = input.windows(3).position(|w| w == [op, 0, 1]).unwrap();
+        input[at + 1..at + 3].copy_from_slice(&[0x80, 0]);
+    }
+    for op in [0x14, 0x15] {
+        assert!(input.windows(3).any(|w| w == [op, 0x80, 1]));
+    }
+    let allowed = wasmtime::WasmFeatures::WASM2
+        | wasmtime::WasmFeatures::FUNCTION_REFERENCES
+        | wasmtime::WasmFeatures::TAIL_CALL
+        | wasmtime::WasmFeatures::EXTENDED_CONST
+        | wasmtime::WasmFeatures::MULTI_MEMORY;
+    let engine = Engine::new(
+        wasmtime::Config::new()
+            .wasm_features(wasmtime::WasmFeatures::all() - allowed, false)
+            .wasm_features(allowed, true)
+            .wasm_branch_hinting(false)
+            .consume_fuel(true),
+    )?;
+    Module::validate(&engine, &input)?;
+    let mut offsets = vec![];
+    for payload in Parser::new(0).parse_all(&input) {
+        if let Payload::CodeSectionEntry(body) = payload? {
+            for item in body.get_operators_reader()?.into_iter_with_offsets() {
+                let (op, at) = item?;
+                if !matches!(op, Operator::End | Operator::Else) {
+                    offsets.push(at);
+                }
+            }
+        }
+    }
+    assert_eq!(offsets.len(), 22);
+    let arena = driver.get_memory(&mut *store, "memory").unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.func_wrap(
+        "watt",
+        "tick",
+        |mut caller: wasmtime::Caller<'_, Vec<i32>>, id: i32| {
+            caller.data_mut().push(id);
+        },
+    )?;
+    let mut bad = input.clone();
+    let select = bad
+        .windows(5)
+        .position(|w| w == [0x1c, 1, 0x63, 0x80, 1])
+        .unwrap();
+    bad[select + 1] = 2;
+    assert!(Module::validate(&engine, &bad).is_err());
+    for mode in ["instrument", "trace"] {
+        let rewrite = driver.get_typed_func::<u32, u32>(&mut *store, mode)?;
+        arena.write(&mut *store, 0, &bad)?;
+        assert!(rewrite.call(&mut *store, bad.len() as u32).is_err());
+        assert_eq!(&arena.data(&*store)[..bad.len()], bad);
+        arena.write(&mut *store, 0, &input)?;
+        let n = rewrite.call(&mut *store, input.len() as u32)? as usize;
+        let bytes = arena.data(&*store);
+        assert_eq!(&bytes[..input.len()], input);
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(word(4_001_200), offsets.len());
+        for (i, &offset) in offsets.iter().enumerate() {
+            assert_eq!(word(1_048_576 + 16 * i + 4), offset);
+        }
+        let copy = Module::new(&engine, &bytes[2_097_152..2_097_152 + n])?;
+        let mut observer = Store::new(&engine, Vec::<i32>::new());
+        observer.set_fuel(1_000_000)?;
+        let instance = linker.instantiate(&mut observer, &copy)?;
+        let main = instance.get_typed_func::<(), i32>(&mut observer, "main")?;
+        assert_eq!(main.call(&mut observer, ())?, 42);
+        if mode == "trace" {
+            // call_ref at 12 suspends main, return_call_ref at 3 replaces
+            // the tail frame. Only the two ordinary calls emit returns.
+            assert_eq!(
+                observer.data(),
+                &[
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    16384 + 12,
+                    0,
+                    32768,
+                    13,
+                    14,
+                    15,
+                    16,
+                    17,
+                    18,
+                    19,
+                    16384 + 20,
+                    1,
+                    2,
+                    3,
+                    0,
+                    32768,
+                    21,
+                ]
+            );
+        } else {
+            assert!(observer.data().is_empty());
+            for (i, offset) in offsets.iter().enumerate() {
+                let hits = instance
+                    .get_global(&mut observer, &format!("__watt_hits_{offset}"))
+                    .unwrap();
+                let count = match i {
+                    0 => 2,
+                    11 => 0,
+                    _ => 1,
+                };
+                assert_eq!(hits.get(&mut observer).i64(), Some(count), "site {i}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn measurement_driver_source_lines() -> Result<()> {
     let source = include_str!("../bootstrap/measure.watt");
@@ -5245,6 +5492,7 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     assert_eq!(capture.call(&mut store, (3, 1))?, 1);
     check_profile_hints(&mut store, &driver)?;
+    check_typed_profile(&mut store, &driver)?;
     let trace = driver.get_typed_func::<u32, u32>(&mut store, "trace")?;
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
     let recursive = wat::parse_str(
@@ -5405,10 +5653,11 @@ fn measurement_driver_source_lines() -> Result<()> {
             assert_eq!(hits.get(&mut target).i64(), Some(calls));
         }
     }
-    assert!(copy
-        .get_typed_func::<(), i32>(&mut target, "far")?
-        .call(&mut target, ())
-        .is_err());
+    assert!(
+        copy.get_typed_func::<(), i32>(&mut target, "far")?
+            .call(&mut target, ())
+            .is_err()
+    );
     // Reusing the same driver must not inherit the previous width table.
     let memory32 = wat::parse_str(include_str!("multi-memory/accounting/profile-grow.wat.txt"))?;
     arena.write(&mut store, 0, &memory32)?;
