@@ -762,3 +762,7 @@ fn blocked_older_and_ranked_eligible_jobs_reserve_joint_future_capacity() {
     p.try_start(c, &free()).unwrap().unwrap().release().unwrap();
     older.release().unwrap();
 }
+
+#[cfg(test)]
+#[path = "admission_processes.rs"]
+mod processes;

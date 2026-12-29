@@ -6,6 +6,9 @@
 //! closed instead of silently admitting a conflicting writer over an orphan.
 //! This is not a sandbox: operators must route all competing jobs on the host
 //! through the same private ledger and verify artifact seals before submission.
+#[path = "admission/observations.rs"]
+pub mod observations;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
