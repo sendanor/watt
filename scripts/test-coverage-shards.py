@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import select
 import signal
@@ -13,6 +14,7 @@ import time
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 RUNNER = Path(__file__).with_name("coverage-shards.py").resolve()
 NAMES = ["alpha", "beta", "delta", "gamma"]
@@ -57,12 +59,15 @@ if mode in ("overlap", "peer-fail"):
     if group == "group-environment-0":
         (root / "started").touch()
         wait_for("second-peer")
-    elif kind == "guest_coverage":
+        lines = (root / "runner.log").read_text().splitlines()
+        assert any(line.startswith("Coverage dispatch: watt/0 ") and "verified_ns=" in line
+                   and line.endswith("count=4 cases=alpha,beta,delta,gamma") for line in lines)
+    elif kind == "watt":
         wait_for("started")
         if mode == "peer-fail":
             sys.exit(7)
         (root / "first-peer").touch()
-    elif kind == "watt":
+    elif group == "group-cli-0":
         wait_for("first-peer")
         (root / "second-peer").touch()
     with (root / "events").open("a") as out:
@@ -202,6 +207,7 @@ class ShardTests(unittest.TestCase):
         result = self.run_case("producer-schema", slots=1)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("leader module schema differs", result.stdout)
+        self.assertNotIn("verified_ns=", result.stdout)
         self.assertFalse((self.work / "receipt-environment.json").exists())
 
     def test_same_module_child_may_accompany_the_leader(self):
@@ -226,7 +232,11 @@ class ShardTests(unittest.TestCase):
                 binary.chmod(0o700)
             command, env = self.command(mode, binary=binary)
             command.insert(-2, "--register")
-            result = subprocess.run(command, env=env, pass_fds=(9,), capture_output=True, text=True, timeout=12)
+            log = self.work / "runner.log"
+            with log.open("w") as out:
+                result = subprocess.run(command, env=env, pass_fds=(9,), stdout=out, stderr=subprocess.PIPE,
+                                        text=True, timeout=12)
+            result.stdout = log.read_text()
             if kind == TARGETS[-1]:
                 return result
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -234,6 +244,31 @@ class ShardTests(unittest.TestCase):
             self.assertFalse(list(self.work.glob("receipt-*.json")))
             if tamper and kind == TARGETS[0]:
                 binary.write_bytes(binary.read_bytes() + b"\n")
+
+    def check_interrupted_registration(self, lose_parent):
+        _, env = self.command(slots=1)
+        register = runpy.run_path(str(RUNNER))["test_target"]
+        scope = register.__globals__
+        write = scope["write_json"]
+
+        def interrupted(path, value):
+            write(path, value)
+            if lose_parent:
+                scope["PARENT"] = -1
+            else:
+                scope["stop"](signal.SIGTERM, None)
+
+        args = [str(RUNNER), "--register", str(self.binary), "--show-output"]
+        with patch.dict(os.environ, env), patch.object(sys, "argv", args), patch.dict(scope, write_json=interrupted):
+            with self.assertRaisesRegex(ValueError, "cancelled during Cargo registration"):
+                register(self.work)
+        self.assertFalse(list(self.work.glob("receipt-*.json")))
+
+    def test_registration_cannot_acknowledge_interruption(self):
+        self.check_interrupted_registration(False)
+
+    def test_registration_cannot_acknowledge_parent_loss(self):
+        self.check_interrupted_registration(True)
 
     def test_registration_rechecks_the_original_object(self):
         result = self.register_all("ok", tamper=True)
@@ -248,7 +283,7 @@ class ShardTests(unittest.TestCase):
         self.assertIn("status=7", result.stdout)
         self.assertIn("status=124", result.stdout)
         self.assertEqual(set((self.work / "events").read_text().splitlines()),
-                         {"start group-environment-0", "start group-guest_coverage-0"})
+                         {"start group-environment-0", "start group-watt-0"})
         self.assertFalse(list(self.work.glob("receipt-*.json")))
 
     def test_complete_target_receipts(self):
@@ -269,8 +304,9 @@ class ShardTests(unittest.TestCase):
                 active.remove(group)
         self.assertFalse(active)
         self.assertEqual(len(events), 28)
-        self.assertLess(events.index("end group-guest_coverage-0"), events.index("start group-watt-0"))
-        self.assertLess(events.index("start group-watt-0"), events.index("end group-environment-0"))
+        self.assertEqual(result.stdout.count("verified_ns="), 14)
+        self.assertLess(events.index("end group-watt-0"), events.index("start group-cli-0"))
+        self.assertLess(events.index("start group-cli-0"), events.index("end group-environment-0"))
         self.assertEqual(len(list(self.work.glob("group-*/own"))), 14)
         self.assertEqual((self.work / "unit-object").read_text(),
                          str(self.binary.with_name("watt-fake")) + "\n")

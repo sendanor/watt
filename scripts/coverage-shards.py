@@ -20,6 +20,7 @@ import time
 SHARDED = {"ai", "cli", "environment", "measure", "qa_regressions", "source_tools"}
 EXACT = runpy.run_path(str(Path(__file__).with_name("run-environment-exact.py")))
 STOP = threading.Event()
+PROGRESS = threading.Lock()
 LOCK = 9
 PARENT = os.getppid()
 
@@ -370,11 +371,14 @@ def test_target(work):
                "runtime_sha256": hashlib.sha256(json.dumps(runtime).encode()).hexdigest()}
     registration = {"binary": str(binary), "binary_sha256": digest(binary), "context": context}
     if collect:
+        require(not STOP.is_set() and os.getppid() == PARENT, "cancelled before Cargo registration")
         write_json(work / f"registered-{kind}.json", registration)
         paths = {p.stem.removeprefix("registered-"): p for p in work.glob("registered-*.json")}
         require(paths.keys() <= targets.keys(), "unexpected Cargo registration")
         if paths.keys() != targets.keys():
+            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
             print(f"Registered coverage target: {kind}", flush=True)
+            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during Cargo registration")
             return
         selected = {k: json.loads(p.read_bytes(), object_pairs_hook=unique_pairs) for k, p in paths.items()}
     else:
@@ -437,8 +441,6 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity):
             start = time.monotonic_ns()
             status, output, pid = run(command, env, 600 * len(selected))
             end = time.monotonic_ns()
-            print(f"Coverage dispatch: {kind}/{index} start_ns={start} finish_ns={end} "
-                  f"leader={pid} status={status}", flush=True)
         except (OSError, ValueError) as error:
             STOP.set()
             return False, f"Could not start test group: {error}\n", None
@@ -449,10 +451,19 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity):
             leader = leader_record(records, pid, discovery_record["module"])
             require(profile_schema(work / leader["id"]) == schema, "leader module schema differs from discovery")
             require(profile_record(work / leader["id"], prefix) == leader, "leader changed during decoding")
+            require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during group checks")
+            # One complete line per checked group while peers are running.
+            # Only the later inventory verification can accept the run.
+            with PROGRESS:
+                print(f"Coverage dispatch: {kind}/{index} start_ns={start} finish_ns={end} "
+                      f"leader={pid} status={status} verified_ns={time.monotonic_ns()} "
+                      f"count={len(selected)} cases={','.join(selected)}", flush=True)
             return True, output, {"index": index, "names": selected, "leader_pid": pid,
                                   "leader_profile": leader["id"], "profiles": records}
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             STOP.set()
+            with PROGRESS:
+                print(f"Coverage rejection: {kind}/{index} leader={pid} status={status} reason={error}", flush=True)
             return False, output + f"Coverage profile rejected: {error}\n", None
 
     receipt = {"binary": str(binary), "binary_sha256": identity, "cli_sha256": cli_identity, "names": names,
@@ -461,14 +472,18 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity):
 
 
 def dispatch(pool, work, plans, cli, cli_identity):
-    # Start long environment groups early, leaving the same queue open
-    # to the two unsplit compiler suites. No group waits for a target to
-    # drain. Keep the report and each partition in deterministic order.
+    # Leave space for the unsplit unit suite alongside the first
+    # environment groups. Offer the first CLI group on the next free
+    # slot. These are queue priorities, never barriers between targets.
     def priority(job):
         kind, index = job
-        if kind in ("environment", "guest_coverage", "watt"):
+        if kind == "watt" or (kind == "environment" and index < max(1, len(plans[kind][0]) - 1)):
             return 0, index, kind
-        return 1, index, kind
+        if kind == "cli" and index == 0:
+            return 1, index, kind
+        if kind in ("environment", "guest_coverage"):
+            return 2, index, kind
+        return 3, index, kind
 
     def execute(job):
         kind, index = job
