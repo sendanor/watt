@@ -4,7 +4,7 @@ use native::{Bound, Invocation, Results};
 use probes::Site;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
-use wasmtime::{Config, Engine, Instance, Module, UpdateDeadline, WasmBacktrace};
+use wasmtime::{Engine, Instance, Module, UpdateDeadline, WasmBacktrace};
 
 pub(super) type Stack = Vec<Option<usize>>;
 
@@ -34,18 +34,12 @@ impl Policy {
         prefix: &str,
     ) -> Result<(Results, u64, Vec<Stack>)> {
         let engine = Engine::new(
-            Config::new()
+            host::runtime_config()
                 // Precompiled inputs run once before the counter pass.
-                .wasm_multi_memory(true)
-                .wasm_reference_types(true)
-                .wasm_function_references(false)
-                .wasm_gc(false)
-                .wasm_simd(true)
-                .wasm_relaxed_simd(false)
-                .consume_fuel(true)
                 .epoch_interruption(sample)
                 .generate_address_map(true),
         )
+        .map_err(anyhow::Error::from)
         .context("create profiling engine")?;
         let module = Module::from_binary(&engine, bytes)?;
         let buffers = invocation.prepare(&module)?;
@@ -421,6 +415,7 @@ fn profile_wasm(
         let decode = decoder.get_typed_func::<u32, u32>(&mut store, "locations")?;
         let size = decode
             .call(&mut store, bytes.len() as u32)
+            .map_err(anyhow::Error::from)
             .context("decode WATT source map")
             .map_err(fuel.on_error())?;
         bytes = &bytes[..size as usize];
@@ -630,6 +625,7 @@ fn site_writer<T: 'static>(
 ) -> Result<wasmtime::TypedFunc<SiteFields, u32>> {
     meter
         .get_typed_func(store, "site")
+        .map_err(anyhow::Error::from)
         .context("incompatible WATT profile site writer")
 }
 
@@ -709,6 +705,7 @@ fn encode_counters(
     );
     let size = encode
         .call(&mut store, dimensions)
+        .map_err(anyhow::Error::from)
         .context("encode WATT counter profile")
         .map_err(fuel.on_error())?;
     Ok(memory.data(&store)[2097152..2097152 + size as usize].to_vec())

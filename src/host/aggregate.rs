@@ -1,8 +1,7 @@
 //! One explicit byte grant for a fresh, synchronous Wasmtime store.
 //! Unshared memories are charged at allocation, including host-created
 //! bindings. Importing or exporting another handle never allocates again.
-use anyhow::{Context, Result};
-use wasmtime::{ResourceLimiter, StoreLimits};
+use wasmtime::{ResourceLimiter, Result, StoreLimits};
 
 pub(crate) struct Aggregate {
     pub(super) host: StoreLimits,
@@ -36,7 +35,7 @@ impl ResourceLimiter for Aggregate {
         let Some(grant) = self.grant else {
             return self.host.memory_growing(current, desired, maximum);
         };
-        // Wasmtime 25 reports a failed grow synchronously, before any next
+        // Wasmtime reports a failed grow synchronously, before any next
         // request. No success callback exists. Keep only the latest undo.
         self.before_growth = None;
         if current > self.used || !self.host.memory_growing(current, desired, maximum)? {
@@ -56,21 +55,26 @@ impl ResourceLimiter for Aggregate {
         Ok(true)
     }
 
-    fn memory_grow_failed(&mut self, error: anyhow::Error) -> Result<()> {
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> Result<()> {
         if self.grant.is_some() {
             self.used = self
                 .before_growth
                 .take()
-                .context("missing memory reservation")?;
+                .ok_or_else(|| wasmtime::Error::msg("missing memory reservation"))?;
         }
         self.host.memory_grow_failed(error)
     }
 
-    fn table_growing(&mut self, current: u32, desired: u32, maximum: Option<u32>) -> Result<bool> {
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool> {
         self.host.table_growing(current, desired, maximum)
     }
 
-    fn table_grow_failed(&mut self, error: anyhow::Error) -> Result<()> {
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> Result<()> {
         self.host.table_grow_failed(error)
     }
 

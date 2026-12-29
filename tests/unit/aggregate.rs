@@ -1,5 +1,5 @@
 use super::StoreLimits;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use wasmtime::{ResourceLimiter, StoreLimitsBuilder};
 
 const PAGE: usize = 65536;
@@ -20,7 +20,7 @@ fn rollback_restores_only_the_failed_request_and_keeps_existing_limits() -> Resu
         (2, 2, 2)
     );
     assert!(!budget.table_growing(0, 4, None)?);
-    budget.table_grow_failed(anyhow!("allocation failed"))?;
+    budget.table_grow_failed(wasmtime::Error::msg("allocation failed"))?;
     assert!(budget.memory_growing(0, PAGE, None)?);
     // Both requests would fit in the aggregate. Respect the module maximum
     // and an independently configured host ceiling.
@@ -30,10 +30,10 @@ fn rollback_restores_only_the_failed_request_and_keeps_existing_limits() -> Resu
     assert!(budget.memory_growing(0, PAGE, None)?);
     assert!(budget.memory_growing(PAGE, 2 * PAGE, None)?);
     assert_eq!(budget.used, 3 * PAGE);
-    budget.memory_grow_failed(anyhow!("allocation failed"))?;
+    budget.memory_grow_failed(wasmtime::Error::msg("allocation failed"))?;
     assert_eq!(budget.used, 2 * PAGE);
     assert!(budget
-        .memory_grow_failed(anyhow!("duplicate callback"))
+        .memory_grow_failed(wasmtime::Error::msg("duplicate callback"))
         .is_err());
     assert!(budget.memory_growing(PAGE, 2 * PAGE, None)?);
     assert_eq!(budget.used, 3 * PAGE);
@@ -58,7 +58,7 @@ fn byte_arithmetic_cannot_wrap_or_refund_an_unobserved_allocation() -> Result<()
 fn unset_budget_delegates_to_the_engine_without_an_undo_record() -> Result<()> {
     let mut limits = StoreLimits::new(wasmtime::StoreLimits::default(), None);
     assert!(limits.memory_growing(0, PAGE, None)?);
-    limits.memory_grow_failed(anyhow!("allocation failed"))?;
+    limits.memory_grow_failed(wasmtime::Error::msg("allocation failed"))?;
     assert_eq!(limits.used, 0);
     assert!(!limits.memory_growing(PAGE, PAGE * 2, Some(PAGE))?);
     Ok(())

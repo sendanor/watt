@@ -200,6 +200,7 @@ impl Evaluator {
         self.store.set_fuel(100_000)?;
         self.func
             .call(&mut self.store, &params, &mut out)
+            .map_err(anyhow::Error::from)
             .context("predicate trapped")?;
         out[0].i32().context("invalid predicate result")
     }

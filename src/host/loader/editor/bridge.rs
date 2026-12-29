@@ -240,10 +240,18 @@ pub(super) fn run(
     tool.limiter(|s| &mut s.limits);
     tool.set_fuel(1_000_000)?;
     let mut linker = Linker::new(engine);
-    linker.func_wrap(ABI, "find", find)?;
-    linker.func_wrap(ABI, "read", read)?;
-    linker.func_wrap(ABI, "replace", replace)?;
-    linker.func_wrap(ABI, "release", release)?;
+    linker.func_wrap(ABI, "find", |caller, ptr, n| {
+        find(caller, ptr, n).map_err(wasmtime::Error::from_anyhow)
+    })?;
+    linker.func_wrap(ABI, "read", |caller, handle, ptr, capacity| {
+        read(caller, handle, ptr, capacity).map_err(wasmtime::Error::from_anyhow)
+    })?;
+    linker.func_wrap(ABI, "replace", |caller, handle, ptr, n| {
+        replace(caller, handle, ptr, n).map_err(wasmtime::Error::from_anyhow)
+    })?;
+    linker.func_wrap(ABI, "release", |caller, handle| {
+        release(caller, handle).map_err(wasmtime::Error::from_anyhow)
+    })?;
     let instance = instantiate(&linker, &mut tool, code)?;
     let edit = instance.get_typed_func::<(), ()>(&mut tool, "edit")?;
     edit.call(&mut tool, ())?;
