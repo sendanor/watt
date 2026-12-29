@@ -66,3 +66,39 @@ fn engines_support_external_values_without_typed_calls_gc_or_relaxed_simd() -> R
     assert!(Rooted::ref_eq(&store, &value, &observed)?);
     Ok(())
 }
+
+#[cfg(all(feature = "test-jit-cache", target_os = "linux", debug_assertions))]
+#[test]
+fn image_engine_slots_respect_the_grant_before_and_after_reuse() -> Result<()> {
+    // Run once without opt-in and separately inside the private experiment.
+    // These are host-engine identities. No code or test verdict is cached here.
+    let requested = std::env::var_os("WATT_TEST_JIT_CACHE_DIR").is_some()
+        || std::env::var_os("WATT_TEST_JIT_CACHE_TOKEN").is_some();
+    let mut images = Vec::new();
+    for (bundled, ordinary) in [(false, engine(true)?), (true, bundled_engine()?)] {
+        let check_granted = || -> Result<()> {
+            if requested {
+                let Err(error) = image_engine(bundled, false) else {
+                    panic!("accepted a granted image with the optional cache");
+                };
+                assert_eq!(
+                    error.to_string(),
+                    "test JIT cache experiment cannot combine with host grants"
+                );
+            } else {
+                assert!(Engine::same(&ordinary, &image_engine(bundled, false)?));
+            }
+            Ok(())
+        };
+        check_granted()?;
+        let image = image_engine(bundled, true)?;
+        assert_eq!(Engine::same(&image, &ordinary), !requested);
+        assert!(Engine::same(&image, &image_engine(bundled, true)?));
+        check_granted()?;
+        assert!(!Engine::same(&image, &engine(false)?));
+        assert!(!Engine::same(&image, &test_engine()?));
+        images.push(image);
+    }
+    assert!(!Engine::same(&images[0], &images[1]));
+    Ok(())
+}
