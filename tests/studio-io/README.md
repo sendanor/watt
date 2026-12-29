@@ -46,3 +46,19 @@ Existing checks cover [persistent mount rollback](../../studio/test.mjs#L1317),
 during catalog export](../../studio/runtime/src/tests.rs#L582). This probe
 stops at the adapter. Publication, owner isolation, CPU cost and allocation
 measurements remain separate [audit work](../../docs/resource-boundaries.md).
+
+## Operator program memory grant
+
+Use the exact new staged compiler and runtime after a reviewed build:
+
+```sh
+timeout -k 2s 30s node tests/studio-io/program-memory.mjs target/sites/watt-studio
+```
+
+This separate fixture checks the default and explicit host-owned grant at
+one-byte boundaries, actual initial and growing memories, submitted suites,
+evaluation, profile and benchmark stores, and the unchanged private tool
+limit. It includes a forged guest capability, invalid settings and a
+fresh invocation after denial. It logs the two staged artifact hashes.
+The runtime source unit test separately checks aggregate budget semantics.
+No server configuration, live environment, or deployment is changed.

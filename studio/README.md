@@ -266,6 +266,19 @@ test interface can declare traps.
 
 Set the Worker environment variable `WATT_TEST_CASES` to a positive unsigned 32-bit decimal integer. The default is 1024. The Worker passes the budget to fresh compiler and interpreter instances. Private compilers with the `watt_test_cases` global receive the same setting. The runner checks the actual suite independently. Memory, execution and artifact limits still apply.
 
+## Program memory grant
+
+The Worker operator can explicitly configure `WATT_STUDIO_PROGRAM_MEMORY_BYTES`
+as a positive decimal integer up to 4,294,967,295 (the wasm32 host byte
+representation). The default remains 8 MiB when this setting is absent.
+Each fresh program, submitted suite, evaluation and measurement store
+shares one aggregate allowance for distinct memory allocations and growth.
+A large grant does not reserve memory or guarantee an allocation.
+The separate private compiler, tool and editor limits remain unchanged.
+A request or interpreted program cannot increase this host grant, including
+an already running store. Local server configuration is a separate host
+integration; this setting is not a new request argument.
+
 ## Editor input budgets
 
 Use the Worker environment settings [WATT_LSP_HEADER_BYTES and WATT_LSP_BODY_BYTES](../bootstrap/source-tools.md#portable-language-server) to bound each incoming editor frame. The Worker initializes each new runtime with `set_lsp_limits(header, body)` before running the transcript. A request cannot override these settings.
