@@ -154,7 +154,7 @@ node studio/local/server.mjs serve "$HOME/.watt-studio-local" target/studio-loca
 ```
 
 All nine settings are required. The file must have a single hard link,
-no symlink components and mode `0600` or stricter. Use absolute paths.
+no symlink components and owner-only permissions. Use mode `0600` and absolute paths.
 Choose positive integer limits for your host. These settings apply to
 the entire local listener. A missing, invalid or mismatched configuration
 supplied with the flag prevents startup.

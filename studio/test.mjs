@@ -6996,6 +6996,13 @@ test("only the local host selects a run and a refusal cannot retry on Wasmi", as
   const forged = { ...action, run: true, nativeConfig: { enabled: true } };
   assert.deepEqual(await post(forged, owner, "/api/studio", { "X-Watt-Native": "1" }),
     { revision: 1, passed: true, output: "42" });
+  // Browser actions outside the shell cannot select the native host.
+  for (const dirty of [false, true]) {
+    const direct = { action: "run", path, revision: 1, dirty };
+    assert.deepEqual(await post(direct, owner, "/api/studio", {}, local),
+      { revision: 1, path, output: "42", passed: true });
+    assert.equal(seen.length, 0);
+  }
   assert.deepEqual(await post(action, owner, "/api/studio", {}, local), { revision: 1, ...denial });
   const call = (args) => post({
     method: "tools/call", id: 1, jsonrpc: "2.0", params: { name: "run", arguments: args },

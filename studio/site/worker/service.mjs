@@ -256,7 +256,8 @@ async function browser(body, env, owner, modules, audience, localRun) {
     );
     return { output };
   }
-  return operate(env, owner, action, body, modules, false, localRun);
+  // Only the shell checks a browser run for a clean, saved artifact.
+  return operate(env, owner, action, body, modules, false);
 }
 
 // Verify local isolation, denied capabilities and cancellation through both entry points.

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -138,6 +139,16 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
   const before = await ui({ action: "workspace" });
   assert.equal(before.status, 200);
   const headers = { "X-Watt-Native": "0", "X-Watt-Native-Fuel": "1", "X-Watt-Native-Executable": "/untrusted" };
+  const spawn = t.mock.method(ChildProcess.prototype, "spawn");
+  for (const dirty of [true, false]) {
+    const direct = await charge(1, () => ui({
+      action: "run", path: "answer.watt", revision: 1, dirty, current: "answer.watt",
+    }));
+    assert.equal(direct.status, 200);
+    assert.deepEqual(direct.body, { revision: 1, path: "answer.watt", output: "42", passed: true });
+    assert.equal(spawn.mock.callCount(), 0);
+  }
+  spawn.mock.restore();
   const answer = { revision: 1, output: "42", passed: true, executionProfile };
   assert.deepEqual(await shell("run answer.wasm", { nativeConfig: { enabled: false, fuel: 1 } }, headers), answer);
   assert.deepEqual(await run({ path: "answer.watt" }, headers), { ...answer, path: "answer.watt" });
@@ -179,7 +190,7 @@ test("operator-pinned native run preserves local Studio and read-only MCP contra
     assert.deepEqual(reply.body.result.structuredContent, { ...result, path });
   }
 
-  assert.equal(chargedRuns, 12);
+  assert.equal(chargedRuns, 14);
   const after = await ui({ action: "workspace" });
   assert.equal(after.status, 200);
   assert.deepEqual(after.body, before.body);
