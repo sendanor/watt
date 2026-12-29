@@ -261,9 +261,24 @@ fn native_exception_host_direct_wasi_route_preserves_exit_trap_and_owning_store(
         error.to_string(),
         "native exception execution requires a direct WASI command without host or disk grants"
     );
+    let bytes = wat::parse_str("(module (func (export \"_start\")))")?;
+    let Err(error) = execute_command_with_profile(
+        &absent,
+        &[],
+        Workspace::Isolated(&bytes),
+        Role::Plain,
+        None,
+        false,
+        PROFILE,
+    ) else {
+        panic!("direct WASI command accepted a missing memory export");
+    };
+    assert_eq!(error.to_string(), "command must export memory");
+
     // The path is argv[0], not an executable lookup. Valid captured bytes
     // still execute if this named path has never existed.
-    let bytes = wat::parse_str("(module (func (export \"_start\")))")?;
+    let bytes =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start")))"#)?;
     let (status, mount) = execute_command_with_profile(
         &absent,
         &[],
