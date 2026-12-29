@@ -2286,7 +2286,50 @@ fn benchmark_v2_roundtrips_typed_inputs_and_observations() {
         saved["runtime"][0]["results"]
     );
     assert_eq!(replay["workload_sha256"], saved["workload_sha256"]);
+    // A live limit of zero and a saved sample equal to the limit both fail.
+    let live = [
+        "bench",
+        "suite.wasm",
+        "--target",
+        "b.wasm",
+        "--iterations",
+        "3",
+        "--samples",
+        "2",
+        "--max-ns",
+        "0",
+    ];
     let prior = p.read("run.json");
+    for request in [&live[..], &limit[..]] {
+        let args = [request, &["--json", "--report", "run.json"]].concat();
+        let failed: Value = serde_json::from_str(&p.cli(&args, 1)).unwrap();
+        assert_eq!(failed["passed"], false);
+        assert_eq!(
+            failed["runtime"][0]["results"],
+            saved["runtime"][0]["results"]
+        );
+        assert_eq!(p.read("run.json"), prior);
+    }
+    let text = p.cli(&[&limit[..], &["--report", "new.json"]].concat(), 1);
+    assert!(text.contains("FAIL"), "{text}");
+    assert!(!p.0.join("new.json").exists());
+    p.cli(
+        &[
+            "bench",
+            "--recheck",
+            "saved",
+            "--max-ns",
+            "102",
+            "--report",
+            "new.json",
+        ],
+        0,
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&p.read("new.json")).unwrap(),
+        replay
+    );
+
     for (path, bad) in [
         ("/format", json!("watt.bench.v1")),
         ("/runtime/0/result", json!(41)),

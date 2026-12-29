@@ -224,7 +224,7 @@ impl Policy {
         if let Some(before) = previous {
             ensure!(
                 sha(before) == old.target_sha256,
-                "baseline target digest mismatch"
+                host::Rejection("baseline target digest mismatch".into())
             );
             if self.plan(old, current, true)? == 4 {
                 let candidate = old.workload.execute(target, None, None, true, true);

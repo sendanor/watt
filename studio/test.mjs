@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync as read } from "node:fs";
 import { digest, allowed } from "./site/worker/access.mjs";
-import { commit, snapshot, operate } from "./site/worker/disk.mjs";
+import { commit, snapshot, operate, projectSources } from "./site/worker/disk.mjs";
 import { serve } from "./site/worker/service.mjs";
 import { ask, candidate, compile, executeWasi, invoke, stripCustom, wasiDiagnostic } from "./site/worker/wasm.mjs";
 import { build, buildWithOrigin, dispatch, encode } from "./site/worker/toolset.mjs";
@@ -1733,6 +1733,36 @@ test("index checks only selected saved sources and publishes complete reports", 
     if (arg.includes("@")) assert.match(failed.error, /PIN_MISMATCH/);
   }
   assert.deepEqual(await local("workspace"), before);
+});
+
+test("a private index confines each dependency to the explicitly selected paths", async () => {
+  const folder = "watt/bootstrap";
+  const local = (action, params) => post({ action, ...params }, "linked-index");
+  const names = ["compiler", "shell", "source", "tools", "library"].map(
+    (name) => name + ".watt",
+  );
+  const entries = names.map((name) => [
+    folder + "/" + name,
+    read("bootstrap/" + name, "utf8"),
+  ]);
+  const linked = ["src/main.watt", "lib/math.watt"];
+  for (const name of linked) entries.push(["demo/" + name, read("examples/link/" + name, "utf8")]);
+  entries.push(["demo/src/alias.watt", read("examples/link/src/main.watt", "utf8")
+    .replace("../lib/math.watt", "../absent/../lib/math.watt")]);
+  assert.equal((await local("install", { revision: 0, entries })).revision, 1);
+  const active = await local("set_toolset", { revision: 1, folder });
+  assert.equal(active.revision, 2, active.error);
+  const index = paths => local("shell", { raw: "index --json --root demo " + paths.join(" "), revision: 2 });
+  const pair = await index(linked);
+  assert.equal(pair.passed, true, pair.error);
+  assert.deepEqual(JSON.parse(pair.output).entries.map(entry => entry.file), linked);
+  const alias = await index(["src/alias.watt", linked[1]]);
+  assert.equal(alias.passed, true, alias.error);
+  assert.deepEqual(JSON.parse(alias.output).entries.map(entry => entry.file), ["src/alias.watt", linked[1]]);
+  const missing = await index(linked.slice(0, 1));
+  assert.match(missing.error, /compiler:/);
+  assert(!missing.output);
+  assert.equal((await local("workspace")).revision, 2);
 });
 
 test("a private toolset indexes the entire bootstrap and installs the complete examples catalog", async () => {
@@ -4144,6 +4174,7 @@ test("a profile toolset and an MCP compiler override measure the same starter so
     owner,
   );
   assert.equal(JSON.parse(query.output).symbols[0].name, "square");
+  assert.deepEqual(JSON.parse(query.output).diagnostics, []);
   // Reload a profile saved before query preparation. Its source tool
   // deliberately rejects the new verb, so a call to it would fail.
   const stored = storedDisk(owner);
@@ -6113,6 +6144,35 @@ function countedDatabase(reads) {
   };
 }
 
+test("compiler closure resolves canceled directories and reads only the editor buffer dependencies", async () => {
+  const owner = "compiler-closure-buffer";
+  const main = "demo/src/main.watt", lib = "demo/lib/math.watt";
+  const library = read("examples/link/lib/math.watt", "utf8");
+  const source = read("examples/link/src/main.watt", "utf8")
+    .replace("../lib/math.watt", "../absent/../lib/math.watt");
+  const files = { [main]: "(module)", [lib]: library, "lib/math.watt": library };
+  await commit(env.DB, owner, { revision: 0, directories: ["demo", "demo/lib", "demo/src", "lib"], files });
+  const reads = [];
+  const DB = countedDatabase(reads);
+  const disk = await snapshot(DB, owner, []);
+  const closure = await projectSources(disk, modules, [main], "demo", source);
+  assert.deepEqual({ ...closure }, { [main]: source, [lib]: library });
+  assert.deepEqual(reads.splice(0), [["s/" + lib, Buffer.byteLength(library)]]);
+  assert.equal(disk.files[main], null);
+  const outside = source.replace("../absent/../lib/math.watt", "../../lib/math.watt");
+  const confined = await projectSources(disk, modules, [main], "demo", outside);
+  assert.deepEqual({ ...confined }, { [main]: outside });
+  // If dependency discovery traps, only the replacement entry may reach
+  // the compiler. Never substitute the disk's full source set.
+  const failed = new WebAssembly.Module(compile(modules.compiler, {
+    "main.watt": '(module (func (export "_start") unreachable))',
+  }, "main.watt"));
+  const stopped = await projectSources(disk, { source: failed }, [main], "demo", source);
+  assert.deepEqual({ ...stopped }, { [main]: source });
+  assert.equal(disk.files[main], null);
+  assert.deepEqual(reads, []);
+});
+
 test("versioned payloads load only requested sources and reject stale batches", async () => {
   const owner = "lazy-workspace";
   const main = "src/main.watt", lib = "lib/math.watt";
@@ -6910,3 +6970,6 @@ test("Studio's fixed benchmark report allowance counts UTF-8 bytes", () => {
   checkReportSize(full);
   assert.throws(() => checkReportSize(full + " "), /report limit/);
 });
+
+import { indexTransferTests } from "./test-index-transfer.mjs";
+indexTransferTests({ modules, env, post, dir });

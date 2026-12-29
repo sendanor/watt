@@ -166,6 +166,13 @@ workspace head. An authorized client may still cancel a stale job. The
 registry is process-local. Only the [loopback test adapter](job-service.mjs)
 uses it on the existing local UI and MCP paths. No public method is enabled.
 
+The trusted writer checks the original grant and workspace before staging
+and again before the SQLite transaction. Losing authorization, a stale
+revision or a failed write ends that attempt. A later disconnect or cleanup
+failure cannot undo a successful commit. During shutdown the test host
+rejects new jobs and waits for all admitted jobs to settle before closing
+the database. It reports any unconfirmed teardown.
+
 The local [supervisor proof](supervisor.mjs) accepts a trusted leaf that
 cannot spawn other processes. The host fixes the executable, arguments,
 one-byte fixture ticket, output checker and limits before admission.

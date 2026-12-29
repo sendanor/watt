@@ -5155,10 +5155,14 @@
   (data (i32.const 57700) "}\0a\00:\22\00\22\0a\00")
   (data (i32.const 57720) "{\22profile\22:\22watt-c0-0.1.0/wasm2-scalar\22,\22abi\22:\22core-wasm\22,\22lint\22:\22strict\22,\22pins\22:{\00")
   (data (i32.const 57820) "},\22entries\22:[\00")
+  (data (i32.const 57840) "meta\00")
+  (data (i32.const 57980) "null,\22sourceBytes\22:\00")
 
   ;; The first line holds one pin. The second holds one entry. WAT
   ;; strings and newlines are JSON escaped before writing either line.
-  (func $entry_json (param $size i32)
+  ;; A host with the original bytes can restore the source after verifying
+  ;; the path, digest and byte count. Both modes review the same syntax.
+  (func $entry_json (param $size i32) (param $metadata i32)
     (call $filename)
     (call $put (i32.const 57703))
     (call $put_revision)
@@ -5174,7 +5178,9 @@
     (global.set $fields (i32.const 0))
     (call $all_tasks)
     (call $put (i32.const 57660))
-    (call $string (global.get $input) (local.get $size))
+    (if (local.get $metadata)
+      (then (call $put (i32.const 57980)) (call $number (local.get $size)))
+      (else (call $string (global.get $input) (local.get $size))))
     ;; Review consumes the syntax table and erases acceptance declarations.
     (call $put (i32.const 57680))
     (call $review)
@@ -6080,7 +6086,9 @@
     (if (call $option (local.get $mode) (i32.const 52100)) (then (call $copy_entries) (return)))
     (call $collect)
     (if (call $option (local.get $mode) (i32.const 57540))
-      (then (call $entry_json (local.get $size)) (return)))
+      (then (call $entry_json (local.get $size) (i32.const 0)) (return)))
+    (if (call $option (local.get $mode) (i32.const 57840))
+      (then (call $entry_json (local.get $size) (i32.const 1)) (return)))
     (call $bad_args (i32.eqz (call $option (local.get $mode) (i32.const 57545))))
     (call $put (global.get $path))
     (call $put (i32.const 57592))

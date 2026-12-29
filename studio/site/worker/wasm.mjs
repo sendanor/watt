@@ -303,7 +303,12 @@ function runCandidate(runtime, code, args, files, outputs, role, stdin, names, c
     return field;
   }
   for (const path of outputs) writes.set(path, next());
-  const output = decode(next());
+  // Private index records must retain every byte for canonical comparison.
+  const metadata = role === 2 && args.length === 5 && args[0] === "source.wasm" &&
+    args[1] === "index-entry" && args[3] === "meta";
+  const output = metadata
+    ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(next())
+    : decode(next());
   if (role === 5 || role === 6 || role === 9) {
     const stderr = decode(next());
     const status = result.getUint8(p++);

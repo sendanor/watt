@@ -544,7 +544,8 @@ impl Report {
         } else {
             // A v2 report can contain millions of rows. Do not construct
             // an extra in-memory JSON copy, especially in text-only mode.
-            if let Some(path) = &o.report {
+            // As in WATTLE, show failed v2 observations without publishing them.
+            if let Some(path) = o.report.as_ref().filter(|_| self.passed) {
                 // A timing run or a recheck reserves only the report.
                 // Use the resolved target so an output symlink survives.
                 let dest = outputs.first().context("missing reserved report path")?;

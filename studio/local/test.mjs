@@ -901,9 +901,11 @@ test("local native job IDs reauthorize the starting session or grant and pin the
     const cancellable = await jobs.start(anotherSession, { revision: 1, writesWorkspace: true, canPublish: () => true, stopAndReap: stop });
     state.database.exec("DELETE FROM disk_parts; DELETE FROM disks");
     assert.deepEqual(await put("replacement.wat"), { revision: 1 });
-    assert.equal(await jobs.publication(anotherSession, stale.jobId), null);
-    assert.deepEqual(await jobs.status(anotherSession, stale.jobId), { jobId: stale.jobId, status: "pending" });
     await assert.rejects(publish(staleHandle, "stale.wat"), /snapshot changed before publication/);
+    const staleReceipt = await stale.result;
+    assert.deepEqual(staleReceipt, { jobId: stale.jobId, status: "failed", reason: "stale_workspace" });
+    assert.equal(await jobs.publication(anotherSession, stale.jobId), null);
+    assert.equal(await jobs.status(anotherSession, stale.jobId), staleReceipt);
     assert.equal((await snapshot(DB, owner)).revision, 1);
     assert.deepEqual(await jobs.cancel(anotherSession, cancellable.jobId),
       { jobId: cancellable.jobId, status: "cancelled" });
@@ -925,4 +927,109 @@ test("local native job IDs reauthorize the starting session or grant and pin the
     state.database.close();
     rmSync(root, { force: true, recursive: true });
   }
+});
+
+test("owned local workspace publication always settles without widening job authority", async t => {
+  const root = mkdtempSync(join(tmpdir(), "watt-local-job-publication-"));
+  const statePath = join(root, "state");
+  const token = initialize(statePath);
+  const state = openState(statePath);
+  t.after(() => {
+    state.database.close();
+    rmSync(root, { force: true, recursive: true });
+  });
+  const { DB } = state.env;
+  const jobs = localJobs({ ...state, origin });
+  const owner = state.database.prepare("SELECT id FROM watt_local_owner").get().id;
+  const session = () => state.auth.login(token, origin).cookie.split(";")[0];
+  const cookie = session();
+  const ui = (signal, sessionCookie = cookie) => new Request(origin + "/mcp", {
+    method: "POST", headers: { Host: new URL(origin).host, Cookie: sessionCookie }, signal,
+  });
+  const grant = await issue(DB, owner, origin + "/api/mcp", "Writer", true);
+  const mcp = new Request(origin + "/api/mcp", {
+    method: "POST", headers: { Host: new URL(origin).host, Authorization: "Bearer " + grant.token },
+  });
+  const stops = [];
+  const start = (request, revision = 0, writesWorkspace = true) => jobs.start(request, {
+    revision, writesWorkspace, canPublish: () => true,
+    stopAndReap: id => { stops.push(id); return true; },
+  });
+  const currentDisk = () => snapshot(DB, owner);
+  const stage = async (gate, name) => {
+    const writer = { ...DB, batch: statements => DB.batch(statements, gate.signal, gate.publish) };
+    const disk = await snapshot(writer, owner);
+    disk.files[name] = "(module)";
+    return () => commit(writer, owner, disk);
+  };
+  const failed = async (handle, work, reason) => {
+    const receipt = await handle.publishWorkspace(work);
+    assert.deepEqual(receipt, { jobId: handle.jobId, status: "failed", reason });
+    assert.equal(await handle.result, receipt);
+    assert.equal(await handle.cancel(), receipt);
+    assert.equal(await handle.publishWorkspace(() => assert.fail("ran twice")), receipt);
+  };
+
+  const revoked = await start(mcp);
+  state.database.prepare("DELETE FROM grants WHERE id=?").run(grant.id);
+  assert.equal(await jobs.publication(mcp, revoked.jobId), null);
+  assert.equal(await jobs.cancel(mcp, revoked.jobId), null);
+  assert.equal(revoked.signal.aborted, false);
+  await failed(revoked, () => assert.fail("staged revoked write"), "authorization_changed");
+
+  const readOnly = await start(ui(), 0, false);
+  assert.equal(readOnly.publishWorkspace, undefined);
+  assert.equal(await jobs.publication(ui(), readOnly.jobId), null);
+  await readOnly.cancel();
+
+  const disconnected = new AbortController();
+  const interrupted = await start(ui(disconnected.signal));
+  assert.equal(await jobs.publication(ui(undefined, session()), interrupted.jobId), null);
+  assert.equal(interrupted.signal.aborted, false);
+  let writeError;
+  const cancelled = await interrupted.publishWorkspace(async gate => {
+    const commit = await stage(gate, "interrupted.wat");
+    disconnected.abort();
+    try { await commit(); } catch (error) { writeError = error; }
+  });
+  assert.match(writeError?.message ?? "", /request disconnected/);
+  assert.deepEqual(cancelled, { jobId: interrupted.jobId, status: "cancelled" });
+  assert.equal(await jobs.cancel(ui(), interrupted.jobId), cancelled);
+  assert.equal((await currentDisk()).revision, 0);
+
+  const dropped = await start(ui());
+  await failed(dropped, () => {}, "workspace_write_failed");
+  const errored = await start(ui());
+  await failed(errored, () => { throw Error("private staging failure"); }, "workspace_write_failed");
+
+  const stale = await start(ui());
+  const writer = await start(ui());
+  const ready = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let committed;
+  const success = writer.publishWorkspace(async gate => {
+    const commit = await stage(gate, "success.wat");
+    ready.resolve();
+    await resume.promise;
+    committed = await commit();
+    throw Error("post-commit cleanup failure");
+  });
+  await ready.promise;
+  let repeated = false;
+  const duplicate = writer.publishWorkspace(() => { repeated = true; });
+  resume.resolve();
+  const receipt = await success;
+  assert.equal(await duplicate, receipt);
+  assert.equal(repeated, false);
+  assert.deepEqual(committed, { revision: 1 });
+  assert.deepEqual(receipt, { jobId: writer.jobId, status: "succeeded", revision: 1 });
+  assert.equal(await jobs.cancel(ui(), writer.jobId), receipt);
+
+  assert.equal(await jobs.publication(ui(), stale.jobId), null);
+  await failed(stale, () => assert.fail("staged stale write"), "stale_workspace");
+  const disk = await currentDisk();
+  assert.equal(disk.revision, 1);
+  assert.equal(disk.files["success.wat"], "(module)");
+  assert.equal(Object.hasOwn(disk.files, "interrupted.wat"), false);
+  assert.deepEqual(stops, [revoked, readOnly, interrupted, dropped, errored, stale].map(job => job.jobId));
 });
