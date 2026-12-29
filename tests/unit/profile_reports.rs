@@ -81,6 +81,18 @@ fn refuses_to_replace_an_existing_recovery_copy() -> Result<()> {
     assert_eq!(fs::read(&prior)?, b"recovery");
     assert_eq!(fs::read(&pb)?, b"old pprof");
     assert_eq!(fs::read(&json)?, b"old json");
+
+    // Once the owner has retrieved the recovery copy, retry the same pair.
+    fs::remove_file(&prior)?;
+    fs::remove_dir(prior.parent().unwrap())?;
+    {
+        let first = Pending::stage(&pb, b"new pprof")?;
+        let second = Pending::stage(&json, b"new json")?;
+        first.publish(&second)?;
+    }
+    assert_eq!(fs::read(&pb)?, b"new pprof");
+    assert_eq!(fs::read(&json)?, b"new json");
+    assert_eq!(fs::read_dir(&dir.0)?.count(), 2);
     Ok(())
 }
 
