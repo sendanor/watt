@@ -96,7 +96,7 @@ Independent QA accepted these three items on local `develop` at `e313383`.
 
 The [reference check](scripts/check-references.mjs) covered external object
 identity, null and bounds traps and 25 rejections. Independent QA also
-compared aliased and distinct tables. The [Studio test](studio/test.mjs#L6440)
+compared aliased and distinct tables. The [Studio test](studio/test.mjs#L6448)
 verified rollback. The 101st table import in the regression at `1d65ddd`
 points to the original descriptor. Typed calls and Wasm GC stayed disabled.
 The [constant expression check](scripts/check-extended-const.mjs) exercised
