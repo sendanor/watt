@@ -21,11 +21,11 @@ This audit changes no grants.
 
 | Resource and origin | What consumes it and where work stops |
 | --- | --- |
-| [Request body](../studio/site/worker/service.mjs#L282) · `5404172`, `1ade02b` | The Worker cancels the stream above 2,000,000 bytes. After JSON decoding it returns HTTP 413 above 400,000 bytes except for browser install and source write, and MCP `write_source`. Count the whole encoded request, including escapes. |
+| [Request body](../studio/site/worker/service.mjs#L296) · `5404172`, `1ade02b` | The Worker cancels the stream above 2,000,000 bytes. After JSON decoding it returns HTTP 413 above 400,000 bytes except for browser install and source write, and MCP `write_source`. Count the whole encoded request, including escapes. |
 | [Reservations](../studio/site/worker/access.mjs#L40) · `5404172` | Fixed minute and day windows regulate work admitted across requests. Compute allows 20 per owner and 180 site-wide per minute, 500 and 5,000 per day. General operations allow 90 and 900 per minute, 3,000 and 30,000 per day. [Shell dispatch](../studio/site/worker/shell.mjs#L377) can reserve compute separately. A failed operation does not refund earlier reservations. These counts do not measure CPU time. |
 | [Saved revision](../studio/site/worker/disk.mjs#L363) · `1ade02b`, split storage `208b957` | The legacy single-row charge survives splitting payloads into rows. Count UTF-8 JSON for sources, directories, artifacts and pinned tools [including separators](../studio/site/worker/disk.mjs#L310), plus owner bytes and 16 bytes. The cap is 2,000,000 bytes. A [text field](../studio/site/worker/disk.mjs#L37) can pass the raw size check yet fail commit. The same change removed the old workspace file and directory counts. [Install](../studio/site/worker/disk.mjs#L477) also budgets each new parent path plus three bytes before encoding. |
 | [Repeated Wasm](../studio/site/worker/disk.mjs#L65) · `5494fda` | Direct references can save up to 128 KiB of repeated base64 text per revision. Excess copies are stored in full and pay the disk charge. [Restoring](../studio/site/worker/disk.mjs#L204) rejects excess or chained references. The charge uses the encoded string length. |
-| [Command](../studio/site/worker/shell.mjs#L33) · `2d12423`, [paths](../studio/site/worker/disk.mjs#L45) and [call](../studio/site/worker/disk.mjs#L550) · `5404172` | One shell line allows 3,583 UTF-8 bytes. Workspace paths allow 128 ASCII characters. The direct call string allows 256 UTF-16 code units. [REPL input](../studio/site/worker/service.mjs#L207) and each [query option](../studio/site/worker/disk.mjs#L529) allow 3,500 UTF-8 bytes (`b6bb1b3`, `5494fda`). Check both argument rejection and subsequent frame construction. |
+| [Command](../studio/site/worker/shell.mjs#L33) · `2d12423`, [paths](../studio/site/worker/disk.mjs#L45) and [call](../studio/site/worker/disk.mjs#L550) · `5404172` | One shell line allows 3,583 UTF-8 bytes. Workspace paths allow 128 ASCII characters. The direct call string allows 256 UTF-16 code units. [REPL input](../studio/site/worker/service.mjs#L218) and each [query option](../studio/site/worker/disk.mjs#L529) allow 3,500 UTF-8 bytes (`b6bb1b3`, `5494fda`). Check both argument rejection and subsequent frame construction. |
 | [Import traversal](../studio/site/worker/shell.mjs#L231) · `e42c9f3`, [index](../studio/site/worker/index-sources.mjs#L55) · `2eb5744` | Query preparation stops above 64 distinct sources including the entry. Indexing sums UTF-8 records up to 4 MiB before joining. The bundled JSON joiner can combine many private results. Each private invocation must still fit its own frames. |
 | [Source selection](../studio/site/worker/agent.mjs#L37) · `ab500bf`, `72f440f`, `316eda3` | Drafts accept up to eight library selections. The [index check](../studio/site/worker/agent.mjs#L81) measures 8,192 UTF-16 code units even though the message says KiB. Count the encoded prompt separately. The [retry loop](../studio/site/worker/agent.mjs#L95) defaults to one turn and accepts 1–32. Use scripted replies only. |
 
@@ -102,10 +102,10 @@ The private interpreter's transfer counter does not cover this path.
 
 ## Evidence still needed
 
-Start with the existing [quota](../studio/test.mjs#L453),
-[storage](../studio/test.mjs#L4432), [mount](../studio/test.mjs#L1266),
+Start with the existing [quota](../studio/test.mjs#L502),
+[storage](../studio/test.mjs#L4481), [mount](../studio/test.mjs#L1315),
 [EOF accounting](../studio/runtime/src/tests.rs#L582),
-[editor](../studio/test.mjs#L4861) and [profile](../studio/test.mjs#L1875)
+[editor](../studio/test.mjs#L4910) and [profile](../studio/test.mjs#L1924)
 fixtures. These are starting points for the following checks, which this
 source review did not run.
 
