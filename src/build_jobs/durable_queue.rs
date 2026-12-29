@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
-pub use worker::SupervisedBuild;
+pub use worker::{RecoveryStop, SupervisedBuild};
 
 // Read only fields that vary per job. Rebuild all policy and platform
 // fields from the trusted owner, then compare the entire canonical envelope
@@ -81,12 +81,28 @@ impl SavedReceipt {
     }
 }
 
-pub(super) struct DurableQueue(Mutex<journal::Journal>);
+#[derive(Clone)]
+pub(super) struct DurableQueue {
+    shared: Arc<Mutex<journal::Journal>>,
+    worker: bool,
+}
 impl DurableQueue {
+    // The single active worker must be able to record a verified stop even
+    // if a history reader briefly holds the journal. Readers still decline
+    // contention and never acquire the ledger while holding this guard.
+    pub(super) fn worker_handle(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            worker: true,
+        }
+    }
     fn journal(&self) -> Result<MutexGuard<'_, journal::Journal>> {
-        self.0
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("durable build journal busy or interrupted"))
+        let guard = if self.worker {
+            self.shared.lock().ok()
+        } else {
+            self.shared.try_lock().ok()
+        };
+        guard.context("durable build journal busy or interrupted")
     }
     pub(super) fn ready(&self) -> Result<()> {
         ensure!(
@@ -270,7 +286,10 @@ impl Project {
             "journal overlaps project resources"
         );
         policy.journal_separate(root)?;
-        let durable = DurableQueue(Mutex::new(journal));
+        let durable = DurableQueue {
+            shared: Arc::new(Mutex::new(journal)),
+            worker: false,
+        };
         durable.check_policy(self, policy)?;
         durable.ready()?;
         // A crash between terminal journal replacement and ledger retirement

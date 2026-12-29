@@ -8,7 +8,7 @@ use super::admission::{
 };
 use super::broker::{Broker, Grants, PendingObservationFailure, Session};
 use super::local::{Endpoint, Settings};
-use super::reserved::{Policy, ServiceMinimum, ServiceUnit};
+use super::reserved::{Policy, ServiceMinimum, ServiceUnit, StorageGrant};
 use super::{snapshot, Limits, Project};
 use anyhow::{ensure, Context, Result};
 use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
@@ -404,7 +404,33 @@ struct ServiceUnitConfig {
     memory_bytes: u64,
     swap_bytes: u64,
     tasks: u64,
-    volume_bytes: u64,
+    #[serde(default, deserialize_with = "storage_mode")]
+    storage: StorageMode,
+    #[serde(default, deserialize_with = "byte_grant")]
+    volume_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "byte_grant")]
+    free_floor_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum StorageMode {
+    #[default]
+    Quota,
+    TrustedCooperative,
+}
+
+// Only a named, explicit operator selection can relax the physical cap.
+// Reject null and alternate enum encodings instead of treating them as absent.
+fn storage_mode<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<StorageMode, D::Error> {
+    match String::deserialize(input)?.as_str() {
+        "quota" => Ok(StorageMode::Quota),
+        "trusted-cooperative" => Ok(StorageMode::TrustedCooperative),
+        _ => Err(serde::de::Error::custom("unknown worker storage policy")),
+    }
+}
+
+fn byte_grant<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Option<u64>, D::Error> {
+    u64::deserialize(input).map(Some)
 }
 
 fn service_unit_config<'de, D: Deserializer<'de>>(
@@ -414,6 +440,26 @@ fn service_unit_config<'de, D: Deserializer<'de>>(
 }
 
 impl ServiceUnitConfig {
+    fn storage_grant(&self, host: &Host, budget: &Budget) -> Result<StorageGrant> {
+        match (self.storage, self.volume_bytes, self.free_floor_bytes) {
+            (StorageMode::Quota, Some(cap), None) if cap > 0 && cap <= budget.disk => {
+                Ok(StorageGrant::Quota(cap))
+            }
+            (StorageMode::TrustedCooperative, None, Some(free_floor))
+                if free_floor > 0
+                    && budget.disk > 0
+                    && host.scratch_available_bytes >= budget.disk
+                    && free_floor.checked_add(budget.disk).is_some() =>
+            {
+                Ok(StorageGrant::TrustedCooperative {
+                    free_floor,
+                    aggregate: budget.disk,
+                })
+            }
+            _ => anyhow::bail!("missing or conflicting operator storage grant"),
+        }
+    }
+
     fn check(&self, host: &Host, worker: &Worker, budget: &Budget) -> Result<()> {
         ensure!(
             host.cgroup_root.is_absolute()
@@ -432,12 +478,14 @@ impl ServiceUnitConfig {
                     <= budget.cpus.len() as u128 * u128::from(self.cpu_period_us)
                 && self.swap_bytes == 0
                 && self.memory_bytes <= budget.memory
-                && self.tasks <= budget.tasks
-                && self.volume_bytes <= budget.disk,
+                && self.tasks <= budget.tasks,
             "build service unit ceilings exceed host budget or cannot fit the worker"
         );
-        host.service_minimum(worker)?
-            .check(self.memory_bytes, self.tasks, self.volume_bytes)
+        host.service_minimum(worker)?.check(
+            self.memory_bytes,
+            self.tasks,
+            self.storage_grant(host, budget)?.allowance(),
+        )
     }
 
     fn capture(
@@ -446,7 +494,24 @@ impl ServiceUnitConfig {
         worker: &Worker,
         scratch: &Path,
         profiles: &Path,
+        budget: &Budget,
     ) -> Result<ServiceUnit> {
+        let unit = self.capture_for_stop(host, worker, scratch, profiles, budget)?;
+        unit.verify(&pin_path(scratch)?, &pin_path(profiles)?)?;
+        Ok(unit)
+    }
+
+    // A recovery-only controller reconstructs the original grant without
+    // requesting a new admission or checking dispatch headroom.
+    fn capture_for_stop(
+        &self,
+        host: &Host,
+        worker: &Worker,
+        scratch: &Path,
+        profiles: &Path,
+        budget: &Budget,
+    ) -> Result<ServiceUnit> {
+        self.check(host, worker, budget)?;
         ServiceUnit::capture(
             &host.cgroup_root,
             &self.path,
@@ -457,7 +522,7 @@ impl ServiceUnitConfig {
                 swap_bytes: self.swap_bytes,
                 tasks: self.tasks,
             },
-            self.volume_bytes,
+            self.storage_grant(host, budget)?,
             scratch,
             profiles,
             &host.service_minimum(worker)?,
@@ -510,6 +575,27 @@ impl Host {
             .f_bavail
             .checked_mul(volume.f_frsize)
             .context("scratch free space overflow")?;
+        let free = match self
+            .service_unit
+            .as_ref()
+            .map(|u| u.storage_grant(self, budget))
+            .transpose()?
+        {
+            Some(StorageGrant::TrustedCooperative {
+                free_floor,
+                aggregate,
+            }) => {
+                let usable = free
+                    .checked_sub(free_floor)
+                    .context("cooperative free floor exhausted")?;
+                ensure!(
+                    volume.f_bavail <= volume.f_blocks && usable >= aggregate,
+                    "cooperative storage below aggregate reservation"
+                );
+                usable
+            }
+            _ => free,
+        };
         let observation = HostView {
             budget,
             cgroup_root: &self.cgroup_root,
@@ -684,11 +770,18 @@ pub fn serve(path: &Path) -> Result<()> {
     let (mut policy, budget) = config.admission.policy(&config.profiles)?;
     let host = &config.admission.host;
     if let Some(unit) = &host.service_unit {
+        // The socket adapter runs direct jobs without the authenticated
+        // per-generation monitor. Only the gated adapter may opt in.
+        ensure!(
+            unit.storage == StorageMode::Quota,
+            "cooperative storage requires the supervised build adapter"
+        );
         policy = policy.service_unit(unit.capture(
             host,
             &config.admission.worker,
             &config.scratch,
             &config.profiles,
+            &budget,
         )?)?;
     }
     let policy = policy.enforce()?;

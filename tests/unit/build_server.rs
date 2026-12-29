@@ -712,3 +712,72 @@ fn service_startup_rejects_impossible_configured_headroom_and_floors() -> Result
     assert!(host.service_minimum(worker).is_err());
     Ok(())
 }
+
+#[test]
+fn only_explicit_cooperative_storage_accepts_an_uncapped_volume() -> Result<()> {
+    let (_root, mut json) = fixture()?;
+    let unit = json!({
+        "path": "/sys/fs/cgroup/user.slice/watt.service",
+        "cpu_quota_us": 50_000, "cpu_period_us": 100_000,
+        "memory_bytes": 64, "swap_bytes": 0, "tasks": 12
+    });
+    let grant = |base: &Value, extra: Value| -> Result<StorageGrant> {
+        let mut candidate = base.clone();
+        let mut fields = unit.clone();
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        candidate["admission"]["host"]["service_unit"] = fields;
+        let config: Config = serde_json::from_value(candidate)?;
+        let host = &config.admission.host;
+        let budget = Budget {
+            cpus: [0].into(),
+            memory: 100,
+            disk: 100,
+            tasks: 16,
+            jobs: 1,
+        };
+        let unit = host.service_unit.as_ref().unwrap();
+        unit.check(host, &config.admission.worker, &budget)?;
+        unit.storage_grant(host, &budget)
+    };
+    for extra in [
+        json!({"volume_bytes":64}),
+        json!({"storage":"quota","volume_bytes":64}),
+    ] {
+        assert_eq!(grant(&json, extra)?, StorageGrant::Quota(64));
+    }
+    for bad in [
+        json!({}),
+        json!({"storage":"quota"}),
+        json!({"free_floor_bytes":12}),
+        json!({"storage":"untrusted","free_floor_bytes":12}),
+        json!({"storage":"isolated","free_floor_bytes":12}),
+        json!({"storage":null,"volume_bytes":64}),
+        json!({"storage":{"trusted-cooperative":null},"free_floor_bytes":12}),
+        json!({"storage":"trusted-cooperative"}),
+        json!({"storage":"trusted-cooperative","free_floor_bytes":0}),
+        json!({"storage":"trusted-cooperative","free_floor_bytes":u64::MAX}),
+        json!({"storage":"trusted-cooperative","free_floor_bytes":12,"volume_bytes":null}),
+        json!({"storage":"trusted-cooperative","free_floor_bytes":12,"volume_bytes":64}),
+        json!({"storage":"quota","volume_bytes":64,"free_floor_bytes":0}),
+    ] {
+        assert!(grant(&json, bad.clone()).is_err(), "{bad}");
+    }
+    let approved = json!({"storage":"trusted-cooperative","free_floor_bytes":12});
+    assert_eq!(
+        grant(&json, approved.clone())?,
+        StorageGrant::TrustedCooperative {
+            free_floor: 12,
+            aggregate: 100
+        }
+    );
+    // The single worker would still fit. The shared ledger would not.
+    json["admission"]["host"]["scratch_available_bytes"] = json!(99);
+    assert!(grant(&json, approved.clone()).is_err());
+    json["admission"]["host"]["scratch_available_bytes"] = json!(100);
+    json["admission"]["host"]["tasks"] = json!(12);
+    assert!(grant(&json, approved).is_err());
+    Ok(())
+}
