@@ -12,6 +12,10 @@ pub(crate) enum OperatorProfile {
     RelaxedSimd,
     Exceptions,
     Memory64,
+    // Internal raw-byte probe only. No selectable GC profile before
+    // independent WATT-061 and WATT-067 acceptance.
+    #[cfg(test)]
+    Gc,
 }
 
 pub(crate) enum OperatorOperation<'a> {
@@ -294,6 +298,72 @@ pub(crate) fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    fn gc(bytes: &[u8], name: &str) -> anyhow::Result<i32> {
+        let grant = super::OperatorRun {
+            bytes,
+            operation: super::OperatorOperation::Pure {
+                name,
+                profile: super::OperatorProfile::Gc,
+            },
+        };
+        let super::OperatorResult::Scalar(value) = crate::host::run_operator(grant)? else {
+            anyhow::bail!("unexpected non-scalar GC result");
+        };
+        Ok(value)
+    }
+
+    #[test]
+    fn gc_grant_uses_fresh_raw_instances_and_preserves_cast_traps() -> anyhow::Result<()> {
+        let bytes = wat::parse_str(include_str!("../tests/gc/tree.wat.txt"))?;
+        assert_eq!(gc(&bytes, "nullable")?, 1);
+        assert_eq!(
+            gc(&bytes, "wrong_type")
+                .unwrap_err()
+                .downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::CastFailure)
+        );
+        let mutable = wat::parse_str(
+            r#"(module
+            (global $n (mut i32) (i32.const 41))
+            (func (export "next") (result i32)
+              global.get $n i32.const 1 i32.add global.set $n
+              global.get $n ref.i31 i31.get_s))"#,
+        )?;
+        assert_eq!(gc(&mutable, "next")?, 42);
+        assert_eq!(gc(&mutable, "next")?, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn gc_grant_checks_the_scalar_boundary_before_start() -> anyhow::Result<()> {
+        let bytes = wat::parse_str(
+            r#"(module
+            (func $stop unreachable) (start $stop)
+            (func (export "ref") (result (ref i31)) i32.const 1 ref.i31)
+            (func (export "ok") (result i32) i32.const 42))"#,
+        )?;
+        for name in ["missing", "ref"] {
+            let error = gc(&bytes, name).unwrap_err();
+            assert!(error.is::<crate::host::Rejection>(), "{error:#}");
+            assert!(error.to_string().contains("() -> i32"));
+        }
+        assert_eq!(
+            gc(&bytes, "ok")
+                .unwrap_err()
+                .downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::UnreachableCodeReached)
+        );
+        let imported = wat::parse_str(
+            r#"(module (import "host" "f" (func))
+            (func (export "main") (result i32) i32.const 42))"#,
+        )?;
+        assert!(gc(&imported, "main")
+            .unwrap_err()
+            .to_string()
+            .contains("import-free"));
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn profile_input_rejects_fifo_and_replaced_path_without_reading_replacement(

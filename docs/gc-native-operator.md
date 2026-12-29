@@ -28,6 +28,14 @@ recursive type mapping are implemented and independently reviewed. Do not
 infer that raw engine execution implements WATT source, reports or Studio.
 The selected engine remains fresh, outside ordinary code/JIT/result caches.
 
+With `native-operator-profiles` enabled, unit tests can pass the raw bytes
+and export name through the same single-use `OperatorRun` and pure dispatch.
+The GC grant variant exists only under `cfg(test)`. Both executable parsers
+still reject `--wasm-profile gc` before reading a file. The test grant checks
+imports and the scalar entry before instantiation so a rejected entry cannot
+run a module start function. Changing the typed reference baseline alone
+does not enable the grant in either executable.
+
 ## Resources and lifecycle
 
 Use the existing WATT `Aggregate` limiter and fuel grant, not a separate

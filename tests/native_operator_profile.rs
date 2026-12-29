@@ -880,3 +880,39 @@ fn operator_memory64_measurement_fails_closed_without_a_safe_file_input_adapter(
     );
     assert!(error.contains("currently Linux with procfs"), "{error}");
 }
+
+#[test]
+fn gc_is_not_selectable_or_inherited_by_other_operator_profiles() {
+    let p = Project::new("gc-operator-denials");
+    let request = &["run", "missing.wasm", "--wasm-profile", "gc"];
+    for error in [p.cli(request, 2), operator(&p, request, 2, &[])] {
+        assert!(error.contains("expected --wasm-profile"), "{error}");
+        assert!(!error.contains("read missing.wasm"), "{error}");
+    }
+    let bytes = put(&p, include_str!("gc/tree.wat.txt"));
+    assert!(p
+        .cli(&["run", "raw.wasm", "--invoke", "nullable"], 2)
+        .contains("unsupported C0 feature"));
+    for (profile, reason) in [
+        ("relaxed-simd", "unsupported C0 feature"),
+        ("exceptions", "unsupported C0 feature"),
+        ("memory64", "requires a 64-bit memory"),
+    ] {
+        let error = operator(
+            &p,
+            &[
+                "run",
+                "raw.wasm",
+                "--wasm-profile",
+                profile,
+                "--invoke",
+                "nullable",
+            ],
+            2,
+            &[],
+        );
+        assert!(error.contains(reason), "{profile}: {error}");
+    }
+    assert_eq!(p.read("raw.wasm"), bytes);
+    assert!(!p.0.join("cache").exists());
+}

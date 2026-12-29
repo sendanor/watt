@@ -311,6 +311,10 @@ pub(crate) fn run_operator(
                 OperatorProfile::RelaxedSimd => ExecutionProfile::RelaxedSimd,
                 OperatorProfile::Exceptions => ExecutionProfile::Exceptions,
                 OperatorProfile::Memory64 => ExecutionProfile::Memory64,
+                #[cfg(test)]
+                OperatorProfile::Gc => {
+                    return gc_profile::run(bytes, name).map(OperatorResult::Scalar)
+                }
             };
             Ok(OperatorResult::Scalar(run_with_profile(
                 bytes, name, profile,

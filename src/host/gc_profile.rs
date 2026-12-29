@@ -53,10 +53,17 @@ fn prepare(bytes: &[u8]) -> Result<(Engine, Module)> {
     Ok((engine, module))
 }
 
-/// Intended eventual opaque pure operator grant consumer. This function is
-/// reachable only from the tests today. The only host ABI is () -> i32.
+/// Test-only pure operator grant consumer. The only host ABI is () -> i32.
 pub(super) fn run(bytes: &[u8], name: &str) -> Result<i32> {
     let (engine, module) = prepare(bytes)?;
+    // A module start function may trap or consume the entire fuel grant.
+    // Reject a missing or non-scalar entry before it can run.
+    ensure!(
+        matches!(module.get_export(name), Some(wasmtime::ExternType::Func(f))
+            if f.params().len() == 0 && f.results().len() == 1
+                && matches!(f.results().next(), Some(wasmtime::ValType::I32))),
+        super::Rejection("GC operator requires a () -> i32 function export".into())
+    );
     let (mut store, fuel) = pure_store(&engine, "WATT_RUN_FUEL")?;
     let instance = Instance::new(&mut store, &module, &[]).map_err(fuel.on_error())?;
     scalar(&instance, &mut store, name).map_err(fuel.on_error())
