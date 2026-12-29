@@ -98,10 +98,12 @@ export default function Studio({
   name,
   profile,
   signOut,
+  local = false,
 }: {
   name: string;
   profile: string;
   signOut: string;
+  local?: boolean;
 }) {
   function request<T = unknown>(
     action: string,
@@ -786,7 +788,7 @@ export default function Studio({
                 Sign out
               </a>
             </p>
-            <Privacy />
+            <Privacy local={local} />
             <h3>WATT toolset</h3>
             <p>
               {disk.toolset
@@ -838,10 +840,8 @@ export default function Studio({
             </details>
             <h3>MCP connections</h3>
             <p>
-              Connect an agent without an OpenAI key. Use this URL in a remote
-              MCP client. For ChatGPT or Claude, choose OAuth with automatic
-              registration where supported. For a bearer client, create a named
-              token below.
+              {local ? "Connect a local MCP client without an OpenAI key. Use the loopback URL and a named bearer token below. Remote OAuth is unavailable in this local host." :
+                "Connect an agent without an OpenAI key. Use this URL in a remote MCP client. For ChatGPT or Claude, choose OAuth with automatic registration where supported. For a bearer client, create a named token below."}
             </p>
             <label>
               Server URL

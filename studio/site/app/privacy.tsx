@@ -1,14 +1,12 @@
-export default function Privacy() {
+export default function Privacy({ local = false }: { local?: boolean }) {
   return (
     <details>
       <summary>Privacy and data controls</summary>
       <p>
-        Sendanor operates WATT Studio. Sites supplies your site-specific ID,
-        email and display name. We show your name or email and use the ID to
-        isolate your workspace. We store files and preferences in the hosted
-        database to deliver the service you request. Usage counters enforce
-        abuse limits. Do not enter sensitive personal data or secrets in source
-        files.
+        {local ? "This local WATT Studio is operated by your computer's administrator. Your private workspace and local sign-in session are stored on this computer; Cloudflare and Sites are not required." :
+          "Sendanor operates WATT Studio. Sites supplies your site-specific ID, email and display name. We show your name or email and use the ID to isolate your workspace. We store files and preferences in the hosted database to deliver the service you request."}
+        {" "}Usage counters enforce abuse limits. Do not enter sensitive personal
+        data or secrets in source files.
       </p>
       <p>
         Connected MCP clients can read your files and run code. Clients with
@@ -35,8 +33,8 @@ export default function Privacy() {
         withdraw consent by removing your key or to erase your workspace.
         Deleting a key here does not revoke it at OpenAI. Provider backups may
         outlive deletion. For access, correction, export, erasure or objections,
-        contact <a href="mailto:info@sendanor.fi">info@sendanor.fi</a>. You may
-        also contact your data protection authority.
+        {local ? "contact the administrator of this local installation." :
+          <>contact <a href="mailto:info@sendanor.fi">info@sendanor.fi</a>. You may also contact your data protection authority.</>}
       </p>
     </details>
   );

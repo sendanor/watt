@@ -247,13 +247,15 @@ async function browser(body, env, owner, modules, audience) {
   return operate(env, owner, action, body, modules);
 }
 
-export async function serve(request, env, modules) {
+// Sites supplies its authenticated header at the deployed Worker boundary.
+// The separate local listener supplies a server-verified identity explicitly.
+export async function serve(request, env, modules, localIdentity) {
   const url = new URL(request.url);
   const external = url.pathname === "/api/mcp";
   const agent = external || url.pathname === "/mcp";
-  const owner = request.headers.get("oai-authenticated-user-id");
+  const owner = localIdentity === undefined ? request.headers.get("oai-authenticated-user-id") : localIdentity.owner;
   if (request.method !== "POST") return json({ error: "Use POST." }, 405);
-  if (!agent && !owner) return json({ error: "Sign in with ChatGPT." }, 401);
+  if (!agent && !owner) return json({ error: localIdentity === undefined ? "Sign in with ChatGPT." : "Sign in to this Studio." }, 401);
   const origin = request.headers.get("origin");
   if (!agent && (request.headers.get("x-watt-studio") !== "1" || origin !== url.origin))
     return json({ error: "Same-origin requests only." }, 403);
@@ -273,9 +275,9 @@ export async function serve(request, env, modules) {
       const response = json({ error: "Missing or expired MCP token." }, 401);
       response.headers.set(
         "WWW-Authenticate",
-        'Bearer resource_metadata="' +
-          url.origin +
-          '/.well-known/oauth-protected-resource/api/mcp", scope="watt.read"',
+        localIdentity === undefined
+          ? 'Bearer resource_metadata="' + url.origin + '/.well-known/oauth-protected-resource/api/mcp", scope="watt.read"'
+          : 'Bearer realm="WATT Studio", scope="watt.read"',
       );
       return response;
     }
