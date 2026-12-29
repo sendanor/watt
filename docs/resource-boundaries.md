@@ -167,5 +167,61 @@ the digest and sampled the child's Linux `VmHWM` at 1 ms intervals. All
 and 27724–27876 for copy, 33456–33916 and 33596–33760 for append, and
 27572–27636 and 27312–27400 for sum. Short peaks can fall between samples.
 The copy counts above describe guest instructions with known lengths.
-The profiler does not count host allocations or internal copies. Those
-costs and the public Studio policy require separate measurements.
+The next experiment measures host allocation requests separately.
+
+## Native growth accounting
+
+At `badfe1d`, a diagnostic copy recorded the arguments and results of
+[the aggregate limiter](../src/host/aggregate.rs) after each decision.
+The fixtures, iteration counts and caps were the same as above. Each
+profile command makes a plain pass and an instrumented pass. Both passes
+start with fresh memories. The callback count includes initial allocations.
+
+| Input | Callbacks per command, either mode | Guest bytes copied per pass | Allocation requests, unset / explicit |
+| --- | ---: | ---: | ---: |
+| Copy | 4 | 200 | 14,223 / 14,225 |
+| Append | 204 | 6,553,600 | 4,846 / 4,848 |
+| Sum | 10 | 0 | 5,403 / 5,405 |
+
+The callback trace contains 436 requests across both settings and all three
+inputs. Every request increased the desired size by one page. Only the
+explicit grant recorded a reservation. The copy column counts successful
+`memory.copy` operations with known lengths. It excludes fills, scalar
+loads and stores, allocator activity and OS page management.
+
+For the last column, run the ordinary CLI under jemalloc 5.4.0 with
+`MALLOC_CONF=tcache:false,narenas:1,stats_print:true,stats_print_opts:Jbdmlx`
+and its supplied `jemalloc.sh` launcher. Sum the small and large
+`nrequests` for the single arena in the exit statistics. Four alternating
+pairs per input returned identical reports apart from timing. All 12 pairs
+had two extra allocation requests per **process** with the grant enabled,
+even though callback counts varied. These totals include startup, parsing
+and report generation. They cannot identify the allocating call site or
+measure physical copies. Keep allocator substitution out of time comparisons.
+
+At `fc07583` a store without a grant delegates to the engine before
+clearing the undo slot. Its grant never changes in place. The enabled path
+still clears the previous reservation before checking the next request.
+Inspection of the original and revised limiter in isolation with rustc
+1.98.1, LLVM 21.1.8 and optimization level zero confirmed that the
+zero store moved inside the enabled branch. Neither version of the callback
+directly allocates heap storage or copies a linear memory payload. Engine
+allocation and error reporting are separate operations.
+
+One follow-up allocator pair for each input reproduced all six counts.
+With the ordinary allocator, six alternating pairs per setting compared
+the old CLI (`ea9dd3be`) and new CLI (`6500196c`) on the append fixture.
+All 24 reports matched after removing only timing. Differences below are
+medians of new minus old **within each pair**.
+
+| Setting | Wall, ms | CPU, ms | Peak RSS, KiB | Plain pass, µs |
+| --- | ---: | ---: | ---: | ---: |
+| Unset | −0.554 | −0.542 | +300 | −45 |
+| 6,684,672 bytes | −0.405 | +0.050 | +90 | +147 |
+
+Both sets of plain pass differences had both signs. The unset wall
+differences included a −27.830 ms outlier. The evidence establishes the
+removed write. It cannot establish a consistent time saving. The revised
+CLI again denied the last growth one byte below the boundary, then accepted
+all 100 growths at the boundary, one byte above it and with no grant.
+The public Studio configuration and broader copy audit remain separate.
