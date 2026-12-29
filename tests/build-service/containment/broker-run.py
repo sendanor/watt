@@ -11,6 +11,7 @@ import time
 import uuid
 
 TOOLS = ("WATT_SYSTEMCTL", "WATT_SYSTEMD_RUN", "WATT_BUILD_CLI", "WATT_GATE", "BROKER_PROOF")
+COVERAGE_CASE = "build_jobs::server::broker_fixture::broker_coverage_needs_separate_operator_approval"
 PROVISION = "supervised_build_provision_new_ledger"
 RESTART = "supervised_build_restart_on_verified_volume"
 PRODUCE = "supervised_build_producer_on_verified_volume"
@@ -57,8 +58,8 @@ def save(path, data):
         os.fsync(stream.fileno())
 
 
-def verify_tools(pins, root):
-    for name in TOOLS:
+def verify_tools(pins, root, names=TOOLS):
+    for name in names:
         path = Path(pins[name])
         meta = path.stat()
         require(path.resolve(strict=True) == path and stat.S_ISREG(meta.st_mode)
@@ -146,6 +147,7 @@ def witnesses(output, config, module, pid):
                     and hashlib.sha256(data).hexdigest() == item["sha256"], "product mismatch")
     require(bytes(jobs[1]["products"]["module.wasm"]) == module
             and bytes(jobs[1]["products"]["stderr"]) == DIAGNOSTIC, "unexpected accepted output")
+    return live["producer"]
 
 
 def controller(root, request):
@@ -190,16 +192,34 @@ def controller(root, request):
         return out, err, proc.pid
 
     proof = pins["BROKER_PROOF"]
-    listing, err, _ = run("inventory", [proof, "--list", "--ignored", "--format", "terse"])
-    for case in (PROVISION, RESTART, PRODUCE):
-        require(not err and listing.splitlines().count(f"{case}: test".encode()) == 1,
-                f"missing or duplicate test {case}")
+    coverage = request.get("coverage", False)
+    if coverage:
+        require(pins["WATT_GATE"] == pins["WATT_BUILD_CLI"], "expected sealed CLI gate")
+        (root / "raw").mkdir(mode=0o700)
+    else:
+        listing, err, _ = run("inventory", [proof, "--list", "--ignored", "--format", "terse"])
+        for case in (PROVISION, RESTART, PRODUCE):
+            require(not err and listing.splitlines().count(f"{case}: test".encode()) == 1,
+                    f"missing or duplicate test {case}")
 
     def execute(label, cases):
-        out, err, pid = run(label, [proof, "--ignored", "--exact", cases[0], "--nocapture",
-                                    "--test-threads=1"])
-        require(not err and out.count(b"test result: ok. 1 passed; 0 failed;") == len(cases)
-                and all(out.count(f"test {name} ...".encode()) == 1 for name in cases),
+        if coverage:
+            # Only the three instrumented unit processes receive this profile
+            # destination. The ordinary CLI and both worker leaves stay sealed.
+            env.update(WATT_BROKER_COVERAGE_ROLE=label,
+                       LLVM_PROFILE_FILE=str(root / "raw" / "%m-%p.profraw"))
+            command = [proof, "--exact", COVERAGE_CASE]
+        else:
+            command = [proof, "--ignored", "--exact", cases[0]]
+        out, err, pid = run(label, [*command, "--nocapture", "--test-threads=1"])
+        if coverage:
+            del env["LLVM_PROFILE_FILE"], env["WATT_BROKER_COVERAGE_ROLE"]
+            require(out.count(f"test {COVERAGE_CASE} ...".encode()) == len(cases),
+                    f"{label} joint selector differs")
+        else:
+            require(all(out.count(f"test {name} ...".encode()) == 1 for name in cases),
+                    f"{label} operator selector differs")
+        require(not err and out.count(b"test result: ok. 1 passed; 0 failed;") == len(cases),
                 f"{label} test inventory differs")
         return out, pid
 
@@ -231,7 +251,7 @@ def controller(root, request):
          module=env["WATT_BROKER_MODULE_SHA256"], output_sha256=hashlib.sha256(out).hexdigest()))
 
 
-def launch(root):
+def launch(root, *, coverage=False):
     require(os.environ.get("WATT_BROKER_PROOF") == "1"
             and os.environ.get("WATT_BROKER_STORAGE") == "trusted-cooperative",
             "explicit cooperative worker and storage approval required")
@@ -246,6 +266,8 @@ def launch(root):
     root.mkdir(mode=0o700)
     unit = f"watt-broker-{uuid.uuid4().hex}.service"
     request = dict(root=identity(root), unit=unit, pins=pins, cpu=cpu, floor=floor)
+    if coverage:
+        request["coverage"] = True
     file = root / "request.json"
     save(file, request)
     props = ["Restart=no", "UMask=0077", "ExitType=cgroup", "KillMode=control-group",
@@ -258,7 +280,8 @@ def launch(root):
                str(Path("/proc/self/exe").resolve()), "-IB", str(Path(__file__).resolve()),
                "--controller", str(root), digest(file)]
     save(root / "launch.json", command)
-    done = subprocess.run(command, stdin=subprocess.DEVNULL, env={"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
+    done = subprocess.run(command, stdin=subprocess.DEVNULL, pass_fds=(9,) if coverage else (),
+                          env={"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
     save(root / "launch-status.json", done.returncode)
     done.check_returncode()
     result = json.loads((root / "verified.json").read_bytes())

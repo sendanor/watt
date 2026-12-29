@@ -134,6 +134,46 @@ the same lines run in unit tests. The exact inventories must come from the compi
 libtest executables and independently reviewed lists, not source regex
 counts or a Cargo process's status alone.
 
+## Authorized ordinary broker coverage
+
+The four-mode run also requires a private broker plan approved for the exact
+clean tree. Keep the existing host reservation while the transient controller
+and its separate worker use one reserved CPU. Follow the [cooperative proof
+prerequisites](../tests/build-service/containment/BROKER.md). In this phase
+the gate and worker must both use the same reviewed, sealed **normal** CLI
+from this checkout with the internal generation gate. Keep it outside the
+Cargo target being instrumented. Preserve the normal executable and its
+build provenance separately. An instrumented worker would introduce a
+producer in the service's intentionally empty profile store.
+
+Set `WATT_COVERAGE_BROKER_PLAN` to the canonical absolute path of a JSON
+object with exactly the following fields. Supply the reviewed digest of
+its original bytes in `WATT_COVERAGE_BROKER_PLAN_SHA256`.
+
+- `tree` is the full Git tree ID for the ordinary inventory.
+- `cpu` is one integer CPU in the current physical reservation.
+- `trust` is `cooperative-user-manager`. `storage` is `trusted-cooperative`.
+- `free_floor_bytes` is the operator's positive free space floor above
+  the 64 MiB reservation.
+- `tools` contains canonical absolute paths under `WATT_SYSTEMCTL`,
+  `WATT_SYSTEMD_RUN` and `WATT_BUILD_CLI`, plus each corresponding lowercase
+  hexadecimal digest under the same name with suffix `_SHA256`.
+
+Leave `WATT_BROKER_PROOF` and `WATT_BROKER_COVERAGE_ROLE` unset for Cargo.
+The ordinary test
+`build_jobs::server::broker_fixture::broker_coverage_needs_separate_operator_approval`
+checks refusal without authorization. The [supplement](../scripts/coverage-broker.py)
+rechecks the plan after sharding and invokes this exact case on the same
+instrumented unit executable inside the capped service. The provisioner,
+live producer and restart reader must each exit successfully. Each needs
+its own raw profile, actual PID, unit module ID and matching discovery
+schema. The merge takes only those three additional records. Keep
+`broker/SHA256SUMS`, the byte witnesses, journal, ledger and raw profiles
+with the ordinary receipt. The base seal and final publication verify
+the manifest again. The operator proof's standalone test executable cannot
+substitute for these unit profiles. Gate-side coverage still requires its
+own normal-exit executions. Every original line and function gate applies.
+
 ## Extra-scope runner prototype
 
 The additive Linux runner `scripts/coverage-extra.py` uses the ordinary

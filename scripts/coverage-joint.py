@@ -16,6 +16,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 SHARDS = runpy.run_path(str(HERE / "coverage-shards.py"))
+BROKER = runpy.run_path(str(HERE / "coverage-broker.py"))
 JIT = runpy.run_path(str(HERE / "coverage-jit.py"))
 spec = importlib.util.spec_from_file_location("profile_regions", HERE / "coverage-profile-regions.py")
 REGIONS = importlib.util.module_from_spec(spec)
@@ -165,7 +166,16 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
     # Revalidate the exact source records and full integer totals; no
     # percentage rounding or optional-file exclusion by count alone.
     JIT["report"]((receipt / "rust.lcov").read_text(), dict.fromkeys(expected, True))
-    return {"profile_count": len(all_profiles), "inventory_sha256": inventory_sha, "shards": shards}
+    broker = receipt / "broker"
+    manifest = manifest_tree(broker)
+    require(manifest_tree(work / "broker") == manifest
+            and digest(work / "broker-plan.json") == digest(broker / "approved.json"),
+            "broker evidence differs from the original run")
+    producers = BROKER["verify"](broker, records["watt"], identity["tree"])
+    require(producers == json.loads((broker / "producers.json").read_bytes()),
+            "broker producer receipt differs")
+    return {"profile_count": len(all_profiles), "inventory_sha256": inventory_sha, "shards": shards,
+            "broker_manifest_sha256": manifest, "broker_profile_count": len(producers)}
 
 
 def jit(work, receipt):
@@ -421,6 +431,7 @@ def verify_publication(work, receipt, assessment_sha):
         "four-profile-review.log": result["review_log_sha256"],
     })
     manifests = {"jit": base["jit"]["manifest_sha256"],
+                 "broker": base["ordinary"]["broker_manifest_sha256"],
                  "extra-operator": result["extra_manifests"]["operator"],
                  "extra-threads": result["extra_manifests"]["threads"]}
     for name, sha in manifests.items():
