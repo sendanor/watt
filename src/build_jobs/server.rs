@@ -1,0 +1,483 @@
+//! One operator-selected local project and session per private socket.
+//! The operator controls the invocation, private configuration, fixed mounts,
+//! sealed CLI and shared ledger. Neither a request nor a workspace file can
+//! change the policy. Configuration changes require restarting the service.
+use super::admission::observations::{HostView, Pressure};
+use super::admission::{
+    checked_private_root, descriptor, fd_mount_id, pin_path, Available, Budget, Pool,
+};
+use super::broker::{Broker, Grants, Session};
+use super::local::{Endpoint, Settings};
+use super::reserved::Policy;
+use super::{Limits, Project};
+use anyhow::{ensure, Context, Result};
+use serde::Deserialize;
+use std::collections::BTreeSet;
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufReader, Read};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    project: String,
+    source: PathBuf,
+    scratch: PathBuf,
+    output: PathBuf,
+    profiles: PathBuf,
+    socket: PathBuf,
+    compiler_sha256: String,
+    immutable_source: bool,
+    grants: Permissions,
+    limits: JobLimits,
+    transport: Transport,
+    admission: Admission,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Permissions {
+    build: bool,
+    test: bool,
+    read: bool,
+    cancel: bool,
+    pull: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobLimits {
+    files: usize,
+    input_bytes: u64,
+    output_bytes: u64,
+    time_ms: u64,
+    jobs: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transport {
+    message_bytes: usize,
+    clients: usize,
+    timeout_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Admission {
+    ledger: PathBuf,
+    epoch: String,
+    budget: HostBudget,
+    worker: Worker,
+    host: Host,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostBudget {
+    cpus: Vec<u32>,
+    memory_bytes: u64,
+    disk_bytes: u64,
+    jobs: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Worker {
+    cpus: Vec<u32>,
+    memory_bytes: u64,
+    disk_bytes: u64,
+}
+
+fn id(meta: &Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+fn config(path: &Path) -> Result<Config> {
+    let dir = path
+        .parent()
+        .context("missing build configuration directory")?;
+    let owner = checked_private_root(dir)?;
+    ensure!(
+        dir.join(path.file_name().context("missing configuration filename")?)
+            .as_os_str()
+            == path.as_os_str(),
+        "expected a configuration filename"
+    );
+    // Inspect an O_PATH handle before opening for data. Do not follow a
+    // replacement, wait on a FIFO or open a device to discover its type.
+    let pin = pin_path(path)?;
+    let before = pin.metadata()?;
+    ensure!(
+        before.is_file()
+            && before.uid() == fs::metadata("/proc/self")?.uid()
+            && before.nlink() == 1
+            && before.mode() & 0o7777 == 0o600,
+        "expected private mode 0600 build configuration"
+    );
+    // Bound this read to the approved file size, even if a writer appends.
+    let mut input = File::open(descriptor(&pin))?.take(before.len());
+    let config = serde_json::from_reader(BufReader::new(&mut input))
+        .context("invalid build service configuration")?;
+    let after = pin_path(path)?.metadata()?;
+    ensure!(
+        input.limit() == 0
+            && checked_private_root(dir)? == owner
+            && id(&after) == id(&before)
+            && after.len() == before.len()
+            && after.mode() == before.mode()
+            && after.nlink() == before.nlink()
+            && after.uid() == before.uid()
+            && after.mtime() == before.mtime()
+            && after.mtime_nsec() == before.mtime_nsec()
+            && after.ctime() == before.ctime()
+            && after.ctime_nsec() == before.ctime_nsec(),
+        "build configuration changed during read"
+    );
+    Ok(config)
+}
+
+fn cpus(values: &[u32]) -> Result<BTreeSet<u32>> {
+    let cpus: BTreeSet<_> = values.iter().copied().collect();
+    ensure!(
+        !cpus.is_empty() && values.len() == cpus.len(),
+        "invalid build CPU set"
+    );
+    Ok(cpus)
+}
+
+impl Admission {
+    fn policy(&self, profiles: &Path) -> Result<(Policy, Budget)> {
+        let budget = Budget {
+            cpus: cpus(&self.budget.cpus)?,
+            memory: self.budget.memory_bytes,
+            disk: self.budget.disk_bytes,
+            jobs: self.budget.jobs,
+        };
+        let worker = cpus(&self.worker.cpus)?;
+        ensure!(
+            worker.is_subset(&budget.cpus)
+                && self.worker.memory_bytes <= budget.memory
+                && self.worker.disk_bytes <= budget.disk,
+            "worker reservation exceeds host budget"
+        );
+        // Never bootstrap a private replacement for a missing shared ledger.
+        let pool = Pool::open(&self.ledger, budget.clone())?;
+        pool.check_epoch(&self.epoch)?;
+        Ok((
+            Policy::new(
+                pool,
+                worker,
+                self.worker.memory_bytes,
+                self.worker.disk_bytes,
+                profiles.to_owned(),
+            )?,
+            budget,
+        ))
+    }
+}
+
+impl Config {
+    fn limits(&self) -> Result<Limits> {
+        let limits = &self.limits;
+        let time = Duration::from_millis(limits.time_ms);
+        ensure!(
+            limits.jobs > 0
+                && limits.files > 0
+                && limits.input_bytes > 0
+                && limits.output_bytes > 0
+                && !time.is_zero()
+                && Instant::now().checked_add(time).is_some(),
+            "invalid build service limits"
+        );
+        Ok(Limits {
+            files: limits.files,
+            input_bytes: limits.input_bytes,
+            output_bytes: limits.output_bytes,
+            jobs: limits.jobs,
+            time,
+        })
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            message_bytes: self.transport.message_bytes,
+            clients: self.transport.clients,
+            timeout: Duration::from_millis(self.transport.timeout_ms),
+        }
+    }
+
+    fn paths(&self, config: &Path, compiler: &Path) -> Result<()> {
+        let roots: [&Path; 5] = [
+            &self.source,
+            &self.scratch,
+            &self.output,
+            &self.profiles,
+            &self.admission.ledger,
+        ];
+        let anchor = pin_path(&self.scratch)?;
+        let mount = fd_mount_id(&anchor)?;
+        let device = anchor.metadata()?.dev();
+        // The broker and ledger already require one mount for recorded
+        // resources. Apply this proof before any scratch or profile write.
+        for (i, root) in roots.iter().copied().enumerate() {
+            ensure!(
+                fd_mount_id(&pin_path(root)?)? == mount,
+                "build roots cross mounts"
+            );
+            for other in roots[..i]
+                .iter()
+                .copied()
+                .chain([config, compiler, self.socket.as_path()])
+            {
+                ensure!(
+                    !root.starts_with(other) && !other.starts_with(root),
+                    "overlapping build service paths"
+                );
+            }
+        }
+        ensure!(
+            fd_mount_id(&pin_path(compiler)?)? == mount,
+            "compiler crosses admission mount"
+        );
+        let socket_dir = self
+            .socket
+            .parent()
+            .context("missing build socket directory")?;
+        for path in [config, socket_dir] {
+            let pin = pin_path(path)?;
+            ensure!(
+                pin.metadata()?.dev() != device || fd_mount_id(&pin)? == mount,
+                "unproved build control mount alias"
+            );
+        }
+        Ok(())
+    }
+
+    fn project(&self, compiler: PathBuf) -> Result<Project> {
+        ensure!(
+            id(&pin_path(&compiler)?.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
+            "build executable changed"
+        );
+        let project = Project::open_reserved(
+            self.project.clone(),
+            self.source.clone(),
+            self.scratch.clone(),
+            self.output.clone(),
+            self.limits()?,
+            compiler,
+            &self.compiler_sha256,
+        )?;
+        ensure!(
+            id(&pin_path(&project.compiler)?.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
+            "build executable changed during startup"
+        );
+        Ok(project)
+    }
+}
+
+// The controller attests the complete host cgroup hierarchy, a reserved
+// scratch allowance and PID headroom including competing reservations.
+// HostView samples kernel limits at each submission. This cannot set an OS
+// quota or prove the operator's external allowance from a local free count.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Host {
+    cgroup_root: PathBuf,
+    memory_floor: u64,
+    pid_floor: u64,
+    pid_headroom: u64,
+    scratch_available_bytes: u64,
+    tasks: u64,
+    pressure: Thresholds,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Thresholds {
+    cpu: u16,
+    memory: u16,
+    io: u16,
+}
+
+impl Host {
+    fn available(&self, budget: &Budget) -> Result<Available> {
+        let observation = HostView {
+            budget,
+            cgroup_root: &self.cgroup_root,
+            memory_floor: self.memory_floor,
+            pid_floor: self.pid_floor,
+            pid_headroom: self.pid_headroom,
+            scratch_available_bytes: self.scratch_available_bytes,
+        }
+        .observe()?;
+        let pressure = Pressure {
+            cpu: self.pressure.cpu,
+            memory: self.pressure.memory,
+            io: self.pressure.io,
+        };
+        observation
+            .for_start(self.tasks, pressure)?
+            .cloned()
+            .context("insufficient observed build host headroom")
+    }
+}
+
+// Pull relies on a stronger contract than checking current bytes. In this
+// mode the operator excludes *all* source writers for the service lifetime,
+// including an edit followed by a byte-identical restore.
+fn session(broker: &mut Broker, config: &Config, project: Project) -> Result<Session> {
+    let p = &config.grants;
+    let grants = Grants {
+        build: p.build,
+        test: p.test,
+        read: p.read,
+        cancel: p.cancel,
+    };
+    if p.pull {
+        ensure!(
+            config.immutable_source && p.read,
+            "pull requires immutable sources and read access"
+        );
+        let editor = broker.register_coordinated(project)?;
+        broker.authorize_pull(&editor, grants)
+    } else {
+        broker.register(project)?;
+        broker.authorize(&config.project, grants)
+    }
+}
+
+fn claim_scratch(path: &Path) -> Result<File> {
+    let expected = checked_private_root(path)?;
+    let pinned = pin_path(path)?;
+    ensure!(
+        id(&pinned.metadata()?) == expected,
+        "build scratch changed during startup"
+    );
+    let dir = File::open(descriptor(&pinned))?;
+    dir.try_lock().context("claim private build scratch")?;
+    check_empty(&dir, path)?;
+    Ok(dir)
+}
+
+fn check_empty(dir: &File, path: &Path) -> Result<()> {
+    ensure!(
+        checked_private_root(path)? == id(&dir.metadata()?)
+            && fs::read_dir(descriptor(dir))?.next().is_none(),
+        "private build scratch changed or contains unsettled work"
+    );
+    Ok(())
+}
+
+fn run(
+    config: &Config,
+    project: Project,
+    policy: &Policy,
+    mut observe: impl FnMut() -> Result<Available>,
+    mut connected: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    let scratch = claim_scratch(&config.scratch)?;
+    policy.check(&project)?;
+    let mut broker = Broker::new(1, 1)?;
+    let session = session(&mut broker, config, project)?;
+    let mut endpoint = Endpoint::bind(&config.socket, config.settings())?;
+    let result = (|| -> Result<()> {
+        while connected()? {
+            // One fair maintenance turn even when no client connects. A
+            // contended ledger only defers maintenance, never replays an RPC.
+            if let Err(error) = endpoint.tick(&mut broker, &session, policy, &mut observe) {
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_none_or(|e| e.kind() != io::ErrorKind::WouldBlock)
+                {
+                    return Err(error);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    })();
+    // Stop acceptance before revoking grants. Project::drop cancels and
+    // joins workers before final ledger settlement. On uncertainty the
+    // reservation keeps its scratch for recovery. Never sweep that state.
+    drop(endpoint);
+    let revoked = broker.revoke(&session);
+    drop(broker);
+    check_empty(&scratch, &config.scratch).context("cannot confirm build worker cleanup")?;
+    ensure!(
+        matches!(fs::symlink_metadata(&config.socket), Err(e) if e.kind() == io::ErrorKind::NotFound),
+        "cannot confirm build socket removal"
+    );
+    revoked?;
+    result
+}
+
+// The supervisor keeps the write end of a dedicated pipe open. Do not
+// change any inherited file status flags or leave a blocking reader thread
+// behind on failure. Client sockets instead carry one RPC per connection.
+fn supervisor(input: impl std::os::fd::AsFd) -> Result<File> {
+    use std::os::fd::AsRawFd;
+    let pin = File::from(input.as_fd().try_clone_to_owned()?);
+    let meta = pin.metadata()?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", pin.as_raw_fd()))?;
+    let flags = info
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .context("missing build supervisor flags")?;
+    let flags = u32::from_str_radix(flags.trim(), 8)?;
+    const O_PATH: u32 = 0x20_0000;
+    const O_NONBLOCK: i32 = 0x800;
+    ensure!(
+        meta.file_type().is_fifo() && flags & (O_PATH | 3) == 0,
+        "expected the read end of a supervisor pipe on stdin"
+    );
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(descriptor(&pin))?;
+    ensure!(
+        id(&file.metadata()?) == id(&meta),
+        "build supervisor changed"
+    );
+    Ok(file)
+}
+
+fn connected(file: &mut File) -> Result<bool> {
+    match file.read(&mut [0]) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        Ok(0) => Ok(false),
+        Ok(_) => anyhow::bail!("unexpected input on build supervisor pipe"),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Serve one explicitly configured local project until supervisor EOF.
+/// RPC peers inherit only the grant set on this private Unix socket.
+pub fn serve(path: &Path) -> Result<()> {
+    let config = config(path)?;
+    let compiler = std::env::current_exe()?;
+    config.paths(path, &compiler)?;
+    let project = config.project(compiler)?;
+    let (policy, budget) = config.admission.policy(&config.profiles)?;
+    let mut pipe = supervisor(io::stdin())?;
+    ensure!(
+        connected(&mut pipe)?,
+        "build supervisor disconnected at startup"
+    );
+    let host = &config.admission.host;
+    host.available(&budget)
+        .context("check build host admission")?;
+    run(
+        &config,
+        project,
+        &policy,
+        || host.available(&budget),
+        || connected(&mut pipe),
+    )
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/build_server.rs"]
+mod tests;

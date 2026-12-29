@@ -74,7 +74,7 @@ pub struct Session {
     id: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Submit {
@@ -115,6 +115,8 @@ pub enum Response {
     Status {
         job: String,
         status: Status,
+        project: String,
+        worker: &'static str,
     },
     Cancel {
         job: String,
@@ -151,9 +153,9 @@ struct MaintenanceFault {
 
 /// Lives for the service lifetime, not a request lifetime. Dropping it
 /// reaps the owned jobs. Disconnect/revoke alone does not cancel jobs.
-/// TODO WATT-076 Persist terminal receipts and generations across restart;
-/// connect authenticated CLI/MCP and independently authorized SSH adapters;
-/// enforce shared physical-host admission and the workspace mutation guard.
+/// TODO WATT-076 Persist terminal receipts and generations across restart.
+/// Connect the independently authorized SSH worker to the same job service.
+/// Enforce host resource claims and the workspace mutation guard across workers.
 pub struct Broker {
     identity: Arc<()>,
     projects: BTreeMap<String, Project>,
@@ -518,7 +520,12 @@ impl Broker {
             Request::Status { job } => {
                 ensure!(grants.read, "read denied");
                 let status = p.status(&job)?;
-                Response::Status { job, status }
+                Response::Status {
+                    job,
+                    status,
+                    project: project_id,
+                    worker: "local",
+                }
             }
             Request::Cancel { job } => {
                 ensure!(grants.cancel, "cancel denied");

@@ -1,0 +1,8 @@
+(module
+  ;; Measure one panel.
+  ;; @returns {i32} Panel width in tiles.
+  (func $width (export "width") (result i32)
+    (i32.const 21)))
+
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT

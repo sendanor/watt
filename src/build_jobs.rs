@@ -7,6 +7,7 @@
 
 pub mod admission;
 pub mod broker;
+pub mod cli;
 pub mod client;
 mod commands;
 mod execute;
@@ -15,6 +16,7 @@ pub mod local;
 mod product;
 pub mod reserved;
 mod rpc;
+pub mod server;
 mod snapshot;
 mod tools;
 pub mod wire;

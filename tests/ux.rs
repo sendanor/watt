@@ -534,3 +534,132 @@ fn report_source_modes_keep_independent_inputs() {
     assert_eq!(report["diagnostics"], serde_json::json!([]));
     assert!(!p.0.join("unsaved.watt").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn build_job_help_version_and_usage_work_without_a_service() {
+    let p = Project::new("ux-build-job-help");
+    let (version, err) = streams(&p, &["--version"], 0);
+    assert_eq!(version, concat!("watt ", env!("CARGO_PKG_VERSION"), "\n"));
+    assert!(err.is_empty());
+    assert_eq!(
+        streams(&p, &["build", "--version"], 0),
+        (version.clone(), String::new())
+    );
+
+    let (help, err) = streams(&p, &["build", "--help"], 0);
+    assert!(err.is_empty());
+    for text in [
+        "SOURCE -o MODULE.wasm [--root DIR]",
+        "Proof options",
+        "--json",
+        "watt build examples/hello.wat -o target/hello.wasm",
+        "Build jobs",
+    ] {
+        assert!(help.contains(text), "{text}");
+    }
+
+    for (topic, usage) in [
+        (&["serve"][..], "--config FILE"),
+        (&["mcp"][..], "--socket PATH"),
+        (&["submit"][..], "--source FILE --recipe build|test"),
+        (&["status"][..], "--job ID"),
+        (&["cancel"][..], "--job ID"),
+        (&["result"][..], "--job ID"),
+        (&["artifact"][..], "list|get|pull"),
+        (&["artifact", "list"][..], "An empty JSON list is []"),
+        (&["artifact", "get"][..], "JSON includes the exact bytes"),
+        (&["artifact", "pull"][..], "--destination NAME"),
+    ] {
+        let mut args = vec!["build"];
+        args.extend_from_slice(topic);
+        args.push("--help");
+        let (help, err) = streams(&p, &args, 0);
+        assert!(err.is_empty(), "{args:?}");
+        assert!(
+            help.contains("Usage") && help.contains("Example") && help.contains(usage),
+            "{args:?}: {help}"
+        );
+        *args.last_mut().unwrap() = "--version";
+        assert_eq!(streams(&p, &args, 0), (version.clone(), String::new()));
+    }
+
+    for (args, topic, problem) in [
+        (
+            &["build", "serve", "--config"][..],
+            "serve",
+            "expected --config",
+        ),
+        (
+            &["build", "mcp", "--socket"][..],
+            "mcp",
+            "expected --socket",
+        ),
+        (
+            &["build", "submit", "--source", "app.watt"][..],
+            "submit",
+            "recipe",
+        ),
+        (
+            &["build", "status", "--job", "one", "--job", "two"][..],
+            "status",
+            "duplicate argument --job",
+        ),
+        (
+            &[
+                "build", "artifact", "list", "--job", "one", "--json", "--format", "json",
+            ][..],
+            "artifact list",
+            "output format was specified more than once",
+        ),
+    ] {
+        let (out, err) = streams(&p, args, 2);
+        assert!(
+            out.is_empty() && err.contains(problem),
+            "{args:?}: {out} {err}"
+        );
+        assert!(err.contains(&format!("watt build {topic} --help")), "{err}");
+    }
+
+    // A valid request whose transport is unavailable is also a usage error.
+    // Keep the environment clean for this control and capture both streams.
+    let output = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .env_remove("WATT_BUILD_SOCKET")
+        .env_remove("NO_COLOR")
+        .args(["build", "status", "--job", "one", "--json"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        err.contains("set WATT_BUILD_SOCKET") && !err.contains('\x1b'),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(&p.0).unwrap().count(), 0);
+}
+
+#[test]
+fn compiled_extensionless_sources_keep_legacy_build_verb_names() {
+    let p = Project::new("ux-build-job-file-names");
+    let source = include_str!("../examples/hello.wat");
+    p.put("control.wat", source);
+    assert_eq!(
+        streams(&p, &["build", "control.wat", "-o", "control.wasm"], 0),
+        (String::new(), String::new())
+    );
+    let control = p.read("control.wasm");
+    assert!(control.starts_with(b"\0asm"));
+
+    for name in [
+        "serve", "mcp", "submit", "status", "cancel", "result", "artifact",
+    ] {
+        p.put(name, source);
+        let output = format!("{name}.wasm");
+        let (out, err) = streams(&p, &["build", name, "--root", ".", "-o", &output], 0);
+        assert!(out.is_empty() && err.is_empty(), "{name}: {out} {err}");
+        assert_eq!(p.read(&output), control, "{name}");
+        assert_eq!(p.read(name), source.as_bytes());
+    }
+}

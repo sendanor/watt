@@ -114,7 +114,7 @@ fn checked_pin(path: &Path, expected: Option<Identity>) -> Result<(File, fs::Met
     )?;
     Ok((file, pinned))
 }
-fn fd_mount_id(file: &File) -> Result<u64> {
+pub(super) fn fd_mount_id(file: &File) -> Result<u64> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
     let mut ids = info
         .lines()
@@ -793,6 +793,15 @@ pub struct Pool {
     budget: Budget,
 }
 impl Pool {
+    pub(super) fn check_epoch(&self, expected: &str) -> Result<()> {
+        check(
+            self.epoch
+                .as_ref()
+                .is_some_and(|epoch| hex(epoch) == expected),
+            "host admission epoch differs",
+        )
+    }
+
     /// Explicit operator provisioning. Never use an existing directory, even
     /// if both durable control files are absent. An incomplete new directory
     /// is retained on error and cannot be reopened as a new epoch.

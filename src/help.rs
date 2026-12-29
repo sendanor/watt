@@ -149,9 +149,24 @@ fn similar(a: &str, b: &str) -> bool {
             && a[i + 2..] == b[i + 2..])
 }
 
+fn overview() {
+    println!("{OVERVIEW}");
+    #[cfg(target_os = "linux")]
+    println!("For local build jobs, start with watt build submit --help.");
+}
+
+pub(crate) fn usage((name, description, usage, notes, example): &Topic) -> String {
+    format!("{description}\n\nUsage\n  watt {name} {usage}\n\n{notes}\n\nExample\n  watt {name} {example}\n")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn build_usage() -> String {
+    usage(topic("build").expect("build is a native command"))
+}
+
 pub fn show(args: &[String]) -> Result<bool> {
     let Some(command) = args.first() else {
-        println!("{OVERVIEW}");
+        overview();
         return Ok(true);
     };
     if matches!(command.as_str(), "--version" | "-V") {
@@ -161,7 +176,7 @@ pub fn show(args: &[String]) -> Result<bool> {
     let explicit = matches!(command.as_str(), "help" | "--help" | "-h");
     let words = &args[usize::from(explicit)..];
     let Some(name) = words.first() else {
-        println!("{OVERVIEW}");
+        overview();
         return Ok(true);
     };
     let help = explicit
@@ -175,7 +190,7 @@ pub fn show(args: &[String]) -> Result<bool> {
             path = format!("disk {sub}");
         }
     }
-    let Some((name, description, usage, notes, example)) = topic(&path) else {
+    let Some(details) = topic(&path) else {
         let expected = if name == "disk" {
             "expected disk create, migrate, list, cat, put or snapshot"
         } else {
@@ -191,7 +206,7 @@ pub fn show(args: &[String]) -> Result<bool> {
         bail!("{expected} {path:?}. Run 'watt --help' to list commands.");
     };
     if help {
-        println!("{description}\n\nUsage\n  watt {name} {usage}\n\n{notes}\n\nExample\n  watt {name} {example}");
+        print!("{}", usage(details));
     }
     Ok(help)
 }

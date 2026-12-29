@@ -161,6 +161,10 @@ fn module_name(path: &Path) -> Result<&str> {
 }
 // TODO WATT-143 Admit build jobs against shared resource reservations before launch.
 fn cli(args: Vec<String>) -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    if let Some(action) = build_jobs::cli::select(&args)? {
+        return build_jobs::cli::execute(action);
+    }
     if help::show(&args)? {
         return Ok(0);
     }
@@ -213,7 +217,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
         disk::cli(&args.collect::<Vec<_>>())?;
         return Ok(0);
     }
-    // TODO WATT-076 Dispatch typed build jobs through the shared CLI and MCP service.
+    // Job options have already been dispatched. Ordinary file names remain valid here.
     let mut proof = proof::Options::default();
     let can_verify = matches!(command.as_str(), "prove" | "verify" | "build");
     let mut verifying = matches!(command.as_str(), "prove" | "verify");

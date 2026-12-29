@@ -1,9 +1,8 @@
 # WATT build tools and distributed test workers
 
-**WATT-076 design and component tests.** The CLI parser and stdio MCP session
-share one broker through a private Linux socket in the component tests.
-The examples below describe the approved interface and require the
-local broker. A stock CLI without that adapter cannot run them.
+**WATT-076 private Linux candidate.** The CLI and stdio MCP session
+share one operator-started service on a private Unix socket. Production
+resource enforcement, recovery and cross-host acceptance remain open.
 The local Rust test worker experiment exercises the compiler project's
 test adapter. Other WATT projects use the native WATT adapter by default.
 
@@ -70,15 +69,105 @@ same job's status with read permission. Host ticks continue settling the
 original reservation after session revocation, without accepting requests
 or delivering buffered replies for the revoked session.
 
-The component tests use an isolated worker fixture. Service startup,
-durable restart recovery and enforcement of host-wide resource budgets
-remain separate acceptance work.
-
 An explicit job selector distinguishes these operations from
 `watt build FILE -o OUTPUT`. For example, `watt build submit -o result.wasm`
 still names a source file. WATTLE keeps the existing file grammar.
 There is no required CI script, Git repository, GitHub workflow or
 NixOS knowledge.
+
+### Operate the local service on Linux
+
+This candidate uses the *Human-friendly CLI design* recipe, revision
+`5affb20e-b792-446a-9b3d-934b94fb30b4`. Help and version work without
+a workspace, configuration or running service. Check the actual binary
+with `watt --help`, `watt build --help` or `watt build artifact get --help`.
+
+A trusted supervisor starts `watt build serve --config FILE` with the read
+end of a dedicated pipe as standard input. It keeps the write end open
+without sending data. For a foreground session in a shell, the following
+command keeps that pipe open until the operator presses Enter.
+
+```sh
+read -r stop | watt build serve --config "$CONFIG"
+```
+
+On EOF the server stops accepting connections, revokes its session,
+cancels its own unfinished jobs and waits for cleanup. The ledger keeps
+uncertain claims for recovery. A client closing its socket or an MCP
+client exiting leaves the service running. Retrieve outputs before
+stopping the server. Receipts and products live only in this process.
+
+Each service needs one operator-owned regular JSON file with mode 0600,
+one hard link, a private parent directory and no symlink. Use one socket
+per project and grant set. More projects can run on separate sockets
+under the same host ledger. Only trusted processes may access these
+directories. Access to a socket conveys its entire grant set.
+
+| Required configuration | Operator responsibility |
+| --- | --- |
+| `project`, `source`, `scratch`, `output`, `profiles`, `socket` | Give a project name and absolute paths. Use distinct private roots on one mount, empty scratch and a fresh socket name. |
+| `compiler_sha256` | Pin the exact sealed executable running the service. Run it from a protected location outside the project. |
+| `immutable_source`, `grants` | Supply a boolean and explicit booleans for `build`, `test`, `read`, `cancel` and `pull`. |
+| `limits` | Set positive `files`, `input_bytes`, `output_bytes`, `time_ms` and `jobs`. The latter bounds retained jobs for this session. |
+| `transport` | Set `message_bytes`, `clients` and `timeout_ms` for the private socket. |
+| `admission.ledger`, `admission.epoch` | Supply the existing canonical ledger directory and exact 32-digit hexadecimal epoch. The server never initializes a replacement. |
+| `admission.budget`, `admission.worker` | Set explicit `cpus` arrays of CPU IDs, `memory_bytes` and `disk_bytes` in both. The shared budget also requires `jobs`. |
+| `admission.host` | Set `cgroup_root`, `memory_floor` in bytes, `pid_floor`, `pid_headroom`, `scratch_available_bytes`, `tasks` and `pressure`. The latter has `cpu`, `memory` and `io` ceilings in hundredths of a percent for the 10-second pressure average. |
+
+The supervisor must verify the full cgroup v2 hierarchy, reserve the
+reported headroom, enforce resource limits and arrange recovery outside
+the service. Admission measures availability and coordinates cooperating
+workers. Kernel enforcement, durable recovery and migration of the existing
+build locks remain open. Use the same host ledger for every cooperating
+worktree. SSH worker enrollment requires a separate host authorization.
+
+Set `immutable_source` only when the operator excludes every writer for
+the service lifetime. The socket service requires this guarantee and
+`read` for `pull`. For an editable project, keep both `immutable_source`
+and `grants.pull` false. Authorized clients can still read results,
+list artifacts and get their bytes. The separately tested in-process
+editor can also authorize installation under its shared write lock and
+monotonic revision. A matching digest alone cannot detect an intervening
+edit followed by restoration of the original bytes.
+
+### Submit and retrieve a job
+
+In a second terminal use the operator's socket. The following example
+uses the [two-file project](../tests/build-service/project/main.watt).
+Copy the identifier printed by submit into `JOB`. Wait for the status
+to say `succeeded` before retrieving the module.
+
+```sh
+export WATT_BUILD_SOCKET="$SOCKET"
+watt build submit --source main.watt --recipe build
+JOB=replace-with-the-printed-job-id
+watt build status --job "$JOB"
+watt build result --job "$JOB" --format json
+watt build artifact list --job "$JOB"
+watt build artifact get --job "$JOB" --artifact module.wasm --json
+watt build artifact pull --job "$JOB" --artifact module.wasm --destination panels.wasm
+```
+
+Status shows the authorized project and the worker class `local`.
+Use `artifact list` and `get` to inspect a product without installing it.
+Pull revalidates the artifact and source before publication. If the
+destination exists, inspect it and choose a new name. Repeating a
+submission creates another job. After a lost reply check for existing
+effects before attempting another change.
+
+Use `--format text` for readable results. `--json` and `--format json` each
+select a single JSON value on stdout. An empty artifact list yields `[]`.
+Get returns a byte array with offset and artifact metadata. The CLI
+escapes controls in text and emits no color sequences or progress prompts.
+Diagnostics go to stderr. Valid reads exit 0. A failed operation or a
+failed or cancelled terminal result exits 1. Usage errors exit 2.
+The client starts with the existing stdio frame allowance of 5 MiB and
+timeout ceiling of 60 seconds. The launcher can supply positive decimal
+`WATT_MCP_MESSAGE_BYTES` and `WATT_MCP_MAX_TIMEOUT_MS` settings.
+
+Launch `watt build mcp --socket "$SOCKET"` as a separate stdio server.
+The seven tools above share the same service and permissions as the CLI.
+The regular WATTLE MCP server gains no build-service privileges.
 
 ## Small-project defaults and a reusable project description
 
@@ -455,7 +544,7 @@ are checked by the actual ledger, while the legacy unreserved path still
 requires all reservations retired. They join only finished workers and retry
 durable release without a client poll or extra read/cancellation grants. A
 standalone project performs a bounded retry for its own reservation before its
-next submission. The host still needs to schedule maintenance ticks.
+next submission. The private service also advances maintenance while clients are idle.
 Terminal receipts, artifact reads and publication remain blocked until the
 lease is durably retired. Profiles are kept separately for the trusted operator;
 this pilot does not yet turn them into authenticated coverage receipts. A denied

@@ -29,6 +29,7 @@ JOB_SOURCES = {
     "src/build_jobs/admission/observations.rs",
     "src/build_jobs/broker.rs",
     "src/build_jobs/broker/mounts.rs",
+    "src/build_jobs/cli.rs",
     "src/build_jobs/client.rs",
     "src/build_jobs/commands.rs",
     "src/build_jobs/execute.rs",
@@ -37,6 +38,7 @@ JOB_SOURCES = {
     "src/build_jobs/product.rs",
     "src/build_jobs/reserved.rs",
     "src/build_jobs/rpc.rs",
+    "src/build_jobs/server.rs",
     "src/build_jobs/snapshot.rs",
     "src/build_jobs/tools.rs",
     "src/build_jobs/wire.rs",
@@ -58,12 +60,12 @@ def digest(path):
 
 def inventory(expected, stock):
     paths = set(expected)
-    require(len(expected) == len(paths) == 86 and GUARD in paths,
+    require(len(expected) == len(paths) == 88 and GUARD in paths,
             "review changed production inventory")
     require(JOB_SOURCES <= paths, "missing build job sources")
     base = "".join(f"{path}\n" for path in sorted(paths - JOB_SOURCES))
     require(sha256(base.encode()).hexdigest() == BASE_PATHS_SHA256, "changed base source paths")
-    require(len(stock) == 85 and set(stock) == paths - {GUARD}, "expected exactly 85 stock paths")
+    require(len(stock) == 87 and set(stock) == paths - {GUARD}, "expected exactly 87 stock paths")
 
 
 def report(text, paths):

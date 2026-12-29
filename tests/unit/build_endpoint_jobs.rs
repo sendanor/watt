@@ -202,7 +202,10 @@ printf '\000asm\001\000\000\000' > "$7"
         let scratch = base.join("jobs").join(job);
         assert!(scratch.is_dir());
         let status = format!("status --job {job}");
-        assert_eq!(send(&status)?["status"], "Running");
+        let running = send(&status)?;
+        assert_eq!(running["status"], "Running");
+        assert_eq!(running["project"], "ipc");
+        assert_eq!(running["worker"], "local");
 
         // A second claim fits the byte budgets, but needs the same CPU.
         let ticket = pool.submit(Claim::isolated(

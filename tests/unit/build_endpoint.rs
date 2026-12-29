@@ -165,6 +165,8 @@ fn private_build_socket_waits_for_eof_and_sends_one_bounded_response() -> Result
         assert!(matches!(request,Request::Status{job} if job=="once"));
         Ok(Response::Status {
             job: "once".into(),
+            project: "ipc".into(),
+            worker: "local",
             status: Status::Running,
         })
     })? {
@@ -175,7 +177,7 @@ fn private_build_socket_waits_for_eof_and_sends_one_bounded_response() -> Result
     assert_eq!(count, 1);
     assert_eq!(
         result,
-        serde_json::json!({"op":"status","job":"once","status":"Running"})
+        serde_json::json!({"op":"status","job":"once","status":"Running","project":"ipc","worker":"local"})
     );
     Ok(())
 }

@@ -130,7 +130,7 @@ and authenticates the separately retained feature manifest. An ordinary
 pass alone is not a joint pass.
 
 1. Run the full ordinary suite with the feature disabled. Require every
-   executable WATT line and every Rust line and function in its 85
+   executable WATT line and every Rust line and function in its 87
    production files. Keep the compatibility and independent WASI checks.
 2. Build the instrumented Linux debug CLI, unit tests and environment
    harness with `test-jit-cache`. Check the embedded CLI path and the
@@ -140,7 +140,7 @@ pass alone is not a joint pass.
    instrumented CLI. Keep the two original grant-free environment cases
    in one libtest process, on a fresh disk with a separate empty cache.
    Their profiles must account for the runner and all 107 CLI children.
-3. Require the exact 86-file inventory. Only the guard can extend the
+3. Require the exact 88-file inventory. Only the guard can extend the
    ordinary inventory. Keep each object's raw counters and exports
    separate and retain their identities. Missing evidence fails the
    gate. Instrumented timings are unsuitable for speed comparisons.
