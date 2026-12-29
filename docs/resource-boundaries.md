@@ -107,3 +107,65 @@ fresh invocation after denial. Compare explicit public grants separately
 from local behavior. Retain all ordinary correctness checks. Report the
 observed trade-off and the basis for any service setting before changing
 deployment policy.
+
+## Native program memory cost on 29 December 2026
+
+At `fbffe00`, ten pairs of fresh native processes per workload compared
+an unset `WATT_MEMORY_BYTES` with an explicit aggregate grant. The
+[limiter](../src/host/aggregate.rs) delegates to the engine when the
+option is unset. Each process still validates, compiles, instantiates and
+runs the program twice, first without probes and then with counters.
+All 30 pairs matched in every report field except timing, including the
+module hashes, ordered results, instruction sites and growth. The paired
+wall-time differences had mixed signs across workloads. These observations
+do not establish a consistent slowdown or a free check.
+
+Use the locked debug build, a single CPU and the same CLI for both modes.
+The measured CLI SHA-256 was
+`3ba443dc5b4d14962992be5024b471de82c33c559c47adb305dd957c7f4a3032`.
+Start with the cache, memory, table and profile fuel overrides unset.
+Alternate the order of the two commands on each pair. The example uses
+the [append fixture](../tests/multi-memory/accounting/append.wat.txt).
+Run it from the workspace root. If the fixture is outside the workspace,
+pass its parent with `--root` to both calls.
+
+```sh
+input=tests/multi-memory/accounting/append.wat.txt
+target/debug/watt profile "$input" --iterations 100 --no-sampling --json
+WATT_MEMORY_BYTES=6684672 target/debug/watt profile "$input" --iterations 100 --no-sampling --json
+```
+
+| Input | Calls per pass | Grant in bytes | Expected result per pass |
+| --- | ---: | ---: | --- |
+| [Copy](../tests/multi-memory/pair.wat.txt) | 100 | 131072 | 100 copies of two bytes, each returning 42 |
+| Append | 100 | 6684672 | 100 growths, each copying one filled page and returning the prior size from 1 through 100 |
+| [Sum](../examples/measure/profile.watt) | 4 | 327680 | Four pages grown, each call returning 1784293664 |
+
+Each table cell below gives the unset measurement followed by the explicit
+grant measurement. Wall and process CPU times are medians in milliseconds
+for the whole command. With ten observations the nearest-rank p95 is the
+maximum. Call rates use only the median uninstrumented call time from the
+report, excluding compilation and instantiation.
+
+| Input | Wall | Wall p95 | CPU | CPU p95 | Calls per second |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Copy | 82.687 / 83.771 | 90.110 / 97.021 | 81.292 / 82.351 | 88.803 / 94.946 | 378654 / 415653 |
+| Append | 39.207 / 38.622 | 42.999 / 42.673 | 38.437 / 37.760 | 42.294 / 41.860 | 29145 / 28912 |
+| Sum | 59.144 / 58.922 | 61.930 / 59.901 | 58.464 / 58.023 | 61.015 / 59.196 | 544 / 547 |
+
+Subtracting the unset time from the explicit time **within each pair**
+gave median wall differences of −0.021 ms for copy, +0.588 ms for append
+and −0.235 ms for sum. In the append case the 100 uninstrumented calls
+took a median of 3.431 and 3.459 ms. The two initial pages and 100 growing
+pages fit exactly. At 6684671 bytes the last grow returned −1 after 99
+successful appends. Fresh runs at 6684672 and 6684673 both returned 100.
+
+The original process high-water mark included the parent reading the
+executable. Discard that metric. Two separate pairs per input streamed
+the digest and sampled the child's Linux `VmHWM` at 1 ms intervals. All
+12 reports still matched. Observed peak ranges in KiB were 27608–27636
+and 27724–27876 for copy, 33456–33916 and 33596–33760 for append, and
+27572–27636 and 27312–27400 for sum. Short peaks can fall between samples.
+The copy counts above describe guest instructions with known lengths.
+The profiler does not count host allocations or internal copies. Those
+costs and the public Studio policy require separate measurements.
