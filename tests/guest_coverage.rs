@@ -1919,11 +1919,25 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     (local.set $d (i32.add (local.get $v) (local.get $v)))))"#;
     let loads = include_str!("simd-reads.wat.txt");
     let stores = include_str!("simd-writes.wat.txt");
+    let narrow = |width| {
+        let op = format!("i32.store{}", width * 8);
+        let args = "(i32.const 65520) (local.get $v)";
+        let mut body = format!("(module (memory 1) (func (param $v i32) ({op} {args})");
+        for offset in (width..16).step_by(width) {
+            body.push_str(&format!("\n({op} offset={offset} {args})"));
+        }
+        format!("{body}))")
+    };
+    let bytes: &str = &narrow(1);
+    let halves: &str = &narrow(2);
+    let packed = "v128.store";
     let mut expected = Vec::new();
-    for (source, code, op, advice) in [
-        (add, "SIMD_I32_QUAD", "i32.add", "i32x4.add"),
-        (loads, "SIMD_I32_LOAD_QUAD", "i32.load", "v128.load"),
-        (stores, "SIMD_I32_STORE_QUAD", "i32.store", "v128.store"),
+    for (source, code, op, lanes, advice) in [
+        (add, "SIMD_I32_QUAD", "i32.add", 4, "i32x4.add"),
+        (loads, "SIMD_I32_LOAD_QUAD", "i32.load", 4, "v128.load"),
+        (stores, "SIMD_I32_STORE_QUAD", "i32.store", 4, packed),
+        (bytes, "SIMD_I8_STORE_GROUP", "i32.store8", 16, packed),
+        (halves, "SIMD_I16_STORE_GROUP", "i32.store16", 8, packed),
     ] {
         fs::write(&file, source)?;
         let plain: Value =
@@ -1944,14 +1958,22 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         assert_eq!(hints.as_array().unwrap().len(), 1);
         assert_eq!(hints[0]["code"], code);
         assert_eq!(hints[0]["op"], op);
-        assert_eq!(hints[0]["lanes"], 4);
+        assert_eq!(hints[0]["lanes"], lanes);
+        if lanes > 4 {
+            let start = source.find("(i32.store").unwrap();
+            assert_eq!(
+                hints[0]["span"],
+                json!({"start": start, "end": source.len() - 2, "line": 1, "column": start + 1})
+            );
+        }
         assert!(hints[0]["message"].as_str().unwrap().contains(advice));
         let text = run(
             &["lint", "simd-probe.wat", "--simd-hints", "--strict"],
             "",
             0,
         )?;
-        assert!(std::str::from_utf8(&text)?.contains(advice));
+        let text = std::str::from_utf8(&text)?;
+        assert!(text.contains(code) && text.contains(advice));
         assert_eq!(fs::read_to_string(&file)?, source);
         expected.push(hints);
     }
@@ -2043,6 +2065,12 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         stores.replace("offset=12", "offset=8"),
         stores.replace("(i32.const 65520)", "(local.get $a)"),
         stores.replace("(local.get $d)", "(i32.load (i32.const 65520))"),
+        bytes.replace("65520", "65521"),
+        halves.replace("65520", "65521"),
+        bytes.replace("offset=15", "offset=14"),
+        halves.replace("offset=14", "offset=12"),
+        bytes.replace("i32.store8 offset=8", "i32.store16 offset=8"),
+        halves.replace("i32.store16 offset=8", "i32.store8 offset=8"),
     ] {
         fs::write(&file, &source)?;
         let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
@@ -2095,6 +2123,48 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         fs::write(&file, source.replace(&outputs, &reversed))?;
         let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
         assert_eq!(hints, json!([]));
+    }
+    let loop_add = r#"(module (memory 1)
+  (func (result i32) (local $p i32)
+    (local.set $p (i32.const 16))
+    (loop $next
+      (i32.store (local.get $p) (i32.add (i32.load (local.get $p)) (i32.const -3)))
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br_if $next (i32.lt_u (local.get $p) (i32.const 64))))
+    (local.get $p)))"#;
+    let anonymous = loop_add
+        .replace("(loop $next", "(loop")
+        .replace("br_if $next", "br_if 0")
+        .replace("i32.const -3", "i32.const 1");
+    for source in [loop_add, &anonymous] {
+        fs::write(&file, source)?;
+        let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+        assert_eq!(hints.as_array().unwrap().len(), 1);
+        assert_eq!(hints[0]["code"], "SIMD_I32_ARRAY_ADD");
+        assert_eq!(hints[0]["span"]["start"], source.find("(loop").unwrap());
+    }
+    let text = run(
+        &["lint", "simd-probe.wat", "--simd-hints", "--strict"],
+        "",
+        0,
+    )?;
+    assert!(std::str::from_utf8(&text)?.contains("v128.store"));
+    for source in [
+        loop_add.replace(
+            "i32.load (local.get $p)",
+            "i32.load offset=4 (local.get $p)",
+        ),
+        loop_add.replace("i32.load (local.get $p)", "i32.load (i32.const 16)"),
+        loop_add.replace("(local.set $p (i32.add", "(local.set $q (i32.add"),
+        loop_add.replace("i32.const -3", "i32.const -2147483649"),
+        loop_add.replace("i32.const -3", "i32.const -3 0"),
+        loop_add.replace("i32.const 64", "i32.const 60"),
+        // The range proof applies only to an unsigned loop condition.
+        loop_add.replace("i32.lt_u", "i32.lt_s"),
+    ] {
+        fs::write(&file, &source)?;
+        let hints: Value = serde_json::from_slice(&run(&["simd-hints", "simd-probe.wat"], "", 0)?)?;
+        assert_eq!(hints, json!([]), "{source}");
     }
     assert!(run(
         &["lint", "simd-probe.wat", "--simd-hints", "--style"],

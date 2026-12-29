@@ -2954,6 +2954,13 @@ test("SIMD write advice excludes even a single byte outside the initial memory",
   const owner = "simd-writes";
   const source = read("tests/simd-writes.wat.txt", "utf8");
   const entries = [["fits.wat", source], ["partial.wat", source.replaceAll("65520", "65521")]];
+  const narrow = width => {
+    const body = Array.from({ length: 16 / width }, (_, i) =>
+      `(i32.store${8 * width} offset=${width * i} (i32.const 65520) (local.get $v))`);
+    return `(func (param $v i32)\n${body.join("\n")})`;
+  };
+  const groups = `(module (memory 1)\n${narrow(1)}\n${narrow(2)})`;
+  entries.push(["narrow.wat", groups], ["tail.wat", groups.replaceAll("65520", "65521")]);
   assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
   const before = await snapshot(env.DB, owner);
   const codes = async file => {
@@ -2964,6 +2971,8 @@ test("SIMD write advice excludes even a single byte outside the initial memory",
   };
   assert.deepEqual(await codes("fits.wat"), ["SIMD_I32_STORE_QUAD"]);
   assert.deepEqual(await codes("partial.wat"), []);
+  assert.deepEqual(await codes("narrow.wat"), ["SIMD_I8_STORE_GROUP", "SIMD_I16_STORE_GROUP"]);
+  assert.deepEqual(await codes("tail.wat"), []);
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 
@@ -2973,11 +2982,22 @@ test("SIMD lane advice keeps types and resets between Studio shell commands", as
   const dependent = "dependent-lanes.wat";
   const source = read("tests/simd-lanes.wat.txt", "utf8");
   const entries = [[path, source], [dependent, source.replaceAll("(local.get $two)", "(local.get $first)")]];
+  const store = "(i32.store (local.get $p) (i32.add (i32.load (local.get $p)) (i32.const 5)))";
+  const array = `(module (memory 1) ;; 8 × i32
+  (func (local $p i32)
+    (local.set $p (i32.const 4))
+    (loop
+      ${store}
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br_if 0 (i32.lt_u (local.get $p) (i32.const 36))))))`.replaceAll("\n", "\r\n");
+  entries.push(["array.wat", array], ["tail.wat", array.replace("(i32.const 36)", "(i32.const 32)")],
+    ["conditional.wat", array.replace(store, `(if (i32.load8_u (local.get $p)) (then ${store}))`)]);
   assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
   const before = await snapshot(env.DB, owner);
   const lint = async (file, flags) => {
     const raw = `lint ${file} --strict ${flags}`;
     const reply = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.equal(reply.passed, true, reply.error);
     assert.ok(reply.output, reply.error);
     return reply.output;
   };
@@ -2992,6 +3012,15 @@ test("SIMD lane advice keeps types and resets between Studio shell commands", as
   assert.deepEqual(JSON.parse(await lint(dependent, "--simd-hints --json")).hints, []);
   const lines = hints.map(({ span, code, message }) => `${path}:${span.line}:${span.column} ${code} ${message}`);
   assert.equal((await lint(path, "--simd-hints")).trimEnd(), lines.join("\n"));
+  const { hints: loops, ...plain } = JSON.parse(await lint("array.wat", "--simd-hints --json"));
+  assert.deepEqual(JSON.parse(await lint("array.wat", "--json")), plain);
+  assert.deepEqual(loops.map(h => [h.code, h.op, h.lanes]), [["SIMD_I32_ARRAY_ADD", "i32.add", 4]]);
+  for (const op of ["v128.load", "i32x4.add", "v128.store"]) assert.ok(loops[0].message.includes(op));
+  const bytes = Buffer.from(array);
+  assert.deepEqual(loops[0].span, { line: 4, column: 5, start: bytes.indexOf("(loop"), end: bytes.length - 2 });
+  for (const file of ["tail.wat", "conditional.wat"]) {
+    assert.deepEqual(JSON.parse(await lint(file, "--simd-hints --json")).hints, []);
+  }
   assert.deepEqual(await snapshot(env.DB, owner), before);
 });
 

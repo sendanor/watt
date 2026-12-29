@@ -1,0 +1,14 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  ;; This instance owns a one-page input and a growing destination.
+  (memory $input 1 1)
+  (memory $archive 1 101)
+  ;; Append the next 64 KiB block. Preserve the prior contents on denial.
+  (func (export "main") (result i32) (local $page i32) (local $offset i32)
+    (local.set $page (memory.grow $archive (i32.const 1)))
+    (if (i32.eq (local.get $page) (i32.const -1)) (then (return (i32.const -1))))
+    (local.set $offset (i32.shl (local.get $page) (i32.const 16)))
+    (memory.fill $input (i32.const 0) (local.get $page) (i32.const 65536))
+    (memory.copy $archive $input (local.get $offset) (i32.const 0) (i32.const 65536))
+    (i32.load8_u $archive offset=65535 (local.get $offset))))

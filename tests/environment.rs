@@ -6887,6 +6887,33 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
         "dependent-lanes.wat",
         &lanes.replace("(local.get $two)", "(local.get $first)"),
     );
+    let stores = |width| {
+        let bits = width * 8;
+        let body = (0..16)
+            .step_by(width)
+            .map(|i| format!("(i32.store{bits} offset={i} (i32.const 65520) (local.get $v))"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("(func (param $v i32)\n{body})")
+    };
+    let narrow = format!("(module (memory 1)\n{}\n{})", stores(1), stores(2));
+    put(&p, "narrow.wat", &narrow);
+    put(&p, "overlap.wat", &narrow.replace("offset=14", "offset=12"));
+    let array = "(module (memory 1)
+  (func (result i32) (local $p i32)
+    (local.set $p (i32.const 65504))
+    (loop $more
+      (i32.store (local.get $p) (i32.add (i32.load (local.get $p)) (i32.const 7)))
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br_if $more (i32.lt_u (local.get $p) (i32.const 65536))))
+    (local.get $p)))";
+    put(&p, "array.wat", array);
+    // Each iteration after the first reads the preceding iteration's write.
+    let dependent = array.replace(
+        "i32.load (local.get $p)",
+        "i32.load (i32.sub (local.get $p) (i32.const 4))",
+    );
+    put(&p, "dependent.wat", &dependent);
     let before = p.read("dev");
     let native: serde_json::Value = serde_json::from_str(&p.cli(
         &["lint", "fits.wat", "--simd-hints", "--json", "--strict"],
@@ -6901,16 +6928,22 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
          lint lane-groups.wat --strict --simd-hints --json\n\
          lint lane-groups.wat --strict --json\n\
          lint dependent-lanes.wat --strict --simd-hints --json\n\
+         lint narrow.wat --strict --simd-hints --json\n\
+         lint narrow.wat --strict --json\n\
+         lint overlap.wat --strict --simd-hints --json\n\
+         lint array.wat --strict --simd-hints --json\n\
+         lint array.wat --strict --json\n\
+         lint dependent.wat --strict --simd-hints --json\n\
          lint lane-groups.wat --strict --simd-hints\n",
         0,
     );
     let mut lines = log.lines();
     let reports: Vec<serde_json::Value> = lines
         .by_ref()
-        .take(6)
+        .take(12)
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(reports.len(), 6);
+    assert_eq!(reports.len(), 12);
     assert_eq!(reports[0], native);
     let mut plain = native;
     let hints = plain.as_object_mut().unwrap().remove("hints").unwrap();
@@ -6940,6 +6973,34 @@ fn shared_lint_simd_advice_is_read_only_and_resets_after_each_command() {
         );
     }
     assert_eq!(lines.next(), None);
+    let mut ordinary = reports[6].clone();
+    let hints = ordinary.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(reports[7], ordinary);
+    assert_eq!(reports[8]["hints"], serde_json::json!([]));
+    assert_eq!(hints.as_array().unwrap().len(), 2);
+    for (hint, (code, op, lanes)) in hints.as_array().unwrap().iter().zip([
+        ("SIMD_I8_STORE_GROUP", "i32.store8", 16),
+        ("SIMD_I16_STORE_GROUP", "i32.store16", 8),
+    ]) {
+        assert_eq!(hint["code"], code);
+        assert_eq!(hint["op"], op);
+        assert_eq!(hint["lanes"], lanes);
+    }
+    let mut ordinary = reports[9].clone();
+    let hints = ordinary.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(reports[10], ordinary);
+    assert_eq!(reports[11]["hints"], serde_json::json!([]));
+    assert_eq!(hints.as_array().unwrap().len(), 1);
+    assert_eq!(hints[0]["code"], "SIMD_I32_ARRAY_ADD");
+    assert_eq!(hints[0]["op"], "i32.add");
+    assert_eq!(hints[0]["lanes"], 4);
+    assert_eq!(
+        hints[0]["span"],
+        serde_json::json!({
+            "line": 4, "column": 5, "start": array.find("(loop").unwrap(),
+            "end": array.find("\n    (local.get $p)").unwrap()
+        })
+    );
     assert_eq!(p.read("dev"), before);
 }
 

@@ -294,6 +294,247 @@ fn store_advice_requires_every_byte_to_fit_on_the_first_call() {
     assert_eq!(p.read("overlap.wat"), overlap.as_bytes());
 }
 
+#[test]
+fn narrow_store_advice_requires_exact_ranges_and_modular_lanes() {
+    let p = Project::new("simd-narrow-stores");
+    let file = "narrow.wat";
+    for (bits, width, count, code, vector) in [
+        (8, 1, 16, "SIMD_I8_STORE_GROUP", "i8x16"),
+        (16, 2, 8, "SIMD_I16_STORE_GROUP", "i16x8"),
+    ] {
+        let op = format!("i32.store{bits}");
+        let stores: Vec<_> = (0..count)
+            .map(|lane| {
+                let value = if lane % 2 == 0 { "$a" } else { "$b" };
+                format!(
+                    "({op} offset={} (i32.const 65520) (local.get {value}))",
+                    lane * width
+                )
+            })
+            .collect();
+        let body = stores.join("\r\n    ");
+        let source = format!(
+            "(module (memory 1 1)\r\n  (func (param $a i32) (param $b i32)\r\n    (; λ ;) {body}\r\n    (nop)))"
+        );
+        let last = stores.last().unwrap();
+        let last_offset = format!("offset={}", (count - 1) * width);
+        let cases = [
+            ("implicit.wat", source.replacen(" offset=0", "", 1)),
+            ("partial.wat", source.replace("65520", "65521")),
+            (
+                "overlap.wat",
+                source.replace(&last_offset, &format!("offset={}", (count - 2) * width)),
+            ),
+            (
+                "gap.wat",
+                source
+                    .replace("65520", "64")
+                    .replace(&last_offset, &format!("offset={}", count * width)),
+            ),
+            (
+                "mixed.wat",
+                source.replace(last, &last.replacen(&op, "i32.store", 1)),
+            ),
+            ("short.wat", source.replace(last, "")),
+            (
+                "dynamic.wat",
+                source.replace("(i32.const 65520)", "(local.get $a)"),
+            ),
+            (
+                "readback.wat",
+                source.replace(
+                    last,
+                    &last.replace("(local.get $b)", "(i32.load8_u (i32.const 65520))"),
+                ),
+            ),
+            (
+                "interrupted.wat",
+                source.replace(
+                    last,
+                    &format!("(i32.store (i32.const 0) (i32.const 1)) {last}"),
+                ),
+            ),
+            (
+                "multiple.wat",
+                source.replace("(memory 1 1)", "(memory 1 1) (memory 1)"),
+            ),
+        ];
+        p.put(file, &source);
+        let plain = parse(&p.cli(&["lint", file, "--json", "--strict"], 0));
+        let mut files = vec![file];
+        for (path, changed) in &cases {
+            p.put(path, changed);
+            files.push(*path);
+        }
+        let mut reports = lint_simd_batch(&p, &files);
+        let mut report = reports.remove(0);
+        let hints = report.as_object_mut().unwrap().remove("hints").unwrap();
+        assert_eq!(report, plain);
+        assert!(plain.get("hints").is_none());
+        assert_eq!(hints.as_array().unwrap().len(), 1);
+        let hint = &hints[0];
+        let start = source.find(&stores[0]).unwrap();
+        assert_eq!(hint["file"], file);
+        assert_eq!(hint["code"], code);
+        assert_eq!(hint["op"], op);
+        assert_eq!(hint["lanes"], count);
+        assert_eq!(
+            hint["span"],
+            json!({"line":3,"column":13,"start":start,"end":start+body.len()})
+        );
+        let message = hint["message"].as_str().unwrap();
+        for term in [
+            format!("low {bits} bits"),
+            format!("{vector}.replace_lane"),
+            format!("{vector}.splat"),
+            "address order".into(),
+            "v128.store".into(),
+            "same base and first offset".into(),
+            "16 bytes fit initial memory".into(),
+            "Avoid saturation".into(),
+            "Measure packing cost".into(),
+        ] {
+            assert!(message.contains(&term), "{message}");
+        }
+        assert_eq!(
+            p.cli(&["lint", file, "--simd-hints", "--strict"], 0),
+            format!("{file}:3:13 {code} {message}\n")
+        );
+        assert_eq!(p.read(file), source.as_bytes());
+        assert_eq!(reports[0]["hints"].as_array().unwrap().len(), 1);
+        assert_eq!(reports[0]["hints"][0]["code"], code);
+        for (item, (path, changed)) in reports[1..].iter().zip(&cases[1..]) {
+            assert_eq!(item["hints"], json!([]), "{path}: {changed}");
+            assert_eq!(p.read(path), changed.as_bytes());
+        }
+
+        p.put(file, &source.replace("(param $b i32)", "(param $b i64)"));
+        let invalid = parse(&p.cli(&["lint", file, "--simd-hints", "--json", "--strict"], 1));
+        assert_eq!(invalid["hints"], json!([]));
+        assert_eq!(invalid["diagnostics"][0]["code"], "INVALID_SOURCE");
+    }
+}
+
+#[test]
+fn array_update_advice_requires_an_exact_in_bounds_loop() {
+    let p = Project::new("simd-array-update");
+    let file = "array.wat";
+    let source = r#"(module (memory 1 1)
+  (func (result i32) (local $p i32)
+    (local.set $p (i32.const 16))
+    (; λ ;) (loop $again
+      (i32.store (local.get $p) (i32.add (i32.load (local.get $p)) (i32.const -3)))
+      (local.set $p (i32.add (local.get $p) (i32.const 4)))
+      (br_if $again (i32.lt_u (local.get $p) (i32.const 64))))
+    local.get $p))"#
+        .replace('\n', "\r\n");
+    let anonymous = source
+        .replace("(loop $again", "(loop")
+        .replace("br_if $again", "br_if 0");
+    let no_result = anonymous
+        .replace(" (result i32)", "")
+        .replace("\r\n    local.get $p", "");
+    let cases = [
+        ("anonymous.wat", anonymous),
+        ("void.wat", no_result.clone()),
+        ("exit.wat", no_result.replace("br_if 0", "br_if 1")),
+        ("tail.wat", source.replace("i32.const 64", "i32.const 60")),
+        ("empty.wat", source.replace("i32.const 64", "i32.const 16")),
+        (
+            "out-of-bounds.wat",
+            source.replace("i32.const 64", "i32.const 65552"),
+        ),
+        (
+            "wrap.wat",
+            source
+                .replace("i32.const 16", "i32.const 0xfffffff0")
+                .replace("i32.const 64", "i32.const 0"),
+        ),
+        (
+            "other-base.wat",
+            source
+                .replace("(local $p i32)", "(local $p i32) (local $other i32)")
+                .replace("i32.load (local.get $p)", "i32.load (local.get $other)"),
+        ),
+        (
+            "memarg.wat",
+            source.replace(
+                "i32.load (local.get $p)",
+                "i32.load offset=4 (local.get $p)",
+            ),
+        ),
+        ("stride.wat", source.replace("i32.const 4", "i32.const 8")),
+        ("signed.wat", source.replace("i32.lt_u", "i32.lt_s")),
+        (
+            "identity.wat",
+            source.replace("i32.const -3", "i32.const 0"),
+        ),
+        (
+            "effect.wat",
+            source.replace(
+                "(br_if $again",
+                "(i32.store8 (i32.const 0) (i32.const 1)) (br_if $again",
+            ),
+        ),
+        (
+            "multiple.wat",
+            source.replace("(memory 1 1)", "(memory 1 1) (memory 1 1)"),
+        ),
+    ];
+    p.put(file, &source);
+    let mut files = vec![file];
+    for (name, changed) in &cases {
+        p.put(name, changed);
+        files.push(*name);
+    }
+    let plain = parse(&p.cli(&["lint", file, "--json", "--strict"], 0));
+    let mut reports = lint_simd_batch(&p, &files);
+    let mut report = reports.remove(0);
+    let hints = report.as_object_mut().unwrap().remove("hints").unwrap();
+    assert_eq!(report, plain);
+    assert!(plain.get("hints").is_none());
+    assert_eq!(hints.as_array().unwrap().len(), 1);
+    let hint = &hints[0];
+    assert_eq!(hint["file"], file);
+    assert_eq!(hint["code"], "SIMD_I32_ARRAY_ADD");
+    assert_eq!(hint["op"], "i32.add");
+    assert_eq!(hint["lanes"], 4);
+    assert_eq!(
+        hint["span"],
+        json!({
+            "line":4,
+            "column":13,
+            "start":source.find("(loop $again").unwrap(),
+            "end":source.find("\r\n    local.get $p").unwrap()
+        })
+    );
+    let message = hint["message"].as_str().unwrap();
+    for term in [
+        "whole vectors",
+        "v128.load",
+        "i32x4.add",
+        "v128.store",
+        "wrapping arithmetic",
+        "final cursor",
+        "Measure",
+    ] {
+        assert!(message.contains(term), "{message}");
+    }
+    assert_eq!(
+        p.cli(&["lint", file, "--simd-hints", "--strict"], 0),
+        format!("{file}:4:13 SIMD_I32_ARRAY_ADD {message}\n")
+    );
+    assert_eq!(p.read(file), source.as_bytes());
+    for item in &reports[..2] {
+        assert_eq!(item["hints"].as_array().unwrap().len(), 1);
+        assert_eq!(item["hints"][0]["code"], "SIMD_I32_ARRAY_ADD");
+    }
+    for (item, (path, changed)) in reports[2..].iter().zip(&cases[2..]) {
+        assert_eq!(item["hints"], json!([]), "{path}: {changed}");
+        assert_eq!(p.read(path), changed.as_bytes());
+    }
+}
+
 fn request(revision: &Value, id: &str, old: &str, value: &str) -> Value {
     json!({"revision":revision,"edits":[{"id":id,"old":old,"value":value}]})
 }
