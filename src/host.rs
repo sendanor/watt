@@ -55,7 +55,7 @@ pub enum Workspace<'a> {
     Scoped(Disk, &'a [u8], Option<&'a str>),
 }
 
-// TODO WATT-142 Verify the locked LTS runtime, host capabilities and resource accounting.
+// WATT-142 Keep this native profile independent of the Studio interpreter.
 // Pin the execution feature set independently of Wasmtime defaults and keep
 // raw binary loads under the same proposal gates as the source validator.
 // Typed references and standard exceptions require their own accepted gates.

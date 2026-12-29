@@ -26,7 +26,7 @@ impl Body {
     fn observe(&mut self, op: Operator<'_>) {
         use Operator::*;
         let effects: &[&str] = match op {
-            // TODO WATT-058 Track direct and indirect tail calls through effects and stack checks.
+            // TODO WATT-058 Verify return_call_ref effects and stack attribution with typed dispatch.
             Call { function_index } | ReturnCall { function_index } => {
                 self.calls.push(function_index);
                 return;

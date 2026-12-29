@@ -17,7 +17,7 @@ import { nativeService } from "./native-service.mjs";
 import { privateDirectory, privateFile, readPrivateFile, secureAncestors } from "./ui/paths.mjs";
 import { checkInputs, inventory, sameInventory, sha, stageFile } from "./ui/integrity.mjs";
 import { hostPolicy, runtimeExports } from "../site/worker/policy.mjs";
-// TODO WATT-133 Gate native local execution on host controls and the fixed-memory worker proof.
+// WATT-133 Only the local operator can select the supervised memoryless run adapter.
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const migrations = join(root, "studio/site/drizzle");
 const names = ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure", "editor"];

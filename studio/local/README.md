@@ -372,5 +372,5 @@ Exercise backup and restore, invalid or partial migrations, busy databases
 and malformed requests when changing persistence. Keep the Worker and
 Wasmi line and function coverage requirements, include the local adapter
 and its fixtures in the coverage matrix, and preserve the original assertions.
-Use a fresh combined gate for the accepted toolchain. WATT-133 and WATT-064
-remain prerequisites for native execution with fixed shared memory.
+The [accepted local adapter](../../CHANGELOG.md) handles memoryless runs only.
+Fixed shared memory still requires WATT-064 and a separate acceptance decision.

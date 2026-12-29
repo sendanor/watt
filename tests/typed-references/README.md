@@ -35,7 +35,7 @@ The [upstream fix](https://github.com/bytecodealliance/wasmtime/pull/14407)
 and [advisory](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-m63x-6p34-q65x)
 describe the accounting problem. The observation on the opt-in v25 candidate
 comes from its source and test results. The advisory lists later releases.
-WATT-142 pins the [migration candidate](../../Cargo.toml#L23) to Wasmtime
+[WATT-142](../../CHANGELOG.md) pins the [native engine](../../Cargo.toml#L23) to Wasmtime
 48.0.12 LTS. WATT-061 still requires its own [execution checks](../../PLAN.md)
 on that engine, including fuel accounting.
 

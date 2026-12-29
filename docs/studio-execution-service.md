@@ -3,7 +3,7 @@
 **[WATT-075](../CHANGELOG.md) design approved on 29 December 2026.**
 Independent review covered the proposal at `9ab37e1`. Sites continues to use
 Wasmi by default. Local native execution is tracked separately in
-[WATT-133](../PLAN.md). Implementation of the optional HTTPS service,
+[WATT-133](../CHANGELOG.md). Implementation of the optional HTTPS service,
 external requests and deployment each require separate approval.
 The signing and nonce rules, retention periods, permitted origins and resource
 ceilings must be settled before implementation.

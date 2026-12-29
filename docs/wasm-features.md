@@ -77,7 +77,7 @@ unavailable launch and a trap. The [36 probes](wat-conformance.md) record
 the compiler and host results separately. That comparison used Wasmtime
 and `wasmtime-wasi` 25.0.3 for native execution and Wasmi 0.46.0 for Studio.
 
-The WATT-142 candidate [pins both native crates](../Cargo.toml#L23) to
+The [WATT-142 migration](../CHANGELOG.md) [pins both native crates](../Cargo.toml#L23) to
 [48.0.12](https://github.com/bytecodealliance/wasmtime/releases/tag/v48.0.12)
 on the [48 LTS line](https://docs.wasmtime.dev/stability-release.html#version-support).
 The [native execution profile](../src/host.rs#L62) enables `WASM2` plus
@@ -88,8 +88,8 @@ function references, Wasm GC, relaxed SIMD, memory64, threads and exceptions.
 [Build validation](../src/compiler.rs#L68) can still accept standard exceptions.
 The [engine configuration](https://github.com/bytecodealliance/wasmtime/blob/v48.0.12/crates/wasmtime/src/config.rs#L2642-L2644)
 requires GC infrastructure for exception references. Its presence does
-not enable exception execution. Verify WASI Preview 1 imports, resource
-limit callbacks, deadlines and fuel before accepting the migration.
+not enable exception execution. The migration checks covered WASI Preview 1
+imports, resource limit callbacks, deadlines and fuel.
 
 The [Wasmi support table](https://github.com/wasmi-labs/wasmi#webassembly-features)
 and [tracking issue](https://github.com/wasmi-labs/wasmi/issues/1137)

@@ -1,10 +1,17 @@
-# WATT-133: proposed local native run admission and acceptance
+# WATT-133 local native run admission and acceptance
 
-**Acceptance in progress.** The internal local listener has an optional run
-adapter. An ordinary local launch and Sites retain the interpreter.
-The scoped fixture adapter at bf27a7b is evidence for supervision, not
-production authorization or runtime acceptance. WATT-142's locked native
-engine and the checks below are prerequisites to actual operator opt-in.
+**Verified local option.** The [listener](server.mjs#L116) uses Wasmi unless
+the operator selects the supervised adapter. Sites keeps Wasmi. The adapter
+accepts only eligible, closed, memoryless runs. The earlier supervision
+fixture at `bf27a7b` remains separate from the [WATT-133 result](../../CHANGELOG.md).
+
+At `07fa0d1` the [session test](native-session.test.mjs#L18) passed with
+the following SHA-256 pins on the accepted Wasmtime 48.0.12 profile.
+
+| Input | SHA-256 |
+| --- | --- |
+| Ordinary WATT CLI | `50a2d2d6949dbefcdcb98fb41ed03f3ab4c6e9c9f33b20cf042c1dba7733f132` |
+| `local-stage.json` | `c15ae3ddcd4d05889f74380b2c6957264786afc66c695c79953f8567c26eff20` |
 
 ## One shared authorization and dispatch path
 
