@@ -31,10 +31,12 @@ with (scratch.parent / ".watt-test-lock").open("rb") as other:
         pass
     else:
         raise AssertionError("lease not held")
-profile = Path(os.environ["LLVM_PROFILE_FILE"].replace("%m", "module").replace("%p", str(os.getpid())))
+signature = os.environ["FAKE_SIGNATURE"]
+profile = Path(os.environ["LLVM_PROFILE_FILE"].replace("%m", signature).replace("%p", str(os.getpid())))
+raw = Path(os.environ["FAKE_RAW"]).read_bytes()
 names = ["alpha", "beta", "delta", "gamma"]
 if "--list" in args:
-    profile.write_bytes(b"discovery")
+    profile.write_bytes(raw)
     for name in reversed(names): print(name + ": test")
     if mode == "duplicate": print("alpha: test")
     sys.exit(0)
@@ -44,7 +46,17 @@ if mode == "hold":
     (scratch.parent / "held-child").write_text(str(os.getpid()))
     time.sleep(30)
 time.sleep(0.1)
-if mode != "missing-profile": profile.write_bytes(",".join(selected).encode())
+if mode in ("producer-child", "producer-family"):
+    import subprocess
+    subprocess.run([sys.executable, "-c", 'import os,pathlib; pathlib.Path(os.environ["LLVM_PROFILE_FILE"].replace("%m",os.environ["FAKE_SIGNATURE"]).replace("%p",str(os.getpid()))).write_bytes(pathlib.Path(os.environ["FAKE_RAW"]).read_bytes())'], check=True, pass_fds=(9,))
+if mode == "producer-foreign":
+    profile.with_name(profile.name.replace(signature + "-", "1003_0-")).write_bytes(raw)
+elif mode == "producer-short":
+    profile.write_bytes(b"x")
+elif mode == "producer-schema":
+    profile.write_bytes(Path(os.environ["FAKE_FOREIGN_RAW"]).read_bytes())
+elif mode not in ("missing-profile", "producer-child"):
+    profile.write_bytes(raw)
 print(f"running {len(selected)} tests")
 for name in selected:
     if mode == "omitted" and name == selected[0]: continue
@@ -59,12 +71,37 @@ print(f"\ntest result: ok. {len(selected)} passed; 0 failed; 0 ignored; 0 measur
 
 
 class ShardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(fixture.cleanup)
+        root = Path(fixture.name)
+        source = root / "fixture.rs"
+        source.write_text("#[test] fn alpha() { assert_eq!(1, 1); }\n")
+        binary = root / "fixture"
+        subprocess.run(["rustc", "--test", "-C", "instrument-coverage", source, "-o", binary], check=True, timeout=20)
+        subprocess.run([binary, "--list", "--format", "terse"], check=True, capture_output=True,
+                       env=os.environ | {"LLVM_PROFILE_FILE": str(root / "%m-%p.profraw")}, timeout=5)
+        profiles = list(root.glob("*.profraw"))
+        if len(profiles) != 1:
+            raise AssertionError("expected one real LLVM discovery profile")
+        cls.raw = profiles[0]
+        cls.signature = cls.raw.name.rsplit("-", 1)[0]
+        other = root / "other.rs"
+        other.write_text("#[test] fn different_schema() { let x = 1; assert_eq!(x, 1); }\n")
+        other_binary = root / "other"
+        subprocess.run(["rustc", "--test", "-C", "instrument-coverage", other, "-o", other_binary], check=True, timeout=20)
+        subprocess.run([other_binary, "--list", "--format", "terse"], check=True, capture_output=True,
+                       env=os.environ | {"LLVM_PROFILE_FILE": str(root / "other-%m-%p.profraw")}, timeout=5)
+        cls.foreign_raw = next(root.glob("other-*.profraw"))
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.work = self.root / "run"
         self.work.mkdir(mode=0o700)
+        (self.work / "build-profiles").mkdir(mode=0o700)
         (self.work / ".watt-test-owner").write_text("watt-sharded-retained-v1\n")
         lock = os.open(self.work / ".watt-test-lock", os.O_CREAT | os.O_RDWR, 0o600)
         # The test process owns this descriptor; restore it on cleanup if
@@ -104,8 +141,8 @@ class ShardTests(unittest.TestCase):
             self.skipTest(f"{slots} CPU pilot needs sufficient available CPUs")
         env = os.environ | {"WATT_COVERAGE_SHARDS": str(slots), "WATT_TEST_SCRATCH": str(self.work),
                             "CARGO_TARGET_DIR": str(self.target), "CARGO_BUILD_JOBS": "1",
-                            "LLVM_PROFILE_FILE": str(self.work / "%m-%p.profraw"), "FAKE_MODE": mode,
-                            "WATT_COVERAGE_INVENTORY": str(self.manifest),
+                            "LLVM_PROFILE_FILE": str(self.work / "build-profiles" / "%m-%p.profraw"), "FAKE_MODE": mode,
+                            "WATT_COVERAGE_INVENTORY": str(self.manifest), "FAKE_RAW": str(self.raw), "FAKE_FOREIGN_RAW": str(self.foreign_raw), "FAKE_SIGNATURE": self.signature,
                             "WATT_COVERAGE_INVENTORY_SHA256": hashlib.sha256(self.manifest.read_bytes()).hexdigest()}
         command = ["taskset", "-c", ",".join(map(str, cpus)), sys.executable, RUNNER]
         command += [action] if action else [binary or self.binary, "--show-output"]
@@ -119,10 +156,37 @@ class ShardTests(unittest.TestCase):
         result = self.run_case()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         profiles = sorted(p.read_bytes() for p in self.work.glob("*.profraw"))
-        self.assertEqual(profiles, [b"alpha,delta", b"beta,gamma"])
+        self.assertEqual(profiles, [self.raw.read_bytes()] * 2)
         self.assertEqual((self.work / "inventory-environment").read_text(), "alpha\nbeta\ndelta\ngamma\n")
         self.assertLess(result.stdout.index("environment/0 PASS"), result.stdout.index("environment/1 PASS"))
         self.assertEqual(json.loads((self.work / "receipt-environment.json").read_bytes())["names"], NAMES)
+
+    def test_child_of_same_binary_cannot_replace_the_group_leader(self):
+        self.assertNotEqual(self.run_case("producer-child", slots=1).returncode, 0)
+        self.assertFalse((self.work / "receipt-environment.json").exists())
+
+    def test_wrong_module_signature_is_rejected(self):
+        self.assertNotEqual(self.run_case("producer-foreign", slots=1).returncode, 0)
+        self.assertFalse((self.work / "receipt-environment.json").exists())
+
+    def test_truncated_leader_profile_is_rejected(self):
+        self.assertNotEqual(self.run_case("producer-short", slots=1).returncode, 0)
+        self.assertFalse((self.work / "receipt-environment.json").exists())
+
+    def test_other_valid_module_cannot_be_renamed_as_leader(self):
+        result = self.run_case("producer-schema", slots=1)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("leader module schema differs", result.stdout)
+        self.assertFalse((self.work / "receipt-environment.json").exists())
+
+    def test_same_module_child_may_accompany_the_leader(self):
+        result = self.run_case("producer-family", slots=1)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        receipt = json.loads((self.work / "receipt-environment.json").read_bytes())
+        group = receipt["groups"][0]
+        self.assertEqual(len(group["profiles"]), 2)
+        self.assertEqual(sum(p["pid"] == group["leader_pid"] for p in group["profiles"]), 1)
+        self.assertTrue(all(p["sha256"] == hashlib.sha256(self.raw.read_bytes()).hexdigest() for p in group["profiles"]))
 
     def test_configurable_three_workers(self):
         result = self.run_case(slots=3)
@@ -140,7 +204,42 @@ class ShardTests(unittest.TestCase):
                 binary.chmod(0o700)
             result = self.run_case(binary=binary)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.run_case(action="--verify").returncode, 0)
+        # A genuine build profile is excluded; a measured raw file altered
+        # after group acceptance must fail even with unchanged path/length.
+        (self.work / "build-profiles" / self.raw.name).write_bytes(self.raw.read_bytes())
+        profile = next(self.work.glob("group-*.profraw"))
+        saved = profile.read_bytes()
+        profile.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+        changed = self.run_case(action="--verify")
+        self.assertEqual(changed.returncode, 2)
+        self.assertIn("changed raw profile", changed.stderr)
+        profile.write_bytes(saved)
+        receipt_path = self.work / "receipt-environment.json"
+        original_receipt = receipt_path.read_bytes()
+        receipt = json.loads(original_receipt)
+        receipt["discovery"]["schema_sha256"] = "0" * 64
+        receipt_path.write_text(json.dumps(receipt))
+        changed = self.run_case(action="--verify")
+        self.assertEqual(changed.returncode, 2)
+        self.assertIn("discovery module schema changed", changed.stderr)
+        receipt = json.loads(original_receipt)
+        group = receipt["groups"][0]
+        leader = next(p for p in group["profiles"] if p["id"] == group["leader_profile"])
+        leader_path = self.work / leader["id"]
+        leader_bytes = leader_path.read_bytes()
+        foreign = self.foreign_raw.read_bytes()
+        leader_path.write_bytes(foreign)
+        leader["bytes"] = len(foreign)
+        leader["sha256"] = hashlib.sha256(foreign).hexdigest()
+        receipt_path.write_text(json.dumps(receipt))
+        changed = self.run_case(action="--verify")
+        self.assertEqual(changed.returncode, 2)
+        self.assertIn("final leader module schema changed", changed.stderr)
+        leader_path.write_bytes(leader_bytes)
+        receipt_path.write_bytes(original_receipt)
+        result = self.run_case(action="--verify")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Excluded Cargo build profiles: 1", result.stdout)
         self.assertEqual(set(json.loads((self.work / "shard-receipts.json").read_bytes())), set(TARGETS))
 
     def test_runner_hard_stop_reaps_owned_child(self):

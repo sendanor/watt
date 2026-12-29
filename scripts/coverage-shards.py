@@ -113,7 +113,7 @@ def bounded_finish(child):
     return output
 
 
-def watchdog(control, timeout, command):
+def watchdog(control, producer, timeout, command):
     # This separate process survives an abrupt runner death. The control
     # pipe has no other writer; EOF instructs it to terminate its own group.
     work_directory(os.environ["WATT_COVERAGE_RUN_ROOT"])
@@ -122,6 +122,14 @@ def watchdog(control, timeout, command):
     env.pop("WATT_COVERAGE_RUN_ROOT", None)
     child = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, start_new_session=True, pass_fds=(LOCK,))
+    # The test cannot inherit this descriptor. Only the watchdog that
+    # created the actual libtest leader can report its PID.
+    try:
+        os.write(producer, f"{child.pid}\n".encode("ascii"))
+    except BrokenPipeError:
+        STOP.set()
+    finally:
+        os.close(producer)
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -147,35 +155,86 @@ def watchdog(control, timeout, command):
 
 def run(command, env, timeout):
     read, write = os.pipe()
+    producer_read, producer_write = os.pipe()
     # Watchdog sees the original run root, not the group's scratch variable.
     # It passes the exact requested environment to the actual test via argv
     # only for the run-root identity; other environment keys are inherited.
     watchdog_env = env | {"WATT_COVERAGE_RUN_ROOT": os.environ["WATT_TEST_SCRATCH"]}
     try:
-        child = subprocess.Popen([sys.executable, __file__, "--watchdog", str(read), str(timeout),
-                                  *map(str, command)], env=watchdog_env, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, pass_fds=(LOCK, read))
+        child = subprocess.Popen([sys.executable, __file__, "--watchdog", str(read), str(producer_write),
+                                  str(timeout), *map(str, command)], env=watchdog_env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, pass_fds=(LOCK, read, producer_write))
     except BaseException:
         os.close(write)
+        os.close(producer_read)
         raise
     finally:
         os.close(read)
+        os.close(producer_write)
     deadline = time.monotonic() + timeout + 8
     try:
         while True:
             if STOP.is_set() or os.getppid() != PARENT or time.monotonic() >= deadline:
                 os.close(write)
                 write = -1
-                return 124, bounded_finish(child)
+                return 124, bounded_finish(child), None
             try:
                 output, _ = child.communicate(timeout=0.25)
-                return child.returncode, output
+                pid = os.read(producer_read, 32)
+                require(re.fullmatch(rb"[1-9][0-9]*\n", pid), "missing watchdog producer PID")
+                return child.returncode, output, int(pid)
             except subprocess.TimeoutExpired:
                 continue
     finally:
         if write >= 0:
             os.close(write)
+        os.close(producer_read)
 
+
+
+
+RAW_MAGIC = bytes.fromhex("8172666f72706cff")  # LLVM 64-bit little-endian raw format
+
+
+def profile_record(path, prefix=""):
+    pattern = (re.escape(prefix) + "-" if prefix else "") + r"([0-9]+_[0-9]+)-([1-9][0-9]*)\.profraw"
+    match = re.fullmatch(pattern, path.name)
+    require(match is not None, "invalid raw profile producer name")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as raw:
+        before = os.fstat(raw.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid() and before.st_nlink == 1
+                and before.st_size >= 64 and raw.read(8) == RAW_MAGIC, "invalid raw profile header or owner")
+        raw.seek(0)
+        sha = hashlib.file_digest(raw, "sha256").hexdigest()
+        after = os.fstat(raw.fileno())
+        listed = path.lstat()
+        identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        require(identity(before) == identity(after) == identity(listed), "raw profile changed during verification")
+    return {"id": path.name, "module": match[1], "pid": int(match[2]), "bytes": before.st_size, "sha256": sha}
+
+
+def profile_schema(path):
+    # Comparing the counter layout (not dynamic counter values or raw
+    # byte size) handles valid variable-sized profiles without accepting
+    # a different module just because its file was renamed. llvm-profdata
+    # also decodes the complete raw profile, rejecting malformed leaders.
+    decoded = subprocess.run(["llvm-profdata", "show", "--all-functions", "--binary-ids", str(path)],
+                             capture_output=True, text=True, timeout=15, pass_fds=(LOCK,))
+    require(decoded.returncode == 0 and not decoded.stderr.strip(), "LLVM rejected raw leader profile")
+    functions = re.findall(r"^  (.+):\n    Hash: (0x[0-9A-Fa-f]+)\n    Counters: ([0-9]+)$", decoded.stdout, re.MULTILINE)
+    total = re.search(r"^Total functions: ([0-9]+)$", decoded.stdout, re.MULTILINE)
+    require(total is not None and functions and len(functions) == int(total[1]), "incomplete LLVM profile schema")
+    ids = re.findall(r"^[0-9a-fA-F]{16,}$", decoded.stdout, re.MULTILINE)
+    schema = json.dumps({"functions": sorted(functions), "binary_ids": sorted(ids)}, separators=(",", ":"))
+    return hashlib.sha256(schema.encode()).hexdigest()
+
+
+def leader_record(records, pid, module=None):
+    leaders = [r for r in records if r["pid"] == pid]
+    require(len(leaders) == 1 and (module is None or leaders[0]["module"] == module),
+            "missing or wrong real libtest leader profile")
+    return leaders[0]
 
 
 def group_pass(output, names, filtered):
@@ -239,13 +298,46 @@ def verify(work):
         require(binary.parent == target / "debug" / "deps" and binary.name.rsplit("-", 1)[0] == kind
                 and digest(binary) == receipt["binary_sha256"] and cli == receipt["cli_sha256"]
                 and receipt["names"] == targets[kind], "target identity or case inventory changed")
-        for profile in receipt["profiles"]:
-            require(re.fullmatch(r"group-[A-Za-z0-9_-]+\.profraw", profile) and profile not in profiles,
-                    "duplicate or invalid profile ID")
-            profiles.add(profile)
+        discovery = receipt["discovery"]
+        require(re.fullmatch(r"discovery-[A-Za-z0-9_]+", discovery["directory"]), "invalid discovery directory")
+        d = work / discovery["directory"]
+        require(d.is_dir() and not d.is_symlink(), "invalid discovery directory")
+        reference = discovery["profile"]
+        require(Path(reference["id"]).name == reference["id"] and
+                profile_record(d / reference["id"]) == reference, "discovery profile identity changed")
+        schema = profile_schema(d / reference["id"])
+        require(schema == discovery["schema_sha256"] and profile_record(d / reference["id"]) == reference,
+                "discovery module schema changed")
+        groups = receipt["groups"]
+        count = min(workers(), len(targets[kind])) if kind in SHARDED else 1
+        require(len(groups) == count, "missing or extra coverage groups")
+        actual_ids = []
+        for index, group in enumerate(groups):
+            require(group["index"] == index and group["names"] == targets[kind][index::count],
+                    "group case partition changed")
+            prefix = f"group-{kind}-{index}"
+            records = group["profiles"]
+            leader = leader_record(records, group["leader_pid"], reference["module"])
+            require(leader["id"] == group["leader_profile"], "leader profile identity changed")
+            for record in records:
+                profile = record["id"]
+                require(Path(profile).name == profile and profile not in profiles
+                        and profile_record(work / profile, prefix) == record,
+                        "duplicate or changed raw profile")
+                profiles.add(profile)
+                actual_ids.append(profile)
+            require(profile_schema(work / leader["id"]) == schema
+                    and profile_record(work / leader["id"], prefix) == leader,
+                    "final leader module schema changed")
+        require(actual_ids == receipt["profiles"], "flat profile inventory differs from groups")
     require(profiles == {p.name for p in work.glob("*.profraw")}
             and all((work / p).is_file() and not (work / p).is_symlink() and (work / p).stat().st_size
                     for p in profiles), "missing, extra or empty raw profiles")
+    build = work / "build-profiles"
+    require(build.is_dir() and not build.is_symlink(), "missing isolated build profile directory")
+    build_records = [profile_record(p) for p in sorted(build.glob("*.profraw"))]
+    write_json(work / "build-profile-receipts.json", build_records)
+    print(f"Excluded Cargo build profiles: {len(build_records)}")
     write_json(work / "shard-receipts.json", receipts)
     print(f"Verified exact complete coverage inventory: {len(receipts)} targets, "
           f"{sum(map(len, targets.values()))} cases, {len(profiles)} profiles")
@@ -254,8 +346,8 @@ def verify(work):
 def test_target(work):
     require(len(sys.argv) == 3 and sys.argv[2] == "--show-output", "unexpected Cargo test arguments")
     slots = workers()
-    require(os.environ["LLVM_PROFILE_FILE"] == str(work / "%m-%p.profraw"),
-            "unexpected coverage profile destination")
+    require(os.environ["LLVM_PROFILE_FILE"] == str(work / "build-profiles" / "%m-%p.profraw"),
+            "unexpected Cargo build profile destination")
     binary = Path(sys.argv[1]).resolve(strict=True)
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
     require(binary.parent == target / "debug" / "deps" and binary.is_file(), "unexpected Cargo test executable")
@@ -270,8 +362,14 @@ def test_target(work):
     discovery = Path(tempfile.mkdtemp(prefix="discovery-", dir=work))
     env = os.environ | {"TMPDIR": str(discovery), "WATT_TEST_SCRATCH": str(discovery),
                         "LLVM_PROFILE_FILE": str(discovery / "%m-%p.profraw")}
-    status, listing = run([binary, "--list", "--format", "terse"], env, 10)
+    status, listing, discovery_pid = run([binary, "--list", "--format", "terse"], env, 10)
     require(status == 0 and EXACT["exact_names"](listing, names), "unexpected full libtest inventory")
+    discoveries = [profile_record(p) for p in sorted(discovery.glob("*.profraw"))]
+    require(len(discoveries) == 1, "unexpected discovery profile inventory")
+    discovery_record = leader_record(discoveries, discovery_pid)
+    schema = profile_schema(discovery / discovery_record["id"])
+    require(profile_record(discovery / discovery_record["id"]) == discovery_record,
+            "discovery profile changed during decoding")
     count = min(slots, len(names)) if kind in SHARDED else 1
     groups = [names[i::count] for i in range(count)]
     print(f"Coverage inventory: {kind} {len(names)} tests; groups={count}; "
@@ -280,7 +378,7 @@ def test_target(work):
     def group(item):
         index, selected = item
         if STOP.is_set():
-            return False, "cancelled before launch\n", []
+            return False, "cancelled before launch\n", None
         # Do not collect scratch in the runner: a surviving descendant may
         # still hold its inherited run lease. The outer trap owns cleanup.
         scratch = tempfile.mkdtemp(prefix=f"group-{kind}-{index}-", dir=work)
@@ -291,35 +389,56 @@ def test_target(work):
         if kind in SHARDED:
             command += ["--exact", *selected, "--test-threads=1", "--color", "never"]
         try:
-            status, output = run(command, env, 600 * len(selected))
-        except OSError as error:
+            status, output, pid = run(command, env, 600 * len(selected))
+        except (OSError, ValueError) as error:
             STOP.set()
-            return False, f"Could not start test group: {error}\n", []
-        profiles = sorted(work.glob(prefix + "-*.profraw"))
-        valid = (status == 0 and group_pass(output, selected, len(names) - len(selected))
-                 and profiles and all(p.is_file() and not p.is_symlink() and p.stat().st_size for p in profiles))
-        if not valid:
+            return False, f"Could not start test group: {error}\n", None
+        try:
+            require(status == 0 and group_pass(output, selected, len(names) - len(selected)),
+                    "incomplete exact group verdict")
+            records = [profile_record(p, prefix) for p in sorted(work.glob(prefix + "-*.profraw"))]
+            leader = leader_record(records, pid, discovery_record["module"])
+            require(profile_schema(work / leader["id"]) == schema, "leader module schema differs from discovery")
+            require(profile_record(work / leader["id"], prefix) == leader, "leader changed during decoding")
+            return True, output, {"index": index, "names": selected, "leader_pid": pid,
+                                  "leader_profile": leader["id"], "profiles": records}
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             STOP.set()
-        return bool(valid), output, [p.name for p in profiles]
+            return False, output + f"Coverage profile rejected: {error}\n", None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
         results = list(pool.map(group, enumerate(groups)))
-    for index, (passed, output, profiles) in enumerate(results):
+    for index, (passed, output, record) in enumerate(results):
         print(f"Coverage group: {kind}/{index} {'PASS' if passed else 'FAIL'}; cases={','.join(groups[index])}")
         print(output, end="")
-        print("Coverage profile IDs:", ",".join(profiles))
+        if record:
+            print("Coverage leader PID:", record["leader_pid"], "profile:", record["leader_profile"])
+            print("Coverage profile IDs:", ",".join(p["id"] for p in record["profiles"]))
     require(not STOP.is_set() and all(passed for passed, _, _ in results), "incomplete sharded test run")
     require(digest(binary) == identity and digest(cli) == cli_identity, "coverage executable changed")
+    records = [record for _, _, record in results]
     write_json(work / f"receipt-{kind}.json", {"binary": str(binary), "binary_sha256": identity,
-               "cli_sha256": cli_identity, "names": names, "profiles": [p for _, _, ps in results for p in ps]})
+               "cli_sha256": cli_identity, "names": names,
+               "discovery": {"directory": discovery.name, "profile": discovery_record, "schema_sha256": schema},
+               "groups": records, "profiles": [p["id"] for group in records for p in group["profiles"]]})
     if kind == "watt":
         with (work / "unit-object").open("x") as marker:
             marker.write(str(binary) + "\n")
 
 
 def main():
-    if len(sys.argv) >= 5 and sys.argv[1] == "--watchdog":
-        return watchdog(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:])
+    if len(sys.argv) >= 6 and sys.argv[1] == "--watchdog":
+        return watchdog(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])
+    if len(sys.argv) == 3 and sys.argv[1] == "--verify-excluded":
+        evidence = Path(sys.argv[2])
+        require(evidence.is_absolute() and evidence.resolve() == evidence and evidence.is_dir(),
+                "invalid excluded build evidence path")
+        build = evidence / "build-profiles"
+        require(build.is_dir() and not build.is_symlink(), "invalid copied build profile directory")
+        actual = [profile_record(p) for p in sorted(build.glob("*.profraw"))]
+        expected = json.loads((evidence / "build-profile-receipts.json").read_bytes(), object_pairs_hook=unique_pairs)
+        require(actual == expected, "copied build profile identity changed")
+        return 0
     work = work_directory()
     if sys.argv[1:] == ["--prepare"]:
         prepare(work)
@@ -335,6 +454,6 @@ if __name__ == "__main__":
         signal.signal(signum, stop)
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         print(f"Coverage sharding refused: {error}", file=sys.stderr)
         sys.exit(2)
