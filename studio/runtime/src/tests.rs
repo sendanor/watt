@@ -1483,3 +1483,55 @@ fn submitted_test_memories_share_the_grant_but_cases_have_fresh_state() {
     );
     assert!(invoke(module, &suite.replace("(memory 1)", "(memory 3)"), "").starts_with("Error:"));
 }
+
+#[test]
+fn explicit_program_memory_grant_is_fresh_and_distinct_from_tool_memory() {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROGRAM_MEMORY_BYTES.set(self.0);
+        }
+    }
+    let _reset = Reset(PROGRAM_MEMORY_BYTES.get());
+    const PAGE: u32 = 65536;
+    let initial = r#"(module (memory 2)
+        (func (export "main") (result i32) memory.size))"#;
+    let grow = r#"(module (memory 1)
+        (func (export "main") (result i32) i32.const 1 memory.grow))"#;
+    let module = r#"(module (memory 1)
+        (func (export "read") (result i32) memory.size))"#;
+    let suite = r#"(module (import "target" "read" (func $read (result i32)))
+        (memory 1) (func (export "test_read") (result i32)
+            call $read i32.const 1 i32.eq))"#;
+    for (cap, accepted) in [
+        (2 * PAGE - 1, false),
+        (2 * PAGE, true),
+        (2 * PAGE + 1, true),
+    ] {
+        set_program_memory_bytes(cap);
+        let result = invoke(initial, "", "main");
+        let verdict = invoke(module, suite, "");
+        if accepted {
+            assert_eq!(result, "2");
+            assert_eq!(verdict, "PASS test_read");
+        } else {
+            assert!(result.starts_with("Error:"), "{result}");
+            assert!(verdict.starts_with("Error:"), "{verdict}");
+        }
+        let expected = if accepted { "1" } else { "-1" };
+        assert_eq!(invoke(grow, "", "main"), expected);
+        assert_eq!(invoke(grow, "", "main"), expected); // fresh instance
+    }
+    set_program_memory_bytes(u32::MAX);
+    assert_eq!(invoke(initial, "", "main"), "2");
+    set_program_memory_bytes(1);
+    let code = r#"(module (memory (export "memory") 1) (func (export "_start")))"#;
+    assert_eq!(
+        tool(code, 5, &["tool.wasm"], &[], "", &[]).unwrap(),
+        vec![0; 9]
+    );
+    // No ambient host capability can name the outer runtime setting.
+    let forged = r#"(module (import "host" "set_program_memory_bytes" (func $set (param i32)))
+        (func (export "main") (result i32) i32.const -1 call $set i32.const 42))"#;
+    assert!(invoke(forged, "", "main").starts_with("Error:"));
+}

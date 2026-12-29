@@ -26,6 +26,15 @@ pub extern "C" fn set_test_cases(limit: usize) {
     TEST_CASES.set(limit);
 }
 
+// Only the trusted host initializes this export on a fresh outer runtime.
+// An interpreted program has no access to the outer runtime's exports.
+// A live program store owns its own copy and cannot increase its grant.
+#[no_mangle]
+pub extern "C" fn set_program_memory_bytes(limit: u32) {
+    assert!(limit > 0);
+    PROGRAM_MEMORY_BYTES.set(limit as usize);
+}
+
 #[no_mangle]
 pub extern "C" fn set_lint_limit(limit: u32) {
     assert!(limit > 0);
@@ -35,6 +44,7 @@ pub extern "C" fn set_lint_limit(limit: u32) {
 thread_local! {
     static LINT_LIMIT: std::cell::Cell<u32> = const { std::cell::Cell::new(100) };
     static TEST_CASES: std::cell::Cell<usize> = const { std::cell::Cell::new(1024) };
+    static PROGRAM_MEMORY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(8 << 20) };
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static OUTPUT: RefCell<String> = const { RefCell::new(String::new()) };
 }
@@ -314,8 +324,10 @@ fn instantiate(
     fuel: u64,
     trace: bool,
 ) -> Result<Session, Box<dyn std::error::Error>> {
-    // TODO WATT-070 Verify the program limit separately from tool memory and gate any override on a host grant.
-    let limits = ProgramLimits::new(8 << 20);
+    // TODO WATT-070 Complete the independent staged-host and resource cost audit.
+    // All fresh program, suite and measurement stores take the same host
+    // grant. Private tools and editor stores retain their independent limits.
+    let limits = ProgramLimits::new(PROGRAM_MEMORY_BYTES.get());
     let mut store = Store::new(engine, limits);
     store.limiter(|limits| limits);
     store.set_fuel(fuel)?;

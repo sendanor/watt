@@ -23,7 +23,7 @@ Expect `/home/src`, a listing containing `demo.watt`, the result `81` and two pa
 
 A revision keeps the existing 2,000,000-byte encoded quota across [D1 rows](https://developers.cloudflare.com/d1/platform/limits/). Sources, directories, artifacts and private tools share this space. JSON escaping, owner ID and revision metadata count toward the total. There is no separate file or directory count quota. A failed save keeps the previous revision. Browser imports and source writes through the editor or MCP accept requests up to 2,000,000 bytes. Other requests have a 400,000-byte limit. Compiler and execution budgets still apply independently. Use relative paths or paths under `/home`. Empty directories persist. Paths use letters, digits, underscores, dots and hyphens, with a letter, digit or underscore first in each component. If another client saved a change, copy your edits somewhere safe before reloading the disk.
 
-Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and one 8 MiB grant shared by all distinct linear memories in the program and any submitted test or benchmark suite. Aliases count once. Initial allocations and successful growth consume the grant. If a valid growth request exceeds the remaining bytes, `memory.grow` returns `-1` and the remaining grant is unchanged. Each test case gets a fresh store. The host runs its trusted tools in separate stores. Test suites can import functions from `target`. The target's memory, globals and tables remain private to it. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
+Studio runs scalar exports with a fresh interpreter, a two-million-unit fuel budget and one [program memory grant](#program-memory-grant) of 8 MiB by default, shared by all distinct linear memories in the program and any submitted test or benchmark suite. Aliases count once. Initial allocations and successful growth consume the grant. If a valid growth request exceeds the remaining bytes, `memory.grow` returns `-1` and the remaining grant is unchanged. Each test case gets a fresh store. The host runs its trusted tools in separate stores. Test suites can import functions from `target`. The target's memory, globals and tables remain private to it. User programs have no host imports, network, OS shell or access to your settings. Use the [local toolchain](../README.md#run-locally) for programs that need other host capabilities.
 
 ## The shared WATT CLI
 
@@ -120,7 +120,7 @@ The profile covers the library command, shell, file tools, formatter, linter, do
 
 Older profiles keep their original two compiler calls until you update both `compiler.watt` and `shell.watt` and reactivate the toolset. The startup check requires the [paired test command](../bootstrap/README.md#guest-commands) for new profiles. An incompatible update leaves the previous selection intact.
 
-Custom commands run in fresh interpreters. Tool binaries can use up to 128 KiB each. Each command receives a bounded input frame and has 16 MiB of guest memory, a 1 MiB output limit and an 8 MiB I/O budget that also charges for host calls. The compiler, library command and source tools get 200 million fuel units each. The shell and file utilities get 10 million each. This is separate from the smaller limits on scalar programs.
+Custom commands run in fresh interpreters. Tool binaries can use up to 128 KiB each. Each command receives a bounded input frame and has 16 MiB of guest memory, a 1 MiB output limit and an 8 MiB I/O budget that also charges for host calls. The compiler, library command and source tools get 200 million fuel units each. The shell and file utilities get 10 million each. Scalar programs use their own fuel and memory grants.
 
 For [`build --strip-custom`](../docs/cli.md#omit-custom-sections-from-one-build), a pinned or explicitly selected compiler uses interpreter role 10. It accepts a single production build with one matching output and checks branch hint records after validating the full module. All compiler limits apply to the complete result. The Worker removes custom sections in the private result buffer before saving or offering a download.
 
@@ -265,6 +265,19 @@ test interface can declare traps.
 ## Test suite budget
 
 Set the Worker environment variable `WATT_TEST_CASES` to a positive unsigned 32-bit decimal integer. The default is 1024. The Worker passes the budget to fresh compiler and interpreter instances. Private compilers with the `watt_test_cases` global receive the same setting. The runner checks the actual suite independently. Memory, execution and artifact limits still apply.
+
+## Program memory grant
+
+The Worker operator can explicitly configure `WATT_STUDIO_PROGRAM_MEMORY_BYTES`
+as a positive decimal integer up to 4,294,967,295 (the wasm32 host byte
+representation). The default remains 8 MiB when this setting is absent.
+Each fresh program, submitted suite, evaluation and measurement store
+shares one aggregate allowance for distinct memory allocations and growth.
+A large grant does not reserve memory or guarantee an allocation.
+The separate private compiler, tool and editor limits remain unchanged.
+A request or interpreted program cannot increase this host grant, including
+an already running store. The local listener requires separate host
+integration. The Worker reads this value only from its own configuration.
 
 ## Editor input budgets
 
