@@ -40,7 +40,7 @@ set the [default](https://github.com/bytecodealliance/wasmtime/blob/94c223fa694a
 
 **Studio execution.** The [server Worker](../studio/site/worker/index.ts#L19)
 dispatches requests. [Program invocation](../studio/site/worker/wasm.mjs#L224)
-hands bytes to a [fresh interpreter](../studio/site/worker/policy.mjs#L25).
+hands bytes to a [fresh interpreter](../studio/site/worker/policy.mjs#L32).
 [Studio pins](../studio/runtime/Cargo.toml#L14) wasmi 0.46.0 with `std` and
 `simd`. Its [feature set](https://github.com/wasmi-labs/wasmi/blob/50ac76771d631f642e8c4c61bf44c99546024461/crates/wasmi/src/engine/config.rs#L64-L84)
 omits threads. [Studio](../studio/runtime/src/lib.rs#L14) enables fuel and
@@ -59,8 +59,10 @@ operator setting and evidence of need.
   grant to the program and any submitted test harness. If unset, the host
   adds no byte cap. The [bundled measurement driver](../src/host.rs#L133) has a
   separate scratch allowance.
-* Studio applies [one 8 MiB grant](../studio/runtime/src/lib.rs#L317) to
-  the program and its submitted suite. The [private tool store](../studio/runtime/src/candidate.rs#L491)
+* Studio shares [one grant](../studio/runtime/src/lib.rs#L330) between the
+  program and its submitted suite. The [default](../studio/runtime/src/lib.rs#L47)
+  is 8 MiB. An operator may set [a different allowance](../studio/README.md#program-memory-grant).
+  The [private tool store](../studio/runtime/src/candidate.rs#L491)
   keeps its own 16 MiB limit. Guests cannot increase these grants.
 
 The [native limiter](../src/host/aggregate.rs#L26) and
