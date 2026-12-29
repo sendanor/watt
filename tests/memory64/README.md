@@ -139,3 +139,18 @@ branches using the compiler only. The new source is uncompiled and must
 pass those focused checks and C2=C3, followed by the independent C3 build
 and portable/native measurement and host acceptance described above.
 No claim is made about shared execution or the WATTLE/Studio profiles.
+
+## Explicit native operator execution
+
+The optional shared `watt-native-profile` companion is the only selected
+native execution route in this candidate. `run FILE.wasm --wasm-profile
+memory64` takes exact saved bytes, requires an actual memory64 declaration,
+validates the memory64-only profile without exceptions or relaxed SIMD and
+rejects imported or defined table64 before creating a fresh native engine.
+Only pure closed modules are admitted: no WASI, disk, host imports, source
+execution, or ordinary CLI/MCP request grants. The explicit `WATT_MEMORY_BYTES`
+allowance is one aggregate byte grant checked against the host `usize`; the
+ordinary CLI retains its 2^32 bound. No large allocation or wider default
+allocation is required. Native and portable compiler and counted-copy
+proofs do not imply Studio support. The selected companion does not yet
+expose benchmark/profile commands; those need their own operation grant.

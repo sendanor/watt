@@ -301,3 +301,17 @@ fn memory64_reference_rejects_width_mismatches_and_overflowing_limits_without_al
     Validator::new_with_features(profile).validate_all(&ceiling)?;
     Ok(())
 }
+
+#[test]
+fn memory64_operator_grant_uses_host_representability_without_widening_ordinary() -> Result<()> {
+    assert_eq!(super::memory_grant_width(PAGE as u64, false)?, PAGE);
+    assert_eq!(super::memory_grant_width(PAGE as u64, true)?, PAGE);
+    let beyond = (1u64 << 32) + 1;
+    assert!(super::memory_grant_width(beyond, false).is_err());
+    if let Ok(expected) = usize::try_from(beyond) {
+        assert_eq!(super::memory_grant_width(beyond, true)?, expected);
+    } else {
+        assert!(super::memory_grant_width(beyond, true).is_err());
+    }
+    Ok(())
+}

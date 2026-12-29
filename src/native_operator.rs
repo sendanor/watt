@@ -11,6 +11,7 @@ use std::process::ExitCode;
 pub(crate) enum OperatorProfile {
     RelaxedSimd,
     Exceptions,
+    Memory64,
 }
 
 pub(crate) enum OperatorOperation<'a> {
@@ -36,7 +37,7 @@ impl<'a> OperatorRun<'a> {
     }
 }
 
-const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. No build, test, proof, benchmark or profiling transport.";
+const HELP: &str = "watt-native-profile · Local operator-only WebAssembly execution\n\nUsage: watt-native-profile run FILE.wasm --wasm-profile relaxed-simd [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile memory64 [--invoke NAME]\n       watt-native-profile run SOURCE|FILE.wasm --wasm-profile exceptions [--invoke NAME]\n       watt-native-profile run FILE.wasm --wasm-profile exceptions --wasi [-- ARGS...]\n\nFresh native engine and store, existing fuel and memory grants. No host root, disk, Git, AI or shell capabilities. WASI is supported only for explicit exceptions with no filesystem preopens. Relaxed results are not reusable deterministic evidence. No build, test, proof, benchmark or profiling transport.";
 
 fn execute(args: &[String]) -> Result<u8> {
     // This identity is fixed by Cargo at compilation, never by argv[0], a
@@ -74,6 +75,13 @@ fn execute(args: &[String]) -> Result<u8> {
             OperatorProfile::RelaxedSimd
         }
         RequestedWasmProfile::Exceptions => OperatorProfile::Exceptions,
+        RequestedWasmProfile::Memory64 => {
+            ensure!(
+                crate::binary(path),
+                "memory64 requires a pure native .wasm run"
+            );
+            OperatorProfile::Memory64
+        }
         RequestedWasmProfile::Deterministic => {
             bail!("use ordinary watt for the deterministic profile")
         }

@@ -166,6 +166,7 @@ enum RequestedWasmProfile {
     Deterministic,
     RelaxedSimd,
     Exceptions,
+    Memory64,
 }
 
 impl RequestedWasmProfile {
@@ -174,7 +175,10 @@ impl RequestedWasmProfile {
             "deterministic" => Ok(Self::Deterministic),
             "relaxed-simd" => Ok(Self::RelaxedSimd),
             "exceptions" => Ok(Self::Exceptions),
-            _ => bail!("expected --wasm-profile deterministic, relaxed-simd or exceptions"),
+            "memory64" => Ok(Self::Memory64),
+            _ => {
+                bail!("expected --wasm-profile deterministic, relaxed-simd, exceptions or memory64")
+            }
         }
     }
 }
@@ -389,6 +393,21 @@ fn cli(args: Vec<String>) -> Result<u8> {
             "relaxed-simd requires a pure native .wasm run without host or disk grants"
         );
         bail!("relaxed-simd is not authorized by the native host operator");
+    }
+    if wasm_profile == RequestedWasmProfile::Memory64 {
+        ensure!(
+            binary(&path)
+                && image.is_none()
+                && root.is_none()
+                && !wasi
+                && !shell
+                && !git
+                && ai.is_none()
+                && ai_command.is_none()
+                && requests.is_none(),
+            "memory64 requires a pure native .wasm run without host or disk grants"
+        );
+        bail!("memory64 is not authorized by the native host operator");
     }
     if wasm_profile == RequestedWasmProfile::Exceptions {
         ensure!(

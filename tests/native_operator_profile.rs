@@ -382,3 +382,193 @@ fn operator_exceptions_direct_wasi_preserves_exit_and_trap_and_refuses_other_gra
     assert!(!p.0.join("missing.disk").exists());
     assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 0);
 }
+
+const MEMORY64_ARGS: &[&str] = &["run", "raw.wasm", "--wasm-profile", "memory64"];
+
+#[test]
+fn operator_memory64_runs_exact_saved_bytes_and_preserves_ordinary_authority() {
+    let p = Project::new("native-operator-memory64");
+    fs::create_dir(p.0.join("cache")).unwrap();
+    p.put("cache/sentinel", "unchanged");
+    // Build with the ordinary compiler; execute only the resulting immutable
+    // raw module through the selected trusted profile.
+    p.put("input.wat", include_str!("memory64/access.wat.txt"));
+    p.cli(&["build", "input.wat", "-o", "raw.wasm", "--no-cache"], 0);
+    let bytes = p.read("raw.wasm");
+    assert!(p
+        .cli(&["run", "raw.wasm"], 2)
+        .contains("memory64 is not supported"));
+    assert!(p
+        .cli(MEMORY64_ARGS, 2)
+        .contains("not authorized by the native host operator"));
+    assert_eq!(
+        operator(&p, MEMORY64_ARGS, 0, &[("WATT_MEMORY_BYTES", "65536")]),
+        "42\n"
+    );
+    assert!(operator(&p, MEMORY64_ARGS, 2, &[("WATT_MEMORY_BYTES", "65535")]).contains("memory"));
+    assert_eq!(p.read("raw.wasm"), bytes);
+    assert!(p
+        .cli(&["run", "raw.wasm"], 2)
+        .contains("memory64 is not supported"));
+    // Test an actual wide-offset trap with the public scalar result ABI.
+    let far = wat::parse_str(r#"(module (memory i64 1) (func (export "main") (result i32) (i32.load8_u offset=4294967296 (i64.const 0))))"#).unwrap();
+    fs::write(p.0.join("far.wasm"), &far).unwrap();
+    assert!(operator(
+        &p,
+        &["run", "far.wasm", "--wasm-profile", "memory64"],
+        2,
+        &[("WATT_MEMORY_BYTES", "65536")]
+    )
+    .contains("out of bounds"));
+    assert_eq!(p.read("far.wasm"), far);
+    // A selected exception or relaxed-SIMD profile cannot inherit memory64.
+    for profile in ["exceptions", "relaxed-simd"] {
+        assert!(
+            operator(&p, &["run", "raw.wasm", "--wasm-profile", profile], 2, &[])
+                .contains("unsupported C0 feature")
+        );
+    }
+    if usize::BITS > 32 {
+        // A wide grant above 2^32 does not require the guest to allocate it.
+        assert_eq!(
+            operator(&p, MEMORY64_ARGS, 0, &[("WATT_MEMORY_BYTES", "4294967297")]),
+            "42\n"
+        );
+        let scalar = wat::parse_str(include_str!("multi-memory/scalar.wat.txt")).unwrap();
+        fs::write(p.0.join("scalar.wasm"), scalar).unwrap();
+        let ordinary = Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .args(["run", "scalar.wasm"])
+            .env("WATT_MEMORY_BYTES", "4294967297")
+            .output()
+            .unwrap();
+        assert_eq!(ordinary.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&ordinary.stderr).contains("Wasm32 address space"));
+    }
+    let mixed = put(&p, include_str!("memory64/mixed.wat.txt"));
+    assert_eq!(
+        operator(&p, MEMORY64_ARGS, 0, &[("WATT_MEMORY_BYTES", "131072")]),
+        "42\n"
+    );
+    assert!(operator(&p, MEMORY64_ARGS, 2, &[("WATT_MEMORY_BYTES", "131071")]).contains("memory"));
+    assert_eq!(p.read("raw.wasm"), mixed);
+    put(
+        &p,
+        r#"(module (memory $small 1 2) (memory $wide i64 1 2)
+      (func (export "main") (result i32)
+        i32.const 1 memory.grow $small drop
+        i64.const 1 memory.grow $wide i64.const 1 i64.eq
+        if (result i32) i32.const 42 else i32.const 17 end))"#,
+    );
+    assert_eq!(
+        operator(&p, MEMORY64_ARGS, 0, &[("WATT_MEMORY_BYTES", "196608")]),
+        "17\n"
+    );
+    assert_eq!(
+        operator(&p, MEMORY64_ARGS, 0, &[("WATT_MEMORY_BYTES", "262144")]),
+        "42\n"
+    );
+    put(&p, "(module (memory i64 1) (func (export \"main\") (result i32) (loop $again br $again) unreachable))");
+    assert!(operator(&p, MEMORY64_ARGS, 2, &[("WATT_RUN_FUEL", "10")]).contains("fuel limit 10"));
+    assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 1);
+    assert_eq!(p.read("cache/sentinel"), b"unchanged");
+}
+
+#[test]
+fn operator_memory64_refuses_combined_proposals_and_ungranted_routes_before_execution() {
+    let p = Project::new("native-operator-memory64-denials");
+    fs::create_dir(p.0.join("cache")).unwrap();
+    for args in [
+        vec!["run", "missing.watt", "--wasm-profile", "memory64"],
+        vec![
+            "run",
+            "missing.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--wasi",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--root",
+            "missing",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--disk",
+            "missing.disk",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--allow-git",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--allow-ai",
+            "echo",
+        ],
+        vec![
+            "run",
+            "missing.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--wasm-profile",
+            "exceptions",
+        ],
+        vec!["profile", "missing.wasm", "--wasm-profile", "memory64"],
+    ] {
+        let err = operator(&p, &args, 2, &[]);
+        assert!(!err.contains("read missing"), "{args:?}: {err}");
+    }
+    for source in [
+        "(module (table i64 1 funcref))",
+        "(module (memory i64 1) (table i64 1 funcref))",
+        r#"(module (import "env" "wide" (table i64 1 funcref)) (memory i64 1))"#,
+    ] {
+        let before = put(&p, source);
+        assert!(operator(&p, MEMORY64_ARGS, 2, &[]).contains("table64 remains unsupported"));
+        assert_eq!(p.read("raw.wasm"), before);
+    }
+    for source in [
+        "(module (memory i64 1) (tag $e))",
+        "(module (memory i64 1) (type $s (struct (field i32))))",
+        "(module (memory i64 1) (func (result i32) i32.const 0 i32.load))",
+        "(module (memory i64 1) (memory 1 1 shared))",
+    ] {
+        put(&p, source);
+        assert!(
+            operator(&p, MEMORY64_ARGS, 2, &[]).contains("unsupported memory64 operator feature")
+        );
+    }
+    put(
+        &p,
+        &SWIZZLE.replacen("(module", "(module (memory i64 1)", 1),
+    );
+    assert!(operator(&p, MEMORY64_ARGS, 2, &[]).contains("unsupported memory64 operator feature"));
+    for source in [
+        r#"(module (import "env" "wide" (memory i64 1)))"#,
+        r#"(module (import "host" "secret" (func)) (memory i64 1))"#,
+    ] {
+        put(&p, source);
+        assert!(operator(&p, MEMORY64_ARGS, 2, &[]).contains("without imports"));
+    }
+    put(
+        &p,
+        "(module (memory 1) (func (export \"main\") (result i32) i32.const 42))",
+    );
+    assert!(operator(&p, MEMORY64_ARGS, 2, &[]).contains("requires a 64-bit memory"));
+    assert_eq!(p.cli(&["run", "raw.wasm"], 0), "42\n");
+    assert!(!p.0.join("missing.disk").exists());
+    assert_eq!(fs::read_dir(p.0.join("cache")).unwrap().count(), 0);
+}

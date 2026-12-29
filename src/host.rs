@@ -73,6 +73,10 @@ fn runtime_config_for(profile: ExecutionProfile) -> Config {
         ExecutionProfile::RelaxedSimd => (base - Features::EXCEPTIONS) | Features::RELAXED_SIMD,
         #[cfg(any(test, feature = "native-operator-profiles"))]
         ExecutionProfile::Exceptions => (base - Features::RELAXED_SIMD) | Features::EXCEPTIONS,
+        #[cfg(any(test, feature = "native-operator-profiles"))]
+        ExecutionProfile::Memory64 => {
+            (base - Features::RELAXED_SIMD - Features::EXCEPTIONS) | Features::MEMORY64
+        }
     };
     let mut config = Config::new();
     config
@@ -100,15 +104,23 @@ pub(crate) fn limits() -> Result<StoreLimits> {
 // Wasmtime checks declared minima at instantiation and each subsequent
 // grow against the same limiter, including memories without an export.
 pub(crate) fn execution_limits(instances: usize) -> Result<StoreLimits> {
+    execution_limits_for(instances, false)
+}
+
+fn memory_grant_width(bytes: u64, wide: bool) -> Result<usize> {
+    ensure!(
+        wide || bytes <= 1u64 << 32,
+        "WATT_MEMORY_BYTES exceeds the Wasm32 address space"
+    );
+    usize::try_from(bytes).context("WATT_MEMORY_BYTES exceeds the host address space")
+}
+
+fn execution_limits_for(instances: usize, wide: bool) -> Result<StoreLimits> {
     // Unset grants impose no additional cap. Wasmtime's validated module,
     // implementation and host address space still bound the actual resources.
     let mut limits = StoreLimitsBuilder::new();
     let grant = if let Some(bytes) = optional_allowance("WATT_MEMORY_BYTES")? {
-        ensure!(
-            bytes <= 1u64 << 32,
-            "WATT_MEMORY_BYTES exceeds the Wasm32 address space"
-        );
-        Some(usize::try_from(bytes).context("WATT_MEMORY_BYTES exceeds the host address space")?)
+        Some(memory_grant_width(bytes, wide)?)
     } else {
         None
     };
@@ -247,7 +259,9 @@ fn run_module(bytes: &[u8], profile: ExecutionProfile) -> Result<(Engine, Module
             Ok((engine, module))
         }
         #[cfg(any(test, feature = "native-operator-profiles"))]
-        ExecutionProfile::RelaxedSimd | ExecutionProfile::Exceptions => {
+        ExecutionProfile::RelaxedSimd
+        | ExecutionProfile::Exceptions
+        | ExecutionProfile::Memory64 => {
             // Validate before creating an engine. The experimental lane is
             // fresh and never enters the ordinary module/JIT/result caches.
             crate::compiler::validate_with_profile(bytes, profile)?;
@@ -302,12 +316,32 @@ pub(crate) fn run_operator(
         (OperatorProfile::RelaxedSimd, OperatorOperation::Wasi { .. }) => {
             bail!("relaxed-simd does not authorize WASI")
         }
+        (OperatorProfile::Memory64, OperatorOperation::Pure { name }) => Ok(
+            OperatorResult::Scalar(run_with_profile(bytes, name, ExecutionProfile::Memory64)?),
+        ),
+        (OperatorProfile::Memory64, OperatorOperation::Wasi { .. }) => {
+            bail!("memory64 does not authorize WASI")
+        }
     }
 }
 
 fn run_with_profile(bytes: &[u8], name: &str, profile: ExecutionProfile) -> Result<i32> {
     let (engine, module) = run_module(bytes, profile)?;
-    let (mut store, fuel) = pure_store(&engine, "WATT_RUN_FUEL")?;
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    let wide = profile == ExecutionProfile::Memory64;
+    #[cfg(not(any(test, feature = "native-operator-profiles")))]
+    let wide = false;
+    let (mut store, fuel) = if wide {
+        // This path is reachable only from the closed operator operation.
+        // A wide byte grant is still checked against the actual host type.
+        let mut store = Store::new(&engine, execution_limits_for(2, true)?);
+        store.limiter(|limits| limits);
+        let fuel = FuelBudget::read("WATT_RUN_FUEL", 1_000_000)?;
+        store.set_fuel(fuel.limit)?;
+        (store, fuel)
+    } else {
+        pure_store(&engine, "WATT_RUN_FUEL")?
+    };
     let instance = Instance::new(&mut store, &module, &[])
         .map_err(|error| fuel.diagnose(execution_error(profile, &mut store, error), None))?;
     let function = entry_point(&instance, &mut store, name)?;
@@ -985,6 +1019,8 @@ fn execute_command_with_profile(
                 }
                 #[cfg(any(test, feature = "native-operator-profiles"))]
                 ExecutionProfile::RelaxedSimd => bail!("relaxed-simd does not authorize WASI"),
+                #[cfg(any(test, feature = "native-operator-profiles"))]
+                ExecutionProfile::Memory64 => bail!("memory64 does not authorize WASI"),
             };
             (module, None)
         }
@@ -1010,6 +1046,8 @@ fn execute_command_with_profile(
                 }
                 #[cfg(any(test, feature = "native-operator-profiles"))]
                 ExecutionProfile::RelaxedSimd => bail!("relaxed-simd does not authorize WASI"),
+                #[cfg(any(test, feature = "native-operator-profiles"))]
+                ExecutionProfile::Memory64 => bail!("memory64 does not authorize WASI"),
             };
             (module, None)
         }

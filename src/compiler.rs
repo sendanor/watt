@@ -68,6 +68,8 @@ pub(crate) enum ExecutionProfile {
     RelaxedSimd,
     #[cfg(any(test, feature = "native-operator-profiles"))]
     Exceptions,
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    Memory64,
 }
 
 fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
@@ -90,6 +92,10 @@ fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
         ExecutionProfile::Exceptions => {
             (base - WasmFeatures::RELAXED_SIMD) | WasmFeatures::EXCEPTIONS
         }
+        #[cfg(any(test, feature = "native-operator-profiles"))]
+        ExecutionProfile::Memory64 => {
+            (base - WasmFeatures::RELAXED_SIMD - WasmFeatures::EXCEPTIONS) | WasmFeatures::MEMORY64
+        }
     }
 }
 
@@ -98,6 +104,37 @@ pub fn validate(bytes: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn validate_with_profile(bytes: &[u8], profile: ExecutionProfile) -> Result<()> {
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    if profile == ExecutionProfile::Memory64 {
+        // Wasmtime's MEMORY64 switch also enables table64. Prove the exact
+        // immutable bytes have no table64 before creating that engine.
+        let (wide, table64) = memory_widths(bytes)?;
+        if let Some(offset) = table64 {
+            return Err(ValidationError {
+                message: "WebAssembly table64 remains unsupported by the C0 profile".into(),
+                offset,
+            }
+            .into());
+        }
+        ensure!(
+            wide,
+            "memory64 operator profile requires a 64-bit memory declaration"
+        );
+        Validator::new_with_features(runtime_profile(profile))
+            .validate_all(bytes)
+            .map_err(ValidationError::from)
+            .context("invalid WebAssembly or unsupported memory64 operator feature")?;
+        // The selected operation is pure and can introduce no new grants.
+        for payload in Parser::new(0).parse_all(bytes) {
+            if let Payload::ImportSection(imports) = payload? {
+                ensure!(
+                    imports.count() == 0,
+                    "memory64 operator profile requires a closed module without imports"
+                );
+            }
+        }
+        return Ok(());
+    }
     if Validator::new_with_features(runtime_profile(profile))
         .validate_all(bytes)
         .is_err()
@@ -174,7 +211,9 @@ fn validate_build_with_profile(bytes: &[u8], profile: ExecutionProfile) -> Resul
                 offset,
             },
             Ok((true, None)) => {
-                match Validator::new_with_features(base | WasmFeatures::MEMORY64).validate_all(bytes) {
+                match Validator::new_with_features(base | WasmFeatures::MEMORY64)
+                    .validate_all(bytes)
+                {
                     Ok(_) => return Ok(()),
                     Err(error) => error.into(),
                 }
@@ -1109,9 +1148,7 @@ impl Linker<'_> {
         if let Err(e) = validate_for_build(&source.wasm) {
             let at = e
                 .downcast_ref::<ValidationError>()
-                .and_then(|error| {
-                    source::binary_location(&source.wat, &source.wasm, error.offset)
-                })
+                .and_then(|error| source::binary_location(&source.wat, &source.wasm, error.offset))
                 .unwrap_or_default();
             // Editor diagnostics map the expanded offset back to the original
             // buffer themselves. Render the original byte in the CLI message.
