@@ -13,7 +13,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest();
 const hex = bytes => digest(bytes).toString('hex');
 
 // Match snapshot::seal, including path order and binary member digests.
-export function fixtureSnapshot() {
+function snapshotOf(directory, names) {
   const sha = createHash('sha256').update('watt-source-snapshot-v1\0');
   function number(n) {
     const bytes = Buffer.alloc(8);
@@ -25,14 +25,24 @@ export function fixtureSnapshot() {
     sha.update(name);
   }
   field(entry);
-  number(2);
-  for (const name of ['lib/size.watt', entry]) {
-    const bytes = readFileSync(new URL('./project/' + name, import.meta.url));
+  number(names.length);
+  for (const name of names) {
+    const bytes = readFileSync(new URL(directory + name, import.meta.url));
     field(name);
     number(bytes.length);
     sha.update(digest(bytes));
   }
   return sha.digest('hex');
+}
+
+export function fixtureSnapshot() {
+  return snapshotOf('./project/', ['lib/size.watt', entry]);
+}
+
+export function secondProjectSnapshot() {
+  const snapshot = snapshotOf('./scheduler/short/', [entry]);
+  assert.equal(snapshot, '77a3013ade91bf074f50f75a51828dd4becd2fcdb664ee14e25195d628bb609f');
+  return snapshot;
 }
 
 // One request at a time. Reject extra lines, banners, invalid UTF-8,
@@ -64,10 +74,21 @@ function duration(value) {
 // Call immediately after spawn. This routine owns stdin/stdout and waits for
 // close even on failure. Closing the transport does not cancel a server job.
 export async function confirmRemote(child, manifest, expectedWasm, timeoutMs = 30000) {
+  return confirm(child, manifest, expectedWasm, timeoutMs, false);
+}
+
+// Separate, explicitly authorized acceptance on an ordinary reserved socket.
+// The operator must exclude every source writer for the full lifetime and
+// verify short.wasm independently in the fresh private output directory.
+// The manifest is a local expectation. It never grants access over MCP.
+export async function confirmSecondProject(child, manifest, expectedWasm, timeoutMs = 30000) {
+  return confirm(child, manifest, expectedWasm, timeoutMs, true);
+}
+
+async function confirm(child, manifest, expectedWasm, timeoutMs, second) {
   const start = hrtime.bigint();
   const started_at = new Date().toISOString();
   const stages = [];
-  const chunks = [];
   const closed = new Promise(resolve => {
     child.once('close', (code, signal) => resolve({ code, signal }));
   });
@@ -113,30 +134,15 @@ export async function confirmRemote(child, manifest, expectedWasm, timeoutMs = 3
     return data;
   }
 
-  try {
-    assert(Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647);
-    timer = setTimeout(() => stop(new Error('MCP acceptance deadline exceeded')), timeoutMs);
-    const { project, compiler_sha256, snapshot } = manifest;
-    assert(typeof project === 'string' && project.length > 0);
-    assert(typeof compiler_sha256 === 'string' && /^[0-9a-f]{64}$/.test(compiler_sha256));
-    assert.equal(snapshot, fixtureSnapshot());
-    assert(expectedWasm instanceof Uint8Array && expectedWasm.length >= 8);
-    const module = Buffer.from(expectedWasm);
-    assert(module.subarray(0, 8).equals(Buffer.from('0061736d01000000', 'hex')));
-    const expected = [
-      ['stderr', 'application/octet-stream', Buffer.from('build cache: bypass (disabled)\n')],
-      ['module.wasm', 'application/wasm', module],
-    ];
-    const protocolVersion = '2025-11-25';
-    const init = hrtime.bigint();
-    const hello = await send('initialize', { protocolVersion, capabilities: {},
-      clientInfo: { name: 'watt-acceptance', version: '1' } });
-    assert.equal(hello.protocolVersion, protocolVersion);
-    assert.equal(hello.serverInfo.name, 'watt-build');
-    assert.deepEqual(hello.capabilities.tools, {});
-    await send('notifications/initialized', {}, true);
-    stamp('initialize', init);
-    const { identity } = await call('build_submit', { recipe: 'build', source: entry }, 'submit');
+  async function denied(name, args) {
+    const time = hrtime.bigint();
+    const result = await send('tools/call', { name, arguments: args });
+    assert.deepEqual(result, { isError: true, content: [{ type: 'text', text: 'Build operation failed.' }] });
+    stamp(name, time, { ...args, denied: true });
+  }
+  async function exercise(recipe, expected, { project, compiler_sha256, snapshot }) {
+    const chunks = [];
+    const { identity } = await call('build_submit', { recipe, source: entry }, 'submit');
     const { job } = identity;
     assert.match(job, /^\d+-\d+-\d+$/);
     assert.equal(identity.version, 1);
@@ -144,7 +150,7 @@ export async function confirmRemote(child, manifest, expectedWasm, timeoutMs = 3
     assert.equal(identity.snapshot, snapshot);
     assert.equal(identity.compiler_sha256, compiler_sha256);
     assert.equal(identity.entry, entry);
-    assert.equal(identity.recipe, 'Build');
+    assert.equal(identity.recipe, recipe === 'build' ? 'Build' : 'Test');
     assert(Number.isSafeInteger(identity.generation) && identity.generation > 0);
 
     let queued = 0n;
@@ -192,6 +198,63 @@ export async function confirmRemote(child, manifest, expectedWasm, timeoutMs = 3
       }
       assert.equal(received.digest('hex'), artifact.sha256);
     }
+    return { receipt, artifacts, chunks };
+  }
+
+  try {
+    assert(Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647);
+    timer = setTimeout(() => stop(new Error('MCP acceptance deadline exceeded')), timeoutMs);
+    const { project, compiler_sha256, snapshot } = manifest;
+    assert(typeof project === 'string' && project.length > 0);
+    assert(typeof compiler_sha256 === 'string' && /^[0-9a-f]{64}$/.test(compiler_sha256));
+    if (second) {
+      assert(!('durable' in manifest) && !('saved_test' in manifest));
+      assert.equal(manifest.immutable_source, true);
+      assert.deepEqual(manifest.grants,
+        { build: true, test: true, read: true, cancel: false, pull: true });
+      assert.equal(snapshot, secondProjectSnapshot());
+    } else {
+      assert.equal(snapshot, fixtureSnapshot());
+    }
+    assert(expectedWasm instanceof Uint8Array && expectedWasm.length >= 8);
+    const module = Buffer.from(expectedWasm);
+    assert(module.subarray(0, 8).equals(Buffer.from('0061736d01000000', 'hex')));
+    const expected = [
+      ['stderr', 'application/octet-stream', Buffer.from('build cache: bypass (disabled)\n')],
+      ['module.wasm', 'application/wasm', module],
+    ];
+    const pin = { project, compiler_sha256, snapshot };
+    const protocolVersion = '2025-11-25';
+    const init = hrtime.bigint();
+    const hello = await send('initialize', { protocolVersion, capabilities: {},
+      clientInfo: { name: 'watt-acceptance', version: '1' } });
+    assert.equal(hello.protocolVersion, protocolVersion);
+    assert.equal(hello.serverInfo.name, 'watt-build');
+    assert.deepEqual(hello.capabilities.tools, {});
+    await send('notifications/initialized', {}, true);
+    stamp('initialize', init);
+    const build = await exercise('build', expected, pin);
+    if (second) {
+      const job = build.receipt.identity.job;
+      const args = { job, artifact: 'module.wasm', destination: 'short.wasm' };
+      build.pull = await call('build_artifact_pull', args, 'pull');
+      assert.deepEqual(build.pull,
+        { op: 'pull', job, artifact: build.artifacts[1], destination: args.destination });
+      // Only after a complete positive reply, deliberately check no-replace
+      // at the same name. An uncertain reply never causes a second request.
+      await denied('build_artifact_pull', args);
+      build.test = await exercise('test', [
+        ['stdout', 'application/octet-stream', Buffer.from('PASS test_main (1)\nPASS test_add (1)\n')],
+        ['stderr', 'application/octet-stream', Buffer.from('build cache: bypass (disabled)\n' +
+          'test cache: bypass (requires an ordinary compiled suite and target)\n')],
+      ], pin);
+      const test = build.test.receipt.identity;
+      assert.notEqual(test.job, job);
+      assert.equal(test.generation, build.receipt.identity.generation);
+      await denied('build_artifact_get', { job: test.job, artifact: 'module.wasm' });
+      const old = await call('build_result', { job }, 'result');
+      assert.deepEqual(old.receipt, build.receipt);
+    }
     const shutdown = hrtime.bigint();
     child.stdin.end();
     assert((await responses.next()).done, 'trailing MCP reply');
@@ -200,7 +263,7 @@ export async function confirmRemote(child, manifest, expectedWasm, timeoutMs = 3
     assert.deepEqual(transport, { code: 0, signal: null });
     stamp('shutdown', shutdown);
     return { started_at, elapsed_ns: String(hrtime.bigint() - start),
-      stages, receipt, artifacts, chunks, transport };
+      stages, ...build, transport };
   } catch (error) {
     stop(error);
     throw control.signal.reason;
