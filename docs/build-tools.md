@@ -115,14 +115,13 @@ directories. Access to a socket conveys its entire grant set.
 | `admission.budget`, `admission.worker` | Set explicit `cpus` arrays of CPU IDs, `memory_bytes` and `disk_bytes` in both. The shared budget also requires `jobs` (ledger capacity, including waiting tickets) and `tasks` (concurrent threads across all workers). |
 | `admission.host` | Set `cgroup_root`, `memory_floor` in bytes, `pid_floor`, `pid_headroom`, `scratch_available_bytes`, `tasks` and `pressure`. The latter has `cpu`, `memory` and `io` ceilings in hundredths of a percent for the 10-second pressure average. |
 
-The host ledger counts concurrent tasks, memory, disk and disjoint CPU
-sets. Version 3 has no retained stores. Version 4 binds stores with zero
-charges. Any positive reservation requires version 5, with the same epoch.
-A positive version 4 charge blocks the whole pool. Preserve its evidence,
-drain and reconcile all projects under the old policy, then provision a
-fresh epoch. Never relabel or reset a live ledger. For each job, `admission.host.tasks` includes a launcher, two
-pipe readers and at least one child thread. Reserve the service itself
-and other host users separately when setting headroom.
+The host ledger counts tasks, memory, disk and disjoint CPU sets. It uses
+v3 without stores, v4 with uncharged stores and v5 for positive reserves.
+A positive v4 charge blocks the pool. Preserve the evidence, drain and
+reconcile all projects under the old policy, then provision a fresh epoch.
+Never reset a live ledger. Each job's `admission.host.tasks` includes the
+launcher, two pipe readers and at least one child thread. Reserve headroom
+separately for the service and other host users.
 
 The launcher narrows its own affinity to the granted CPU set and checks
 the result before starting the CLI. Admission uses the smaller of the
