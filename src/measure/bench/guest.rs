@@ -4,7 +4,7 @@
 use super::*;
 use crate::host::StoreLimits;
 use wasmtime::{Ref, Store, TypedFunc};
-// TODO WATT-140 Verify this fixed-result contract in the Studio Wasmi driver.
+// Studio checks the same fixed result bits with its Wasmi driver.
 pub(super) fn driver(store: &mut Store<StoreLimits>, work: &Workload) -> Result<Instance> {
     let driver = host::MeasurementDriver::new(store.engine())?.instantiate(store)?;
     let allowed = driver.get_typed_func::<(u32, u32, u32), u32>(&mut *store, "allowed")?;
@@ -239,7 +239,10 @@ impl Policy {
 }
 
 fn saved(bytes: &[u8]) -> Result<(Report, Policy)> {
-    let mut report = Report::validated(bytes)?;
+    // Only the saved observations are input. Keep any later driver trap
+    // and its execution context distinct from a rejected report.
+    let mut report =
+        Report::validated(bytes).map_err(|error| host::Rejection(error.to_string()))?;
     let mut policy = Policy::new(&report.workload)?;
     policy
         .evaluate(&mut report)

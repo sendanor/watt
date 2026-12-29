@@ -74,9 +74,21 @@ A v2 harness declares `watt.bench.v2` in its custom section. It has one
 function type per case, in order. Each wrapper forwards every parameter to
 the matching import and returns every result unchanged. The native runner
 reconstructs the harness exactly and validates each binding to the target
-before running its start function. Local WATTLE can execute a v2 harness
-saved by the native CLI. The guest compiler and Studio still support
-only v1 benchmark declarations.
+before running its start function. C0 and the guest compiler both emit
+v2 harnesses for inline declarations and standalone suites. Local WATTLE
+can run a saved harness from either compiler. For example, on a disk with
+the guest compiler and the two example sources named `suite.watt` and
+`numbers.wat`, use the following commands.
+
+```text
+build numbers.wat numbers.wasm
+bench suite.watt --emit-wasm -o add.wasm
+bench add.wasm --target numbers.wasm --iterations 2 --samples 1 --report add.json
+```
+
+Only a unary i32 case returning i32 may specify a generated range.
+A malformed declaration leaves the previous harness in place. A target
+signature mismatch leaves any earlier report intact.
 
 For example, after generating `target/add.wasm` above, use a development
 disk named `dev` with the matching shell. Only the two saved modules need

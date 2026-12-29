@@ -50,7 +50,7 @@ fn literal(ty: ValType, text: &str) -> Option<Val> {
             let bytes = parse::<wast::core::V128Const>(&buf).ok()?.to_le_bytes();
             Val::V128(u128::from_le_bytes(bytes).into())
         }
-        _ => unreachable!("checked numeric signature"),
+        _ => return None,
     })
 }
 
@@ -127,43 +127,68 @@ impl Series {
 
     // Called after the clock stops and only for a complete series. Never
     // coerce a Wasm number to a JavaScript number for transport.
-    pub fn report(&self) -> Value {
-        json!({
+    pub fn report(&self) -> Result<Value, Error> {
+        Ok(json!({
             "format": "watt.profile.v2",
             "signature": {
-                "params": names(&self.args),
-                "results": names(&self.rows[0]),
+                "params": names(&self.args)?,
+                "results": names(&self.rows[0])?,
             },
-            "args": bits(&self.args),
-            "results": self.rows.iter().map(|row| bits(row)).collect::<Vec<_>>(),
-        })
+            "args": bits(&self.args)?,
+            "results": self.rows.iter().map(|row| bits(row)).collect::<Result<Vec<_>, _>>()?,
+        }))
     }
 }
 
-fn names(values: &[Val]) -> Vec<&'static str> {
+fn names(values: &[Val]) -> Result<Vec<&'static str>, Error> {
     values
         .iter()
-        .map(|v| match v.ty() {
-            ValType::I32 => "i32",
-            ValType::I64 => "i64",
-            ValType::F32 => "f32",
-            ValType::F64 => "f64",
-            ValType::V128 => "v128",
-            _ => unreachable!("checked numeric signature"),
+        .map(|v| {
+            Ok(match v.ty() {
+                ValType::I32 => "i32",
+                ValType::I64 => "i64",
+                ValType::F32 => "f32",
+                ValType::F64 => "f64",
+                ValType::V128 => "v128",
+                _ => return Err("Expected numeric profile values".into()),
+            })
         })
         .collect()
 }
 
-fn bits(values: &[Val]) -> Vec<String> {
+fn bits(values: &[Val]) -> Result<Vec<String>, Error> {
     values
         .iter()
-        .map(|v| match v {
-            Val::I32(n) => format!("0x{n:08x}"),
-            Val::I64(n) => format!("0x{n:016x}"),
-            Val::F32(n) => format!("0x{:08x}", n.to_bits()),
-            Val::F64(n) => format!("0x{:016x}", n.to_bits()),
-            Val::V128(n) => format!("0x{:032x}", n.as_u128()),
-            _ => unreachable!("checked numeric signature"),
+        .map(|v| {
+            Ok(match v {
+                Val::I32(n) => format!("0x{n:08x}"),
+                Val::I64(n) => format!("0x{n:016x}"),
+                Val::F32(n) => format!("0x{:08x}", n.to_bits()),
+                Val::F64(n) => format!("0x{:016x}", n.to_bits()),
+                Val::V128(n) => format!("0x{:032x}", n.as_u128()),
+                _ => return Err("Expected numeric profile values".into()),
+            })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_have_no_numeric_argument_or_report_encoding() {
+        for ty in [ValType::FuncRef, ValType::ExternRef] {
+            assert!(literal(ty, "0").is_none());
+            let row = [Val::I32(1), Val::default(ty)];
+            assert_eq!(
+                names(&row).unwrap_err().to_string(),
+                "Expected numeric profile values"
+            );
+            assert_eq!(
+                bits(&row).unwrap_err().to_string(),
+                "Expected numeric profile values"
+            );
+        }
+    }
 }

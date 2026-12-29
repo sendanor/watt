@@ -74,3 +74,83 @@ fn benchmark_v2_aborted_stream_preserves_the_previous_report() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rejects_a_write_to_a_directory_with_the_requested_destination() -> Result<()> {
+    let dir = scratch("destination")?;
+    let report = dir.0.join("report.json");
+    crate::write(&report, b"saved")?;
+    let error = crate::write(&dir.0, b"replacement").unwrap_err();
+    assert_eq!(error.to_string(), format!("write {}", dir.0.display()));
+    assert_eq!(fs::read(report)?, b"saved");
+    Ok(())
+}
+
+#[test]
+fn refuses_to_replace_an_existing_recovery_copy() -> Result<()> {
+    let dir = scratch("preserve")?;
+    let pb = dir.0.join("profile.pb");
+    let json = dir.0.join("profile.json");
+    fs::write(&pb, b"old pprof")?;
+    fs::write(&json, b"old json")?;
+    let first = Pending::stage(&pb, b"new pprof")?;
+    let second = Pending::stage(&json, b"new json")?;
+    // A competing reservation cannot displace the first writer.
+    let collision = Pending::stage(&pb, b"other").err().unwrap();
+    assert_eq!(collision.to_string(), format!("reserve {}", pb.display()));
+    let prior = first.directory.join("previous");
+    fs::write(&prior, b"recovery")?;
+    let error = first.publish(&second).unwrap_err();
+    assert_eq!(error.to_string(), format!("preserve {}", pb.display()));
+    drop((first, second));
+    assert_eq!(fs::read(&prior)?, b"recovery");
+    assert_eq!(fs::read(&pb)?, b"old pprof");
+    assert_eq!(fs::read(&json)?, b"old json");
+
+    // Once the owner has retrieved the recovery copy, retry the same pair.
+    fs::remove_file(&prior)?;
+    fs::remove_dir(prior.parent().unwrap())?;
+    {
+        let first = Pending::stage(&pb, b"new pprof")?;
+        let second = Pending::stage(&json, b"new json")?;
+        first.publish(&second)?;
+    }
+    assert_eq!(fs::read(&pb)?, b"new pprof");
+    assert_eq!(fs::read(&json)?, b"new json");
+    assert_eq!(fs::read_dir(&dir.0)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn reports_both_failures_when_a_new_output_cannot_be_rolled_back() -> Result<()> {
+    let dir = scratch("undo")?;
+    let pb = dir.0.join("profile.pb");
+    let json = dir.0.join("profile.json");
+    fs::write(&json, b"old json")?;
+    let first = Pending::stage(&pb, b"new pprof")?;
+    let second = Pending::stage(&json, b"new json")?;
+    // Inject two filesystem faults without racing another writer. The first
+    // rename installs a directory, so unlink cannot undo it after the second
+    // rename fails. Rollback must never traverse the unexpected directory.
+    fs::remove_file(&first.file)?;
+    fs::create_dir(&first.file)?;
+    fs::write(first.file.join("keep"), b"unrelated")?;
+    fs::remove_file(&second.file)?;
+    let error = first.publish(&second).unwrap_err().to_string();
+    assert!(
+        error.starts_with(&format!("write {}", json.display())),
+        "{error}"
+    );
+    assert!(
+        error.ends_with(&format!(
+            ", restore {} from {}",
+            pb.display(),
+            first.directory.display()
+        )),
+        "{error}"
+    );
+    drop((first, second));
+    assert_eq!(fs::read(pb.join("keep"))?, b"unrelated");
+    assert_eq!(fs::read(json)?, b"old json");
+    Ok(())
+}
