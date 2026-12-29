@@ -407,6 +407,8 @@ Each synchronous launch gets a fresh store. A shell can make 32 launches with up
 
 ### Configure host command budgets
 
+A native program and its submitted test suite share one memory grant. Multiple imports or exports of the same memory count once. A denied grow returns −1 and leaves the remaining grant intact. A failed initial allocation discards the store. Only the host's embedded [measurement driver](measure.watt) gets a separate 62-page scratch allocation at instantiation. The program grant applies to the target, including calls made through the driver's workload table. These rules describe native Wasmtime execution. Studio has its own operator settings.
+
 Set positive decimal integers in the environment of the native WATT process. Guests do not receive the host environment. A command that exports a mutable i32 global named `watt_test_cases` receives the case limit in that global before `_start`. Older compilers without this export keep their own limit. A project file, shell argument or MCP request cannot change them.
 
 | Host setting | Default | Scope |
@@ -416,7 +418,7 @@ Set positive decimal integers in the environment of the native WATT process. Gue
 | `WATT_SHELL_LAUNCHES` | 32 | WATTLE child launches per shell, as a positive unsigned 32-bit count |
 | `WATT_COMPILER_FUEL` | Inherits command fuel | Typed CLI compilation and compiler invocations inside WATTLE |
 | `WATT_COMPILER_TIMEOUT_MS` | Inherits the command timeout | The same compiler invocations |
-| `WATT_MEMORY_BYTES` | Unset (no additional cap) | Per Wasmtime memory, including growth. Wasm32 permits at most 4294967296 bytes; the host address space may be smaller |
+| `WATT_MEMORY_BYTES` | Unset (no additional cap) | Combined initial allocation and successful growth across distinct program memories in a native Wasmtime store. The setting accepts 1 through 4294967296 bytes, subject to the host address space |
 | `WATT_TABLE_ELEMENTS` | Unset (no additional cap) | Per Wasmtime table, including growth. Maximum 4294967295 elements |
 | `WATT_RUN_FUEL` | 1000000 | Each pure scalar run and REPL expression |
 | `WATT_TEST_FUEL` | 1000000 | Each test in a fresh store, including the target and harness |

@@ -1245,14 +1245,13 @@ fn defined_resource_location<'a, T: wasmparser::FromReader<'a>>(
 ) -> Option<usize> {
     let root = module(wat).ok()?;
     // Excess definitions fail at the section count, before any item.
-    // Include imports. The pinned wasmparser's private MAX_WASM_TABLES
-    // is 100 with reference types, independent of the runtime store grant.
+    // Include imports. The pinned wasmparser's private MAX_WASM_MEMORIES
+    // and MAX_WASM_TABLES are both 100 with these features enabled.
     if offset < section.original_position() {
-        let limit = if kind == "memory" { 1 } else { 100 };
-        return Some(root.declaration(kind, &["import"], limit)?.start);
+        return Some(root.declaration(kind, &["import"], 100)?.start);
     }
     let (ordinal, item) = section_item(section.into_iter_with_offsets(), offset)?;
-    // Inline table imports have the same head as definitions in WAT,
+    // Inline memory and table imports have the same head as definitions,
     // but their slots belong to the binary import section.
     let field = root
         .children

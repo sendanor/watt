@@ -9,11 +9,14 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use wasmtime::{
-    Config, Engine, ExternType, FuncType, Instance, Module, Store, StoreLimits, StoreLimitsBuilder,
-};
+use wasmtime::{Config, Engine, ExternType, FuncType, Instance, Module, Store, StoreLimitsBuilder};
 use wasmtime_wasi::preview1;
 
+mod aggregate;
+#[cfg(test)]
+#[path = "../tests/unit/aggregate.rs"]
+mod aggregate_tests;
+pub(crate) use aggregate::Aggregate as StoreLimits;
 mod ai;
 mod cache;
 pub(crate) mod expression;
@@ -70,15 +73,15 @@ pub(crate) fn execution_limits(instances: usize) -> Result<StoreLimits> {
     // Unset grants impose no additional cap. Wasmtime's validated module,
     // implementation and host address space still bound the actual resources.
     let mut limits = StoreLimitsBuilder::new();
-    if let Some(bytes) = optional_allowance("WATT_MEMORY_BYTES")? {
+    let grant = if let Some(bytes) = optional_allowance("WATT_MEMORY_BYTES")? {
         ensure!(
             bytes <= 1u64 << 32,
             "WATT_MEMORY_BYTES exceeds the Wasm32 address space"
         );
-        limits = limits.memory_size(
-            usize::try_from(bytes).context("WATT_MEMORY_BYTES exceeds the host address space")?,
-        );
-    }
+        Some(usize::try_from(bytes).context("WATT_MEMORY_BYTES exceeds the host address space")?)
+    } else {
+        None
+    };
     if let Some(elements) = optional_allowance("WATT_TABLE_ELEMENTS")? {
         limits = limits.table_elements(
             u32::try_from(elements)
@@ -86,7 +89,41 @@ pub(crate) fn execution_limits(instances: usize) -> Result<StoreLimits> {
         );
     }
     // TODO WATT-064 Authorize shared memories and worker lifetimes explicitly before enabling atomic execution.
-    Ok(limits.instances(instances).memories(2).tables(2).build())
+    // Module validation already bounds the number of memories. Keep
+    // Wasmtime's store count limit and share one optional byte grant across
+    // all untrusted allocations, including any submitted test harness.
+    Ok(StoreLimits::new(
+        limits.instances(instances).tables(2).build(),
+        grant,
+    ))
+}
+
+// This wrapper is the only way to allocate the private measurement
+// driver's scratch memory separately. No caller supplies bytes or a path.
+pub(crate) struct MeasurementDriver(Module);
+
+impl MeasurementDriver {
+    pub(crate) fn new(engine: &Engine) -> Result<Self> {
+        let bytes = wat::parse_str(include_str!("../bootstrap/measure.watt"))?;
+        Ok(Self(Module::from_binary(engine, &bytes)?))
+    }
+
+    pub(crate) fn engine(&self) -> &Engine {
+        self.0.engine()
+    }
+
+    pub(crate) fn instantiate(&self, store: &mut Store<StoreLimits>) -> Result<Instance> {
+        // The bundled module has one fixed-size scratch allocation, no
+        // imports and no grow instruction. Only its instantiation gets this
+        // allowance. Restore the program's limiter before any workload can
+        // run, including calls back through the benchmark dispatch table.
+        const SCRATCH_BYTES: usize = 62 * 65536;
+        let scratch = StoreLimits::new(store.data().host.clone(), Some(SCRATCH_BYTES));
+        let program = std::mem::replace(store.data_mut(), scratch);
+        let result = Instance::new(&mut *store, &self.0, &[]);
+        *store.data_mut() = program;
+        result
+    }
 }
 
 pub(crate) fn store(engine: &Engine) -> Result<Store<StoreLimits>> {

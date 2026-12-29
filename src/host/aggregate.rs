@@ -2,32 +2,25 @@
 //! Unshared memories are charged at allocation, including host-created
 //! bindings. Importing or exporting another handle never allocates again.
 use anyhow::{Context, Result};
-use wasmtime::{Engine, ResourceLimiter, Store, StoreLimits};
+use wasmtime::{ResourceLimiter, StoreLimits};
 
-pub(super) struct Aggregate {
-    host: StoreLimits,
-    grant: usize,
-    used: usize,
+pub(crate) struct Aggregate {
+    pub(super) host: StoreLimits,
+    grant: Option<usize>,
+    pub(super) used: usize,
     before_growth: Option<usize>,
 }
 
 impl Aggregate {
     // Install before any allocation. Drop the whole store on setup failure:
     // a failed initial allocation need not call memory_grow_failed.
-    pub(super) fn store(engine: &Engine, host: StoreLimits, grant: usize) -> Store<Self> {
-        let limits = Self {
+    pub(super) fn new(host: StoreLimits, grant: Option<usize>) -> Self {
+        Self {
             host,
             grant,
             used: 0,
             before_growth: None,
-        };
-        let mut store = Store::new(engine, limits);
-        store.limiter(|limits| limits);
-        store
-    }
-
-    pub(super) fn used(&self) -> usize {
-        self.used
+        }
     }
 }
 
@@ -41,6 +34,9 @@ impl ResourceLimiter for Aggregate {
         // Wasmtime 25 reports a failed grow synchronously, before any next
         // request. No success callback exists. Keep only the latest undo.
         self.before_growth = None;
+        let Some(grant) = self.grant else {
+            return self.host.memory_growing(current, desired, maximum);
+        };
         if current > self.used || !self.host.memory_growing(current, desired, maximum)? {
             return Ok(false);
         }
@@ -50,7 +46,7 @@ impl ResourceLimiter for Aggregate {
         let Some(next) = self.used.checked_add(delta) else {
             return Ok(false);
         };
-        if next > self.grant {
+        if next > grant {
             return Ok(false);
         }
         self.before_growth = Some(self.used);
@@ -59,10 +55,12 @@ impl ResourceLimiter for Aggregate {
     }
 
     fn memory_grow_failed(&mut self, error: anyhow::Error) -> Result<()> {
-        self.used = self
-            .before_growth
-            .take()
-            .context("missing memory reservation")?;
+        if self.grant.is_some() {
+            self.used = self
+                .before_growth
+                .take()
+                .context("missing memory reservation")?;
+        }
         self.host.memory_grow_failed(error)
     }
 

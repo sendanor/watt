@@ -1,11 +1,22 @@
-//! WATT-063 and WATT-070. Exercise the pinned engine in isolation, without
-//! enabling new imports or multiple memories in either production host.
-#[path = "multi-memory/accounting/aggregate.rs"]
+//! Exercise the native limiter with real allocations and trusted alias bindings.
+#[path = "../src/host/aggregate.rs"]
 mod aggregate;
 
 use aggregate::Aggregate;
-use anyhow::{anyhow, Context, Result};
-use wasmtime::{Engine, Instance, Memory, MemoryType, Module, ResourceLimiter, StoreLimitsBuilder};
+use anyhow::{Context, Result};
+use wasmtime::{Engine, Instance, Memory, MemoryType, Module, StoreLimitsBuilder};
+
+impl Aggregate {
+    fn store(engine: &Engine, host: wasmtime::StoreLimits, grant: usize) -> wasmtime::Store<Self> {
+        let mut store = wasmtime::Store::new(engine, Self::new(host, Some(grant)));
+        store.limiter(|limits| limits);
+        store
+    }
+
+    fn used(&self) -> usize {
+        self.used
+    }
+}
 
 const PAGE: usize = 65536;
 const ALIASES: &str = include_str!("multi-memory/accounting/aliases.wat.txt");
@@ -80,52 +91,5 @@ fn initial_minima_and_growth_share_one_grant_separate_from_the_driver() -> Resul
     assert_eq!(program_grow.call(&mut program, ())?, -1);
     assert_eq!(program.data().used(), 2 * PAGE);
     assert_eq!(driver.data().used(), 3 * PAGE);
-    Ok(())
-}
-
-#[test]
-fn rollback_restores_only_the_failed_request_and_keeps_existing_limits() -> Result<()> {
-    // Inject the failure callback directly. No real allocator exhaustion.
-    let engine = Engine::default();
-    let host = limits().memory_size(2 * PAGE).table_elements(3).build();
-    let mut store = Aggregate::store(&engine, host, 3 * PAGE);
-    let budget = store.data_mut();
-    assert_eq!(
-        (budget.instances(), budget.memories(), budget.tables()),
-        (2, 2, 2)
-    );
-    assert!(!budget.table_growing(0, 4, None)?);
-    assert!(budget.memory_growing(0, PAGE, None)?);
-    // Both requests would fit in the aggregate. Respect the module maximum
-    // and an independently configured host ceiling.
-    assert!(!budget.memory_growing(PAGE, 2 * PAGE, Some(PAGE))?);
-    assert!(!budget.memory_growing(PAGE, 3 * PAGE, None)?);
-    assert_eq!(budget.used(), PAGE);
-    assert!(budget.memory_growing(0, PAGE, None)?);
-    assert!(budget.memory_growing(PAGE, 2 * PAGE, None)?);
-    assert_eq!(budget.used(), 3 * PAGE);
-    budget.memory_grow_failed(anyhow!("allocation failed"))?;
-    assert_eq!(budget.used(), 2 * PAGE);
-    assert!(budget
-        .memory_grow_failed(anyhow!("duplicate callback"))
-        .is_err());
-    assert!(budget.memory_growing(PAGE, 2 * PAGE, None)?);
-    assert_eq!(budget.used(), 3 * PAGE);
-    Ok(())
-}
-
-#[test]
-fn byte_arithmetic_cannot_wrap_or_refund_an_unobserved_allocation() -> Result<()> {
-    // Only callback arguments approach the host address limit.
-    let engine = Engine::default();
-    let mut store = Aggregate::store(&engine, limits().build(), usize::MAX);
-    let budget = store.data_mut();
-    assert!(!budget.memory_growing(PAGE, 2 * PAGE, None)?);
-    assert!(budget.memory_growing(0, PAGE, None)?);
-    assert!(!budget.memory_growing(PAGE, 0, None)?);
-    assert!(!budget.memory_growing(0, usize::MAX - PAGE + 1, None)?);
-    assert_eq!(budget.used(), PAGE);
-    assert!(budget.memory_growing(0, usize::MAX - PAGE, None)?);
-    assert_eq!(budget.used(), usize::MAX);
     Ok(())
 }

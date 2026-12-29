@@ -5,8 +5,8 @@ memories, including their initial allocations and successful growth. Two
 imports of the same memory count once. Trusted test drivers have separate
 host-controlled budgets. An additional per-memory ceiling requires a measured
 operator need. A general-purpose local run should have no optional ceiling or
-use the genuine supported maximum. These fixtures leave all current limits,
-imports and deployed settings unchanged.
+use the genuine supported maximum. The reference checks do not grant
+programs new imports or change deployed settings.
 
 ## Isolated checks
 
@@ -36,8 +36,11 @@ binding. Zero growth leaves the bytes unchanged too.
 ## Explicit aggregate grant in Wasmtime
 
 Run `cargo test --locked --test memory_accounting` for the
-[isolated Rust cases](../../memory_accounting.rs). The
-[test limiter](aggregate.rs) wraps the existing Wasmtime limits. Install it
+[isolated Rust cases](../../memory_accounting.rs). Use
+`cargo test --locked --bin watt host::aggregate_tests` for the
+[callback and driver checks](../../unit/aggregate.rs) and
+`cargo test --locked --test multi_memory` for [CLI checks](../../multi_memory.rs).
+The [native limiter](../../../src/host/aggregate.rs) wraps Wasmtime limits. Install it
 before allocating any unshared memory in a fresh store. Each allocation and
 grow is charged in bytes. Binding another import or export to a memory
 already in that store costs nothing. Drop the entire store on setup failure.
@@ -46,9 +49,9 @@ The tests give the same module different budgets in separate program and
 driver stores. They check a one-byte shortfall at setup and growth, an exact
 fit, alias identity, unchanged declared and host limits, and recovery after
 denial. The rollback and integer-boundary tests call the limiter directly
-to avoid inducing real allocation failures. Production hosts still use
-their existing grants. The tests exclude shared memory, late attachment to
-a running store and mixed ownership within one store.
+to avoid inducing real allocation failures. The CLI tests check the
+combined program and submitted suite grant, failure recovery and profiling
+of selected memories. Shared memory remains outside this profile.
 
 ## Counter and trace evidence
 
@@ -77,8 +80,8 @@ of each grow. The [native source instrumenter](../../../src/measure/probes.rs)
 uses the corresponding index from the decoded instruction.
 
 Run both direct rewriter checks with a corrected driver. They use WABT and
-V8 independently of the CLI and Studio hosts. The native source path still
-requires a separate check when validation admits multi-memory modules.
+V8 independently of the CLI and Studio hosts. The CLI checks above
+cover both the native source path and precompiled binaries.
 
 ```sh
 node scripts/check-memory-accounting.mjs --candidate "$NEW_MEASURE_WASM"
@@ -135,6 +138,9 @@ The [native guest benchmark](../../../src/measure/bench.rs) creates the
 trusted driver, target and harness in one store. A callback cannot infer
 ownership from equal byte counts or from the caller of a nested function.
 [Profile setup](../../../src/measure/profile.rs) uses separate stores for
-the driver and the program. A future host implementation needs independently
-verified role attribution or isolation. These checks do not authorize any
-new imports, count increases or deployment changes.
+the driver and the program. The [native host](../../../src/host.rs)
+constructs the trusted driver only from its embedded source. The driver
+has no imports, a single 62-page allocation and no grow instruction.
+Only its instantiation uses the scratch grant. The program limiter is
+restored before the driver can call a workload. A user-supplied test suite
+gets no such exception. No Studio or deployment settings change here.
