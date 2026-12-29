@@ -113,12 +113,11 @@ impl Policy {
                 // A failed post-rename directory sync can leave a pending
                 // ticket committed without a returned token. Keep its exact
                 // roots for verified operator recovery, never reset it.
-                if error.kind() != std::io::ErrorKind::WouldBlock {
+                if admission::may_be_published(&error) {
                     scratch.0.clear();
                     profile_guard.0.clear();
                 }
-                return Err(error)
-                    .context("submit host reservation; inspect uncertain durable state on error");
+                return Err(error).context("submit host reservation");
             }
         };
         profile_guard.0.clear();

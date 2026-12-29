@@ -18,6 +18,20 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+// A failed final directory sync leaves a visible ledger mutation. A
+// pre-publication rejection instead owns no ticket and can drop its scratch.
+#[derive(Debug)]
+struct Published(io::Error);
+impl std::fmt::Display for Published {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "cannot confirm published ledger: {}", self.0)
+    }
+}
+impl std::error::Error for Published {}
+pub(super) fn may_be_published(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<Published>())
+}
+
 const MAX_LEDGER: u64 = 4 << 20;
 type Result<T> = io::Result<T>;
 type Identity = (u64, u64);
@@ -1034,7 +1048,8 @@ impl Pool {
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             fs::rename(&temp, self.root.join("ledger"))?;
-            self.sync_root()?;
+            self.sync_root()
+                .map_err(|e| io::Error::other(Published(e)))?;
             Ok(())
         })();
         if result.is_err() {

@@ -343,8 +343,16 @@ impl Broker {
     }
 
     pub fn revoke(&mut self, session: &Session) -> Result<()> {
-        self.authorization(session)?;
+        let project = self.authorization(session)?.project.clone();
         self.sessions.remove(&session.id);
+        // Detach only the submitting session's queued snapshot. The host
+        // maintenance cursor can release its ticket even with no clients.
+        if let Some(p) = self.projects.get_mut(&project) {
+            if let Some(pending) = p.pending.as_ref().filter(|q| q.session == session.id) {
+                let job = pending.id.clone();
+                p.stop_pending(&job)?;
+            }
+        }
         Ok(())
     }
 
@@ -471,7 +479,19 @@ impl Broker {
         self.projects
             .get_mut(&project_id)
             .context("project unavailable")?
-            .submit_inner(recipe, entry, None, Some((policy, available)), check)
+            .submit_inner(
+                recipe,
+                entry,
+                None,
+                Some((
+                    policy,
+                    available.map_or(
+                        super::AdmissionMode::Queue(session.id),
+                        super::AdmissionMode::Immediate,
+                    ),
+                )),
+                check,
+            )
     }
 
     // A private listener owns one authenticated project. One bounded
@@ -483,7 +503,8 @@ impl Broker {
             .get(&auth.project)
             .context("project unavailable")?
             .pending
-            .is_some())
+            .as_ref()
+            .is_some_and(|q| q.session == session.id))
     }
 
     pub(super) fn advance_pending(
@@ -491,6 +512,7 @@ impl Broker {
         session: &Session,
         available: &super::admission::Available,
     ) -> Result<()> {
+        ensure!(self.has_pending(session)?, "no queued job for this session");
         let id = self.authorization(session)?.project.clone();
         self.projects
             .get_mut(&id)
@@ -571,7 +593,11 @@ impl Broker {
                         status,
                     })?;
                 }
-                let status = p.cancel(&job)?;
+                let status = if p.reservations.contains_key(&job) {
+                    p.cancel_inner(&job, false)?
+                } else {
+                    p.cancel(&job)?
+                };
                 Response::Cancel { job, status }
             }
             Request::Result { job } => {

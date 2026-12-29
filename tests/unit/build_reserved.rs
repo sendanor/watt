@@ -797,6 +797,18 @@ fn socket_cancel_preserves_uncertainty_until_an_owner_tick_retires_the_lease() -
     assert_eq!(error.to_string(), Unconfirmed::Cancel.to_string());
     assert!(error.downcast_ref::<Error>().is_none());
 
+    // The early cancellation reply no longer joins the live worker.
+    // Wait for the actual reap evidence (a busy *release* transaction)
+    // before checking the revoked session's maintenance retry.
+    wait_until(
+        || match host.tick(&mut broker, &session, &policy, no_submit) {
+            Ok(()) => Ok(false),
+            Err(error) => {
+                busy(&error);
+                Ok(true)
+            }
+        },
+    )?;
     broker.revoke(&session)?;
     busy(
         &host
@@ -819,5 +831,49 @@ fn socket_cancel_preserves_uncertainty_until_an_owner_tick_retires_the_lease() -
     assert_eq!(denied.to_string(), "session denied");
     assert!(!scratch.exists());
     assert_eq!(broker_status(&mut broker, &reader, &id)?, Status::Cancelled);
+    Ok(())
+}
+
+#[test]
+fn reserved_cancel_acknowledges_uncertainty_without_joining_a_live_worker() -> Result<()> {
+    use crate::build_jobs::Unconfirmed;
+    let f = Fixture::new()?;
+    let mut b = Broker::new(2, 2)?;
+    let blocked = f.project("blocked")?;
+    let storage = blocked.storage.clone();
+    b.register(blocked)?;
+    b.register(f.project("light")?)?;
+    let held = b.authorize("blocked", PILOT)?;
+    let light = b.authorize("light", PILOT)?;
+    let policy = f.policy(0)?;
+    // Real fixture held at its FIFO; no process can be reaped before the
+    // worker receives the cancellation. Cancel is never a terminal verdict
+    // until the owner's maintenance confirms the actual release.
+    let id = b
+        .submit_reserved(
+            &held,
+            Recipe::Test,
+            Path::new("long.watt"),
+            &policy,
+            &available(),
+        )?
+        .job;
+    wait_until(|| Ok(storage.join(&id).join("ready").exists()))?;
+    assert_eq!(broker_status(&mut b, &held, &id)?, Status::Running);
+    let Err(error) = b.dispatch(&held, Request::Cancel { job: id.clone() }) else {
+        panic!("live cancellation returned a terminal receipt");
+    };
+    assert!(error.is::<Unconfirmed>());
+    let next = b
+        .submit_reserved(
+            &light,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &f.policy(1)?,
+            &available(),
+        )?
+        .job;
+    wait_until(|| Ok(broker_status(&mut b, &light, &next)? == Status::Succeeded))?;
+    wait_until(|| Ok(broker_status(&mut b, &held, &id)? == Status::Cancelled))?;
     Ok(())
 }

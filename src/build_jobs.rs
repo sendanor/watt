@@ -234,10 +234,12 @@ impl Job {
         let Some(worker) = self.worker.take() else {
             return;
         };
-        let cancelled = cancel && !worker.is_finished();
-        if cancelled {
+        if cancel && !worker.is_finished() {
             self.cancel.store(true, Ordering::Release);
         }
+        // A reserved socket request may have signalled asynchronously.
+        // Preserve the same cancelled-vs-failed classification on reap.
+        let cancelled = self.cancel.load(Ordering::Acquire);
         let receipt = &mut self.receipt;
         let (elapsed, outcome) = worker.join().unwrap_or_else(|_| {
             (
@@ -424,7 +426,14 @@ pub struct Project {
     reservation_cursor: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum AdmissionMode<'a> {
+    Immediate(&'a admission::Available),
+    Queue(u64),
+}
+
 struct PendingAdmission {
+    session: u64,
     id: String,
     snapshot: snapshot::Snapshot,
     since: Instant,
@@ -619,9 +628,13 @@ impl Project {
         policy: &reserved::Policy,
         available: &admission::Available,
     ) -> Result<Identity> {
-        self.submit_inner(recipe, entry, None, Some((policy, Some(available))), |_| {
-            Ok(())
-        })
+        self.submit_inner(
+            recipe,
+            entry,
+            None,
+            Some((policy, AdmissionMode::Immediate(available))),
+            |_| Ok(()),
+        )
     }
 
     fn settle_reservation(&mut self, id: &str) -> Result<()> {
@@ -693,7 +706,7 @@ impl Project {
         recipe: Recipe,
         entry: &Path,
         expected: Option<&str>,
-        admit: Option<(&reserved::Policy, Option<&admission::Available>)>,
+        admit: Option<(&reserved::Policy, AdmissionMode<'_>)>,
         check_reply: impl FnOnce(&Identity) -> Result<()>,
     ) -> Result<Identity> {
         self.retry_settled_reservations()?;
@@ -750,32 +763,36 @@ impl Project {
             let reservation =
                 policy.prepare(self, &name, scratch.take().context("missing job scratch")?)?;
             self.reservations.insert(name.clone(), reservation);
-            let Some(available) = available else {
-                // Acknowledged jobs keep this exact pending ticket across ticks.
-                // Bounded to one unsettled job per project; no worker exists yet.
-                self.pending = Some(PendingAdmission {
-                    id: name.clone(),
-                    snapshot,
-                    since: Instant::now(),
-                });
-                self.jobs.insert(
-                    name,
-                    Job {
-                        receipt: Receipt {
-                            identity: identity.clone(),
-                            status: Status::Queued,
-                            exit_code: None,
-                            elapsed: Duration::ZERO,
-                            queued_for: Some(Duration::ZERO),
-                            error: None,
+            let available = match available {
+                AdmissionMode::Immediate(free) => free,
+                AdmissionMode::Queue(session) => {
+                    // Acknowledged jobs keep this exact pending ticket across ticks.
+                    // Bounded to one unsettled job per project; no worker exists yet.
+                    self.pending = Some(PendingAdmission {
+                        session,
+                        id: name.clone(),
+                        snapshot,
+                        since: Instant::now(),
+                    });
+                    self.jobs.insert(
+                        name,
+                        Job {
+                            receipt: Receipt {
+                                identity: identity.clone(),
+                                status: Status::Queued,
+                                exit_code: None,
+                                elapsed: Duration::ZERO,
+                                queued_for: Some(Duration::ZERO),
+                                error: None,
+                            },
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            worker: None,
+                            products: Vec::new(),
                         },
-                        cancel: Arc::new(AtomicBool::new(false)),
-                        worker: None,
-                        products: Vec::new(),
-                    },
-                );
-                self.current = Some(local);
-                return Ok(identity);
+                    );
+                    self.current = Some(local);
+                    return Ok(identity);
+                }
             };
             let start_result = self.reservations.get_mut(&name).unwrap().start(available);
             match start_result {
@@ -987,22 +1004,49 @@ impl Project {
     }
 
     pub fn cancel(&mut self, id: &str) -> Result<Status> {
+        self.cancel_inner(id, true)
+    }
+
+    // Consume the pending snapshot before attempting ledger I/O. If the
+    // gate is busy, maintenance may only retire this ticket, never start it.
+    fn stop_pending(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            self.pending.as_ref().is_some_and(|p| p.id == id),
+            "queued identity mismatch"
+        );
         let job = self.jobs.get_mut(id).context("unknown build job")?;
-        if job.receipt.status == Status::Queued {
-            ensure!(
-                self.pending.as_ref().is_some_and(|p| p.id == id),
-                "queued identity mismatch"
-            );
-            let pending = self.pending.take().context("missing queued snapshot")?;
-            job.receipt.queued_for = Some(pending.since.elapsed());
-            job.receipt.status = Status::Cancelled;
+        ensure!(
+            job.receipt.status == Status::Queued && job.worker.is_none(),
+            "expected queued job"
+        );
+        let pending = self.pending.take().context("missing queued snapshot")?;
+        job.receipt.queued_for = Some(pending.since.elapsed());
+        job.receipt.status = Status::Cancelled;
+        Ok(())
+    }
+
+    // Never join a live reserved child on the socket event loop. An early
+    // cancellation request stays unconfirmed until reap and release.
+    fn cancel_inner(&mut self, id: &str, wait: bool) -> Result<Status> {
+        let job = self.jobs.get_mut(id).context("unknown build job")?;
+        let status = if job.receipt.status == Status::Queued {
+            self.stop_pending(id)?;
+            Status::Cancelled
         } else {
-            job.finish(true);
-        }
-        let status = job.receipt.status;
-        // Only a failure after addressing a real job can be ambiguous.
-        // Leave the exact lease and the original cause for host maintenance.
-        self.settle_reservation(id).context(Unconfirmed::Cancel)?;
+            if !wait
+                && job
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_finished())
+            {
+                job.cancel.store(true, Ordering::Release);
+                return Err(Unconfirmed::Cancel.into());
+            }
+            job.finish(wait);
+            job.receipt.status
+        };
+        self.settle_reservation_with(id, wait)
+            .context(Unconfirmed::Cancel)?;
         Ok(status)
     }
 

@@ -375,6 +375,9 @@ struct MaintenanceFixture {
 }
 impl MaintenanceFixture {
     fn new() -> Result<Self> {
+        Self::with_capacity(32)
+    }
+    fn with_capacity(jobs: usize) -> Result<Self> {
         use crate::build_jobs::admission::{Budget, Pool};
         use std::os::unix::fs::PermissionsExt;
         let root = std::path::PathBuf::from(std::env::var_os("HOME").context("private HOME")?)
@@ -398,7 +401,7 @@ impl MaintenanceFixture {
                 cpus: [0, 1].into_iter().collect(),
                 memory: 100,
                 disk: 100,
-                jobs: 32,
+                jobs,
             },
         )?;
         Ok(Self {
@@ -1029,5 +1032,112 @@ fn queued_admission_wait_deadline_retires_only_its_ticket() -> Result<()> {
     assert!(!fixture.profiles.join(job).exists());
     assert!(project.reservations.is_empty());
     assert!(project.pending.is_none());
+    Ok(())
+}
+
+#[test]
+fn queued_owner_revocation_or_cancellation_removes_start_authority_before_release() -> Result<()> {
+    for revoke in [true, false] {
+        let f = MaintenanceFixture::new()?;
+        let mut b = Broker::new(1, 2)?;
+        b.register(f.project("work")?)?;
+        let grants = Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: true,
+        };
+        let owner = b.authorize("work", grants)?;
+        let other = b.authorize("work", grants)?;
+        let id = b
+            .submit_checked(
+                &owner,
+                Recipe::Test,
+                Path::new("short.watt"),
+                &f.policy(0)?,
+                None,
+                |_| Ok(()),
+            )?
+            .job;
+        let scratch = b.projects["work"].storage.join(&id);
+        assert!(b.has_pending(&owner)?);
+        assert!(!b.has_pending(&other)?);
+        assert!(b.advance_pending(&other, &f.available()).is_err());
+        let gate = fs::File::open(f.root.0.join("ledger/gate"))?;
+        gate.lock()?;
+        if revoke {
+            b.revoke(&owner)?;
+        } else {
+            assert!(b
+                .dispatch(&owner, Request::Cancel { job: id.clone() })
+                .is_err());
+        }
+        let project = &b.projects["work"];
+        assert!(project.pending.is_none());
+        assert_eq!(project.jobs[&id].receipt.status, Status::Cancelled);
+        assert!(project.jobs[&id].worker.is_none());
+        assert!(project.completed(&id).is_err());
+        assert!(!scratch.join("input").exists());
+        assert!(scratch.is_dir());
+        drop(gate);
+        b.reap_finished()?;
+        assert!(!scratch.exists());
+        assert!(!f.profiles.join(&id).exists());
+        let receipt = &b.projects["work"].completed(&id)?.receipt;
+        assert_eq!(receipt.status, Status::Cancelled);
+        assert!(receipt.queued_for.is_some());
+        assert_eq!(receipt.elapsed, Duration::ZERO);
+        assert_eq!(
+            fs::read_to_string(f.root.0.join("ledger/ledger"))?
+                .lines()
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_ticket_leaves_no_private_paths_or_blocked_service() -> Result<()> {
+    let f = MaintenanceFixture::with_capacity(1)?;
+    let policy = f.policy(0)?;
+    let service = |name| -> Result<_> {
+        let mut b = Broker::new(1, 1)?;
+        b.register(f.project(name)?)?;
+        let session = b.authorize(
+            name,
+            Grants {
+                build: false,
+                test: true,
+                read: true,
+                cancel: true,
+            },
+        )?;
+        Ok((b, session))
+    };
+    let (mut a, sa) = service("first")?;
+    let (mut b, sb) = service("second")?;
+    let submit = |b: &mut Broker, s: &Session| {
+        b.submit_checked(
+            s,
+            Recipe::Test,
+            Path::new("short.watt"),
+            &policy,
+            None,
+            |_| Ok(()),
+        )
+    };
+    let one = submit(&mut a, &sa)?;
+    let before = fs::read(f.root.0.join("ledger/ledger"))?;
+    assert!(submit(&mut b, &sb).is_err());
+    assert_eq!(fs::read(f.root.0.join("ledger/ledger"))?, before);
+    assert_eq!(fs::read_dir(f.profiles.clone())?.count(), 1);
+    assert!(fs::read_dir(&b.projects["second"].storage)?
+        .next()
+        .is_none());
+    a.dispatch(&sa, Request::Cancel { job: one.job })?;
+    let two = submit(&mut b, &sb)?;
+    b.dispatch(&sb, Request::Cancel { job: two.job })?;
+    assert_eq!(fs::read_dir(&f.profiles)?.count(), 0);
     Ok(())
 }
