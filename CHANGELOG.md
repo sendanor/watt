@@ -25,8 +25,9 @@ Independent QA accepted these three items on local `develop` at `e313383`.
 - [x] **WATT-072 · Standard WAT conformance** (Integrated) · `e313383` · [Source](scripts/compat.sh#L2) · **DoD** Maintain a [feature matrix](docs/wasm-features.md) separating standard gaps, proposals and host policy across C0, C1/C3, validation, tools, execution and Studio. Preserve shared-profile regression checks. Independently validate a scalar module, standard SIMD and an invalid lane with WABT and an independent engine. Require acceptance and execution on the intended compilers and hosts. Demonstrate that disabling standard SIMD breaks the positive control. Record exact versions, commands, diagnostics and independent QA.
 
 The [reference check](scripts/check-references.mjs) covered external object
-identity, aliased and distinct tables, null and bounds traps, 25 rejections
-and Studio rollback. The 101st table import in the regression at `1d65ddd`
+identity, null and bounds traps and 25 rejections. Independent QA also
+compared aliased and distinct tables. The [Studio test](studio/test.mjs#L5967)
+verified rollback. The 101st table import in the regression at `1d65ddd`
 points to the original descriptor. Typed calls and Wasm GC stayed disabled.
 The [constant expression check](scripts/check-extended-const.mjs) exercised
 imported i32 and i64 constants, wrapping arithmetic, both segment kinds,
