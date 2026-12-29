@@ -225,14 +225,130 @@ fn alive(info: &Value, leaf: &LeafIdentity) {
         .any(|v| v == "populated 1"));
 }
 
+fn build_pin() -> Option<(&'static Path, [u8; 32])> {
+    match (
+        option_env!("WATT_BUILD_CLI"),
+        option_env!("WATT_BUILD_CLI_SHA256"),
+    ) {
+        (None, None) => None,
+        (Some(path), Some(hex)) => {
+            assert_eq!(hex.len(), 64);
+            Some((
+                Path::new(path),
+                std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()),
+            ))
+        }
+        _ => panic!("both reviewed build pins are required"),
+    }
+}
+
+fn builds(root: &Path, supervisor: &Supervisor, gate: &Tool, worker: &Tool) -> io::Result<()> {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicBool;
+    // The accepted scalar has exactly one exported function returning 42.
+    let controls = [
+        (
+            "accept",
+            r#"(module (func (export "main") (result i32) i32.const 42))"#,
+            0,
+        ),
+        ("reject", "(module (func (result i32) f32.const 0))", 2),
+    ];
+    for (name, source, exit) in controls {
+        let dir = scratch(root, name)?;
+        let work = scratch(&dir, "work")?;
+        let profiles = scratch(&dir, "profiles")?;
+        let input = scratch(&work, "input")?;
+        save(&input, "main.watt", source.as_bytes())?;
+        let mut journal = journal::Journal::initialize(
+            &scratch(&dir, "journal")?,
+            Sha256::digest(name).into(),
+            journal::Budget {
+                bytes: 16384,
+                jobs: 1,
+            },
+        )?;
+        let binding = JobBinding {
+            generation: journal.allocate_generation()?,
+            submission: Sha256::new_with_prefix(b"source\0")
+                .chain_update(worker.digest())
+                .chain_update(source)
+                .finalize()
+                .into(),
+            ticket: Sha256::new_with_prefix(b"build-ticket\0")
+                .chain_update(name)
+                .finalize()
+                .into(),
+        };
+        journal.queue("probe", binding)?;
+        let mut approval = Approval {
+            binding,
+            root: dir.clone(),
+            journal,
+            unit: None,
+        };
+        let limits = Limits {
+            cpu_percent: 50,
+            memory_bytes: 512 << 20,
+            tasks: 12,
+            runtime: Duration::from_secs(60),
+            stop: Duration::from_millis(1500),
+        };
+        let prepared = supervisor.prepare(binding, limits)?;
+        let mut active = supervisor.start(prepared, gate, &work, &mut approval)?;
+        let leaf: LeafIdentity = serde_json::from_slice(&fs::read(dir.join("leaf.json"))?)?;
+        let now = Instant::now();
+        let captured = generation_supervisor::BuildCapture {
+            worker,
+            entry: Path::new("main.watt"),
+            work: &work,
+            profiles: &profiles,
+            output_limit: 65536,
+            deadline: now + Duration::from_secs(50),
+            host_limits: &BTreeMap::new(),
+        }
+        .capture(&mut active, &AtomicBool::new(false));
+        // Even a capture error is never a substitute for exact retirement.
+        let retired = supervisor.retire(&active, &leaf)?;
+        let captured = captured?;
+        assert_eq!(captured.identity(), retired.identity());
+        assert_eq!(captured.exit_code, exit);
+        assert!(captured.stdout.is_empty());
+        assert!(fs::read_dir(&profiles)?.next().is_none());
+        assert_eq!(fs::read(input.join("main.watt"))?, source.as_bytes());
+        assert!(!Path::new(&format!("/proc/{}", captured.child_pid)).try_exists()?);
+        if exit == 0 {
+            assert_eq!(captured.stderr, b"build cache: bypass (disabled)\n");
+            let module = captured.module.as_ref().unwrap();
+            assert_eq!(module, &fs::read(work.join("result.wasm"))?);
+            assert!(module.starts_with(b"\0asm\x01\0\0\0"));
+        } else {
+            assert!(!captured.stderr.is_empty());
+            assert!(captured.module.is_none());
+            assert!(!work.join("result.wasm").try_exists()?);
+        }
+        save(&dir, "stdout", &captured.stdout)?;
+        save(&dir, "stderr", &captured.stderr)?;
+        println!(
+            "{}",
+            json!({"event":"gated-build-retired","case":name,"child_pid":captured.child_pid,
+            "exit_code":captured.exit_code,"capture_and_retirement_us":now.elapsed().as_micros(),"retirement_us":retired.elapsed().as_micros(),
+            "worker":option_env!("WATT_BUILD_CLI_SHA256"),
+            "module":captured.module.map(|bytes|format!("{:x}",Sha256::digest(bytes)))})
+        );
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--watt-generation-gate") {
+        if let Some((worker, digest)) = build_pin() {
+            return generation_supervisor::serve_build(worker, digest, Duration::from_secs(60));
+        }
         return gate();
     }
     assert_eq!(std::env::var("WATT_SUPERVISOR_PROOF").unwrap(), "1");
-    assert_eq!(<[u8; 32]>::from(Sha256::digest(WORKER)), digest("WORKER"));
     let gate = Tool::open(&std::env::current_exe()?, digest("UNIT"))?;
-    let _python = tool("PYTHON")?;
     let manager = Supervisor::connect(
         Trust::CooperativeUserManager,
         tool("SYSTEMCTL")?,
@@ -246,6 +362,11 @@ fn main() -> io::Result<()> {
             fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim()
         ),
     )?;
+    if let Some((worker, digest)) = build_pin() {
+        return builds(&root, &manager, &gate, &Tool::open(worker, digest)?);
+    }
+    assert_eq!(<[u8; 32]>::from(Sha256::digest(WORKER)), digest("WORKER"));
+    let _python = tool("PYTHON")?;
     let launch = |action: &str| -> io::Result<_> {
         let dir = scratch(&root, action)?;
         save(&dir, "worker.py", WORKER)?;
