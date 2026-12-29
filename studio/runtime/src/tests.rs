@@ -1152,6 +1152,140 @@ fn stable_simd_runs_but_relaxed_instructions_fail_before_execution() {
 }
 
 #[test]
+fn profile_arguments_follow_the_export_before_instantiation() {
+    use serde_json::{json, Value};
+    fn load(module: &[u8], name: &str, words: &str) {
+        INPUT.with_borrow_mut(|input| {
+            input.clear();
+            input.extend_from_slice(module);
+            input.extend_from_slice(name.as_bytes());
+            input.extend_from_slice(words.as_bytes());
+        });
+    }
+    fn reply() -> Value {
+        OUTPUT.with_borrow(|out| serde_json::from_str(out).unwrap())
+    }
+    let binary = wat::parse_str(include_str!("../../../tests/measurement-args.wat.txt")).unwrap();
+    let run = |name: &str, words: Value| {
+        load(&binary, name, &words.to_string());
+        assert_eq!(profile2(binary.len(), 2, 0, name.len()), 0);
+        assert_eq!(profile_run(), 0);
+        assert_ne!(profile_finish(), 0);
+        reply()
+    };
+    let report = run(
+        "echo",
+        json!([
+            "0x2a",
+            "18446744073709551615",
+            "-0.0",
+            "-nan:0x8000000000001",
+            "(v128.const i32x4 1 2 -1 0x03020100)"
+        ]),
+    );
+    let bits = json!([
+        "0x0000002a",
+        "0xffffffffffffffff",
+        "0x80000000",
+        "0xfff8000000000001",
+        "0x03020100ffffffff0000000200000001"
+    ]);
+    assert_eq!(report["args"], bits);
+    assert_eq!(report["results"], json!([bits, bits]));
+    assert_eq!(run("discard", json!(["0"]))["results"], json!([[], []]));
+    let vector = "(v128.const i8x16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)";
+    assert_eq!(
+        run("echo", json!(["(;one;) 0", "0", "0", "0", vector]))["args"][4],
+        "0x100f0e0d0c0b0a090807060504030201"
+    );
+
+    // Every malformed frame cancels even a successfully prepared session.
+    for (count, prefix, len, body) in [
+        (0, 0, 3, r#"["42","-1"]"#),
+        (1, 1, 3, r#"["42","-1"]"#),
+        (1, 0, usize::MAX, "[]"),
+        (1, 0, 3, "[]"),
+        (1, 0, 3, "[42,-1]"),
+        (1, 0, 3, r#"["42","-1"]x"#),
+    ] {
+        load(&binary, "sum", r#"["42","-1"]"#);
+        assert_eq!(profile2(binary.len(), 1, 0, 3), 0);
+        load(&binary, "sum", body);
+        assert_ne!(profile2(binary.len(), count, prefix, len), 0);
+        assert_ne!(profile_run(), 0);
+        assert_eq!(reply()["error"], "Missing profile");
+    }
+    let init = wat::parse_str(
+        r#"(module (func $init unreachable) (start $init)
+        (func (export "Δ") (param i32) unreachable))"#,
+    )
+    .unwrap();
+    for (words, expected) in [
+        (r#"["42","-1"]"#, "expected 1 --arg values, got 2"),
+        (r#"["1 2"]"#, "invalid --arg 1"),
+        (r#"["1.0"]"#, "invalid --arg 1"),
+        (r#"["(;"]"#, "invalid --arg 1"),
+    ] {
+        load(&init, "Δ", words);
+        assert_ne!(profile2(init.len(), 1, 0, "Δ".len()), 0);
+        assert_eq!(reply()["error"], expected);
+    }
+    load(&init, "Δ", r#"["42"]"#);
+    assert_ne!(profile2(init.len(), 1, 0, "Δ".len()), 0);
+    assert_ne!(profile_run(), 0);
+
+    for bad in [
+        "1",
+        "(v128.const i32x4 1 2 3)",
+        "(v128.const i64x2 1 (@custom) 2)",
+        "(v128.const i8x16 256 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)",
+        "(v128.const i8x16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) 0",
+    ] {
+        load(
+            &binary,
+            "echo",
+            &json!(["0", "0", "0", "0", bad]).to_string(),
+        );
+        assert_ne!(profile2(binary.len(), 1, 0, 4), 0);
+        assert_eq!(reply()["error"], "invalid --arg 5");
+    }
+}
+
+#[test]
+fn profile_arguments_share_the_trace_budget_across_pauses() {
+    let module = wat::parse_str(
+        r#"(module
+        (import "watt" "tick" (func $tick (param i32)))
+        (func (export "Δ") (param i64) (result i64)
+            i32.const 5 call $tick local.get 0))"#,
+    )
+    .unwrap();
+    INPUT.with_borrow_mut(|input| {
+        input.clone_from(&module);
+        input.extend_from_slice("Δ[\"-1\"]".as_bytes());
+    });
+    let start = |prefix| profile2(module.len(), 100, prefix, "Δ".len());
+    let remaining = || PROFILE.with_borrow(|p| p.as_ref().unwrap().store.get_fuel().unwrap());
+    assert_ne!(start(0), 0);
+    assert_eq!(start(2), 0);
+    let initial = remaining();
+    assert!(initial <= 2_000_000);
+    assert_eq!(profile_run(), usize::MAX);
+    assert_eq!(trace_length(), 64);
+    let paused = remaining();
+    assert!(paused < initial);
+    assert_eq!(profile_run(), 0);
+    assert_eq!(trace_length(), 36);
+    assert!(remaining() < paused);
+    assert_ne!(profile_finish(), 0);
+    let report: serde_json::Value = OUTPUT.with_borrow(|out| serde_json::from_str(out).unwrap());
+    assert_eq!(
+        report["results"],
+        serde_json::json!(vec![["0xffffffffffffffff"]; 100])
+    );
+}
+
+#[test]
 fn profiles_numeric_tuples_with_empty_inputs_and_resumable_outputs() {
     fn start(body: &str, count: u32, prefix: usize) -> usize {
         let module = wat::parse_str(format!("(module {body})")).unwrap();

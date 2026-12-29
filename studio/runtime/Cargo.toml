@@ -13,6 +13,7 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 wasmi = { version = "=0.46.0", default-features = false, features = ["std", "simd"] }
 wasmparser = { version = "=0.228.0", default-features = false }
+wast = "=217.0.1"
 
 [profile.release]
 opt-level = "s"

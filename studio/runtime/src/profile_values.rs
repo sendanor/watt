@@ -6,6 +6,73 @@ use wasmi::{core::ValType, Func, ResumableCall, ResumableCallHostTrap, Store, Va
 
 type Error = Box<dyn std::error::Error>;
 
+// Match src/measure/native.rs and abi.rs. Accept one scalar immediate or
+// one complete vector constant. The WAT parser normally skips annotations,
+// so check the envelope before asking wast to parse the typed immediate.
+fn literal(ty: ValType, text: &str) -> Option<Val> {
+    use wasmi::core::{F32, F64};
+    use wast::lexer::{Lexer, TokenKind::*};
+    use wast::parser::{parse, ParseBuffer};
+
+    let mut tokens = Vec::new();
+    for token in Lexer::new(text).iter(0) {
+        let token = token.ok()?;
+        if !matches!(token.kind, LineComment | BlockComment | Whitespace) {
+            // The longest form is (v128.const i8x16 <16 lanes>).
+            if tokens.len() == 20 {
+                return None;
+            }
+            tokens.push(token);
+        }
+    }
+    let immediate = match tokens.as_slice() {
+        [_] if ty != ValType::V128 => text,
+        [open, op, operands @ .., close]
+            if ty == ValType::V128
+                && open.kind == LParen
+                && op.src(text) == "v128.const"
+                && close.kind == RParen
+                && operands
+                    .iter()
+                    .all(|t| matches!(t.kind, Keyword | Integer(_) | Float(_))) =>
+        {
+            &text[op.offset + op.len as usize..close.offset]
+        }
+        _ => return None,
+    };
+    let buf = ParseBuffer::new(immediate).ok()?;
+    Some(match ty {
+        ValType::I32 => Val::I32(parse(&buf).ok()?),
+        ValType::I64 => Val::I64(parse(&buf).ok()?),
+        ValType::F32 => Val::F32(F32::from_bits(parse::<wast::token::F32>(&buf).ok()?.bits)),
+        ValType::F64 => Val::F64(F64::from_bits(parse::<wast::token::F64>(&buf).ok()?.bits)),
+        ValType::V128 => {
+            let bytes = parse::<wast::core::V128Const>(&buf).ok()?.to_le_bytes();
+            Val::V128(u128::from_le_bytes(bytes).into())
+        }
+        _ => unreachable!("checked numeric signature"),
+    })
+}
+
+pub(super) fn arguments(ty: &wasmi::FuncType, words: &[String]) -> Result<Vec<Val>, Error> {
+    if ty.params().iter().chain(ty.results()).any(ValType::is_ref) {
+        return Err("Expected numeric profile values".into());
+    }
+    if ty.params().len() != words.len() {
+        return Err(format!(
+            "expected {} --arg values, got {}",
+            ty.params().len(),
+            words.len()
+        )
+        .into());
+    }
+    let mut args = Vec::with_capacity(words.len());
+    for (index, (&kind, word)) in ty.params().iter().zip(words).enumerate() {
+        args.push(literal(kind, word).ok_or_else(|| format!("invalid --arg {}", index + 1))?);
+    }
+    Ok(args)
+}
+
 pub(super) struct Series {
     call: Func,
     args: Vec<Val>,
@@ -15,30 +82,18 @@ pub(super) struct Series {
 }
 
 impl Series {
-    pub fn new(
-        call: Func,
-        store: &Store<ProgramLimits>,
-        args: Vec<Val>,
-        count: usize,
-    ) -> Result<Self, Error> {
-        let ty = call.ty(store);
-        if ty.params().iter().chain(ty.results()).any(ValType::is_ref) {
-            return Err("Expected numeric profile values".into());
-        }
-        if !ty.params().iter().copied().eq(args.iter().map(Val::ty)) {
-            return Err("Profile arguments do not match the selected export".into());
-        }
+    pub fn new(call: Func, args: Vec<Val>, results: &[ValType], count: usize) -> Self {
         // The validator bounds the signature, and the request has 1..=100
         // iterations. Reserve the complete series outside the timer. An
         // empty result row still accounts for exactly one invocation.
-        let row: Vec<_> = ty.results().iter().copied().map(Val::default).collect();
-        Ok(Self {
+        let row: Vec<_> = results.iter().copied().map(Val::default).collect();
+        Self {
             call,
             args,
             rows: vec![row; count],
             finished: 0,
             paused: None,
-        })
+        }
     }
 
     pub fn finished(&self) -> usize {

@@ -1,6 +1,6 @@
 # Numeric arguments and results in profiles
 
-The native CLI and local WATTLE both support numeric `profile` calls. The command reads the parameter and result types of the selected Wasm export. Use `--invoke NAME` to select an export other than `main`. Supply one `--arg VALUE` per parameter, in declaration order. The same arguments apply to each iteration and each measurement pass. The [profiling budgets](../bootstrap/measure.md#profile-typed-source-and-binaries) still apply.
+The native CLI, local WATTLE and WATT Studio support numeric `profile` calls. The command reads the parameter and result types of the selected Wasm export. Use `--invoke NAME` to select an export other than `main`. Supply one `--arg VALUE` per parameter, in declaration order. The same arguments apply to each iteration and each measurement pass. The [profiling budgets](../bootstrap/measure.md#profiling-limits) still apply.
 
 Try the [profile fixture](../tests/measurement-args.wat.txt) from a checkout with the native CLI built.
 
@@ -35,6 +35,12 @@ COMMANDS
 
 The first profile includes source positions. The second uses offsets in the saved module. The shell checks its [launch limits](../bootstrap/mvp2.md) before passing a list of arguments to the host. A shell or host that predates this request needs an upgrade to profile a function with parameters.
 
+## Run the workload in WATT Studio
+
+Save the [same source](../tests/measurement-args.wat.txt) as `values.wat` in Studio. Run the three lines between `COMMANDS` above individually in the terminal. The interpreter checks the export signature and parses the arguments before instantiation on every pass. An older runtime that lacks `profile2` rejects a request with arguments.
+
+The Wasm module, UTF-8 export name and JSON array of argument strings share a 1 MiB input allowance on each pass. The plain, counted and optional sampled copies each have two million fuel units for all iterations together. See [Studio counter collection](../studio/PORTABILITY.md#studio-counter-collection) for the runtime interface.
+
 ## Reading the report
 
 A `() -> i32` export retains the existing numeric `results` array and text format. Other numeric signatures use `watt.profile.v2`. The timing, sample, counter, digest and source-location fields have the same meanings. These are the call-specific fields from the first command.
@@ -50,6 +56,4 @@ A `() -> i32` export retains the existing numeric `results` array and text forma
 
 Each argument and result is the exact bit pattern written as lowercase hexadecimal, most significant digit first. The `0x` prefix precedes 8 digits for 32-bit numbers, 16 for 64-bit numbers or 32 for vectors. For example, `f32` negative zero is `0x80000000`. This preserves large integers and NaN payloads when reading JSON in JavaScript. Each iteration contributes one result array in declaration order. An export without results contributes `[]` per call. The text summary includes the same signature, argument array and result arrays.
 
-The host binds the arguments once and allocates output slots before each timed interval. The production, instrumented and optional sampled runs start on independent instances. A result difference, including a change to any float bit, fails the profile. The production binary stays untouched. The [pprof export](../bootstrap/measure.md#export-a-counter-profile) contains counters and stacks. Save the JSON report alongside it for the signature, arguments and results.
-
-WATT Studio can profile a numeric export with no arguments, including an empty or multi-value result. Its shell can carry ordered operands, but the interpreter in this checkout rejects `--arg` before invoking the target. Use the native CLI or local WATTLE for the examples above. The benchmark format and input generator are unchanged.
+The host prepares arguments and output slots before each timed interval. The production, instrumented and optional sampled runs start on independent instances. A result difference, including a change to any float bit, fails the profile. The production binary stays untouched. The [pprof export](../bootstrap/measure.md#export-a-counter-profile) contains counters and stacks. Save the JSON report alongside it for the signature, arguments and results.
