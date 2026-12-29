@@ -3,7 +3,7 @@
 include!("../../../src/main.rs");
 
 #[test]
-#[ignore = "requires explicit owner approval, private quota and a reserved Linux host"]
+#[ignore = "requires explicit owner approval, explicit storage grant and a reserved Linux host"]
 fn supervised_build_restart_on_verified_volume() -> anyhow::Result<()> {
     build_jobs::server::broker_fixture::run()
 }
@@ -12,4 +12,10 @@ fn supervised_build_restart_on_verified_volume() -> anyhow::Result<()> {
 #[ignore = "only the authorized broker restart test may invoke the live producer"]
 fn supervised_build_producer_on_verified_volume() -> anyhow::Result<()> {
     build_jobs::server::broker_fixture::produce()
+}
+
+#[test]
+#[ignore = "provisions a fresh ledger for the explicitly authorized standalone proof"]
+fn supervised_build_provision_new_ledger() -> anyhow::Result<()> {
+    build_jobs::server::broker_fixture::provision()
 }

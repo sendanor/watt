@@ -117,6 +117,7 @@ pub(super) fn restore(
         root_identity(&root)? == *directory,
         "retained product directory replaced"
     );
+    manager::VolumeWatch::verify_products(&root, policy.disk_bytes())?;
     let verified =
         retained_products::verify(&root, &receipt, &manifest, project.limits.output_bytes)?;
     ensure!(
@@ -133,8 +134,9 @@ pub(super) fn restore(
 
 /// Only the trusted host constructs this capability. Hold the physical
 /// reservation through the call. The host must check live authority and
-/// independently enforced storage quota at each callback, including on the
-/// final dispatch and retirement paths. A client cannot supply this check.
+/// the operator's configured storage policy through dispatch and publication.
+/// An expired execution grant cannot prevent stop. A client cannot supply
+/// this check.
 pub struct SupervisedBuild<'a> {
     pub policy: &'a reserved::Policy,
     pub supervisor: &'a manager::Supervisor,
@@ -143,6 +145,17 @@ pub struct SupervisedBuild<'a> {
     pub limits: manager::Limits,
     pub cancelled: &'a Arc<AtomicBool>,
     pub check_grant_and_quota: &'a mut dyn FnMut(&Identity) -> Result<()>,
+}
+
+/// A stop-only operator capability. No execution grant, disk headroom or
+/// cancellation token is required to stop this exact authenticated leaf.
+pub struct RecoveryStop<'a> {
+    pub policy: &'a reserved::Policy,
+    pub supervisor: &'a manager::Supervisor,
+    pub worker: &'a manager::Tool,
+    pub gate: &'a manager::Tool,
+    pub limits: manager::Limits,
+    pub authorize_retirement: &'a mut dyn FnMut(&Identity) -> Result<()>,
 }
 
 struct Approval<'a, 'host> {
@@ -154,6 +167,7 @@ struct Approval<'a, 'host> {
     deadline: Instant,
     work: &'a Path,
     source: &'a snapshot::Snapshot,
+    watch: manager::VolumeWatch,
 }
 
 impl Approval<'_, '_> {
@@ -191,6 +205,7 @@ impl Approval<'_, '_> {
             "supervised build input changed"
         );
         (self.owner.check_grant_and_quota)(self.identity)?;
+        self.watch.observe()?;
         ensure!(
             !self.owner.cancelled.load(Ordering::Acquire) && Instant::now() < self.deadline,
             "supervised build cancelled or expired"
@@ -265,7 +280,7 @@ impl Project {
         journal: &mut journal::Journal,
         job: &str,
         expected: JobBinding,
-        owner: &mut SupervisedBuild<'_>,
+        owner: &mut RecoveryStop<'_>,
     ) -> Result<manager::Retired> {
         ensure!(
             self.current.is_none()
@@ -318,8 +333,7 @@ impl Project {
             deadline: Instant::now(),
             host_limits: identity.host_limits.worker_settings(),
         };
-        let approve = &mut owner.check_grant_and_quota;
-        let cancelled = owner.cancelled;
+        let approve = &mut owner.authorize_retirement;
         let retirement = owner.supervisor.retire_recovered(
             seal,
             leaf,
@@ -343,9 +357,7 @@ impl Project {
                             && journal.bound_worker(job, expected)? == (worker, leaf),
                         "recovery authority changed"
                     );
-                    approve(&identity)?;
-                    ensure!(!cancelled.load(Ordering::Acquire), "recovery cancelled");
-                    Ok(())
+                    approve(&identity)
                 };
                 recheck().map_err(io::Error::other)
             },
@@ -362,7 +374,22 @@ impl Project {
         available: &admission::Available,
         owner: &mut SupervisedBuild<'_>,
     ) -> Result<bool> {
-        let queue = self.durable.as_ref().context("missing durable queue")?;
+        self.run_durable_build_with(session, id, available, owner, |_| {})
+    }
+
+    pub(in crate::build_jobs) fn run_durable_build_with(
+        &mut self,
+        session: u64,
+        id: &str,
+        available: &admission::Available,
+        owner: &mut SupervisedBuild<'_>,
+        on_admitted: impl FnOnce(std::time::Duration),
+    ) -> Result<bool> {
+        let queue = &self
+            .durable
+            .as_ref()
+            .context("missing durable queue")?
+            .worker_handle();
         queue.check_policy(self, owner.policy)?;
         owner.policy.require_enforced()?;
         owner.policy.retained_root()?;
@@ -404,6 +431,7 @@ impl Project {
             "expired or cancelled pending build"
         );
         let work = self.storage.join(id);
+        let watch = owner.policy.storage_watch(&work, &reservation.profiles)?;
         let reservation = self
             .reservations
             .get_mut(id)
@@ -411,6 +439,9 @@ impl Project {
         let submitted = serde_json::to_vec(&identity)?;
         let mut recording = false;
         match reservation.start_recorded(available, || {
+            // Refresh free space under the same ledger gate that verified
+            // this job against the aggregate reservation and current peers.
+            watch.observe()?;
             let mut journal = queue.journal().map_err(io::Error::other)?;
             recording = true;
             let result = journal.admitting(id, binding, submitted);
@@ -440,9 +471,11 @@ impl Project {
         job.receipt.queued_for = Some(waited);
         ensure!(waited < self.limits.time, "expired during admission");
         let start = Instant::now();
+        on_admitted(waited);
         let deadline = start
             .checked_add(self.limits.time)
             .context("invalid build deadline")?;
+        watch.observe()?;
         materialize(
             &work,
             &pending.snapshot,
@@ -474,6 +507,7 @@ impl Project {
             work: &work,
             deadline,
             source: &pending.snapshot,
+            watch,
         };
         let mut active =
             supervisor.start_build(prepared, gate, &capture, &mut approval, cancelled)?;
@@ -481,7 +515,8 @@ impl Project {
         // A later read failure cannot prevent retirement of our own unit.
         // Publication still needs a fresh matching record after retirement.
         let recorded = active.identity().clone();
-        let captured = capture.capture(&mut active, cancelled);
+        let captured =
+            capture.capture_monitored(&mut active, cancelled, || approval.watch.observe());
         // Even a failed command exchange needs retirement of the exact
         // previously identified leaf. A missing capture is never success.
         let retired = supervisor.retire(&active, &recorded)?;
@@ -531,7 +566,15 @@ impl Project {
         let root = product_root(approval.owner.policy, id)?;
         DirBuilder::new().mode(0o700).create(&root)?;
         let directory = root_identity(&root)?;
+        approval.watch = approval.watch.with_products(&root)?;
+        let additional = data.iter().try_fold(0u64, |total, (_, bytes)| {
+            total
+                .checked_add(bytes.len() as u64)
+                .context("retained product size overflow")
+        })?;
+        approval.watch.reserve_products(additional)?;
         let sealed = retained_products::seal(&root, &receipt, &data, self.limits.output_bytes)?;
+        approval.watch.observe()?;
         ensure!(
             root_identity(&root)? == directory,
             "retained product root changed"

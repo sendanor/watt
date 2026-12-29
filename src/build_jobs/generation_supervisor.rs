@@ -4,7 +4,7 @@
 //! retire an admission lease by itself. Unknown starts/retirement fail closed.
 #[path = "generation_supervisor/build.rs"]
 mod build;
-pub use build::{serve_build, BuildCapture, Captured};
+pub use build::{serve_build, BuildCapture, Captured, VolumeWatch};
 
 use super::admission::{checked_private_root, descriptor, fd_mount_id, pin_path};
 use super::journal::JobBinding;

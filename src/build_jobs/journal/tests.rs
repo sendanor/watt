@@ -601,7 +601,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
             cpus: [cpu].into_iter().collect(),
             tasks: 4,
             jobs: 1,
-            disk: 100,
+            disk: 2 << 20,
             memory: 100,
         },
     )?;
@@ -611,7 +611,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
             pool.clone(),
             [cpu].into_iter().collect(),
             50,
-            50,
+            1 << 20,
             profiles.clone(),
         )
         .map(|p| p.tasks(4))
@@ -624,7 +624,22 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
     assert!(make_policy()?.retained_products(profiles.clone()).is_err());
     assert!(policy.journal_separate(&products).is_err());
     let project = new_project()?;
+    // Receipt verification is possible offline. A fresh worker launch
+    // still requires a positively configured controller and disk policy.
+    assert!(policy.storage_watch(&storage, &profiles).is_err());
     let epoch = policy.journal_binding(&project)?;
+    let configured = make_policy()?.bind_activation([1; 32])?;
+    assert_ne!(
+        configured.journal_binding(&project)?,
+        make_policy()?.journal_binding(&project)?
+    );
+    assert_ne!(
+        configured.journal_binding(&project)?,
+        make_policy()?
+            .bind_activation([2; 32])?
+            .journal_binding(&project)?
+    );
+    assert!(configured.bind_activation([1; 32]).is_err());
     let mut journal = Journal::initialize(&journal_root, epoch, LIMIT)?;
     let identity = JobIdentity {
         version: 1,
@@ -644,7 +659,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
         admission::Claim::isolated(
             [cpu].into_iter().collect(),
             50,
-            50,
+            1 << 20,
             &[(&compiler, &pin)],
             &make("work")?,
             &make("raw")?,
@@ -657,7 +672,7 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
             &admission::Available {
                 cpus: [cpu].into_iter().collect(),
                 tasks: 4,
-                disk: 100,
+                disk: 2 << 20,
                 memory: 100,
             },
         )?

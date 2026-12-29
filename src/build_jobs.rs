@@ -28,7 +28,7 @@ mod tools;
 pub mod wire;
 
 use anyhow::{ensure, Context, Result};
-pub use durable_queue::SupervisedBuild;
+pub use durable_queue::{RecoveryStop, SupervisedBuild};
 pub use execute::HostLimits;
 use product::Product;
 use serde::Serialize;

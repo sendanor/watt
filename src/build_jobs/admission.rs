@@ -954,6 +954,10 @@ impl Pool {
         self.mount
     }
 
+    pub(super) fn disk_budget(&self) -> u64 {
+        self.budget.disk
+    }
+
     pub(super) fn check_epoch(&self, expected: &str) -> Result<()> {
         check(
             self.epoch

@@ -14,15 +14,56 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Evidence from a dedicated operator-provisioned service unit and volume.
-/// The operator must keep the backing filesystem capped and deny access to
-/// other writable filesystems. Sampling never changes either kernel policy.
+/// Only an explicit operator grant for a cooperative sealed build may
+/// replace the physical cap. Leave the entire ledger budget free over the
+/// floor, even if another worker has already spent some of its share.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StorageGrant {
+    Quota(u64),
+    TrustedCooperative { free_floor: u64, aggregate: u64 },
+}
+
+impl StorageGrant {
+    pub(super) fn allowance(self) -> u64 {
+        match self {
+            Self::Quota(cap) => cap,
+            Self::TrustedCooperative { aggregate, .. } => aggregate,
+        }
+    }
+
+    fn observe(self, blocks: u64, available: u64, fragment: u64) -> Result<u64> {
+        match self {
+            Self::Quota(cap) => volume_total(blocks, fragment, cap),
+            Self::TrustedCooperative {
+                free_floor,
+                aggregate,
+            } => {
+                let required = free_floor
+                    .checked_add(aggregate)
+                    .context("cooperative disk reservation overflow")?;
+                let free = available
+                    .checked_mul(fragment)
+                    .context("cooperative disk observation overflow")?;
+                ensure!(
+                    free_floor > 0 && aggregate > 0 && available <= blocks && free >= required,
+                    "cooperative storage cannot cover all reservations and free floor"
+                );
+                // Shared filesystems can change their advertised total.
+                // Only the pinned mount and this grant are stable identities.
+                Ok(aggregate)
+            }
+        }
+    }
+}
+
+/// Evidence from a dedicated operator-provisioned service unit. Neither
+/// storage policy changes the required cgroup identity or kernel limits.
 pub(super) struct ServiceUnit {
     root: PathBuf,
     path: PathBuf,
     limits: UnitLimits,
     unit: UnitSeal,
-    volume_cap: u64,
+    storage: StorageGrant,
     volume: (u64, u64),
 }
 
@@ -66,13 +107,13 @@ impl ServiceUnit {
         root: &Path,
         path: &Path,
         limits: UnitLimits,
-        volume_cap: u64,
+        storage: StorageGrant,
         scratch: &Path,
         profiles: &Path,
         minimum: &ServiceMinimum,
     ) -> Result<Self> {
         let unit = unit_seal(root, path, limits)?;
-        let volume = Self::volume(&pin_path(scratch)?, &pin_path(profiles)?, volume_cap)?;
+        let volume = Self::volume_identity(&pin_path(scratch)?, &pin_path(profiles)?, storage)?;
         let (memory, tasks) = unit.capacities();
         minimum.check(memory, tasks, volume.1)?;
         Ok(Self {
@@ -80,12 +121,31 @@ impl ServiceUnit {
             path: path.into(),
             limits,
             unit,
-            volume_cap,
+            storage,
             volume,
         })
     }
 
-    fn volume(scratch: &File, profiles: &File, cap: u64) -> Result<(u64, u64)> {
+    // Reconstruct identity without charging a new execution. In particular,
+    // a full shared filesystem must not prevent an authenticated stop.
+    fn volume_identity(
+        scratch: &File,
+        profiles: &File,
+        storage: StorageGrant,
+    ) -> Result<(u64, u64)> {
+        if let StorageGrant::TrustedCooperative { aggregate, .. } = storage {
+            let mount = fd_mount_id(scratch)?;
+            ensure!(
+                fd_mount_id(profiles)? == mount,
+                "service roots cross mounts"
+            );
+            Ok((mount, aggregate))
+        } else {
+            Self::volume(scratch, profiles, storage)
+        }
+    }
+
+    fn volume(scratch: &File, profiles: &File, storage: StorageGrant) -> Result<(u64, u64)> {
         let mount = fd_mount_id(scratch)?;
         ensure!(
             fd_mount_id(profiles)? == mount,
@@ -93,20 +153,26 @@ impl ServiceUnit {
         );
         let bytes = |root: &File| {
             let volume = rustix::fs::fstatvfs(File::open(descriptor(root))?)?;
-            volume_total(volume.f_blocks, volume.f_frsize, cap)
+            storage.observe(volume.f_blocks, volume.f_bavail, volume.f_frsize)
         };
         let total = bytes(scratch)?;
         ensure!(bytes(profiles)? == total, "service volume capacity differs");
         Ok((mount, total))
     }
 
-    pub(super) fn verify(&self, scratch: &File, profiles: &File) -> Result<()> {
+    fn verify_identity(&self, scratch: &File, profiles: &File) -> Result<()> {
         ensure!(
-            unit_seal(&self.root, &self.path, self.limits)? == self.unit,
+            unit_seal(&self.root, &self.path, self.limits)? == self.unit
+                && Self::volume_identity(scratch, profiles, self.storage)? == self.volume,
             "service cgroup controls or identity changed"
         );
+        Ok(())
+    }
+
+    pub(super) fn verify(&self, scratch: &File, profiles: &File) -> Result<()> {
+        self.verify_identity(scratch, profiles)?;
         ensure!(
-            Self::volume(scratch, profiles, self.volume_cap)? == self.volume,
+            Self::volume(scratch, profiles, self.storage)? == self.volume,
             "service volume mount or capacity changed"
         );
         Ok(())
@@ -131,6 +197,7 @@ pub struct Policy {
     profile_identity: (u64, u64),
     retained: Option<(PathBuf, File)>,
     service_unit: Option<Arc<ServiceUnit>>,
+    activation: Option<[u8; 32]>,
 }
 impl Policy {
     pub fn new(
@@ -156,8 +223,17 @@ impl Policy {
             profile_identity,
             retained: None,
             service_unit: None,
+            activation: None,
         })
     }
+    /// Bind the independently reviewed manager, gate and execution settings
+    /// to this service. A recovered project must use the same activation.
+    pub fn bind_activation(mut self, digest: [u8; 32]) -> Result<Self> {
+        ensure!(self.activation.is_none(), "activation already bound");
+        self.activation = Some(digest);
+        Ok(self)
+    }
+
     /// One owner-provisioned store per supervised project. Keep its lock
     /// separate from scratch, which must be empty at every clean restart.
     pub fn retained_products(mut self, root: PathBuf) -> Result<Self> {
@@ -194,6 +270,16 @@ impl Policy {
             unit.volume.0 == self.pool.mount_id(),
             "service volume crosses admission mount"
         );
+        ensure!(
+            self.service_unit.is_none(),
+            "service grant already assigned"
+        );
+        if let StorageGrant::TrustedCooperative { aggregate, .. } = unit.storage {
+            ensure!(
+                aggregate == self.pool.disk_budget(),
+                "cooperative disk grant differs from ledger"
+            );
+        }
         self.service_unit = Some(Arc::new(unit));
         Ok(self)
     }
@@ -267,7 +353,7 @@ impl Policy {
             );
         }
         if let Some(unit) = &self.service_unit {
-            unit.verify_paths(&project.storage, &self.profile_root)?;
+            unit.verify_identity(&pin_path(&project.storage)?, &pin_path(&self.profile_root)?)?;
             for path in [&project.root, &project.output, &project.compiler] {
                 ensure!(
                     fd_mount_id(&pin_path(path)?)? == unit.volume.0,
@@ -294,7 +380,7 @@ impl Policy {
                     u.limits.swap_bytes,
                     u.limits.tasks,
                 ],
-                u.volume_cap,
+                u.storage.allowance(),
                 u.volume,
             )
         });
@@ -327,6 +413,26 @@ impl Policy {
         let binding = Sha256::new_with_prefix(b"watt-durable-queue-binding-v1\0")
             .chain_update(serde_json::to_vec(&(project_config, policy_config))?)
             .finalize();
+        // Preserve existing quota journals byte for byte. Never import a
+        // cooperative receipt using another floor or a different trust mode.
+        let binding = match self.service_unit.as_ref().map(|unit| unit.storage) {
+            Some(StorageGrant::TrustedCooperative {
+                free_floor,
+                aggregate,
+            }) => Sha256::new_with_prefix(b"watt-trusted-cooperative-storage-v1\0")
+                .chain_update(binding)
+                .chain_update(free_floor.to_le_bytes())
+                .chain_update(aggregate.to_le_bytes())
+                .finalize(),
+            _ => binding,
+        };
+        let binding = match self.activation {
+            Some(digest) => Sha256::new_with_prefix(b"watt-service-activation-v1\0")
+                .chain_update(binding)
+                .chain_update(digest)
+                .finalize(),
+            None => binding,
+        };
         // Keep queue-only journals compatible. Product-capable journals
         // also require this exact retained root, even before the first job.
         let Some((path, pin)) = &self.retained else {
@@ -344,6 +450,28 @@ impl Policy {
             .finalize()
             .into())
     }
+    pub(super) fn storage_watch(
+        &self,
+        work: &Path,
+        profiles: &Path,
+    ) -> Result<super::generation_supervisor::VolumeWatch> {
+        use super::generation_supervisor::VolumeWatch;
+        let unit = self
+            .service_unit
+            .as_ref()
+            .context("missing supervised service and storage grant")?;
+        unit.verify_paths(work, profiles)?;
+        let watch = match unit.storage {
+            StorageGrant::Quota(_) => VolumeWatch::quota(work, profiles, self.disk)?,
+            StorageGrant::TrustedCooperative {
+                free_floor,
+                aggregate,
+            } => VolumeWatch::open(work, profiles, self.disk, free_floor, aggregate)?,
+        };
+        watch.observe()?;
+        Ok(watch)
+    }
+
     pub(super) fn check_worker_limits(
         &self,
         prepared: &super::generation_supervisor::Prepared,
@@ -410,6 +538,9 @@ impl Policy {
     }
 
     pub(super) fn journal_separate(&self, root: &Path) -> Result<()> {
+        if self.service_unit.is_some() {
+            self.pool.retention_identity(root)?;
+        }
         ensure!(
             [self.profile_root.as_path(), self.pool.journal_root()]
                 .into_iter()
@@ -429,6 +560,18 @@ impl Policy {
         rust: Option<&super::compiler_features::BoundRust>,
     ) -> Result<Reservation> {
         self.check(project)?;
+        if let Some(unit) = &self.service_unit {
+            unit.verify_paths(&project.storage, &self.profile_root)?;
+        }
+        if matches!(
+            self.service_unit.as_ref().map(|u| u.storage),
+            Some(StorageGrant::TrustedCooperative { .. })
+        ) {
+            ensure!(
+                project.durable.is_some() && self.retained.is_some() && !saved && rust.is_none(),
+                "cooperative storage requires a durable supervised source build"
+            );
+        }
         let profiles = self.profile_root.join(name);
         DirBuilder::new().mode(0o700).create(&profiles)?;
         let mut profile_guard = Scratch(profiles.clone());

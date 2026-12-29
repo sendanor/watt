@@ -957,3 +957,42 @@ fn supervised_cleanup_removes_only_the_original_empty_profile_root() -> Result<(
     assert!(!profiles.try_exists()?);
     Ok(())
 }
+
+#[test]
+fn cooperative_volume_charges_all_reservations_and_floor_on_real_mount() -> Result<()> {
+    let grant = StorageGrant::TrustedCooperative {
+        free_floor: 8,
+        aggregate: 32,
+    };
+    assert_eq!(grant.observe(20, 10, 4)?, 32);
+    for (blocks, free, fragment) in [
+        (20, 9, 4),
+        (20, 21, 4),
+        (20, 10, 0),
+        (u64::MAX, u64::MAX, 2),
+    ] {
+        assert!(grant.observe(blocks, free, fragment).is_err());
+    }
+    // A grant cannot turn a large shared filesystem into a capped one.
+    assert!(StorageGrant::Quota(32).observe(20, 10, 4).is_err());
+    let fixture = Fixture::new()?;
+    let work = pin_path(&fixture.root.0)?;
+    let profiles = pin_path(&fixture.profiles)?;
+    let (mount, capacity) = ServiceUnit::volume(&work, &profiles, grant)?;
+    assert_eq!(mount, fd_mount_id(&work)?);
+    assert_eq!(capacity, 32);
+    assert!(ServiceUnit::volume(&work, &profiles, StorageGrant::Quota(1)).is_err());
+
+    // Recovery can still authenticate the original mount even when the
+    // requested free space is unavailable for another dispatch.
+    let full = StorageGrant::TrustedCooperative {
+        free_floor: u64::MAX - 32,
+        aggregate: 32,
+    };
+    assert!(ServiceUnit::volume(&work, &profiles, full).is_err());
+    assert_eq!(
+        ServiceUnit::volume_identity(&work, &profiles, full)?,
+        (mount, 32)
+    );
+    Ok(())
+}
