@@ -112,6 +112,8 @@ COMMANDS
     done
     if [ "$total" -gt 1048576 ]; then
         index_too_large "$@"
+    else
+        index_batch bootstrap index-complete.json "$@"
     fi
     for operation in generate optimize index.json index-source.json; do
         if [ -f "$work/$operation.first" ]; then
