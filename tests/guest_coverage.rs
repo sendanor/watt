@@ -2890,6 +2890,7 @@ fn simd_hint_lines(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
         2
     )?
     .is_empty());
+    include!("interleave/guest-lines.rs");
     Ok(())
 }
 

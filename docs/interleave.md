@@ -76,11 +76,11 @@ output must pass validation. Failure returns the original bytes.
 
 ## Review a source window
 
-Run ordinary native lint on checked source to look for independent chains.
-The following commands compare two builds of the same input.
+Run `watt lint program.wat --json` in the native CLI, WATTLE or WATT Studio.
+Ordinary checked lint includes this advisory by default. To compare builds,
+use the native CLI. The `--interleave` build option is native only.
 
 ```sh
-watt lint program.wat --json
 watt build program.wat --interleave=off -o original.wasm
 watt build program.wat --interleave=auto -o scheduled.wasm
 ```
@@ -94,9 +94,12 @@ time and runtime separately. Some measured builds below took longer even
 when the resulting module ran faster.
 
 Lint uses the existing checked syntax tree. The advisory performs no
-additional compilation, benchmarking or source transformation. Its
-dependency graph, stack accounting and scheduling use the same code as
-the compiler. It recognizes direct numeric signatures, named and numbered
+additional compilation, benchmarking or source transformation. The
+[native scanner](../src/source/tools/hints.rs) reuses the C0 scheduler.
+WATTLE and WATT Studio run the same [guest shell](../bootstrap/shell.watt)
+and [source tool](../bootstrap/source.watt). The guest computes dependency
+depth and checks for a change in order at width three on the source tree.
+Both implementations recognize direct numeric signatures, named and numbered
 locals, flat instructions and folded assignments in functions, blocks
 and loops. The scanner handles all six lane layouts of `v128.const` and keeps
 each immediate with its instruction. It skips source imports, semantic
@@ -122,40 +125,14 @@ like this directly before its first token.
 ```
 
 The existing [suppression policy](../bootstrap/source-tools.md#dismiss-one-reviewed-advisory-finding)
-applies. The CLI uses the bundled source tool to parse directives and
-validate reasons. The native rule associates the directive with the
-specific source range. A stale, ambiguous or malformed directive cannot
-suppress the hint. `--simd-hints` adds the shared SIMD rules. This native
-advisory does not run in style checks, external documentation reports,
-the language server, WATTLE or WATT Studio.
+applies to each suggested window. A stale, ambiguous or malformed
+directive cannot suppress the hint. `--simd-hints` adds the other SIMD
+rules. Style checks, external documentation, tasks reports and the
+language server omit this advisory.
 
-## WATTLE and WATT Studio lint follow-up
-
-Both environments run the [guest shell](../bootstrap/shell.watt) and
-[guest source tool](../bootstrap/source.watt). Ordinary guest lint omits
-`SIMD_INTERLEAVE`. With `--simd-hints`, a well-formed directive for this
-rule is reported as unknown. Use native lint for this review today.
-
-The guest checks specific SIMD patterns and reports at most one matching
-site per function. It derives the end of a finding from a fixed number of
-source nodes. The native [source scanner](../src/source/tools/hints.rs)
-can find several windows in a function. Each window has its own end, even
-though the proposed scheduling width is always three.
-
-The follow-up is to implement the same bounded stack and dependency
-analysis in the shared guest source tool. Check both dependency depth
-and the actual change in order at width three. Discard provisional
-findings if a later instruction makes the function ambiguous. Preserve
-each window's original byte range for text, JSON and `@lint-ignore`.
-Keep the existing optional rules behind `--simd-hints`.
-
-Verify both hosts against the [native cases](../tests/interleave/cli.rs)
-and [source fixture](../tests/interleave/lint.wat). Ordinary lint should
-then suggest the same comparison once at line 6, column 5. Check flat
-and folded input, suppressed and stale directives, already scheduled
-windows and the initializer counterexample above. Strict status and disk
-contents must stay unchanged. This work concerns advice only. The build
-comparison still runs in C0.
+For a small example, lint the [three chains](../tests/interleave/lint.wat).
+The candidate window starts at the first `local.set` on line 6, column 5
+and ends after the last write to `$z`.
 
 ## Check the experiment
 

@@ -3190,6 +3190,46 @@ test("profile agents explain unfinished excerpts, test drafts, preserve files an
     assert((await rpc("tools/call", { name, arguments: {} }, user)).error);
 });
 
+test("Studio shell shows and suppresses SIMD interleave advice without changing the disk", async () => {
+  const owner = "simd-interleave";
+  const source = read("tests/interleave/lint.wat", "utf8");
+  const ignored = source.replace("(local.set $x", ";; @lint-ignore SIMD_INTERLEAVE: measured slower\n    (local.set $x");
+  const entries = [["lint.wat", source], ["ignored.wat", ignored]];
+  assert.equal((await post({ action: "install", entries, revision: 0 }, owner)).revision, 1);
+  const before = await snapshot(env.DB, owner);
+  const lint = async raw => {
+    const reply = await post({ action: "shell", raw, revision: 1 }, owner);
+    assert.equal(reply.passed, true, reply.error);
+    assert.equal(reply.revision, 1);
+    assert.deepEqual(await snapshot(env.DB, owner), before);
+    return reply.output;
+  };
+  const message = "Possible independent SIMD chains. Try --interleave=auto and compare with --interleave=off.";
+  for (const [file, text] of entries) {
+    const report = JSON.parse(await lint(`lint ${file} --json --strict`));
+    assert.deepEqual(JSON.parse(await lint(`lint ${file} --simd-hints --json --strict`)), report);
+    assert.equal(report.file, file);
+    assert.equal(report.revision, await digest(text));
+    assert.deepEqual(report.diagnostics, []);
+    assert.ok(!Object.hasOwn(report, "omitted"));
+    if (file === "lint.wat") {
+      assert.deepEqual(report.hints, [{
+        code: "SIMD_INTERLEAVE", file, op: "local.set", lanes: 3, message,
+        span: { line: 6, column: 5, start: 164, end: 969 },
+      }]);
+      assert.ok(!Object.hasOwn(report, "lint_ignores"));
+    } else {
+      assert.deepEqual(report.hints, []);
+      assert.deepEqual(report.lint_ignores, [{
+        code: "SIMD_INTERLEAVE", file, reason: "measured slower", status: "suppressed",
+        span: { line: 6, column: 5, start: 164, end: 212 },
+        target: { line: 7, column: 5, start: 217, end: 1022 },
+      }]);
+    }
+  }
+  assert.equal(await lint("lint lint.wat"), `lint.wat:6:5 SIMD_INTERLEAVE ${message} [164,969)\n`);
+});
+
 test("SIMD suggestions retain checked file positions and leave strict lint read-only", async () => {
   const owner = "simd-advice";
   const source = read("tests/simd-reads.wat.txt", "utf8");

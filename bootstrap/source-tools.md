@@ -116,18 +116,17 @@ The linter checks the program before reporting unused named locals and redundant
 
 ### Review SIMD opportunities
 
-The native CLI includes [`SIMD_INTERLEAVE`](../docs/interleave.md#review-a-source-window)
-in ordinary checked lint. It looks for independent SIMD assignments whose
-order might change with `watt build --interleave=auto`. The build default
-preserves the original order. This native advisory uses the same reporting
-and dismissal format as the following shared rules. It does not run for
-style, external documentation, source-only or tasks reports. WATTLE and
-Studio retain their shared rules and existing command options.
+The native CLI, WATTLE and WATT Studio include
+[`SIMD_INTERLEAVE`](../docs/interleave.md#review-a-source-window) in
+ordinary checked lint. It looks for independent SIMD assignments whose
+order might change with `watt build FILE --interleave=auto`. This build
+option is native only. The default preserves the original order. Style,
+external documentation, source-only and tasks reports omit the advisory.
 
 Run `watt lint FILE --simd-hints` on a checked source. Each hint starts
 with the file, line and column and ends with `[start,end)` in zero-based
 UTF-8 bytes of the original file. The end is exclusive. Add `--json` for
-an ordered `hints` array with the same ranges in `span`. Ordinary native
+an ordered `hints` array with the same ranges in `span`. Ordinary
 lint omits `hints` unless the interleaving review has a suggestion or a
 directive to report. Suggestions leave the source, warning budget and `--strict`
 status unchanged. Compiler rejection gives an empty array. Use this option
@@ -211,10 +210,11 @@ Keep the final induction value 64 and original scalar loop on guard
 failure, including partial writes and trap order. This neither matches the
 recurrent SHA schedule and rounds nor predicts an implementation speedup.
 
-The native linter checks its source snapshot first and passes the same
-bytes to the bundled source tool. Its private `simd-review` record contains
-active suggestions and the lint-ignore audit. WATTLE and Studio use the same detector when rendering
-the lint report.
+For the optional rules, the native CLI passes checked source bytes to
+the bundled source tool. Its private `simd-review` record contains the
+optional findings and the directive audit. The native CLI matches
+interleaving windows itself. WATTLE and WATT Studio use the shared
+[source tool](source.watt) for both kinds of advice.
 
 ### Dismiss one reviewed advisory finding
 
@@ -262,15 +262,14 @@ and the target location. This audit is informational, independent of the
 warning budget and strict verdict; there is no audit field when no directive
 was found. An unmatched directive is reported only when its advisory rules
 actually ran. After compiler rejection the mechanism does not suppress or
-report advisory findings. Without `--simd-hints`, only the native
+report advisory findings. Without `--simd-hints`, only the
 `SIMD_INTERLEAVE` rule and its own directives can produce an advisory report. Compiler validation,
 ordinary lint diagnostics, source/test coverage, execution and artifacts are
 unchanged.
 
-The source tool's comment scanner and detector implement the association
-for the shared rules. The native interleaving review uses the same parsed
-directive records and binds its own matching source windows. The native CLI consumes that same tool's private review
-record; WATTLE and Studio use the same source tool. Extend the allowlist only
+The source tool parses directive comments for all three environments.
+Each interleaving detector binds directives to its own source ranges.
+Extend the allowlist only
 with independently reviewed, implemented advisory findings and their exact
 span calculation. The byte-equality and endian-block rules are included here together with
 their respective matchers and exact block/loop spans; unimplemented future
