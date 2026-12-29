@@ -19,7 +19,8 @@ class MappingTests(unittest.TestCase):
         self.a = "src/main.rs"
         self.jit = "src/host/test_jit_cache.rs"
         self.op = "src/native_operator.rs"
-        self.sources = {self.a, self.jit, self.op, profile.INCLUDE}
+        self.thread = set(profile.SPECIAL["threads"])
+        self.sources = {self.a, self.jit, self.op, profile.INCLUDE} | self.thread
         for source in self.sources:
             path = self.root / source
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -35,7 +36,8 @@ class MappingTests(unittest.TestCase):
     def scopes(self, extra=(), absent=()):
         return {"ordinary": self.maps({self.a}),
                 "jit": self.maps({self.a, self.jit}),
-                "operator": self.maps({self.a, self.op}, extra, absent)}
+                "operator": self.maps({self.a, self.op}, extra, absent),
+                "threads": self.maps({self.a} | self.thread)}
 
     def test_feature_only_shared_region_must_receive_own_hit(self):
         new = (self.a, 1, 3, 1, 4)
@@ -77,6 +79,30 @@ class MappingTests(unittest.TestCase):
         review, missed = profile.compare(self.scopes(), self.sources)
         self.assertEqual(review["jit"]["lines"], [(self.jit, 1)])
         self.assertEqual(review["operator"]["lines"], [(self.op, 1)])
+        self.assertEqual(review["threads"]["lines"], sorted((name, 1) for name in self.thread))
+        self.assertFalse(any(items for mode in missed.values() for items in mode.values()))
+
+    def test_thread_child_scope_cannot_be_substituted_by_operator(self):
+        new = (self.a, 4, 1, 5, 1)
+        scopes = self.scopes([new])
+        scopes["threads"] = self.maps({self.a} | self.thread, [new], [new])
+        _, missed = profile.compare(scopes, self.sources)
+        self.assertEqual(missed["operator"]["regions"], [])
+        self.assertEqual(missed["threads"]["regions"], [new])
+
+    def test_future_test_only_source_belongs_to_ordinary(self):
+        extra = "src/host/gc_profile.rs"
+        sources = self.sources | {extra}
+        scopes = self.scopes()
+        with self.assertRaisesRegex(ValueError, "ordinary source inventory"):
+            profile.compare(scopes, sources)
+        for mode, scope in scopes.items():
+            scope["files"].add(extra)
+            region = (extra, 1, 1, 2, 1)
+            scope["lines"][(extra, 1)] = True
+            scope["regions"][region] = True
+            scope["functions"][(region,)] = True
+        _, missed = profile.compare(scopes, sources)
         self.assertFalse(any(items for mode in missed.values() for items in mode.values()))
 
     def test_ordinary_missing_hit_fails(self):

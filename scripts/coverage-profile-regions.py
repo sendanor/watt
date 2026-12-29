@@ -11,12 +11,26 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 INCLUDE = "src/native_profile_main.rs"
 INCLUDE_SHA = "68e99b666f8e7c6fdcf1c29d90e2c41a480c3efdac88c56b729028a023fc51f0"
 SPECIAL = {"jit": {"src/host/test_jit_cache.rs"},
-           "operator": {"src/native_operator.rs"}}
-MODES = ("ordinary", "jit", "operator")
+           "operator": {"src/native_operator.rs"},
+           "threads": {"src/thread_pair/main.rs", "src/thread_pair/engine.rs"}}
+MODES = ("ordinary", "jit", "operator", "threads")
+FEATURES = {"ordinary": [], "jit": ["test-jit-cache"],
+            "operator": ["native-operator-profiles"], "threads": ["native-threads"]}
+ROLES = {"ordinary": {"watt-cli", "watt-unit"}, "jit": {"watt-cli", "watt-unit"},
+         "operator": {"watt-cli", "watt-unit", "watt-native-profile"},
+         "threads": {"watt-cli", "watt-unit", "watt-thread-pair"}}
+CONFIG = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+EXPECTED_TARGETS = {
+    ("bin", "watt-native-profile"): ("src/native_profile_main.rs", "native-operator-profiles"),
+    ("test", "native-operator-profile"): ("tests/native_operator_profile.rs", "native-operator-profiles"),
+    ("bin", "watt-thread-pair"): ("src/thread_pair/main.rs", "native-threads"),
+    ("test", "native-thread-pair"): ("tests/native-thread-pair/verify.rs", "native-threads"),
+}
 
 
 def require(ok, message):
@@ -155,19 +169,55 @@ def git(root, *args):
     return subprocess.check_output(["git", "-C", root, *args], text=True)
 
 
-def identity(root, spec):
-    require(git(root, "rev-parse", "HEAD").strip() == spec["commit"] and
-            git(root, "rev-parse", "HEAD^{tree}").strip() == spec["tree"] and
-            not git(root, "status", "--porcelain", "--untracked-files=all") and
+def scope_inventory(root, tracked):
+    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    features = set(manifest.get("features", {}))
+    require(features == {name for mode in FEATURES.values() for name in mode},
+            "review changed Cargo feature inventory")
+    for (kind, name), (path, feature) in EXPECTED_TARGETS.items():
+        targets = [target for target in manifest.get(kind, []) if target["name"] == name]
+        require(len(targets) == 1 and targets[0]["path"] == path
+                and targets[0].get("required-features") == [feature]
+                and (root / path).is_file() and (root / path).resolve() == root / path,
+                f"review changed {kind} {name} declaration")
+    excluded = {INCLUDE} | set.union(*SPECIAL.values())
+    require(excluded <= tracked, "missing expected optional scope source")
+    ordinary = tracked - excluded
+    return {mode: {"features": FEATURES[mode],
+                   "roles": sorted(ROLES[mode]),
+                   "mapped_sources": sorted(ordinary | SPECIAL.get(mode, set()))}
+            for mode in MODES}
+
+
+def checkout(root):
+    require(not git(root, "status", "--porcelain", "--untracked-files=all") and
             all(line.startswith("H ") for line in git(root, "ls-files", "-v").splitlines()),
             "expected clean exact tracked checkout")
     tracked = set(git(root, "ls-files", "src/*.rs").splitlines())
     require(INCLUDE in tracked and all((root / p).is_file()
             and (root / p).resolve() == root / p for p in tracked), "invalid source inventory")
     actual = {p: digest(root / p) for p in sorted(tracked)}
-    require(actual == spec["sources"] and actual[INCLUDE] == INCLUDE_SHA,
-            "source identity/include-only body differs; review the new tree")
-    return tracked
+    require(actual[INCLUDE] == INCLUDE_SHA,
+            "include-only body differs; review the new tree")
+    config = {name: digest(root / name) for name in CONFIG}
+    return {"commit": git(root, "rev-parse", "HEAD").strip(),
+            "tree": git(root, "rev-parse", "HEAD^{tree}").strip(),
+            "sources": actual, "config": config,
+            "scope_inventory": scope_inventory(root, tracked)}
+
+
+def toolchain():
+    return {command[0]: subprocess.check_output(command, text=True).strip()
+            for command in (["rustc", "-vV"], ["cargo", "-V"],
+                            ["llvm-cov", "--version"], ["llvm-profdata", "--version"])}
+
+
+def identity(root, spec):
+    actual = checkout(root)
+    require(all(spec[key] == value for key, value in actual.items()),
+            "source/config/scope identity differs")
+    require(spec["toolchain"] == toolchain(), "coverage toolchain differs")
+    return set(actual["sources"])
 
 
 def export(root, tracked, item):
@@ -196,17 +246,28 @@ def export(root, tracked, item):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("spec", type=Path)
+    parser.add_argument("spec", type=Path, nargs="?")
+    parser.add_argument("--inventory-only", action="store_true",
+                        help="read-only exact source, feature, object-role preflight")
     parser.add_argument("--reviewed-delta-sha256")
     args = parser.parse_args()
     root = Path.cwd().resolve()
+    if args.inventory_only:
+        require(args.spec is None and args.reviewed_delta_sha256 is None,
+                "inventory-only cannot accept coverage evidence")
+        print(json.dumps(checkout(root), sort_keys=True))
+        return 0
+    require(args.spec is not None, "expected exact coverage evidence spec")
     spec = json.loads(args.spec.read_text())
     tracked = identity(root, spec)
     require(set(spec["modes"]) == set(MODES), "unexpected feature modes")
     scopes, used_objects, used_profiles = {}, set(), set()
     for mode in MODES:
         items = spec["modes"][mode]
-        require(items, f"missing {mode} object/profile pairs")
+        require({item["role"] for item in items} == ROLES[mode]
+                and len(items) == len(ROLES[mode])
+                and all(item["features"] == FEATURES[mode] for item in items),
+                f"{mode}: missing matching object roles or selected features")
         objects = {item["object_sha256"] for item in items}
         profiles = {item["profdata_sha256"] for item in items}
         require(len(objects) == len(items) and objects.isdisjoint(used_objects)
@@ -219,7 +280,13 @@ def main():
             scopes[mode][kind] = union(part[kind] for part in exports)
     review, missed = compare(scopes, tracked)
     require(identity(root, spec) == tracked, "source changed during export")
-    delta = hashlib.sha256(canonical({"sources": spec["sources"], "delta": review})).hexdigest()
+    # Bind reviewed deltas to the current source, build feature declarations,
+    # lock and toolchain. A previously reviewed mapping digest from another
+    # Cargo configuration cannot silently authorize this run.
+    binding = {key: spec[key] for key in ("commit", "tree", "sources", "config",
+                                         "scope_inventory", "toolchain")}
+    binding["delta"] = review
+    delta = hashlib.sha256(canonical(binding)).hexdigest()
     print(json.dumps({"delta_sha256": delta, "delta": review, "uncovered": missed}, sort_keys=True))
     require(args.reviewed_delta_sha256 == delta, "exact feature mapping review required")
     require(not any(keys for mode in missed.values() for keys in mode.values()),
