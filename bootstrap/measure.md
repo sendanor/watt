@@ -176,7 +176,7 @@ virtual disk. Studio has separate execution limits.
 | Setting | Default | Scope |
 | --- | ---: | --- |
 | `WATT_PROFILE_FUEL` | 500000000 | Each production, counted or sampled pass |
-| `WATT_PROFILE_DRIVER_FUEL` | 100000000 | Each WATT map decoder, instrumenter or pprof encoder instance |
+| `WATT_PROFILE_DRIVER_FUEL` | 100000000 | Each WATT map decoder, pass controller with instrumenter, or pprof encoder instance |
 | `WATT_PROFILE_PERIOD_US` | 200 | Microseconds between sampling requests |
 | `WATT_PROFILE_TICKS` | 4096 | Maximum sampling requests per run |
 
@@ -275,6 +275,49 @@ In a fresh measurement instance, place up to 2 MiB at zero and call `locations(s
 ### Stack attribution
 
 The WATT driver's `attribute(size, sites, stacks)` consumes a buffer at offset zero. Each stack starts with its length and contains leaf-first site indices as little-endian u32 values. An unknown frame uses 0xffffffff. A site receives one exclusive sample when it is the leaf and at most one inclusive sample per stack, including recursion. The return value counts stacks with empty or unknown leaves. At 2097152, each site occupies 12 bytes for exclusive count, inclusive count and a private generation tag. Read the counters before reusing this arena for pprof encoding.
+
+### Profile pass ABI
+
+The virtual shell and Studio use one fresh [WATT driver](measure.watt)
+for each profile. Native profiles of typed sources and saved binaries use
+the same driver. The native C0 source path keeps its own location table
+and sampler. Its tick grant can exceed the WATT stack limit.
+
+The host validates the original module, selected export, arguments and
+execution limits before invoking the target. Each pass gets a fresh target
+instance. Iterations within that pass share the instance. Clocks, sandbox
+limits and the exact result tuples stay in the host. The following driver
+calls run outside the timed interval. All parameters and results are i32.
+Pass state resides in private globals independent of the rewrite buffers.
+
+1. Call `profile_begin(requested, capabilities, iterations, ticks)`.
+   Set `requested` to 0 or 1. The host advertises at most one sampler.
+   Bit 0 selects Wasmtime epoch interrupts, bit 1 selects Studio trace
+   pauses, and zero offers counters only. An unknown or ambiguous mask
+   fails. With sampling requested, a sampler and 1–4096 ticks are required.
+   Otherwise pass zero ticks. The iteration range is 1–100.
+2. On return value 1, run the plain program. Report the completed action
+   with `profile_step(completed, rows, matched, sites, stacks)`. Count one
+   row per call, even for an empty result tuple. Use `matched = 1` for the
+   plain pass, with zero sites and stacks.
+3. On 2, run the counter copy. Pass the original site count (0–16,384)
+   and zero stacks. For this and any sampling pass, set `matched` to 1
+   only if the signature, arguments and all result bits agree with the
+   plain pass. Keep the same site count on the next step.
+4. On 3, sample the original program with epoch interrupts. On 4, run a
+   separate trace copy with cooperative pauses. Report the actual number
+   of stacks, which can be zero. The host must enforce its advertised
+   capability and the original sampling request on every transition.
+5. Only 5 allows attribution, encoding and publication. Zero rejects the
+   sequence. Discard failed runs and keep both previous outputs. A host
+   must never retry without sampling after a rejection.
+
+The [shared growth fixture](../tests/profile-growth.wat.txt) returns 42
+then 40 when called twice with 1 and 41. The second growth fails. Each
+pass must reproduce both values and count only one added page. The
+[independent reader](../tests/profile-growth.mjs) compares each report
+with its original byte offsets and decoded pprof samples. Different
+samplers need not observe identical stacks or elapsed times.
 
 ### Driver ABI
 

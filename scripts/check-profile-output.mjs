@@ -1,5 +1,6 @@
 // A failed profile must not publish a success stream or replace either file.
 import assert from "node:assert/strict"
+import { checkGrowth } from "../tests/profile-growth.mjs"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -48,6 +49,39 @@ function compare(pb, json, expected) {
   }
   assert.ok(read(pb).length > 0)
   assert.deepEqual(run([...disk, pb]), read(pb))
+}
+
+function checkPasses() {
+  // Calls in one pass share memory. A new pass must start again at page
+  // one, then see the second growth fail, producing 42 followed by 40.
+  write("grow.wat", readFileSync(new URL("../tests/profile-growth.wat.txt", import.meta.url)))
+  run(["build", "grow.wat", "-o", "grow.wasm"])
+  const original = read("grow.wasm")
+  run(["disk", "put", "dev", "grow.wasm", "grow.wasm"])
+  const args = ["profile", "grow.wasm", "--invoke", "grow", "--arg", "1", "--arg", "41",
+    "--iterations", "2", "--json", "--report", "grow.json", "--pprof", "grow.pb"]
+  for (const enabled of [false, true]) {
+    const options = enabled ? args : [...args, "--no-sampling"]
+    for (const prefix of [[], shell]) {
+      const output = run([...prefix, ...options])
+      const saved = file => prefix.length ? run([...disk, file]) : read(file)
+      assert.deepEqual(output, Buffer.concat([saved("grow.json"), Buffer.from("\n")]))
+      const report = JSON.parse(output)
+      assert.equal(report.timing.sampled_ns !== null, enabled)
+      checkGrowth(saved("grow.pb"), report, original, enabled)
+    }
+    if (!enabled) assert.deepEqual(read("grow.pb"), run([...disk, "grow.pb"]))
+  }
+  const prior = ["grow.pb", "grow.json", "dev"]
+  const saved = prior.map(read)
+  for (const setting of ["WATT_PROFILE_FUEL", "WATT_PROFILE_DRIVER_FUEL"]) {
+    for (const prefix of [[], shell]) {
+      run([...prefix, ...args], "fuel limit 1, set " + setting, { [setting]: "1" })
+      assert.deepEqual(prior.map(read), saved)
+    }
+  }
+  assert.deepEqual(read("grow.wasm"), original)
+  assert.deepEqual(run([...disk, "grow.wasm"]), original)
 }
 
 try {
@@ -136,6 +170,7 @@ try {
   assert.equal(trap.stdout.length, 0)
   assert.match(trap.stderr.toString(), /command trapped[\s\S]*unreachable/)
   assert.deepEqual(read("dev"), snapshot)
+  checkPasses()
   console.log("Rejected profiles preserve both outputs and publish no success stream.")
 } finally {
   rmSync(workspace, { recursive: true, force: true })

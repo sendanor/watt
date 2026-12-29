@@ -445,9 +445,32 @@ fn profile_wasm(
     compiler::validate(bytes)?;
     preflight(bytes)
         .map_err(|error| host::Rejection(single_line(&error.to_string()).into_owned()))?;
-    let (results, plain, _) = policy.execute(bytes, invocation, &mut [], false, "")?;
+    // The WATT driver owns the sequence. Only the local epoch sampler is
+    // available here. Never infer permission to run it from a result count.
+    const EPOCH_CAPABILITY: u32 = 1;
+    const PLAIN: u32 = 1;
+    const COUNTED: u32 = 2;
+    const EPOCH: u32 = 3;
+    const READY: u32 = 5;
     let (mut store, fuel) = driver_store(&engine)?;
     let meter = module.instantiate(&mut store)?;
+    let begin = meter.get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "profile_begin")?;
+    let step =
+        meter.get_typed_func::<(u32, u32, u32, u32, u32), u32>(&mut store, "profile_step")?;
+    let ticks = if sample { policy.ticks as u32 } else { 0 };
+    let action = begin
+        .call(&mut store, (u32::from(sample), EPOCH_CAPABILITY, n, ticks))
+        .map_err(fuel.on_error())?;
+    ensure!(action == PLAIN, "invalid profile request");
+    let rows = |values: &Results| match values {
+        Results::Legacy(values) => values.len() as u32,
+        Results::Numeric(tuples) => tuples.len() as u32,
+    };
+    let (results, plain, _) = policy.execute(bytes, invocation, &mut [], false, "")?;
+    let action = step
+        .call(&mut store, (PLAIN, rows(&results), 1, 0, 0))
+        .map_err(fuel.on_error())?;
+    ensure!(action == COUNTED, "invalid plain profile result count");
     let memory = meter
         .get_memory(&mut store, "memory")
         .context("missing driver memory")?;
@@ -479,16 +502,36 @@ fn profile_wasm(
     }
     let copy = &data[2097152..2097152 + size];
     let (observed, counted, _) = policy.execute(copy, invocation, &mut sites, false, &prefix)?;
-    ensure!(results == observed, "instrumentation changed results");
     let instructions: u64 = sites.iter().map(|s| s.hits).sum();
     let growth_bytes = sites.iter().filter_map(|s| s.growth_pages).sum::<u64>() * 65536;
     let digest = sha(bytes);
     let instrumented_sha256 = sha(copy);
+    let sites_len = sites.len() as u32;
+    let completed = (
+        COUNTED,
+        rows(&observed),
+        u32::from(results == observed),
+        sites_len,
+        0,
+    );
+    let action = step.call(&mut store, completed).map_err(fuel.on_error())?;
+    ensure!(
+        (sample && action == EPOCH) || (!sample && action == READY),
+        "instrumentation changed results"
+    );
     // Only the original module is sampled. Never sample the inserted probes.
-    let (sampling, stacks) = if sample {
+    let (sampling, stacks) = if action == EPOCH {
         let (actual, time, frames) =
             policy.execute(bytes, invocation, &mut sites, true, &prefix)?;
-        ensure!(actual == results, "sampling changed results");
+        let completed = (
+            EPOCH,
+            rows(&actual),
+            u32::from(actual == results),
+            sites_len,
+            frames.len() as u32,
+        );
+        let action = step.call(&mut store, completed).map_err(fuel.on_error())?;
+        ensure!(action == READY, "sampling changed results");
         (Some(time), frames)
     } else {
         (None, Vec::new())
