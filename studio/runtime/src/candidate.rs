@@ -1,6 +1,6 @@
 //! Narrow WASI adapter for an untrusted, user-built tool. No imports
 //! from the Worker. Only the trusted Worker frames the input and outputs.
-use super::{interpreter, Linker, Module, Store, StoreLimitsBuilder, INPUT, OUTPUT};
+use super::{interpreted_module, interpreter, Linker, Store, StoreLimitsBuilder, INPUT, OUTPUT};
 use wasmi::{Caller, Error, StoreLimits};
 
 #[path = "../../../src/compiler/hints/section.rs"]
@@ -486,7 +486,7 @@ pub(super) fn execute(
     require(
         code.len() <= 128 * 1024 && argc <= 64 && count <= max_outputs && (role <= 6 || report),
     )?;
-    let module = Module::new(&engine, &code[..])?;
+    let module = interpreted_module(&engine, &code)?;
     let mut state = Workspace {
         limits: StoreLimitsBuilder::new()
             .memory_size(16 << 20)
@@ -649,7 +649,7 @@ pub(super) fn execute(
     if role == 0 {
         for (index, (name, data)) in state.outputs.iter().enumerate() {
             if index == 0 || !name.ends_with(b".json") {
-                Module::new(&engine, &data[..])?;
+                interpreted_module(&engine, data)?;
                 if inspect {
                     section::inspect(data, |_| Ok(())).map_err(|e| Error::new(e.to_string()))?;
                 }

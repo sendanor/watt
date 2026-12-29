@@ -82,7 +82,8 @@ fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
         | WasmFeatures::MULTI_MEMORY;
     match profile {
         ExecutionProfile::Deterministic => {
-            base - WasmFeatures::RELAXED_SIMD - WasmFeatures::EXCEPTIONS
+            (base - WasmFeatures::RELAXED_SIMD - WasmFeatures::EXCEPTIONS)
+                | WasmFeatures::FUNCTION_REFERENCES
         }
         #[cfg(any(test, feature = "native-operator-profiles"))]
         ExecutionProfile::RelaxedSimd => {
@@ -196,10 +197,21 @@ pub(crate) fn validate_for_build(bytes: &[u8]) -> Result<()> {
     validate_build_with_profile(bytes, ExecutionProfile::Deterministic)
 }
 
+fn build_validator(profile: ExecutionProfile) -> Validator {
+    Validator::new_with_features(runtime_profile(profile) | WasmFeatures::EXCEPTIONS)
+}
+
 fn validate_build_with_profile(bytes: &[u8], profile: ExecutionProfile) -> Result<()> {
-    let base = runtime_profile(profile) | WasmFeatures::EXCEPTIONS;
-    let original = match Validator::new_with_features(base).validate_all(bytes) {
-        Ok(_) => return Ok(()),
+    validate_source(&mut build_validator(profile), bytes, profile).map(drop)
+}
+
+fn validate_source(
+    validator: &mut Validator,
+    bytes: &[u8],
+    profile: ExecutionProfile,
+) -> Result<wasmparser::types::Types> {
+    let original = match validator.validate_all(bytes) {
+        Ok(checked) => return Ok(checked),
         Err(error) => error,
     };
     let error = if profile == ExecutionProfile::Deterministic {
@@ -211,10 +223,12 @@ fn validate_build_with_profile(bytes: &[u8], profile: ExecutionProfile) -> Resul
                 offset,
             },
             Ok((true, None)) => {
-                match Validator::new_with_features(base | WasmFeatures::MEMORY64)
-                    .validate_all(bytes)
-                {
-                    Ok(_) => return Ok(()),
+                // Only the entry can own memory. Keep the successful
+                // validator for canonical signatures across this graph.
+                *validator =
+                    Validator::new_with_features(*validator.features() | WasmFeatures::MEMORY64);
+                match validator.validate_all(bytes) {
+                    Ok(checked) => return Ok(checked),
                     Err(error) => error.into(),
                 }
             }
@@ -224,6 +238,20 @@ fn validate_build_with_profile(bytes: &[u8], profile: ExecutionProfile) -> Resul
         original.into()
     };
     Err(error).context("invalid WebAssembly or unsupported C0 feature")
+}
+
+// A library cannot own or import memory. In particular a wide entry
+// cannot grant table64 to its dependencies. Check their ordinary build
+// profile first in that case, then use the same canonical type context.
+// Never replace a validator after publishing its canonical IDs.
+fn validate_library(validator: &mut Validator, bytes: &[u8]) -> Result<wasmparser::types::Types> {
+    if validator.features().contains(WasmFeatures::MEMORY64) {
+        validate_for_build(bytes)?;
+    }
+    validator
+        .validate_all(bytes)
+        .map_err(ValidationError::from)
+        .context("invalid WebAssembly or unsupported C0 feature")
 }
 
 #[derive(Clone)]
@@ -317,6 +345,7 @@ struct Linker<'a> {
     root: PathBuf,
     stack: Vec<PathBuf>,
     libraries: BTreeMap<PathBuf, Exports>,
+    validator: Option<Box<Validator>>,
     checking_types: bool,
     probes: Option<&'a mut source::coverage::Probes>,
     coverage_revision: Option<Sha256>,
@@ -1145,7 +1174,18 @@ impl Linker<'_> {
         } else {
             local_expansion
         };
-        if let Err(e) = validate_for_build(&source.wasm) {
+        // Reuse the canonical type context for the entire graph, including
+        // signature-only edges. Never compare two modules' local indices.
+        let profile = ExecutionProfile::Deterministic;
+        let validator = self
+            .validator
+            .get_or_insert_with(|| Box::new(build_validator(profile)));
+        let checked = if entry {
+            validate_source(validator, &source.wasm, profile)
+        } else {
+            validate_library(validator, &source.wasm)
+        }
+        .map_err(|e| {
             let at = e
                 .downcast_ref::<ValidationError>()
                 .and_then(|error| source::binary_location(&source.wat, &source.wasm, error.offset))
@@ -1153,8 +1193,10 @@ impl Linker<'_> {
             // Editor diagnostics map the expanded offset back to the original
             // buffer themselves. Render the original byte in the CLI message.
             let byte = location.map_or(at, |(_, expansion)| expansion.original(at));
-            return Err(e.context(source::expand::Located(at, format!("near byte {byte}"))));
-        }
+            e.context(source::expand::Located(at, format!("near byte {byte}")))
+        })?;
+        validator.reset();
+        let signature = |index| checked[checked.core_function_at(index)].unwrap_func();
         // Check type-only dependencies in a separate linker. Nothing emitted
         // during these checks may reserve a runtime function or import.
         if !source.type_imports.is_empty() {
@@ -1166,6 +1208,9 @@ impl Linker<'_> {
                 &mut *self
             } else {
                 isolated = Linker {
+                    // Share canonical type identities, never code, indices
+                    // or runtime bindings, with this signature-only graph.
+                    validator: self.validator.take(),
                     root: self.root.clone(),
                     outputs: self.outputs,
                     stack: self.stack.clone(),
@@ -1177,8 +1222,13 @@ impl Linker<'_> {
                 &mut isolated
             };
             for edge in source.type_imports {
+                ensure!(
+                    (edge.type_index as usize) < checked.type_count(),
+                    "missing function type"
+                );
+                let id = checked.core_type_at(edge.type_index).unwrap_sub();
                 checker
-                    .resolve(path, &edge.module, &edge.name, &edge.signature)
+                    .resolve(path, &edge.module, &edge.name, checked[id].unwrap_func())
                     .with_context(|| {
                         source::expand::Located(
                             edge.span.start,
@@ -1191,6 +1241,7 @@ impl Linker<'_> {
             }
             if isolated_root {
                 checker.check_library_effects()?;
+                self.validator = checker.validator.take();
             }
         }
         let mut types: Vec<FuncType> = Vec::new();
@@ -1258,12 +1309,7 @@ impl Linker<'_> {
         let mut functions = vec![0; import_count as usize];
         for (span, index, module, name) in edges {
             functions[index as usize] = self
-                .resolve(
-                    path,
-                    module,
-                    name,
-                    &types[signatures[index as usize] as usize],
-                )
+                .resolve(path, module, name, signature(index))
                 .with_context(|| {
                     source::expand::Located(
                         span.start,
@@ -1467,7 +1513,7 @@ impl Linker<'_> {
                 (
                     name.to_owned(),
                     Function {
-                        signature: types[signatures[i as usize] as usize].clone(),
+                        signature: signature(i).clone(),
                         index: map.function_index(i),
                     },
                 )

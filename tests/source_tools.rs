@@ -4181,6 +4181,14 @@ fn vector_results_do_not_hide_an_unsupported_synthesized_signature() {
     p.cli(&build, 0);
     let previous = p.read("mixed.wasm");
 
+    // Both results are supported by C0, including the non-null reference.
+    p.put(
+        "mixed.wat",
+        "(module (func try_table (result v128 (ref func)) unreachable end drop drop))",
+    );
+    assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
+    p.cli(&["check", "mixed.wat"], 0);
+
     // Both results share an implicit function type. A supported first result
     // must not hide the source location of the second, unsupported result.
     for (mixed, operand, reason) in [
@@ -4195,9 +4203,9 @@ fn vector_results_do_not_hide_an_unsupported_synthesized_signature() {
             "heap types not supported without the gc feature",
         ),
         (
-            "(module (func try_table (result v128 (ref func)) unreachable end drop drop))",
-            "(ref func)",
-            "function references required for non-nullable types",
+            "(module (func try_table (result (ref func) (ref any)) unreachable end drop drop))",
+            "(ref any)",
+            "heap types not supported without the gc feature",
         ),
     ] {
         wasmparser::validate(&wat::parse_str(mixed).unwrap()).unwrap();

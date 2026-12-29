@@ -31,7 +31,13 @@ impl Body {
                 self.calls.push(function_index);
                 return;
             }
-            // TODO WATT-061 Resolve typed reference calls and account for all reachable effects.
+            // TODO WATT-061 Verify typed dispatch preserves the conservative indirect effect closure.
+            CallRef { .. } | ReturnCallRef { .. } => {
+                // The operand is a reference. Only an actual table
+                // instruction used to obtain it incurs a table effect.
+                self.indirect = true;
+                &["indirect"]
+            }
             CallIndirect { .. } | ReturnCallIndirect { .. } => {
                 self.indirect = true;
                 &["indirect", "table.read"]

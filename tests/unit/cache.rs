@@ -38,7 +38,7 @@ fn bounded_eviction_and_recency() -> Result<()> {
 }
 
 #[test]
-fn engines_support_external_values_without_typed_calls_gc_or_relaxed_simd() -> Result<()> {
+fn engines_support_typed_and_external_values_without_gc_or_relaxed_simd() -> Result<()> {
     use wasmtime::{ExternRef, Instance, Rooted};
     type External = Option<Rooted<ExternRef>>;
 

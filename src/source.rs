@@ -42,7 +42,7 @@ pub struct Inline {
 pub struct TypeImport {
     pub module: String,
     pub name: String,
-    pub signature: wasmparser::FuncType,
+    pub type_index: u32,
     pub span: Span,
 }
 
@@ -276,7 +276,7 @@ impl<'a> Form<'a> {
         })?)
     }
 
-    fn type_import(&self, span: Span) -> Result<TypeImport> {
+    fn type_import(&self, span: Span, type_index: u32) -> Result<TypeImport> {
         let [_, module, name, decl] = self.children.as_slice() else {
             bail!("malformed type import");
         };
@@ -284,11 +284,16 @@ impl<'a> Form<'a> {
             matches!(decl.children.as_slice(), [_, id, func] if id.text.starts_with('$') && func.head() == "func"),
             "import-source supports only functions or explicit function types"
         );
+        // Keep syntax errors at the import. Resolving names here would
+        // discard the module's type namespace, including earlier imports.
+        let text = format!("(module {})", decl.text);
+        let buffer = wast::parser::ParseBuffer::new(&text)?;
+        wast::parser::parse::<wast::Wat>(&buffer)?;
         Ok(TypeImport {
             span,
             module: module.string()?,
             name: name.string()?,
-            signature: decl.isolated_signature()?,
+            type_index,
         })
     }
 
@@ -803,11 +808,15 @@ fn parse_module(
     let mut rules = BTreeMap::new();
     let mut imports = BTreeMap::new();
     let mut type_imports = Vec::new();
+    // wast appends synthesized signatures after explicit type declarations.
+    // Each type-only import leaves its inner type in the same index space.
+    let mut declared_types = 0;
     let mut function = 0;
     let positions = Positions::new(source);
     // Blank extensions in place so WAT diagnostics retain original byte offsets.
     for field in &module.children[1..] {
         match field.head() {
+            "type" => declared_types += 1,
             "import-source" | "import" => {
                 let is_func = field.children.get(3).is_some_and(|n| n.head() == "func");
                 if field.head() == "import-source" {
@@ -815,9 +824,14 @@ fn parse_module(
                     if let Some(decl) = field.children.get(3).filter(|n| n.head() == "type") {
                         // Signature parsing uses a synthetic module. Its offsets do
                         // not belong to this file, so keep the enclosing import.
-                        type_imports.push(field.type_import(span.clone()).with_context(|| {
-                            expand::Located(span.start, display(&span).to_string())
-                        })?);
+                        type_imports.push(
+                            field
+                                .type_import(span.clone(), declared_types)
+                                .with_context(|| {
+                                    expand::Located(span.start, display(&span).to_string())
+                                })?,
+                        );
+                        declared_types += 1;
                         // Preserve the inner WAT type and its original offsets.
                         blank(&mut wat[span.start..decl.start]);
                         blank(&mut wat[decl.start + decl.text.len()..span.end]);
@@ -1044,15 +1058,18 @@ fn local_type_location(
 // A suite still needs scalar values for every argument and result.
 fn unsupported_reference(ty: wasmparser::RefType) -> bool {
     use wasmparser::RefType;
-    !matches!(
-        ty,
-        RefType::FUNCREF
-            | RefType::EXTERNREF
-            | RefType::EXNREF
-            | RefType::EXN
-            | RefType::NULLEXNREF
-            | RefType::NOEXN
-    )
+    !ty.is_concrete_type_ref()
+        && !matches!(
+            ty,
+            RefType::FUNCREF
+                | RefType::FUNC
+                | RefType::EXTERNREF
+                | RefType::EXTERN
+                | RefType::EXNREF
+                | RefType::EXN
+                | RefType::NULLEXNREF
+                | RefType::NOEXN
+        )
 }
 
 // Parameter slots precede results in the binary and the source declaration.

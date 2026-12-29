@@ -972,11 +972,20 @@ fn compiler_source_lines() -> Result<()> {
         r#"(module (import-source "provider.watt" "get" (func $get (result funcref)))
           (table 1 externref) (elem $empty externref (ref.null extern))
           (func i32.const 0 i32.const 0 i32.const 1 table.init $empty call $get drop))"#,
-    ] {
+    ]
+    .into_iter()
+    .chain(include_str!("typed-references/ordinary.txt").lines())
+    .chain([
+        include_str!("typed-references/calls.wat.txt"),
+        include_str!("typed-references/branches.wat.txt"),
+    ])
+    {
         run(wat, &["mapped", "input.watt", "-o", "output.wasm"], 0, Host::Normal)?;
     }
     for wat in include_str!("references/invalid.txt")
         .lines()
+        .chain(include_str!("typed-references/invalid.txt").lines())
+        .chain(include_str!("typed-references/invalid-branches.txt").lines())
         .chain(include_str!("references/disabled.txt").lines())
         .chain([
             "(module (func (param funcref)) (func ref.null extern call 0))",
@@ -4993,6 +5002,143 @@ fn check_profile_hints(store: &mut Store<()>, driver: &wasmtime::Instance) -> Re
     Ok(())
 }
 
+fn check_typed_profile(store: &mut Store<()>, driver: &wasmtime::Instance) -> Result<()> {
+    use wasmparser::{Operator, Parser, Payload};
+
+    // Type 128 and both padded label indices occupy two bytes. In the
+    // trace copy the tick import moves the initializer target 127 to 128.
+    let text = include_str!("typed-references/profile.wat.txt")
+        .replacen(
+            "(module",
+            &format!("(module {}", "(type (func))".repeat(128)),
+            1,
+        )
+        .replacen(
+            "(func $value",
+            &format!("{}(func $value", "(func)".repeat(127)),
+            1,
+        )
+        .replace("br_on_null $missing", "br_on_null $missing nop")
+        .replace("br_on_non_null $ready", "br_on_non_null $ready nop");
+    let mut input = wat::parse_str(text)?;
+    for op in [0xd5, 0xd6] {
+        let at = input.windows(3).position(|w| w == [op, 0, 1]).unwrap();
+        input[at + 1..at + 3].copy_from_slice(&[0x80, 0]);
+    }
+    for op in [0x14, 0x15] {
+        assert!(input.windows(3).any(|w| w == [op, 0x80, 1]));
+    }
+    let allowed = wasmtime::WasmFeatures::WASM2
+        | wasmtime::WasmFeatures::FUNCTION_REFERENCES
+        | wasmtime::WasmFeatures::TAIL_CALL
+        | wasmtime::WasmFeatures::EXTENDED_CONST
+        | wasmtime::WasmFeatures::MULTI_MEMORY;
+    let engine = Engine::new(
+        wasmtime::Config::new()
+            .wasm_features(wasmtime::WasmFeatures::all() - allowed, false)
+            .wasm_features(allowed, true)
+            .wasm_branch_hinting(false)
+            .consume_fuel(true),
+    )?;
+    Module::validate(&engine, &input)?;
+    let mut offsets = vec![];
+    for payload in Parser::new(0).parse_all(&input) {
+        if let Payload::CodeSectionEntry(body) = payload? {
+            for item in body.get_operators_reader()?.into_iter_with_offsets() {
+                let (op, at) = item?;
+                if !matches!(op, Operator::End | Operator::Else) {
+                    offsets.push(at);
+                }
+            }
+        }
+    }
+    assert_eq!(offsets.len(), 22);
+    let arena = driver.get_memory(&mut *store, "memory").unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.func_wrap(
+        "watt",
+        "tick",
+        |mut caller: wasmtime::Caller<'_, Vec<i32>>, id: i32| {
+            caller.data_mut().push(id);
+        },
+    )?;
+    let mut bad = input.clone();
+    let select = bad
+        .windows(5)
+        .position(|w| w == [0x1c, 1, 0x63, 0x80, 1])
+        .unwrap();
+    bad[select + 1] = 2;
+    assert!(Module::validate(&engine, &bad).is_err());
+    for mode in ["instrument", "trace"] {
+        let rewrite = driver.get_typed_func::<u32, u32>(&mut *store, mode)?;
+        arena.write(&mut *store, 0, &bad)?;
+        assert!(rewrite.call(&mut *store, bad.len() as u32).is_err());
+        assert_eq!(&arena.data(&*store)[..bad.len()], bad);
+        arena.write(&mut *store, 0, &input)?;
+        let n = rewrite.call(&mut *store, input.len() as u32)? as usize;
+        let bytes = arena.data(&*store);
+        assert_eq!(&bytes[..input.len()], input);
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        assert_eq!(word(4_001_200), offsets.len());
+        for (i, &offset) in offsets.iter().enumerate() {
+            assert_eq!(word(1_048_576 + 16 * i + 4), offset);
+        }
+        let copy = Module::new(&engine, &bytes[2_097_152..2_097_152 + n])?;
+        let mut observer = Store::new(&engine, Vec::<i32>::new());
+        observer.set_fuel(1_000_000)?;
+        let instance = linker.instantiate(&mut observer, &copy)?;
+        let main = instance.get_typed_func::<(), i32>(&mut observer, "main")?;
+        assert_eq!(main.call(&mut observer, ())?, 42);
+        if mode == "trace" {
+            // call_ref at 12 suspends main, return_call_ref at 3 replaces
+            // the tail frame. Only the two ordinary calls emit returns.
+            assert_eq!(
+                observer.data(),
+                &[
+                    4,
+                    5,
+                    6,
+                    7,
+                    8,
+                    9,
+                    10,
+                    16384 + 12,
+                    0,
+                    32768,
+                    13,
+                    14,
+                    15,
+                    16,
+                    17,
+                    18,
+                    19,
+                    16384 + 20,
+                    1,
+                    2,
+                    3,
+                    0,
+                    32768,
+                    21,
+                ]
+            );
+        } else {
+            assert!(observer.data().is_empty());
+            for (i, offset) in offsets.iter().enumerate() {
+                let hits = instance
+                    .get_global(&mut observer, &format!("__watt_hits_{offset}"))
+                    .unwrap();
+                let count = match i {
+                    0 => 2,
+                    11 => 0,
+                    _ => 1,
+                };
+                assert_eq!(hits.get(&mut observer).i64(), Some(count), "site {i}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn measurement_driver_source_lines() -> Result<()> {
     let source = include_str!("../bootstrap/measure.watt");
@@ -5245,6 +5391,7 @@ fn measurement_driver_source_lines() -> Result<()> {
     }
     assert_eq!(capture.call(&mut store, (3, 1))?, 1);
     check_profile_hints(&mut store, &driver)?;
+    check_typed_profile(&mut store, &driver)?;
     let trace = driver.get_typed_func::<u32, u32>(&mut store, "trace")?;
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
     let recursive = wat::parse_str(

@@ -58,7 +58,7 @@ pub enum Workspace<'a> {
 // WATT-142 Keep this native profile independent of the Studio interpreter.
 // Pin the execution feature set independently of Wasmtime defaults and keep
 // raw binary loads under the same proposal gates as the source validator.
-// Typed references and standard exceptions require their own accepted gates.
+// Typed calls use the native deterministic profile. Operator grants remain separate.
 pub(crate) fn runtime_config() -> Config {
     runtime_config_for(ExecutionProfile::Deterministic)
 }
@@ -68,7 +68,9 @@ fn runtime_config_for(profile: ExecutionProfile) -> Config {
     let base =
         Features::WASM2 | Features::TAIL_CALL | Features::EXTENDED_CONST | Features::MULTI_MEMORY;
     let allowed = match profile {
-        ExecutionProfile::Deterministic => base - Features::RELAXED_SIMD - Features::EXCEPTIONS,
+        ExecutionProfile::Deterministic => {
+            (base - Features::RELAXED_SIMD - Features::EXCEPTIONS) | Features::FUNCTION_REFERENCES
+        }
         #[cfg(any(test, feature = "native-operator-profiles"))]
         ExecutionProfile::RelaxedSimd => (base - Features::EXCEPTIONS) | Features::RELAXED_SIMD,
         #[cfg(any(test, feature = "native-operator-profiles"))]

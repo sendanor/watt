@@ -1,0 +1,24 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (type $Reply (func (result i32)))
+  (table $slot 1 1 (ref $Reply) (ref.func $value))
+  (global $fallback (ref null $Reply) (ref.func $value))
+  (elem declare (ref $Reply) (ref.func $value))
+  (func $value (type $Reply) i32.const 21)
+  (func $tail (result i32)
+    i32.const 0 table.get $slot return_call_ref $Reply)
+  (func (export "main") (result i32)
+    (local $chosen (ref null $Reply))
+    block $ready (result (ref $Reply))
+      ref.null $Reply global.get $fallback i32.const 0
+      select (result (ref null $Reply))
+      local.tee $chosen br_on_non_null $ready
+      unreachable
+    end
+    call_ref $Reply
+    block $missing
+      local.get $chosen br_on_null $missing drop
+    end
+    local.get $chosen ref.as_non_null drop
+    call $tail i32.add))

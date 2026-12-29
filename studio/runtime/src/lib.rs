@@ -196,11 +196,11 @@ pub extern "C" fn execute(module: usize, tests: usize, mode: u32) -> usize {
         let (source, rest) = bytes.split_at(module);
         let (suite_bytes, command) = rest.split_at(tests);
         let engine = interpreter();
-        let module = Module::new(&engine, source)?;
+        let module = interpreted_module(&engine, source)?;
         let suite = if suite_bytes.is_empty() {
             None
         } else {
-            Some(Module::new(&engine, suite_bytes)?)
+            Some(interpreted_module(&engine, suite_bytes)?)
         };
         let mut rules = Policy::default();
         if let Some(tests) = &suite {
@@ -232,7 +232,7 @@ pub extern "C" fn execute(module: usize, tests: usize, mode: u32) -> usize {
         if !coverage {
             return Ok(Some(actual));
         }
-        let copy = Module::new(&engine, command)?;
+        let copy = interpreted_module(&engine, command)?;
         // Ignore lookalike exports already present in the production module.
         let used: BTreeSet<_> = module
             .exports()
@@ -465,7 +465,7 @@ fn prepare_profile(size: usize, iterations: u32, prefix: usize, name_size: Optio
         };
         let name = std::str::from_utf8(name)?;
         let engine = interpreter();
-        let module = Module::new(&engine, binary)?;
+        let module = interpreted_module(&engine, binary)?;
         let Some(wasmi::ExternType::Func(ty)) = module.get_export(name) else {
             return Err("Missing profile export".into());
         };
@@ -656,7 +656,7 @@ pub extern "C" fn evaluate(check: bool) -> usize {
     use serde_json::json;
     let result = INPUT.with_borrow(|bytes| -> Result<_, Box<dyn std::error::Error>> {
         let engine = interpreter();
-        let module = Module::new(&engine, bytes.as_slice())?;
+        let module = interpreted_module(&engine, bytes)?;
         let (mut store, instance, _) = fresh(&engine, &module, 1_000_000)?;
         let main = instance.get_func(&store, "main").ok_or("Missing main")?;
         let signature = main.ty(&store);
@@ -864,6 +864,32 @@ fn run(
         "OK".into()
     } else {
         values.join(" ")
+    })
+}
+
+// Wasmi 0.46.0 cannot execute typed function references. Distinguish a
+// valid typed module from malformed input only on rejection. No fallback
+// engine runs user code, and ordinary calls still validate just once.
+fn interpreted_module(engine: &Engine, bytes: &[u8]) -> Result<Module, wasmi::Error> {
+    use wasmparser::{Validator, WasmFeatures};
+
+    Module::new(engine, bytes).map_err(|error| {
+        let base = WasmFeatures::WASM2
+            | WasmFeatures::MULTI_MEMORY
+            | WasmFeatures::EXTENDED_CONST
+            | WasmFeatures::TAIL_CALL;
+        if Validator::new_with_features(base | WasmFeatures::FUNCTION_REFERENCES)
+            .validate_all(bytes)
+            .is_ok()
+            && Validator::new_with_features(base)
+                .validate_all(bytes)
+                .is_err()
+        {
+            return wasmi::Error::new(
+                "WATT Studio's Wasmi 0.46.0 interpreter does not support typed function references",
+            );
+        }
+        error
     })
 }
 
