@@ -653,20 +653,42 @@ fn broker_withholds_sealed_chunks_until_the_reservation_is_released() -> Result<
     };
     let gate = std::fs::File::open(f.root.0.join("ledger/gate"))?;
     gate.lock()?;
-    let Err(error) = b.dispatch(&session, get()) else {
-        panic!("early product read")
-    };
-    assert_eq!(
-        error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
-        Some(std::io::ErrorKind::WouldBlock)
-    );
-    assert!(b.projects["read"].reservations.contains_key(&job));
+    for request in [
+        Request::Status { job: job.clone() },
+        Request::Result { job: job.clone() },
+        Request::List { job: job.clone() },
+        get(),
+    ] {
+        let started = Instant::now();
+        let Err(error) = b.dispatch(&session, request) else {
+            panic!("published before durable reservation retirement");
+        };
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::WouldBlock)
+        );
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(b.projects["read"].reservations.contains_key(&job));
+    }
     drop(gate);
     let Response::Get { bytes, .. } = b.dispatch(&session, get())? else {
         panic!("missing product")
     };
     assert_eq!(bytes, b"PASS");
     assert!(b.projects["read"].reservations.is_empty());
+    assert!(matches!(
+        b.dispatch(&session, Request::Status { job: job.clone() })?,
+        Response::Status {
+            status: Status::Succeeded,
+            ..
+        }
+    ));
+    assert!(
+        matches!(b.dispatch(&session, Request::Result { job: job.clone() })?,
+        Response::Result { receipt } if receipt.status == Status::Succeeded)
+    );
+    assert!(matches!(b.dispatch(&session, Request::List { job })?,
+        Response::List { artifacts, .. } if artifacts.iter().any(|a| a.name == "stdout")));
     Ok(())
 }
 
@@ -1017,7 +1039,7 @@ fn queued_admission_wait_deadline_retires_only_its_ticket() -> Result<()> {
     // sleep for the configured deadline or run even the sealed fixture.
     let expired = project.limits.time + Duration::from_secs(1);
     project.pending.as_mut().unwrap().since = std::time::Instant::now() - expired;
-    broker.advance_pending(&session, &fixture.available())?;
+    broker.maintain_pending(|| anyhow::bail!("expired queue must not observe"))?;
     let project = broker.projects.get_mut("queued").unwrap();
     let receipt = project.result(job)?;
     assert_eq!(receipt.status, Status::Failed);
@@ -1065,12 +1087,29 @@ fn queued_owner_revocation_or_cancellation_removes_start_authority_before_releas
         assert!(b.advance_pending(&other, &f.available()).is_err());
         let gate = fs::File::open(f.root.0.join("ledger/gate"))?;
         gate.lock()?;
+        let parked = fs::read(f.root.0.join("ledger/ledger"))?;
+        let error = b
+            .maintain_pending(|| anyhow::bail!("malformed host sample"))
+            .unwrap_err();
+        assert!(error.is::<PendingObservationFailure>());
+        assert!(matches!(
+            b.dispatch(&other, Request::Status { job: id.clone() })?,
+            Response::Status {
+                status: Status::Queued,
+                ..
+            }
+        ));
+        assert_eq!(fs::read(f.root.0.join("ledger/ledger"))?, parked);
+        assert!(b
+            .dispatch(&other, Request::Result { job: id.clone() })
+            .is_err());
         if revoke {
             b.revoke(&owner)?;
         } else {
-            assert!(b
-                .dispatch(&owner, Request::Cancel { job: id.clone() })
-                .is_err());
+            let Err(error) = b.dispatch(&owner, Request::Cancel { job: id.clone() }) else {
+                anyhow::bail!("published cancellation before durable retirement");
+            };
+            assert!(error.is::<crate::build_jobs::Unconfirmed>());
         }
         let project = &b.projects["work"];
         assert!(project.pending.is_none());
@@ -1079,6 +1118,7 @@ fn queued_owner_revocation_or_cancellation_removes_start_authority_before_releas
         assert!(project.completed(&id).is_err());
         assert!(!scratch.join("input").exists());
         assert!(scratch.is_dir());
+        b.maintain_pending(|| anyhow::bail!("retired queue must not observe"))?;
         drop(gate);
         b.reap_finished()?;
         assert!(!scratch.exists());

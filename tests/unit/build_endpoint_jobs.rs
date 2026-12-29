@@ -187,6 +187,8 @@ printf '\000asm\001\000\000\000' > "$7"
         cli.send(frontend::command(&args)?.context("expected job request")?)
     };
     let headroom = AtomicBool::new(true);
+    let observed_exhaustion = AtomicBool::new(false);
+    let malformed = AtomicBool::new(false);
     let mut exercise = || -> Result<()> {
         // The request fits, but its identity would exceed the client's
         // frame. Reject before acquiring a lease or creating any scratch.
@@ -213,6 +215,7 @@ printf '\000asm\001\000\000\000' > "$7"
         let mut lease = pool
             .try_start(blocker, &available())?
             .context("start blocker")?;
+        malformed.store(true, Ordering::Release);
         let first = send("submit --source app.watt --recipe build")?;
         let cancelled = first["identity"]["job"]
             .as_str()
@@ -232,6 +235,7 @@ printf '\000asm\001\000\000\000' > "$7"
         assert_eq!(retired["receipt"]["identity"], first["identity"]);
         assert!(retired["receipt"]["queued_for"].is_object());
         assert!(!base.join("jobs").join(cancelled).exists());
+        malformed.store(false, Ordering::Release);
         let submitted = send("submit --source app.watt --recipe build")?;
         let identity = &submitted["identity"];
         let job = identity["job"].as_str().context("missing job")?;
@@ -248,6 +252,13 @@ printf '\000asm\001\000\000\000' > "$7"
         // Even after the conflicting holder releases, temporarily exhausted
         // live resources must preserve the ticket rather than start or retry.
         headroom.store(false, Ordering::Release);
+        // The previous tick may have already observed spare capacity.
+        // Release the blocker only after a fresh, empty observation.
+        let deadline = Instant::now() + settings.timeout;
+        while !observed_exhaustion.load(Ordering::Acquire) {
+            ensure!(Instant::now() < deadline, "missing empty host observation");
+            thread::sleep(Duration::from_millis(2));
+        }
         lease.release()?;
         assert_eq!(send(&status)?["status"], "Queued");
         assert!(!scratch.join("input").exists());
@@ -351,12 +362,18 @@ printf '\000asm\001\000\000\000' > "$7"
     thread::scope(|scope| {
         let (stop, rx) = mpsc::channel::<()>();
         let headroom = &headroom;
+        let observed_exhaustion = &observed_exhaustion;
+        let malformed = &malformed;
         let host = scope.spawn(move || -> Result<()> {
             while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(2)) {
-                endpoint.tick(&mut broker, &session, &policy, || {
+                let outcome = endpoint.tick(&mut broker, &session, &policy, || {
+                    if malformed.load(Ordering::Acquire) {
+                        anyhow::bail!("malformed host sample");
+                    }
                     Ok(if headroom.load(Ordering::Acquire) {
                         available()
                     } else {
+                        observed_exhaustion.store(true, Ordering::Release);
                         Available {
                             tasks: 0,
                             cpus: [].into(),
@@ -364,7 +381,10 @@ printf '\000asm\001\000\000\000' > "$7"
                             disk: 0,
                         }
                     })
-                })?;
+                });
+                if let Err(error) = outcome {
+                    assert!(error.is::<crate::build_jobs::broker::PendingObservationFailure>());
+                }
             }
             // A buffered reply and a queued connection both predate revocation.
             // Neither may advance on a denied maintenance turn.
