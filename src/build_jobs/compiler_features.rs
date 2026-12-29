@@ -457,6 +457,21 @@ impl Selection {
         Ok(result)
     }
 
+    // The local worker can run exactly one target, even though a
+    // registered compiler feature may select several Cargo objects.
+    fn single_rust_dispatch(
+        &self,
+        candidate: &Identity,
+        artifacts: &[RustArtifact],
+    ) -> io::Result<RustInvocation> {
+        let [invocation]: [RustInvocation; 1] = self
+            .rust_dispatch(candidate, artifacts)
+            .map_err(|_| invalid("compiler feature object mismatch"))?
+            .try_into()
+            .map_err(|_| invalid("expected one Rust target"))?;
+        Ok(invocation)
+    }
+
     /// Verify the selected feature's *complete* result, not a full coverage gate.
     /// The caller verifies actual artifact bytes/digests and receipt provenance.
     pub fn verify_result(
@@ -730,11 +745,8 @@ impl RustTarget {
             .registry
             .select(id, candidate, candidate, &inventory, job)
             .map_err(|_| invalid("unavailable compiler feature cases"))?;
-        let [invocation]: [RustInvocation; 1] = selection
-            .rust_dispatch(candidate, std::slice::from_ref(&self.artifact))
-            .map_err(|_| invalid("compiler feature object mismatch"))?
-            .try_into()
-            .map_err(|_| invalid("expected one Rust target"))?;
+        let invocation =
+            selection.single_rust_dispatch(candidate, std::slice::from_ref(&self.artifact))?;
         Ok(BoundRust {
             target: self.clone(),
             selection,
@@ -882,6 +894,17 @@ impl BoundRust {
     }
 }
 
+fn coverage_result(result: &CaseResult) -> coverage::CaseResult {
+    coverage::CaseResult {
+        case: coverage_case(&result.case),
+        outcome: match result.status {
+            CaseStatus::Passed => coverage::Outcome::Passed,
+            CaseStatus::Failed => coverage::Outcome::Failed,
+            CaseStatus::Cancelled => coverage::Outcome::Cancelled,
+        },
+    }
+}
+
 fn coverage_case(case: &Case) -> coverage::Case {
     coverage::Case {
         phase: coverage::Phase::Rust,
@@ -928,17 +951,7 @@ impl RustProfiles {
         results: &[CaseResult],
         check: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<coverage::Verified> {
-        let results = results
-            .iter()
-            .map(|result| coverage::CaseResult {
-                case: coverage_case(&result.case),
-                outcome: match result.status {
-                    CaseStatus::Passed => coverage::Outcome::Passed,
-                    CaseStatus::Failed => coverage::Outcome::Failed,
-                    CaseStatus::Cancelled => coverage::Outcome::Cancelled,
-                },
-            })
-            .collect();
+        let results = results.iter().map(coverage_result).collect();
         let execution = self.directory.capture(
             &self.expected,
             &self.execution,
@@ -1180,14 +1193,28 @@ impl SavedFeature {
         {
             return Err(invalid("saved suite job identity mismatch"));
         }
+        let selection = self.select_inventory(identity, &self.order)?;
+        Ok(BoundSavedFeature {
+            selection,
+            order: self.order.clone(),
+        })
+    }
+
+    // Bind the report bytes in export order, but check the full set of
+    // exported cases against the registered suite before accepting it.
+    fn select_inventory(
+        &self,
+        identity: &super::Identity,
+        order: &[(Case, String)],
+    ) -> io::Result<Selection> {
+        let candidate = &self.registry.candidate;
         let mut report = Sha256::new();
-        let mut inventory = Vec::with_capacity(self.order.len());
-        for (case, line) in self.order.iter() {
+        let mut inventory = Vec::with_capacity(order.len());
+        for (case, line) in order {
             report.update(line.as_bytes());
             inventory.push(case.clone());
         }
-        let selection = self
-            .registry
+        self.registry
             .select(
                 &saved_id(),
                 candidate,
@@ -1195,11 +1222,7 @@ impl SavedFeature {
                 &inventory,
                 saved_job(identity, report.finalize().into())?,
             )
-            .map_err(|_| invalid("saved suite selection mismatch"))?;
-        Ok(BoundSavedFeature {
-            selection,
-            order: self.order.clone(),
-        })
+            .map_err(|_| invalid("saved suite selection mismatch"))
     }
 }
 
@@ -1358,6 +1381,22 @@ mod tests {
                 inventory: vec![case.name.clone(), "unrelated".into()],
             })
             .collect::<Vec<_>>();
+        // A missing object and a valid two-object plan are distinct
+        // refusals. Neither may dispatch just the first executable.
+        assert_eq!(
+            selected
+                .single_rust_dispatch(&identity, &objects[..1])
+                .unwrap_err()
+                .to_string(),
+            "compiler feature object mismatch"
+        );
+        assert_eq!(
+            selected
+                .single_rust_dispatch(&identity, &objects)
+                .unwrap_err()
+                .to_string(),
+            "expected one Rust target"
+        );
         let plan = selected.rust_dispatch(&identity, &objects).unwrap();
         assert_eq!(
             plan.iter().map(RustInvocation::target).collect::<Vec<_>>(),
@@ -1645,6 +1684,23 @@ mod tests {
             ),
             Err(Error::MissingCase)
         );
+        // A failure and a cancellation both block success, but remain
+        // distinguishable in the native coverage handoff.
+        let rust = cases.iter().find(|r| r.case.phase == Phase::Rust).unwrap();
+        for (status, outcome) in [
+            (CaseStatus::Passed, coverage::Outcome::Passed),
+            (CaseStatus::Failed, coverage::Outcome::Failed),
+            (CaseStatus::Cancelled, coverage::Outcome::Cancelled),
+        ] {
+            let result = coverage_result(&CaseResult {
+                case: rust.case.clone(),
+                status,
+            });
+            assert_eq!(result.outcome, outcome);
+            assert_eq!(result.case.phase, coverage::Phase::Rust);
+            assert_eq!(result.case.target, rust.case.target);
+            assert_eq!(result.case.name, rust.case.name);
+        }
         let mut c = cases.clone();
         c.push(c[0].clone());
         assert_eq!(
@@ -1753,6 +1809,17 @@ mod tests {
         assert!(SavedFeature::discover("", [0xab; 32], snapshot, &suite, &target, 2).is_err());
         let feature = discover(&suite, &target, 2).unwrap();
         let request = saved_request(&suite, &target);
+        let partial =
+            wat::parse_str(r#"(module (func (export "test_zλ") (result i32) i32.const 1))"#)
+                .unwrap();
+        let inventory = saved_inventory(&partial, 2).unwrap();
+        assert_eq!(
+            feature
+                .select_inventory(&request, &inventory)
+                .unwrap_err()
+                .to_string(),
+            "saved suite selection mismatch"
+        );
         let bound = feature.bind(&request).unwrap();
         let pass = "PASS test_zλ (1)\nPASS test_a\\n (1)\n".as_bytes();
         bound.verify(&request, pass).unwrap();

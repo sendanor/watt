@@ -40,9 +40,10 @@ fn uid() -> Result<u32> {
     Ok(fs::metadata("/proc/self")?.uid())
 }
 fn deadline(time: Duration) -> Result<Instant> {
-    Instant::now()
-        .checked_add(time)
-        .ok_or_else(|| invalid("supervisor deadline overflow"))
+    deadline_from(Instant::now(), time, "supervisor deadline overflow")
+}
+fn deadline_from(start: Instant, time: Duration, error: &str) -> Result<Instant> {
+    start.checked_add(time).ok_or_else(|| invalid(error))
 }
 const CONTROL_OUTPUT: u64 = 64 << 10; // protocol metadata, not program-output allowance
 
@@ -415,6 +416,10 @@ fn reap_helper(child: &mut Child, grace: Duration) {
         }
     }
 }
+fn take_pipe<T>(pipe: &mut Option<T>, error: &str) -> Result<T> {
+    pipe.take().ok_or_else(|| invalid(error))
+}
+
 fn command(
     tool: &Tool,
     runtime: &Path,
@@ -437,10 +442,7 @@ fn command(
         .stderr(Stdio::null())
         .spawn()?;
     let result = (|| -> Result<_> {
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| invalid("missing manager output pipe"))?;
+        let mut stdout = take_pipe(&mut child.stdout, "missing manager output pipe")?;
         let flags = rustix::fs::fcntl_getfl(&stdout)?;
         rustix::fs::fcntl_setfl(&stdout, flags | rustix::fs::OFlags::NONBLOCK)?;
         let mut data = Vec::new();
@@ -535,6 +537,12 @@ fn number(s: &str) -> Result<u64> {
     s.parse()
         .map_err(|_| invalid("invalid cgroup numeric value"))
 }
+fn scaled_time(digits: &str, scale: u64, error: &str) -> Result<u64> {
+    number(digits)?
+        .checked_mul(scale)
+        .ok_or_else(|| invalid(error))
+}
+
 fn timespan(value: &str) -> Result<u64> {
     let mut total = 0u64;
     for part in value.split_ascii_whitespace() {
@@ -552,18 +560,14 @@ fn timespan(value: &str) -> Result<u64> {
             _ => return Err(invalid("unsupported manager timespan")),
         };
         let (whole, frac) = n.split_once('.').unwrap_or((n, ""));
-        let mut count = number(whole)?
-            .checked_mul(scale)
-            .ok_or_else(|| invalid("manager timespan overflow"))?;
+        let mut count = scaled_time(whole, scale, "manager timespan overflow")?;
         if !frac.is_empty() {
             require(
                 frac.len() <= 6 && frac.bytes().all(|b| b.is_ascii_digit()),
                 "invalid manager fraction",
             )?;
             let divisor = 10u64.pow(frac.len() as u32);
-            let value = number(frac)?
-                .checked_mul(scale)
-                .ok_or_else(|| invalid("manager fraction overflow"))?;
+            let value = scaled_time(frac, scale, "manager fraction overflow")?;
             require(value % divisor == 0, "inexact manager timespan")?;
             count = count
                 .checked_add(value / divisor)
@@ -683,7 +687,10 @@ fn check_peer(stream: &UnixStream, expected: u32) -> Result<()> {
 // A transient service inherits the user manager's CPU set by default.
 // Copy the launch thread's reservation explicitly, then check the gate.
 fn affinity(process: &str) -> Result<String> {
-    let status = fs::read_to_string(format!("/proc/{process}/status"))?;
+    parse_affinity(&fs::read_to_string(format!("/proc/{process}/status"))?)
+}
+
+fn parse_affinity(status: &str) -> Result<String> {
     let cpus = status
         .lines()
         .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
@@ -750,9 +757,16 @@ fn wait_for_go(channel: &mut UnixStream) -> Result<()> {
 /// compiler digest before accepting a plan. The manager enforces the outer
 /// lifetime even when no controller survives to close the socket.
 pub fn serve_self() -> Result<()> {
-    let name = std::env::var("WATT_GENERATION_UNIT")
-        .map_err(|_| invalid("missing operator gate environment"))?;
+    let name = gate_variable("WATT_GENERATION_UNIT")?;
     let member = fs::read_to_string("/proc/self/cgroup")?;
+    check_generation(&name, &member)?;
+    let limit = gate_deadline(std::env::var("WATT_GENERATION_RUNTIME_MS").ok())?;
+    let (path, mut image) = running_image()?;
+    let digest = hash_image(&path, &mut image, limit)?;
+    serve_build(&path, digest, gate_remaining(limit)?)
+}
+
+fn check_generation(name: &str, member: &str) -> Result<()> {
     let suffix = format!("/{name}\n");
     require(
         name.starts_with("watt-generation-")
@@ -761,49 +775,69 @@ pub fn serve_self() -> Result<()> {
             && member.starts_with("0::/")
             && member.ends_with(&suffix),
         "gate outside worker generation",
-    )?;
-    let millis = std::env::var("WATT_GENERATION_RUNTIME_MS")
-        .ok()
+    )
+}
+
+fn gate_deadline(value: Option<String>) -> Result<Instant> {
+    let millis = value
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|&value| value > 0)
         .ok_or_else(|| invalid("invalid operator gate lifetime"))?;
-    let limit = deadline(Duration::from_millis(millis))?;
-    let path = std::env::current_exe()?;
-    let mut image = File::open("/proc/self/exe")?;
+    deadline(Duration::from_millis(millis))
+}
+
+fn running_image() -> Result<(PathBuf, File)> {
+    Ok((std::env::current_exe()?, File::open("/proc/self/exe")?))
+}
+
+fn hash_image(path: &Path, image: &mut File, limit: Instant) -> Result<[u8; 32]> {
     require(
-        id(&image.metadata()?) == id(&pin_path(&path)?.metadata()?),
+        id(&image.metadata()?) == id(&pin_path(path)?.metadata()?),
         "running gate image changed",
     )?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 16 * 1024];
     loop {
-        require(Instant::now() < limit, "gate lifetime exceeded")?;
+        require(!gate_remaining(limit)?.is_zero(), "gate lifetime exceeded")?;
         let count = image.read(&mut buffer)?;
         if count == 0 {
             break;
         }
         hash.update(&buffer[..count]);
     }
-    serve_build(
-        &path,
-        hash.finalize().into(),
-        limit
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| invalid("gate lifetime exceeded"))?,
-    )
+    Ok(hash.finalize().into())
+}
+
+fn gate_remaining(limit: Instant) -> Result<Duration> {
+    limit
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| invalid("gate lifetime exceeded"))
+}
+
+fn gate_variable(name: &str) -> Result<String> {
+    std::env::var(name).map_err(|_| invalid("missing operator gate environment"))
+}
+
+fn gate_parent(value: &str) -> Result<u32> {
+    value.parse().map_err(|_| invalid("invalid supervisor PID"))
 }
 
 fn connect_gate(timeout: Duration) -> Result<UnixStream> {
+    let unit = gate_variable("WATT_GENERATION_UNIT")?;
+    let parent = gate_parent(&gate_variable("WATT_GENERATION_PARENT")?)?;
+    let invocation = gate_variable("INVOCATION_ID")?;
+    connect_named_gate(&unit, parent, &invocation, timeout)
+}
+
+fn connect_named_gate(
+    unit: &str,
+    parent: u32,
+    invocation: &str,
+    timeout: Duration,
+) -> Result<UnixStream> {
     use rustix::net::{
         connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
     };
-    let variable =
-        |name| std::env::var(name).map_err(|_| invalid("missing operator gate environment"));
-    let unit = variable("WATT_GENERATION_UNIT")?;
-    let parent = variable("WATT_GENERATION_PARENT")?
-        .parse::<u32>()
-        .map_err(|_| invalid("invalid supervisor PID"))?;
-    let invocation = variable("INVOCATION_ID")?;
     require(
         invocation.len() == 32
             && invocation.bytes().all(|b| b.is_ascii_hexdigit())

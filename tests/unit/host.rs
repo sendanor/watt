@@ -341,6 +341,37 @@ fn command_mounts_isolate_role_records_and_limits() -> Result<()> {
     assert_eq!(record.capture, Some(Vec::new()));
     assert!(record.diagnostics.is_none() && record.catalog.is_none());
 
+    // A non-explanation record still captures output, but does not grant
+    // either query-specific setting. Older commands can omit the setting globals.
+    let other = run(
+        Role::Record,
+        "source.wasm",
+        &["simd-review"],
+        grant_probe(0, 0, true)?,
+    )?;
+    assert_eq!(other.capture, Some(Vec::new()));
+    let legacy =
+        wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "_start")))"#)?;
+    // A setting name alone cannot authorize a write to an immutable global
+    // or a mutable global with a different value type. Check this in-guest.
+    let mismatched = wat::parse_str(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $cases (export "watt_test_cases") (mut i64) (i64.const 73))
+          (global $explain (export "watt_explain_bytes") i32 (i32.const 5))
+          (global $lint (export "watt_lint_diagnostics") (mut i64) (i64.const 9))
+          (func (export "_start")
+            global.get $cases i64.const 73 i64.ne if unreachable end
+            global.get $explain i32.const 5 i32.ne if unreachable end
+            global.get $lint i64.const 9 i64.ne if unreachable end))"#,
+    )?;
+    for bytes in [legacy, mismatched] {
+        let rec = run(Role::Record, "source.wasm", &["explain"], bytes.clone())?;
+        assert_eq!(rec.capture, Some(Vec::new()));
+        let lint = run(Role::Child, "source.wasm", &["lint"], bytes)?;
+        assert!(lint.capture.is_none());
+    }
+
     let checker = run(
         Role::Checker,
         "compiler.wasm",

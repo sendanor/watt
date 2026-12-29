@@ -38,6 +38,13 @@ fn exact_terminal_and_unsettled_states_survive_restart() -> Result<()> {
     let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
     let generation = journal.allocate_generation()?;
     assert_eq!(generation, 1);
+    assert_eq!(
+        journal
+            .running("unknown", binding("unknown", generation))
+            .unwrap_err()
+            .to_string(),
+        "unknown journal job"
+    );
     journal.queue("complete", binding("complete", generation))?;
     journal.running("complete", binding("complete", 1))?;
     let envelope = b"sealed canonical receipt and product digest".to_vec();
@@ -405,6 +412,20 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
     journal.admitting("generation", ticket, input.clone())?;
     journal.plan_worker("generation", &seal, input)?;
     let planned = journal.contents.clone();
+    // Metadata without a sealed worker can be read but cannot authorize a bind.
+    let mut unsealed = planned.clone();
+    if let State::Starting { worker, .. } = &mut unsealed.records[0].state {
+        *worker = None;
+    }
+    journal.commit(unsealed)?;
+    assert_eq!(
+        journal
+            .bind_worker("generation", &leaf)
+            .unwrap_err()
+            .to_string(),
+        "missing sealed startup"
+    );
+    journal.commit(planned.clone())?;
     let mut mismatched = planned.clone();
     if let State::Starting { plan, .. } = &mut mismatched.records[0].state {
         *plan = [8; 32];
@@ -1710,5 +1731,79 @@ fn published_replacement_is_detected_before_success() -> Result<()> {
         "published journal differs from committed state"
     );
     assert!(journal.records().is_err());
+    Ok(())
+}
+
+#[test]
+fn journal_readback_rejects_replaced_and_linked_files() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let state = scratch.0.join(STATE);
+    let old = scratch.0.join("original");
+    let pinned = journal.pin_file(STATE)?;
+    let identity = id(&pinned.metadata()?);
+    fs::rename(&state, &old)?;
+    fs::copy(&old, &state)?;
+    let replacement = File::open(&state)?;
+    assert_eq!(
+        verify_identity(
+            &replacement,
+            identity,
+            "journal state changed while opening"
+        )
+        .unwrap_err()
+        .to_string(),
+        "journal state changed while opening"
+    );
+    assert_eq!(
+        journal
+            .read_pinned_file(STATE, pinned)
+            .unwrap_err()
+            .to_string(),
+        "journal state changed while reading"
+    );
+    fs::rename(old, &state)?;
+    let staged = scratch.0.join(STAGED);
+    fs::copy(&state, &staged)?;
+    let file = File::open(&staged)?;
+    let alias = scratch.0.join("alias");
+    fs::hard_link(&staged, &alias)?;
+    assert_eq!(
+        journal.staged_metadata(&file).unwrap_err().to_string(),
+        "invalid staged journal file"
+    );
+    fs::remove_file(alias)?;
+    assert_eq!(journal.staged_metadata(&file)?.nlink(), 1);
+    fs::remove_file(staged)?;
+    assert!(journal.records()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn loss_reservation_requires_an_identity_slot_and_checked_sizes() -> Result<()> {
+    let identity = br#"{"job":"build"}"#;
+    let mut envelope = br#"{"identity":null}"#.to_vec();
+    insert_loss_identity(&mut envelope, identity)?;
+    assert_eq!(envelope, br#"{"identity":{"job":"build"}}"#);
+    let prior = envelope.clone();
+    assert_eq!(
+        insert_loss_identity(&mut envelope, identity)
+            .unwrap_err()
+            .to_string(),
+        "missing loss receipt placeholder"
+    );
+    assert_eq!(envelope, prior);
+    let free = usize::MAX - envelope.len();
+    let message = "journal stop evidence size overflow";
+    assert_eq!(
+        add_metadata_bytes(free, envelope.len(), message)?,
+        usize::MAX
+    );
+    assert_eq!(
+        add_metadata_bytes(free, envelope.len() + 1, message)
+            .unwrap_err()
+            .to_string(),
+        message
+    );
     Ok(())
 }

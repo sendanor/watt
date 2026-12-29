@@ -24,6 +24,10 @@ fn require(condition: bool, message: &str) -> Result<()> {
         Err(invalid(message))
     }
 }
+fn add_bytes(total: u64, size: u64, message: &str) -> Result<u64> {
+    total.checked_add(size).ok_or_else(|| invalid(message))
+}
+
 fn text(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(char::is_control)
 }
@@ -263,9 +267,7 @@ impl Expected {
                 "coverage producer exit, reap or output closure unconfirmed",
             )?;
             require(record.length > 0, "empty coverage output")?;
-            total = total
-                .checked_add(record.length)
-                .ok_or_else(|| invalid("coverage byte total overflow"))?;
+            total = add_bytes(total, record.length, "coverage byte total overflow")?;
             require(
                 total <= self.max_profile_bytes,
                 "coverage byte budget exceeded",
@@ -456,18 +458,22 @@ impl ProfileDirectory {
     }
 
     fn open_slot(&self, producer: Pin, format: Format) -> Result<Opened<File>> {
-        use rustix::fs::{openat, Mode, OFlags};
         self.verify_root()?;
         let name = slot_name(producer, format);
-        let pin = || -> Result<File> {
-            Ok(File::from(openat(
-                &self.directory,
-                name.as_str(),
-                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?))
-        };
-        let pinned = pin()?;
+        self.open_pinned_slot(&name, self.pin_slot(&name)?)
+    }
+
+    fn pin_slot(&self, name: &str) -> Result<File> {
+        use rustix::fs::{openat, Mode, OFlags};
+        Ok(File::from(openat(
+            &self.directory,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?))
+    }
+
+    fn open_pinned_slot(&self, name: &str, pinned: File) -> Result<Opened<File>> {
         let meta = pinned.metadata()?;
         require(
             meta.is_file()
@@ -480,7 +486,7 @@ impl ProfileDirectory {
         let file = File::open(descriptor(&pinned))?;
         require(
             file_id(&file.metadata()?) == file_id(&meta)
-                && file_id(&pin()?.metadata()?) == file_id(&meta),
+                && file_id(&self.pin_slot(name)?.metadata()?) == file_id(&meta),
             "coverage output changed while opening",
         )?;
         self.verify_root()?;
@@ -610,9 +616,7 @@ fn hash_bytes(reader: &mut impl Read, expected: u64) -> Result<Pin> {
         if n == 0 {
             break;
         }
-        total = total
-            .checked_add(n as u64)
-            .ok_or_else(|| invalid("coverage output length overflow"))?;
+        total = add_bytes(total, n as u64, "coverage output length overflow")?;
         hash.update(&buffer[..n]);
     }
     require(

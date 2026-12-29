@@ -195,9 +195,7 @@ pub fn serve_reserved(
             })?;
             let result = emit(&mut out, greeting).and_then(|()| {
                 frames(input, out, &permit, |request| {
-                    let mut owner = shared
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("worker unavailable"))?;
+                    let mut owner = lock_worker(shared)?;
                     dispatch_reserved(&mut owner, &session, &grant, policy, &mut observe, request)
                         .map_err(|error| {
                             if error.is::<Unconfirmed>() {
@@ -209,12 +207,7 @@ pub fn serve_reserved(
                 })
             });
             drop(stop);
-            if let Some(error) = maintenance
-                .join()
-                .map_err(|_| anyhow::anyhow!("worker maintenance failed"))?
-            {
-                return Err(error.context("reserved worker maintenance failed"));
-            }
+            join_maintenance(maintenance)?;
             result
         })
     };
@@ -225,6 +218,26 @@ pub fn serve_reserved(
     super::server::check_empty(&scratch, &storage).context("cannot confirm worker cleanup")?;
     revoked?;
     result
+}
+
+fn lock_worker<'a, 'b>(
+    shared: &'a std::sync::Mutex<&'b mut Broker>,
+) -> Result<std::sync::MutexGuard<'a, &'b mut Broker>> {
+    shared
+        .lock()
+        .map_err(|_| anyhow::anyhow!("worker unavailable"))
+}
+
+fn join_maintenance(
+    maintenance: std::thread::ScopedJoinHandle<'_, Option<anyhow::Error>>,
+) -> Result<()> {
+    if let Some(error) = maintenance
+        .join()
+        .map_err(|_| anyhow::anyhow!("worker maintenance failed"))?
+    {
+        return Err(error.context("reserved worker maintenance failed"));
+    }
+    Ok(())
 }
 
 fn dispatch_reserved(
@@ -272,7 +285,11 @@ fn dispatch_reserved(
         Request::List { job } => BrokerRequest::List { job },
         Request::Get { job, artifact } => return reserved_product(broker, session, job, artifact),
     };
-    Ok(match broker.dispatch(session, request)? {
+    reserved_reply(broker.dispatch(session, request)?)
+}
+
+fn reserved_reply(reply: Response) -> Result<Value> {
+    Ok(match reply {
         Response::Status { job, status, .. } | Response::Cancel { job, status } => {
             ensure!(status != Status::Queued, "unexpected queued worker job");
             json!({"job":job,"status":status})
@@ -292,6 +309,15 @@ fn dispatch_reserved(
     })
 }
 
+fn artifact_chunk(reply: Response) -> Result<(super::Artifact, Vec<u8>)> {
+    match reply {
+        Response::Get {
+            artifact, bytes, ..
+        } => Ok((artifact, bytes)),
+        _ => anyhow::bail!("unexpected worker artifact response"),
+    }
+}
+
 fn reserved_product(
     broker: &mut Broker,
     session: &Session,
@@ -309,14 +335,7 @@ fn reserved_product(
             },
         )
     };
-    let Response::Get {
-        artifact,
-        mut bytes,
-        ..
-    } = get(broker, 0)?
-    else {
-        anyhow::bail!("unexpected worker artifact response");
-    };
+    let (artifact, mut bytes) = artifact_chunk(get(broker, 0)?)?;
     let length = usize::try_from(artifact.length)?;
     ensure!(
         !bytes.is_empty() && bytes.len() <= length,
@@ -326,14 +345,7 @@ fn reserved_product(
     // V1 sends one complete artifact. Internally the broker still authorizes
     // and validates length, job identity and content for each bounded read.
     while bytes.len() < length {
-        let Response::Get {
-            artifact: item,
-            bytes: chunk,
-            ..
-        } = get(broker, bytes.len() as u64)?
-        else {
-            anyhow::bail!("unexpected worker artifact response");
-        };
+        let (item, chunk) = artifact_chunk(get(broker, bytes.len() as u64)?)?;
         ensure!(
             item == artifact && !chunk.is_empty() && chunk.len() <= length - bytes.len(),
             "worker artifact changed"
@@ -392,7 +404,8 @@ fn frames(
 ) -> Result<()> {
     // Length bounds apply before allocation. An invalid envelope ends the
     // session, while a denied operation leaves the original job available.
-    for sequence in 1..=u32::MAX {
+    let mut sequence = 1;
+    loop {
         let mut line = Vec::new();
         if input.by_ref().take(4097).read_until(b'\n', &mut line)? == 0 {
             return Ok(());
@@ -418,6 +431,86 @@ fn frames(
             &mut out,
             json!({"protocol":1,"permit":permit,"sequence":sequence,"response":result}),
         )?;
+        sequence = next_sequence(sequence)?;
     }
-    anyhow::bail!("worker sequence exhausted")
+}
+
+fn next_sequence(current: u32) -> Result<u32> {
+    current.checked_add(1).context("worker sequence exhausted")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_panic_denies_further_worker_access() -> Result<()> {
+        let mut broker = Broker::new(1, 1)?;
+        let shared = std::sync::Mutex::new(&mut broker);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _guard = shared.lock().unwrap();
+                panic!("private maintenance detail");
+            });
+            assert_eq!(
+                join_maintenance(worker).unwrap_err().to_string(),
+                "worker maintenance failed"
+            );
+        });
+        assert_eq!(
+            lock_worker(&shared).err().unwrap().to_string(),
+            "worker unavailable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_replies_reject_crossed_control_and_artifact_messages() -> Result<()> {
+        let list = || Response::List {
+            job: "one".into(),
+            artifacts: Vec::new(),
+        };
+        assert_eq!(reserved_reply(list())?, json!({"job":"one","artifacts":[]}));
+        assert_eq!(
+            artifact_chunk(list()).unwrap_err().to_string(),
+            "unexpected worker artifact response"
+        );
+        let chunk = || Response::Get {
+            job: "one".into(),
+            artifact: super::super::Artifact::checked(
+                "stdout",
+                "application/octet-stream",
+                1,
+                format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest([42u8])),
+            )
+            .unwrap(),
+            offset: 0,
+            bytes: vec![42],
+        };
+        assert_eq!(artifact_chunk(chunk())?.1, [42]);
+        assert_eq!(
+            reserved_reply(chunk()).unwrap_err().to_string(),
+            "unexpected worker response"
+        );
+        assert_eq!(
+            reserved_reply(Response::Cancel {
+                job: "one".into(),
+                status: Status::Queued
+            })
+            .unwrap_err()
+            .to_string(),
+            "unexpected queued worker job"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn last_worker_sequence_cannot_wrap_to_zero() -> Result<()> {
+        assert_eq!(next_sequence(u32::MAX - 1)?, u32::MAX);
+        assert_eq!(
+            next_sequence(u32::MAX).unwrap_err().to_string(),
+            "worker sequence exhausted"
+        );
+        Ok(())
+    }
 }

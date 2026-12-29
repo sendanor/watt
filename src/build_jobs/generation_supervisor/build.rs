@@ -145,13 +145,28 @@ impl VolumeWatch {
             return Ok(());
         };
         let volume = rustix::fs::fstatvfs(File::open(descriptor(&self.roots[0].pin))?)?;
-        let free = volume
-            .f_bavail
-            .checked_mul(volume.f_frsize)
+        Self::check_space(
+            volume.f_bavail,
+            volume.f_blocks,
+            volume.f_frsize,
+            extra,
+            reserve,
+        )
+    }
+
+    fn check_space(
+        available: u64,
+        blocks: u64,
+        fragment: u64,
+        extra: u64,
+        reserve: u64,
+    ) -> Result<()> {
+        let free = available
+            .checked_mul(fragment)
             .ok_or_else(|| invalid("volume availability overflow"))?;
         require(
-            volume.f_frsize > 0
-                && volume.f_bavail <= volume.f_blocks
+            fragment > 0
+                && available <= blocks
                 && free.checked_sub(extra).is_some_and(|n| n >= reserve),
             "insufficient volume headroom",
         )
@@ -264,6 +279,10 @@ struct Plan {
     profile_id: Id,
     output_limit: u64,
     host_limits: BTreeMap<String, u64>,
+}
+
+fn source_name(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| invalid("non-UTF8 build input"))
 }
 
 fn validate_entry(entry: &str) -> Result<()> {
@@ -398,13 +417,29 @@ fn transfer(mut operation: impl FnMut() -> Result<usize>, check: Check<'_>) -> R
     }
 }
 
+fn read_receipt(channel: &mut UnixStream, buffer: &mut [u8], check: Check<'_>) -> Result<usize> {
+    let n = transfer(|| channel.read(buffer), check)?;
+    require(n != 0, "truncated build receipt")?;
+    Ok(n)
+}
+
+// Prefixes have a fixed wire width. Keep variable-size payloads separate
+// so a peer-declared length never causes an up-front allocation.
+fn prefix<const N: usize>(channel: &mut UnixStream, check: Check<'_>) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    let mut offset = 0;
+    while offset < N {
+        offset += read_receipt(channel, &mut bytes[offset..], check)?;
+    }
+    Ok(bytes)
+}
+
 fn exact(channel: &mut UnixStream, mut length: u64, check: Check<'_>) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     let mut chunk = [0; 8192];
     while length != 0 {
         let n = length.min(chunk.len() as u64) as usize;
-        let size = transfer(|| channel.read(&mut chunk[..n]), check)?;
-        require(size != 0, "truncated build receipt")?;
+        let size = read_receipt(channel, &mut chunk[..n], check)?;
         result.extend_from_slice(&chunk[..size]);
         length -= size as u64;
     }
@@ -426,13 +461,9 @@ fn fail_gate(channel: &mut UnixStream, stage: &str, error: &io::Error) -> Result
     channel.write_all(&bytes[..n])
 }
 fn expect_frame(channel: &mut UnixStream, kind: u8, check: Check<'_>) -> Result<()> {
-    let tag = exact(channel, 1, check)?[0];
+    let [tag] = prefix::<1>(channel, check)?;
     if tag == GATE_ERROR {
-        let n = u16::from_le_bytes(
-            exact(channel, 2, check)?
-                .try_into()
-                .map_err(|_| invalid("missing gate error size"))?,
-        );
+        let n = u16::from_le_bytes(prefix(channel, check)?);
         require(
             usize::from(n) <= ERROR_BYTES,
             "gate diagnostic exceeds limit",
@@ -450,11 +481,7 @@ fn receive(
     check: Check<'_>,
 ) -> Result<Captured> {
     expect_frame(channel, GATE_RESULT, check)?;
-    let length = u32::from_le_bytes(
-        exact(channel, 4, check)?
-            .try_into()
-            .map_err(|_| invalid("missing receipt size"))?,
-    );
+    let length = u32::from_le_bytes(prefix(channel, check)?);
     require(
         u64::from(length) <= CONTROL_OUTPUT,
         "build receipt header exceeds allowance",
@@ -528,9 +555,7 @@ impl Plan {
                 if before.is_dir() {
                     pending.push(path);
                 } else {
-                    let name = path
-                        .to_str()
-                        .ok_or_else(|| invalid("non-UTF8 build input"))?;
+                    let name = source_name(&path)?;
                     validate_entry(name)?;
                     require(
                         before.is_file() && before.nlink() == 1,
@@ -852,14 +877,8 @@ fn collect(
     remaining: &mut u64,
     check: Check<'_>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
-    let mut out = child
-        .stdout
-        .take()
-        .ok_or_else(|| invalid("missing gated stdout"))?;
-    let mut err = child
-        .stderr
-        .take()
-        .ok_or_else(|| invalid("missing gated stderr"))?;
+    let mut out = take_pipe(&mut child.stdout, "missing gated stdout")?;
+    let mut err = take_pipe(&mut child.stderr, "missing gated stderr")?;
     use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
     fcntl_setfl(&out, fcntl_getfl(&out)? | OFlags::NONBLOCK)?;
     fcntl_setfl(&err, fcntl_getfl(&err)? | OFlags::NONBLOCK)?;
@@ -909,6 +928,20 @@ fn prepare_worker(request: &Request, worker: &Tool, check: Check<'_>) -> Result<
         "worker cgroup changed before build",
     )?;
     verify_membership(&request.leaf)?;
+    let command = worker_command(plan, worker);
+    plan.check_start()?;
+    check()?;
+    worker.check_with(check)?;
+    plan.verify_sources(check)?;
+    require(
+        id(&pin_path(&worker.path)?.metadata()?) == id(&worker.pin.metadata()?),
+        "changed build executable",
+    )?;
+    check()?;
+    Ok(command)
+}
+
+fn worker_command(plan: &Plan, worker: &Tool) -> Command {
     let mut command = Command::new(worker.path());
     command
         .current_dir(plan.work.join("input"))
@@ -925,16 +958,7 @@ fn prepare_worker(request: &Request, worker: &Tool, check: Check<'_>) -> Result<
     for (name, value) in &plan.host_limits {
         command.env(name, value.to_string());
     }
-    plan.check_start()?;
-    check()?;
-    worker.check_with(check)?;
-    plan.verify_sources(check)?;
-    require(
-        id(&pin_path(&worker.path)?.metadata()?) == id(&worker.pin.metadata()?),
-        "changed build executable",
-    )?;
-    check()?;
-    Ok(command)
+    command
 }
 
 fn run(
@@ -1032,10 +1056,7 @@ fn wait_for_release(
     // for retirement, though it must not start a child.
     *dispatched = true;
     let granted = Duration::from_nanos(u64::from_le_bytes(duration));
-    let end = ready
-        .checked_add(granted)
-        .ok_or_else(|| invalid("gate deadline overflow"))?
-        .min(outer);
+    let end = deadline_from(ready, granted, "gate deadline overflow")?.min(outer);
     require(Instant::now() < end, "build deadline expired before spawn")?;
     Ok(end)
 }
@@ -1188,6 +1209,12 @@ mod tests {
             parse(&plan, &oversized).err().unwrap().to_string(),
             "build receipt header exceeds allowance"
         );
+        for short in [&[GATE_ERROR][..], &[GATE_ERROR, 1][..]] {
+            assert_eq!(
+                parse(&plan, short).err().unwrap().to_string(),
+                "truncated build receipt"
+            );
+        }
         let mut diagnostic = vec![GATE_ERROR];
         diagnostic.extend_from_slice(&(ERROR_BYTES as u16 + 1).to_le_bytes());
         assert_eq!(
@@ -1404,7 +1431,17 @@ mod tests {
             host_limits: &BTreeMap::new(),
             snapshot: "de23b286350d13e97f85783f197120c51e12901b1ddd6f2f927e126f69406794",
         };
-        for action in ["change", "cancel", "accept"] {
+        for action in ["change", "cancel", "overflow", "accept"] {
+            // Linux Instant can represent dates beyond the u64-nanosecond
+            // wire horizon. No duration or GO may leak on conversion failure.
+            let spec = BuildCapture {
+                deadline: if action == "overflow" {
+                    deadline(Duration::from_secs(u64::MAX / 1_000_000_000 + 86_400))?
+                } else {
+                    spec.deadline
+                },
+                ..spec
+            };
             fs::write(&path, b"(module (func (result i32) i32.const 42))")?;
             let cancelled = Arc::new(AtomicBool::new(false));
             let pending = Pending {
@@ -1436,8 +1473,17 @@ mod tests {
             approval.record_running(&active.prepared)?;
             let outcome = dispatch(active, &mut approval, |_| Ok(()), Some(&pending));
             assert_eq!(outcome.is_ok(), action == "accept");
+            if action == "overflow" {
+                assert_eq!(
+                    outcome.as_ref().err().unwrap().to_string(),
+                    "build deadline too large"
+                );
+            }
             drop(outcome);
             assert_eq!(read_plan(&mut gate)?, bytes);
+            if action == "overflow" {
+                assert_eq!(gate.read(&mut [0])?, 0);
+            }
             assert_eq!(
                 wait_for_release(&mut gate, Instant::now(), spec.deadline, &mut false).is_ok(),
                 action == "accept"
@@ -1659,6 +1705,25 @@ esac"#,
                 .to_string(),
             "build gate identity differs"
         );
+        let configured = worker_command(&job.plan, &worker);
+        assert_eq!(configured.get_program(), worker.path().as_os_str());
+        assert_eq!(configured.get_current_dir(), Some(input.as_path()));
+        assert!(configured.get_args().eq([
+            "build",
+            "./main.watt",
+            "--root",
+            ".",
+            "--no-cache",
+            "-o",
+            "../result.wasm"
+        ]
+        .map(OsStr::new)));
+        let env: BTreeMap<_, _> = configured.get_envs().collect();
+        assert_eq!(env.len(), 4);
+        assert_eq!(
+            env[OsStr::new("WATT_MEMORY_BYTES")],
+            Some(OsStr::new("65536"))
+        );
         let run_case = |case: &str| {
             job.plan.check_start()?;
             worker.check()?;
@@ -1737,6 +1802,15 @@ esac"#,
 
     #[test]
     fn volume_watch_charges_all_private_trees_and_shared_headroom() -> Result<()> {
+        VolumeWatch::check_space(3, 5, 4096, 4096, 8192)?;
+        assert!(VolumeWatch::check_space(3, 5, 4096, 4096, 8193).is_err());
+        assert!(VolumeWatch::check_space(6, 5, 4096, 0, 1).is_err());
+        assert_eq!(
+            VolumeWatch::check_space(u64::MAX, u64::MAX, 4096, 0, 1)
+                .unwrap_err()
+                .to_string(),
+            "volume availability overflow"
+        );
         let scratch = super::super::tests::Scratch::new()?;
         let work = private(&scratch.0, "work")?;
         let nested = private(&work, "temporary")?;
@@ -1858,6 +1932,10 @@ esac"#,
         plan.plan = spec.plan()?;
         plan.leaf.plan = Some(plan.plan.digest()?);
         let invalid_entry = Path::new(OsStr::from_bytes(b"bad-\xff.watt"));
+        assert_eq!(
+            source_name(invalid_entry).unwrap_err().to_string(),
+            "non-UTF8 build input"
+        );
         assert_eq!(
             BuildCapture {
                 entry: invalid_entry,

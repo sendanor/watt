@@ -364,6 +364,17 @@ fn check_controller_refusal() -> Result<()> {
             .to_string(),
         "supervised build identity changed"
     );
+    // Selection cannot survive a vanished entry even if the remaining
+    // directory and the connection still have their original identities.
+    fs::remove_file(&source)?;
+    assert_eq!(
+        controller
+            .authorize(&flight, &identity, &mut pipe)
+            .unwrap_err()
+            .to_string(),
+        "read source main.watt"
+    );
+    assert!(!flight.cancelled.load(Ordering::Acquire));
     fs::write(&source, "(module $different)")?;
     assert_eq!(
         controller
@@ -445,7 +456,168 @@ fn check_controller_refusal() -> Result<()> {
     controller.poll(&mut pipe, &mut endpoint, &mut broker, &session)?;
     flight.interrupt();
     broker.finish_flight(&flight, project)?;
+    // A second queued ticket loses its supervisor before any launch.
+    // Only the detached flight can answer while the scoped task is alive.
+    let next = broker.submit_checked(
+        &session,
+        Recipe::Build,
+        Path::new("main.watt"),
+        &controller.policy,
+        None,
+        |_| Ok(()),
+    )?;
+    assert_ne!(next.job, identity.job);
+    let (active, detached) = broker
+        .begin_flight(&session, &controller.policy)?
+        .context("missing queued flight")?;
+    let (reader, writer) = io::pipe()?;
+    let mut pipe = supervisor(reader)?;
+    controller.confirm_supervisor(&active, &mut pipe)?;
+    assert!(!active.cancelled.load(Ordering::Acquire));
+    let connection = Connection::open(&config.socket, config.settings())?;
+    thread::scope(|scope| -> Result<()> {
+        let job = next.job.clone();
+        let client = scope.spawn(move || {
+            let _keep_open = writer;
+            connection.send(Request::Status { job })
+        });
+        let task = scope.spawn(|| -> Result<bool> {
+            let start = Instant::now();
+            while !active.cancelled.load(Ordering::Acquire) {
+                ensure!(
+                    start.elapsed() < config.settings().timeout,
+                    "flight not interrupted"
+                );
+                pause();
+            }
+            Ok(false)
+        });
+        let (serving, outcome) = controller.supervise(
+            &mut pipe,
+            &mut endpoint,
+            &mut broker,
+            &session,
+            &active,
+            task,
+        )?;
+        assert!(!serving);
+        assert!(!outcome?);
+        assert!(active.cancelled.load(Ordering::Acquire));
+        let status = client.join().unwrap()?;
+        assert_eq!(status["job"], next.job);
+        assert_eq!(status["status"], "Queued");
+        Ok(())
+    })?;
+    assert_eq!(
+        controller
+            .confirm_supervisor(&active, &mut pipe)
+            .unwrap_err()
+            .to_string(),
+        "service supervisor disconnected"
+    );
+    #[cfg(panic = "unwind")]
+    thread::scope(|scope| {
+        // EOF must never mask a lost worker result at the join boundary.
+        let task = scope.spawn(|| -> Result<bool> { panic!("lost supervisor result") });
+        let error = controller
+            .supervise(
+                &mut pipe,
+                &mut endpoint,
+                &mut broker,
+                &session,
+                &active,
+                task,
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "supervised build thread failed");
+    });
+    let gate = File::open(config.admission.ledger.join("gate"))?;
+    gate.try_lock()?;
+    broker.finish_flight(&active, detached)?;
+    assert!(busy(&broker.reap_finished().unwrap_err()));
+    // A busy maintenance turn may process requests, but cannot announce
+    // terminal status until the ledger confirms that the ticket is gone.
+    let (reader, writer) = io::pipe()?;
+    let mut pipe = supervisor(reader)?;
+    let connection = Connection::open(&config.socket, config.settings())?;
+    thread::scope(|scope| -> Result<()> {
+        let job = next.job.clone();
+        let client = scope.spawn(move || {
+            let _keep_open = writer;
+            connection.send(Request::Status { job })
+        });
+        controller.poll(&mut pipe, &mut endpoint, &mut broker, &session)?;
+        assert_eq!(
+            client.join().unwrap().unwrap_err().to_string(),
+            "build operation declined"
+        );
+        Ok(())
+    })?;
+    drop(gate);
+    broker.reap_finished()?;
+    let response = broker.dispatch(&session, Request::Status { job: next.job })?;
+    assert_eq!(serde_json::to_value(response)?["status"], "Cancelled");
     assert!(fs::read_dir(&config.scratch)?.next().is_none());
     assert!(fs::read_dir(&settings.products)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn dispatch_needs_a_matching_sealed_worker_and_capped_controller() -> Result<()> {
+    use crate::build_jobs::digest;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let (root, mut input) = fixture()?;
+    super::super::tests::service_ledger(&mut input)?;
+    let compiler = root.0.join("compiler");
+    fs::write(&compiler, b"sealed")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let pin = digest(&compiler)?;
+    let reviewed = manager::Tool::open(&compiler, hash(&pin)?)?;
+    let path = root.0.join("config.json");
+    File::create_new(&path)?.set_permissions(fs::Permissions::from_mode(0o600))?;
+    fs::write(&path, serde_json::to_vec(&input)?)?;
+    assert_eq!(
+        serve_dispatch(&path, &reviewed).unwrap_err().to_string(),
+        "missing durable grant"
+    );
+    for name in ["journal", "products"] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.0.join(name))?;
+    }
+    input["durable"] = settings_json(&root.0);
+    input["immutable_source"] = json!(true);
+    input["grants"]["cancel"] = json!(true);
+    let decline = |input: &Value, disconnect: bool| -> Result<String> {
+        fs::write(&path, serde_json::to_vec(input)?)?;
+        let (reader, writer) = io::pipe()?;
+        if disconnect {
+            drop(writer);
+        }
+        Ok(dispatch_with_input(&path, &reviewed, reader)
+            .unwrap_err()
+            .to_string())
+    };
+    let ledger = root.0.join("ledger/ledger");
+    let prior = fs::read(&ledger)?;
+    assert_eq!(
+        decline(&input, true)?,
+        "build supervisor disconnected at startup"
+    );
+    assert_eq!(
+        decline(&input, false)?,
+        "dispatch compiler differs from reviewed CLI"
+    );
+    input["compiler_sha256"] = json!(pin);
+    assert_eq!(
+        decline(&input, false)?,
+        "durable service requires a capped controller"
+    );
+    assert_eq!(fs::read(ledger)?, prior);
+    assert!(!root.0.join("service").try_exists()?);
+    for name in ["journal", "products", "scratch", "profiles"] {
+        assert!(fs::read_dir(root.0.join(name))?.next().is_none());
+    }
     Ok(())
 }

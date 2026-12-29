@@ -147,15 +147,19 @@ pub(super) fn envelope(
         "invalid supervised build receipt"
     );
     check_manifest(receipt, manifest, input.limits.output_bytes)?;
-    let status = match receipt.status {
-        Status::Succeeded => TerminalStatus::Succeeded,
-        Status::Failed => TerminalStatus::Failed,
-        _ => anyhow::bail!("missing completed build command"),
-    };
+    let status = completed_status(receipt.status)?;
     Ok((
         status,
         serde_json::to_vec(&(receipt, manifest, "supervised-build-v1", leaf, child_pid))?,
     ))
+}
+
+fn completed_status(status: Status) -> Result<TerminalStatus> {
+    match status {
+        Status::Succeeded => Ok(TerminalStatus::Succeeded),
+        Status::Failed => Ok(TerminalStatus::Failed),
+        _ => anyhow::bail!("missing completed build command"),
+    }
 }
 
 pub(super) fn restore(
@@ -927,4 +931,20 @@ impl Project {
         job.products = products;
         Ok(true)
     }
+}
+
+#[test]
+fn only_completed_commands_have_a_build_terminal_status() -> Result<()> {
+    assert_eq!(
+        completed_status(Status::Succeeded)?,
+        TerminalStatus::Succeeded
+    );
+    assert_eq!(completed_status(Status::Failed)?, TerminalStatus::Failed);
+    for status in [Status::Queued, Status::Running, Status::Cancelled] {
+        assert_eq!(
+            completed_status(status).unwrap_err().to_string(),
+            "missing completed build command"
+        );
+    }
+    Ok(())
 }

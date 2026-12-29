@@ -362,6 +362,17 @@ impl Config {
             id(&pin_path(&compiler)?.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
             "build executable changed"
         );
+        let project = self.reserved_project(compiler)?;
+        ensure!(
+            id(&pin_path(&project.compiler)?.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
+            "build executable changed during startup"
+        );
+        Ok(project)
+    }
+
+    // Both adapters pin a reviewed artifact. Each caller also checks
+    // its particular executable inode before and after this shared setup.
+    fn reserved_project(&self, compiler: PathBuf) -> Result<Project> {
         let mut project = Project::open_reserved(
             self.project.clone(),
             self.source.clone(),
@@ -372,10 +383,6 @@ impl Config {
             &self.compiler_sha256,
         )?;
         project.saved = self.saved_pair()?.map(std::sync::Arc::new);
-        ensure!(
-            id(&pin_path(&project.compiler)?.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
-            "build executable changed during startup"
-        );
         Ok(project)
     }
 }
@@ -774,6 +781,10 @@ pub fn serve(path: &Path) -> Result<()> {
     let compiler = std::env::current_exe()?;
     config.paths(path, &compiler)?;
     let project = config.project(compiler)?;
+    direct_startup(&config, project, io::stdin())
+}
+
+fn direct_startup(config: &Config, project: Project, input: impl std::os::fd::AsFd) -> Result<()> {
     let (mut policy, budget) = config.admission.policy(&config.profiles)?;
     let host = &config.admission.host;
     if let Some(unit) = &host.service_unit {
@@ -792,18 +803,30 @@ pub fn serve(path: &Path) -> Result<()> {
         )?)?;
     }
     let policy = policy.enforce()?;
-    let mut pipe = supervisor(io::stdin())?;
+    let mut pipe = supervisor(input)?;
     ensure!(
         connected(&mut pipe)?,
         "build supervisor disconnected at startup"
     );
     host.available(&budget, &config.scratch)
         .context("check build host admission")?;
+    listen_direct(config, project, &policy, &budget, pipe)
+}
+
+// A startup observation cannot admit a later job. Sample the live
+// host again on every pending turn, including after a failed sample.
+fn listen_direct(
+    config: &Config,
+    project: Project,
+    policy: &Policy,
+    budget: &Budget,
+    mut pipe: File,
+) -> Result<()> {
     run(
-        &config,
+        config,
         project,
-        &policy,
-        || host.available(&budget, &config.scratch),
+        policy,
+        || config.admission.host.available(budget, &config.scratch),
         || connected(&mut pipe),
     )
 }

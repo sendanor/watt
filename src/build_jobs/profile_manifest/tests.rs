@@ -227,6 +227,14 @@ fn rejects_missing_duplicates_swaps_wrong_job_and_failed_cases_before_open() -> 
     let check = |bad| check_open_boundary(&expected, bad, false);
     let mut overflow = observed.clone();
     overflow[1].length = u64::MAX;
+    assert_eq!(
+        expected
+            .verify_successful(overflow.clone(), read)
+            .err()
+            .unwrap()
+            .to_string(),
+        "coverage byte total overflow"
+    );
     check(overflow);
     let mut unconfirmed = observed.clone();
     unconfirmed[1].completion = Completion::Unconfirmed;
@@ -297,13 +305,20 @@ fn rejects_missing_duplicates_swaps_wrong_job_and_failed_cases_before_open() -> 
 fn raw_bytes_and_pinned_output_identity_must_match() -> Result<()> {
     let (cases, producers, observed) = fixtures();
     let expected = Expected::new(job(), &cases, producers, 4096)?;
-    assert!(expected
-        .verify_successful(observed.clone(), |r| {
+    let collect = |substitute: bool| {
+        expected.verify_successful(observed.clone(), |r| {
             let mut input = read(r)?;
-            input.file.inode += 1;
+            if substitute {
+                input.file.inode += 1;
+            }
             Ok(input)
         })
-        .is_err());
+    };
+    collect(false)?;
+    assert_eq!(
+        collect(true).err().unwrap().to_string(),
+        "opened coverage output identity mismatch"
+    );
     for replacement in [b"".to_vec(), b"different".to_vec(), vec![0; 10000]] {
         assert!(expected
             .verify_successful(observed.clone(), |r| Ok(Opened {
@@ -396,6 +411,22 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
     }
     fs::write(&first, bytes)?;
     let discovery = listing(&allowed)?;
+    // Replace the name between pin and open without changing any bytes.
+    let name = slot_name(producers[0].id, producers[0].format);
+    let pinned = store.pin_slot(&name)?;
+    let saved = scratch.0.join("original");
+    fs::rename(&first, &saved)?;
+    fs::copy(&saved, &first)?;
+    assert_eq!(
+        store
+            .open_pinned_slot(&name, pinned)
+            .err()
+            .unwrap()
+            .to_string(),
+        "coverage output changed while opening"
+    );
+    fs::rename(saved, &first)?;
+    assert_eq!(store.open_record(&discovery)?.file, discovery.file);
     assert_eq!(
         hash_bytes(&mut Cursor::new(bytes), u64::MAX)
             .unwrap_err()

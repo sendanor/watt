@@ -440,11 +440,17 @@ fn reserved_worker_redacts_private_output_failure_after_reaping() -> Result<()> 
     loopback_build(Loopback::OutputLimit)
 }
 
+#[test]
+fn reserved_worker_reports_ledger_failure_even_after_successful_retry() -> Result<()> {
+    loopback_build(Loopback::LedgerFault)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loopback {
     Legacy,
     Reserved,
     OutputLimit,
+    LedgerFault,
     Cancel,
     Eof,
 }
@@ -555,7 +561,10 @@ fn loopback_build(case: Loopback) -> Result<()> {
     use std::time::Instant;
 
     let reserved = case != Loopback::Legacy;
-    let blocked = matches!(case, Loopback::Cancel | Loopback::Eof);
+    let blocked = matches!(
+        case,
+        Loopback::Cancel | Loopback::Eof | Loopback::LedgerFault
+    );
     let parent = if reserved {
         // The admission ledger needs the same trusted private HOME as the broker.
         std::path::PathBuf::from(std::env::var_os("HOME").context("private HOME")?)
@@ -604,7 +613,7 @@ fn loopback_build(case: Loopback) -> Result<()> {
         )?;
     }
     let cli = if blocked {
-        // Only these two tests use a sealed stand-in. The single child
+        // Only blocked tests use a sealed stand-in. The single child
         // opens both ends of a private Linux FIFO and cannot finish on its own.
         ensure!(
             std::process::Command::new("mkfifo")
@@ -738,7 +747,7 @@ exit 1
             assert!(row.starts_with("1\t1\t") && row.lines().count() == 1);
             let scratch = worker.join("work").join(job);
             let retired = worker_event(&scratch, WatchFlags::DELETE_SELF)?;
-            if case == Loopback::Cancel {
+            if matches!(case, Loopback::Cancel | Loopback::LedgerFault) {
                 // Hold the real ledger gate across reap. Two separate opens
                 // prove that maintenance retried the busy release, without a
                 // sleep or an intervening status request to drive cleanup.
@@ -755,7 +764,21 @@ exit 1
                 worker_event(&path_gate, WatchFlags::OPEN)?()?;
                 assert_eq!(fs::read_to_string(&path)?, active);
                 assert!(scratch.is_dir());
-                drop(gate);
+                if case == Loopback::LedgerFault {
+                    // A control file with lost write permissions is a real
+                    // admission failure. Leave the gate itself pinned. Two
+                    // new opens after unlocking prove at least one full
+                    // maintenance turn saw the bad ledger before repair.
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+                    drop(gate);
+                    worker_event(&path_gate, WatchFlags::OPEN)?()?;
+                    worker_event(&path_gate, WatchFlags::OPEN)?()?;
+                    assert_eq!(fs::read_to_string(&path)?, active);
+                    assert!(scratch.is_dir());
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                } else {
+                    drop(gate);
+                }
                 retired()?;
                 assert_eq!(client.status(job)?, Status::Cancelled);
                 let receipt = client.result(job)?;
@@ -767,7 +790,14 @@ exit 1
                 drop(client);
                 retired()?;
             }
-            handle.join().unwrap()?;
+            let closed = handle.join().unwrap();
+            if case == Loopback::LedgerFault {
+                let error = closed.unwrap_err();
+                assert_eq!(error.to_string(), "reserved worker maintenance failed");
+                assert!(format!("{error:#}").contains("invalid admission control file"));
+            } else {
+                closed?;
+            }
             assert_eq!(fs::read_to_string(path)?, format!("{header}\n"));
             assert!(worker.join("profiles").join(job).is_dir());
             return Ok(None);

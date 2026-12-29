@@ -337,3 +337,55 @@ fn build_cli_does_not_render_malformed_or_misdirected_responses() {
     let wrong = json!({"op":"get","job":"one","artifact":row,"offset":0,"bytes":[256]});
     assert!(render(&get, &wrong, Format::Json).is_err());
 }
+
+#[test]
+fn build_cli_mcp_rejects_bad_deadline_and_truncated_input_before_dispatch() -> Result<()> {
+    use crate::build_jobs::{local::Endpoint, Scratch};
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let home = fs::canonicalize(std::env::var_os("HOME").context("test home")?)?;
+    let root = home.join(format!(
+        "watt-mcp-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let _scratch = Scratch(root.clone());
+    let socket = root.join("private");
+    let _endpoint = Endpoint::bind(&socket, client_settings()?)?;
+    let cli = std::env::current_exe()?
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("watt");
+    // A valid request missing its final newline must never be dispatched.
+    let truncated = root.join("truncated");
+    fs::write(&truncated, br#"{"jsonrpc":"2.0","id":0,"method":"ping"}"#)?;
+    for (timeout, expected) in [
+        (
+            "0",
+            "WATT_MCP_MAX_TIMEOUT_MS must be a positive decimal integer",
+        ),
+        ("2000", "oversized or truncated MCP message"),
+    ] {
+        let output = Command::new(&cli)
+            .current_dir(&root)
+            .args(["build", "mcp", "--socket"])
+            .arg(&socket)
+            .env("WATT_MCP_MAX_TIMEOUT_MS", timeout)
+            .env("WATT_MCP_MESSAGE_BYTES", "4096")
+            .stdin(fs::File::open(&truncated)?)
+            .output()?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+    }
+    Ok(())
+}

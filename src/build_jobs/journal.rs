@@ -33,6 +33,24 @@ fn id(meta: &fs::Metadata) -> Identity {
     (meta.dev(), meta.ino())
 }
 
+fn verify_identity(file: &File, expected: Identity, message: &str) -> Result<()> {
+    require(id(&file.metadata()?) == expected, message)
+}
+
+fn verify_readback(
+    actual: Identity,
+    expected: Identity,
+    bytes: &[u8],
+    original: &[u8],
+    message: &str,
+) -> Result<()> {
+    require(actual == expected && bytes == original, message)
+}
+
+fn add_metadata_bytes(total: usize, size: usize, message: &str) -> Result<usize> {
+    total.checked_add(size).ok_or_else(|| invalid(message))
+}
+
 // Only a refusal after confirming the prior journal and before creating
 // staging proves this attempted record cannot have been published.
 #[derive(Debug)]
@@ -199,6 +217,17 @@ pub(super) struct ProductSeal {
 pub(super) const NO_CAPTURE: &str = "worker retired without a verified command receipt";
 pub(super) const LOSS_VERSION: &str = "supervised-loss-v1";
 
+fn insert_loss_identity(envelope: &mut Vec<u8>, identity: &[u8]) -> Result<()> {
+    let marker = br#""identity":null"#;
+    let position = envelope
+        .windows(marker.len())
+        .position(|s| s == marker)
+        .ok_or_else(|| invalid("missing loss receipt placeholder"))?;
+    let end = position + marker.len();
+    envelope.splice(end - 4..end, identity.iter().copied());
+    Ok(())
+}
+
 impl State {
     // All sizes include the journal's outer JSON encoding of byte vectors.
     // The operator probe uses an opaque, shorter envelope. Production embeds
@@ -238,13 +267,7 @@ impl State {
                 "elapsed": evidence.elapsed, "error": NO_CAPTURE,
             });
             let mut envelope = serde_json::to_vec(&(failed, LOSS_VERSION, leaf, archive))?;
-            let marker = br#""identity":null"#;
-            let position = envelope
-                .windows(marker.len())
-                .position(|s| s == marker)
-                .ok_or_else(|| invalid("missing loss receipt placeholder"))?;
-            let end = position + marker.len();
-            envelope.splice(end - 4..end, worker.identity.iter().copied());
+            insert_loss_identity(&mut envelope, &worker.identity)?;
             maximum = maximum.max(size(&Self::WorkerLost {
                 leaf: leaf.clone(),
                 evidence,
@@ -292,6 +315,13 @@ fn job_name(name: &str) -> bool {
 }
 
 impl Contents {
+    fn record_mut(&mut self, job: &str, missing: &str) -> Result<&mut Record> {
+        self.records
+            .iter_mut()
+            .find(|r| r.job == job)
+            .ok_or_else(|| invalid(missing))
+    }
+
     fn validate(&self, binding: Binding, budget: Budget) -> Result<()> {
         require(
             self.binding == binding,
@@ -488,13 +518,11 @@ impl Journal {
         )?;
         let identity = checked_private_root(root)?;
         let pinned = pin_path(root)?;
-        require(
-            id(&pinned.metadata()?) == identity,
-            "journal root changed during opening",
-        )?;
+        verify_identity(&pinned, identity, "journal root changed during opening")?;
         let directory = File::open(descriptor(&pinned))?;
-        require(
-            id(&directory.metadata()?) == identity,
+        verify_identity(
+            &directory,
+            identity,
             "journal directory changed during opening",
         )?;
         directory.try_lock().map_err(io::Error::from)?;
@@ -550,7 +578,10 @@ impl Journal {
     }
 
     fn read_file(&self, name: &str) -> Result<(Identity, Vec<u8>)> {
-        let pinned = self.pin_file(name)?;
+        self.read_pinned_file(name, self.pin_file(name)?)
+    }
+
+    fn read_pinned_file(&self, name: &str, pinned: File) -> Result<(Identity, Vec<u8>)> {
         let meta = pinned.metadata()?;
         let owner = self.directory.metadata()?.uid();
         require(
@@ -562,10 +593,7 @@ impl Journal {
             "invalid journal state file",
         )?;
         let file = File::open(descriptor(&pinned))?;
-        require(
-            id(&file.metadata()?) == id(&meta),
-            "journal state changed while opening",
-        )?;
+        verify_identity(&file, id(&meta), "journal state changed while opening")?;
         let mut data = Vec::new();
         (&file)
             .take(self.budget.bytes.saturating_add(1))
@@ -622,16 +650,14 @@ impl Journal {
         }
         next.validate(self.binding, self.budget)?;
         let json = serde_json::to_vec(next).map_err(io::Error::other)?;
-        let length = MAGIC
-            .len()
-            .checked_add(32)
-            .and_then(|n| n.checked_add(json.len()))
-            .ok_or_else(|| invalid("journal size overflow"))?;
-        let mut charged = length;
+        let header = add_metadata_bytes(MAGIC.len(), 32, "journal size overflow")?;
+        let mut charged = add_metadata_bytes(header, json.len(), "journal size overflow")?;
         for record in &next.records {
-            charged = charged
-                .checked_add(record.state.stop_reserve(include_loss)?)
-                .ok_or_else(|| invalid("journal stop evidence size overflow"))?;
+            charged = add_metadata_bytes(
+                charged,
+                record.state.stop_reserve(include_loss)?,
+                "journal stop evidence size overflow",
+            )?;
         }
         if charged as u64 > self.budget.bytes {
             return Err(refused_before_write(invalid(
@@ -661,6 +687,18 @@ impl Journal {
         self.commit_checked(next, sync, || Ok(()))
     }
 
+    fn staged_metadata(&self, file: &File) -> Result<fs::Metadata> {
+        let before = file.metadata()?;
+        require(
+            before.is_file()
+                && before.mode() & 0o7777 == 0o600
+                && before.uid() == self.directory.metadata()?.uid()
+                && before.nlink() == 1,
+            "invalid staged journal file",
+        )?;
+        Ok(before)
+    }
+
     fn commit_checked(
         &mut self,
         next: Contents,
@@ -681,14 +719,7 @@ impl Journal {
         // A restrictive umask can narrow the create mode. Correct it on the
         // owned descriptor before writing or replacing the durable state.
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        let before = file.metadata()?;
-        require(
-            before.is_file()
-                && before.mode() & 0o7777 == 0o600
-                && before.uid() == self.directory.metadata()?.uid()
-                && before.nlink() == 1,
-            "invalid staged journal file",
-        )?;
+        let before = self.staged_metadata(&file)?;
         let expected = [MAGIC, &Sha256::digest(&json)[..], &json].concat();
         file.write_all(&expected)?;
         sync(&file)?;
@@ -696,8 +727,11 @@ impl Journal {
         // Read through the pinned directory entry to catch substitution,
         // truncation and same-size edits before replacing a usable state.
         let (staged, bytes) = self.read_file(STAGED)?;
-        require(
-            staged == id(&before) && bytes == expected,
+        verify_readback(
+            staged,
+            id(&before),
+            &bytes,
+            &expected,
             "staged journal file changed",
         )?;
         drop(bytes);
@@ -721,8 +755,11 @@ impl Journal {
         sync(&self.directory)?;
         self.verify_root()?;
         let (identity, bytes) = self.read_state()?;
-        require(
-            identity == staged && bytes == expected,
+        verify_readback(
+            identity,
+            staged,
+            &bytes,
+            &expected,
             "published journal differs from committed state",
         )?;
         self.state_seal = Some((identity, Sha256::digest(&bytes).into()));
@@ -764,11 +801,7 @@ impl Journal {
     ) -> Result<()> {
         self.usable()?;
         let mut next = self.contents.clone();
-        let record = next
-            .records
-            .iter_mut()
-            .find(|record| record.job == job)
-            .ok_or_else(|| invalid("unknown journal job"))?;
+        let record = next.record_mut(job, "unknown journal job")?;
         require(
             record.binding == binding,
             "journal submission or reservation binding differs",
@@ -957,11 +990,7 @@ impl Journal {
             "missing completed command capture",
         )?;
         let mut next = self.contents.clone();
-        let record = next
-            .records
-            .iter_mut()
-            .find(|r| r.job == job)
-            .ok_or_else(|| invalid("missing retired worker"))?;
+        let record = next.record_mut(job, "missing retired worker")?;
         record.state = State::WorkerTerminal {
             leaf: Box::new(leaf.clone()),
             evidence: Some(Box::new(evidence.clone())),
@@ -988,11 +1017,7 @@ impl Journal {
         let evidence = self.stopped_worker(job, retired)?;
         require(evidence.cancelled, "no verified post-dispatch cancellation")?;
         let mut next = self.contents.clone();
-        let record = next
-            .records
-            .iter_mut()
-            .find(|r| r.job == job)
-            .ok_or_else(|| invalid("missing cancelled worker"))?;
+        let record = next.record_mut(job, "missing cancelled worker")?;
         record.state = State::WorkerCancelled {
             leaf: Box::new(retired.identity().clone()),
             evidence: Box::new(evidence.clone()),
@@ -1033,11 +1058,7 @@ impl Journal {
         )?;
         let leaf = retired.identity();
         let mut next = self.contents.clone();
-        let record = next
-            .records
-            .iter_mut()
-            .find(|r| r.job == job)
-            .ok_or_else(|| invalid("missing recovered worker"))?;
+        let record = next.record_mut(job, "missing recovered worker")?;
         record.state = State::WorkerLost {
             leaf: Box::new(leaf.clone()),
             evidence: Box::new(evidence.clone()),

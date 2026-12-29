@@ -136,6 +136,9 @@ fn checked_pin(path: &Path, expected: Option<Identity>) -> Result<(File, fs::Met
 }
 pub(super) fn fd_mount_id(file: &File) -> Result<u64> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    parse_mount_id(&info)
+}
+fn parse_mount_id(info: &str) -> Result<u64> {
     let mut ids = info
         .lines()
         .filter_map(|line| line.strip_prefix("mnt_id:\t"));
@@ -187,8 +190,10 @@ fn mount_path(s: &str) -> Result<PathBuf> {
     Ok(path)
 }
 fn mountpoints() -> Result<Vec<PathBuf>> {
-    fs::read_to_string("/proc/self/mountinfo")?
-        .lines()
+    parse_mountpoints(&fs::read_to_string("/proc/self/mountinfo")?)
+}
+fn parse_mountpoints(info: &str) -> Result<Vec<PathBuf>> {
+    info.lines()
         .map(|line| {
             let mut fields = line.split_whitespace();
             let point = fields.nth(4).ok_or_else(|| invalid("invalid mountinfo"))?;
@@ -216,6 +221,9 @@ fn ancestors_ids(path: &Path) -> Result<Vec<Identity>> {
 }
 fn new_epoch() -> Result<Epoch> {
     let raw = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    parse_epoch(&raw)
+}
+fn parse_epoch(raw: &str) -> Result<Epoch> {
     let raw = raw.trim();
     check(
         raw.len() == 36 && [8, 13, 18, 23].iter().all(|&i| raw.as_bytes()[i] == b'-'),
@@ -237,15 +245,13 @@ fn private_directory(path: &Path) -> Result<Identity> {
 // Only root/current-UID ancestors may control the ledger. In the actual
 // single-UID root/identity-mapped sandbox, allow kernel overflow owners only
 // strictly above a verified private HOME anchor. Never trust overflow by value.
-fn trusted_ancestors(path: &Path) -> Result<()> {
-    let uid = uid()?;
-    let map = fs::read_to_string("/proc/self/uid_map")?;
+fn namespace_anchor(path: &Path, uid: u32, map: &str) -> Result<Option<(PathBuf, u32)>> {
     let ids = map
         .split_whitespace()
         .map(str::parse::<u32>)
         .collect::<std::result::Result<Vec<_>, _>>();
     let mapped = matches!(ids.as_deref(),Ok([inside,outside,1]) if *inside==uid && (*outside==0 || *outside==uid));
-    let anchor = if mapped {
+    if mapped {
         let home = PathBuf::from(
             std::env::var_os("HOME").ok_or_else(|| invalid("missing private host HOME"))?,
         );
@@ -259,17 +265,25 @@ fn trusted_ancestors(path: &Path) -> Result<()> {
             overflow != 0 && overflow != uid,
             "invalid namespace overflow UID",
         )?;
-        Some((home, overflow))
+        Ok(Some((home, overflow)))
     } else {
-        None
-    };
+        Ok(None)
+    }
+}
+fn trusted_owner(parent: &Path, owner: u32, uid: u32, anchor: Option<&(PathBuf, u32)>) -> bool {
+    owner == 0
+        || owner == uid
+        || anchor.is_some_and(|(home, overflow)| {
+            home != parent && home.starts_with(parent) && owner == *overflow
+        })
+}
+fn trusted_ancestors(path: &Path) -> Result<()> {
+    let uid = uid()?;
+    let map = fs::read_to_string("/proc/self/uid_map")?;
+    let anchor = namespace_anchor(path, uid, &map)?;
     for parent in path.ancestors().skip(1) {
         let m = fs::symlink_metadata(parent)?;
-        let allowed = m.uid() == 0
-            || m.uid() == uid
-            || anchor.as_ref().is_some_and(|(home, overflow)| {
-                home != parent && home.starts_with(parent) && m.uid() == *overflow
-            });
+        let allowed = trusted_owner(parent, m.uid(), uid, anchor.as_ref());
         check(
             m.is_dir() && allowed && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0),
             "untrusted admission ancestor",

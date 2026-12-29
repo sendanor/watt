@@ -288,6 +288,10 @@ impl Controller<'_> {
         // Policy checks the service limits and quota. Recheck free space
         // for cooperative storage without touching the locked journal.
         self.observe()?;
+        self.confirm_supervisor(flight, pipe)
+    }
+
+    fn confirm_supervisor(&self, flight: &Flight, pipe: &mut File) -> Result<()> {
         self.authority.check()?;
         self.socket.check()?;
         // This thread may see EOF before the endpoint loop does. Signal
@@ -317,6 +321,47 @@ impl Controller<'_> {
         flight.attempt(worker, &available, &mut run)
     }
 
+    fn tick(
+        &self,
+        endpoint: &mut Endpoint,
+        broker: &mut Broker,
+        session: &Session,
+        flight: Option<&Flight>,
+    ) -> Result<()> {
+        endpoint.tick_with(broker, session, &self.policy, || self.observe(), flight)
+    }
+
+    // Interrupt before joining, even when the endpoint failed. Keep the
+    // service decision separate from the worker retirement result.
+    fn supervise(
+        &self,
+        pipe: &mut File,
+        endpoint: &mut Endpoint,
+        broker: &mut Broker,
+        session: &Session,
+        flight: &Flight,
+        task: thread::ScopedJoinHandle<'_, Result<bool>>,
+    ) -> Result<(bool, Result<bool>)> {
+        let serving = (|| -> Result<bool> {
+            while !task.is_finished() {
+                if !connected(pipe)? {
+                    return Ok(false);
+                }
+                self.authority.check()?;
+                self.tick(endpoint, broker, session, Some(flight))?;
+                pause();
+            }
+            Ok(true)
+        })();
+        if !matches!(serving, Ok(true)) {
+            flight.interrupt();
+        }
+        let outcome = task
+            .join()
+            .map_err(|_| anyhow::anyhow!("supervised build thread failed"))?;
+        Ok((serving?, outcome))
+    }
+
     fn poll(
         &self,
         pipe: &mut File,
@@ -326,7 +371,7 @@ impl Controller<'_> {
     ) -> Result<()> {
         while connected(pipe)? {
             self.authority.check()?;
-            match endpoint.tick(broker, session, &self.policy, || self.observe()) {
+            match self.tick(endpoint, broker, session, None) {
                 Ok(()) => {}
                 Err(error) if busy(&error) => {
                     pause();
@@ -339,30 +384,7 @@ impl Controller<'_> {
                     let control = pipe.try_clone()?;
                     let task = thread::Builder::new()
                         .spawn_scoped(scope, || self.attempt(&mut worker, &flight, control))?;
-                    let serving = (|| -> Result<bool> {
-                        while !task.is_finished() {
-                            if !connected(pipe)? {
-                                return Ok(false);
-                            }
-                            self.authority.check()?;
-                            endpoint.tick_with(
-                                broker,
-                                session,
-                                &self.policy,
-                                || self.observe(),
-                                Some(&flight),
-                            )?;
-                            pause();
-                        }
-                        Ok(true)
-                    })();
-                    if !matches!(serving, Ok(true)) {
-                        flight.interrupt();
-                    }
-                    let outcome = task
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("supervised build thread failed"))?;
-                    Ok((serving?, outcome))
+                    self.supervise(pipe, endpoint, broker, session, &flight, task)
                 });
                 let queued = worker.pending.is_some();
                 broker.finish_flight(&flight, worker)?;
@@ -403,7 +425,7 @@ fn pause() {
 
 pub(super) fn serve(path: &Path) -> Result<()> {
     let (authority, config) = Authority::open(path)?;
-    let (settings, limits, pipe) = startup(&config)?;
+    let (settings, limits, pipe) = startup(&config, io::stdin())?;
     let compiler = std::env::current_exe()?;
     let worker = open_worker(path, &config, settings, &compiler)?;
     let project = config.project(compiler)?;
@@ -414,8 +436,17 @@ pub(super) fn serve(path: &Path) -> Result<()> {
 // sealed compiler. Production must keep both executable checks in Config::project.
 #[cfg(test)]
 pub(super) fn serve_dispatch(path: &Path, reviewed: &manager::Tool) -> Result<()> {
+    dispatch_with_input(path, reviewed, io::stdin())
+}
+
+#[cfg(test)]
+fn dispatch_with_input(
+    path: &Path,
+    reviewed: &manager::Tool,
+    input: impl std::os::fd::AsFd,
+) -> Result<()> {
     let (authority, config) = Authority::open(path)?;
-    let (settings, limits, pipe) = startup(&config)?;
+    let (settings, limits, pipe) = startup(&config, input)?;
     ensure!(
         hash(&config.compiler_sha256)? == reviewed.digest(),
         "dispatch compiler differs from reviewed CLI"
@@ -428,15 +459,7 @@ pub(super) fn serve_dispatch(path: &Path, reviewed: &manager::Tool) -> Result<()
         "dispatch requires a separate compiler"
     );
     let worker = open_worker(path, &config, settings, compiler)?;
-    let project = Project::open_reserved(
-        config.project.clone(),
-        config.source.clone(),
-        config.scratch.clone(),
-        config.output.clone(),
-        config.limits()?,
-        compiler.to_owned(),
-        &config.compiler_sha256,
-    )?;
+    let project = config.reserved_project(compiler.to_owned())?;
     ensure!(
         id(&pin_path(&project.compiler)?.metadata()?) == id(&pinned.metadata()?),
         "dispatch compiler changed during startup"
@@ -444,11 +467,14 @@ pub(super) fn serve_dispatch(path: &Path, reviewed: &manager::Tool) -> Result<()
     run_controller(authority, &config, settings, limits, pipe, worker, project)
 }
 
-fn startup(config: &Config) -> Result<(&Settings, manager::Limits, File)> {
+fn startup(
+    config: &Config,
+    input: impl std::os::fd::AsFd,
+) -> Result<(&Settings, manager::Limits, File)> {
     let settings = config.durable.as_ref().context("missing durable grant")?;
     let limits = settings.limits(config)?;
     config.settings().check()?;
-    let mut pipe = supervisor(io::stdin())?;
+    let mut pipe = supervisor(input)?;
     ensure!(
         connected(&mut pipe)?,
         "build supervisor disconnected at startup"

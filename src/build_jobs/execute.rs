@@ -197,6 +197,16 @@ fn add_blocks(bytes: &mut u64, meta: &Metadata, maximum: u64) -> Result<()> {
     Ok(())
 }
 
+// A file may disappear between enumeration and stat. Only a missing
+// entry is harmless. Propagate every other sampling error to the owner.
+fn sampled_entry(metadata: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
+    match metadata {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn tree_blocks(
     tree: &WatchedTree<'_>,
     used: &mut u64,
@@ -222,10 +232,8 @@ fn tree_blocks(
             let entry = entry?;
             // DirEntry::metadata does not follow symlinks. The descriptor
             // also keeps this enumeration bound to the checked directory.
-            let entry_meta = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+            let Some(entry_meta) = sampled_entry(entry.metadata())? else {
+                continue;
             };
             ensure!(
                 entry_meta.dev() == top.dev(),
@@ -951,6 +959,20 @@ mod tests {
         fs::create_dir_all(work.join("input"))?;
         fs::create_dir(&profiles)?;
         fs::write(work.join("input/source.watt"), "(module)\n")?;
+        let removed = work.join("transient");
+        fs::write(&removed, b"temporary")?;
+        let entry = fs::read_dir(&work)?
+            .find_map(|e| e.ok().filter(|e| e.path() == removed))
+            .unwrap();
+        fs::remove_file(&removed)?;
+        assert!(sampled_entry(entry.metadata())?.is_none());
+        let under_file = work.join("input/source.watt/child");
+        assert_eq!(
+            sampled_entry(fs::symlink_metadata(under_file))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
         fs::write(work.join("result.wasm"), b"\0asm")?;
         fs::write(profiles.join("worker.profraw"), [7; 8192])?;
         let expected = [
@@ -1078,6 +1100,21 @@ mod tests {
         let error = limits
             .collect_pipe(nonblocking_pipe(reader)?, &done, &eof)
             .unwrap_err();
+        assert!(error.to_string().contains("output exceeds 32 bytes"));
+        assert!(eof.load(Ordering::Acquire));
+        eof.store(false, Ordering::Release);
+        // A second read after the limit is exceeded must still drain
+        // through EOF, including when a write exceeds the pipe capacity.
+        let (reader, mut writer) = io::pipe()?;
+        let reader = nonblocking_pipe(reader)?;
+        let child_done = AtomicBool::new(false);
+        limits.used.store(0, Ordering::Relaxed);
+        let error = thread::scope(|scope| {
+            let write = scope.spawn(move || std::io::Write::write_all(&mut writer, &[0; 16384]));
+            let error = limits.collect_pipe(reader, &child_done, &eof).unwrap_err();
+            write.join().unwrap().unwrap();
+            error
+        });
         assert!(error.to_string().contains("output exceeds 32 bytes"));
         assert!(eof.load(Ordering::Acquire));
         eof.store(false, Ordering::Release);

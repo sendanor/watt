@@ -315,7 +315,36 @@ fn verifies_exact_worker_cgroup_and_aggregate_cpu_ratio() -> Result<()> {
 
 #[test]
 fn rejects_missing_unlimited_excess_or_unstable_unit_controls() {
-    let (root, unit) = (Path::new(ROOT), Path::new(UNIT));
+    // A one-unit excess on either side of the ratio must survive integer
+    // rounding. Keep all other controls and both membership samples valid.
+    let root = Path::new(ROOT);
+    let unit = Path::new(UNIT);
+    for (quota, period, allowed) in [
+        (u64::MAX - 1, u64::MAX - 1, true),
+        (u64::MAX, u64::MAX - 1, false),
+        (u64::MAX - 1, u64::MAX - 2, false),
+    ] {
+        let limits = UnitLimits {
+            cpu_quota_us: u64::MAX,
+            cpu_period_us: u64::MAX,
+            ..UNIT_CEILINGS
+        };
+        let observed = verify_unit_sample(root, unit, limits, |p, m| {
+            if p == unit.join("cpu.max") {
+                Ok(format!("{quota} {period}"))
+            } else {
+                read_unit(p, m)
+            }
+        });
+        if allowed {
+            assert_eq!(observed.unwrap().0, 4);
+        } else {
+            assert_eq!(
+                observed.unwrap_err().to_string(),
+                "worker cgroup CPU ceiling exceeds the grant"
+            );
+        }
+    }
     for (name, value) in [
         ("/proc/self/cgroup", "0::/user.slice/other.service"),
         (MEMBER, "0::/user.slice/watt.service/nested"),

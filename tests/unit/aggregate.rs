@@ -352,6 +352,16 @@ fn memory64_operator_grant_uses_host_representability_without_widening_ordinary(
         "{diagnostic}"
     );
 
+    // An explicitly selected exception engine never gains wide addresses
+    // from the ordinary build fallback. Preserve the original feature error.
+    let error =
+        validate_with_profile(&bytes, crate::compiler::ExecutionProfile::Exceptions).unwrap_err();
+    let reason = format!("{error:#}");
+    assert!(
+        reason.contains("memory64") && !reason.contains("requires a closed module"),
+        "{reason}"
+    );
+
     assert_eq!(super::memory_grant_width(PAGE as u64, false)?, PAGE);
     assert_eq!(super::memory_grant_width(PAGE as u64, true)?, PAGE);
     let beyond = (1u64 << 32) + 1;

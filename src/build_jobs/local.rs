@@ -357,13 +357,7 @@ impl Endpoint {
             self.connection.check()?;
             observer()
         });
-        let host_result = match (maintenance, pending) {
-            (Err(error), Err(other)) => {
-                Err(error.context(format!("pending maintenance: {other:#}")))
-            }
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(()), Ok(())) => Ok(()),
-        };
+        let host_result = maintenance_result(maintenance, pending);
         if !live {
             // Withhold even replies buffered under the old authorization.
             self.clients.clear();
@@ -372,21 +366,7 @@ impl Endpoint {
         }
         self.connection.check()?;
         let settings = self.connection.settings;
-        if self.clients.len() < settings.clients {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(true)?;
-                    self.clients.push(Pending {
-                        stream,
-                        accepted: Instant::now(),
-                        bytes: Vec::new(),
-                        written: None,
-                    });
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        self.accept_pending(settings)?;
         // Never dispatch Submit through the legacy unreserved path.
         // Each operation, including chunk reads, checks the live session.
         self.clients.retain_mut(|client| {
@@ -432,6 +412,32 @@ impl Endpoint {
         });
         host_result
     }
+    fn accept_pending(&mut self, settings: Settings) -> Result<()> {
+        if self.clients.len() < settings.clients {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(true)?;
+                    self.clients.push(Pending {
+                        stream,
+                        accepted: Instant::now(),
+                        bytes: Vec::new(),
+                        written: None,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn maintenance_result(maintenance: Result<()>, pending: Result<()>) -> Result<()> {
+    match (maintenance, pending) {
+        (Err(error), Err(other)) => Err(error.context(format!("pending maintenance: {other:#}"))),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 impl Drop for Endpoint {
@@ -448,3 +454,113 @@ mod jobs;
 #[cfg(test)]
 #[path = "../../tests/unit/build_endpoint.rs"]
 mod tests;
+
+#[test]
+fn descriptor_pressure_preserves_pending_socket_and_both_errors() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Restrict only a fresh child process. The parent test harness and
+    // unrelated coverage writers must retain their normal descriptor budget.
+    const CHILD: &str = "WATT_TEST_LOCAL_FD_LIMIT";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"[ "$(ulimit -n)" -ge 64 ] && ulimit -n 64 && exec "$@""#,
+                "watt-local-limit",
+            ])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "build_jobs::local::descriptor_pressure_preserves_pending_socket_and_both_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "64")
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                let killed = child.kill();
+                child.wait()?;
+                killed?;
+                anyhow::bail!("descriptor pressure child timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.contains("queued connection recovered")),
+            "{output:?}"
+        );
+        return Ok(());
+    }
+
+    ensure!(
+        fs::read_to_string("/proc/self/limits")?
+            .lines()
+            .any(|line| line.starts_with("Max open files")
+                && line.split_whitespace().nth(3) == Some("64")),
+        "missing descriptor limit"
+    );
+    let home = fs::canonicalize(std::env::var_os("HOME").context("test home")?)?;
+    let root = home.join(format!(
+        "watt-local-pressure-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let _scratch = super::Scratch(root.clone());
+    let settings = Settings {
+        message_bytes: 4096,
+        clients: 1,
+        timeout: Duration::from_secs(5),
+    };
+    let mut server = Endpoint::bind(&root.join("socket"), settings)?;
+    let mut queued = server.connection.connect()?;
+    queued.write_all(b"pending")?;
+    let mut files = Vec::new();
+    while files.len() < 64 {
+        match fs::File::open("/dev/null") {
+            Ok(file) => files.push(file),
+            Err(err) if err.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()) => {
+                break
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let connect = server.connection.connect().unwrap_err();
+    let accept = server.accept_pending(settings).unwrap_err();
+    drop(files);
+    assert!(server.clients.is_empty());
+    assert_eq!(
+        connect.downcast_ref::<rustix::io::Errno>(),
+        Some(&rustix::io::Errno::MFILE)
+    );
+    assert_eq!(
+        accept.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(rustix::io::Errno::MFILE.raw_os_error())
+    );
+    let detail = accept.to_string();
+    let combined = maintenance_result(Err(connect), Err(accept)).unwrap_err();
+    assert_eq!(
+        combined.to_string(),
+        format!("pending maintenance: {detail}")
+    );
+    assert_eq!(
+        combined.downcast_ref::<rustix::io::Errno>(),
+        Some(&rustix::io::Errno::MFILE)
+    );
+
+    server.accept_pending(settings)?;
+    let mut bytes = [0; 7];
+    server.clients[0].stream.read_exact(&mut bytes)?;
+    assert_eq!(&bytes, b"pending");
+    server.connection.connect()?;
+    println!("queued connection recovered");
+    Ok(())
+}

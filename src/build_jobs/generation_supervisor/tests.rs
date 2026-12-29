@@ -793,6 +793,17 @@ fn start_checks_ownership_limits_and_typed_cancellation_before_launch() -> Resul
     ] {
         assert!(timespan(invalid).is_err(), "{invalid}");
     }
+    assert_eq!(parse_affinity("Cpus_allowed_list:\t0,2-3\n")?, "0,2-3");
+    assert_eq!(
+        parse_affinity("Name:\twatt\n").unwrap_err().to_string(),
+        "missing CPU affinity"
+    );
+    assert_eq!(
+        parse_affinity("Cpus_allowed_list: invalid")
+            .unwrap_err()
+            .to_string(),
+        "unexpected CPU affinity"
+    );
     let mut grant = Approval {
         launch_only: true,
         ..Approval::default()
@@ -903,6 +914,47 @@ fn operator_commands_require_a_deadline_and_the_original_runtime_directory() -> 
 }
 
 #[test]
+fn gate_image_requires_the_exact_generation_deadline_and_inode() -> Result<()> {
+    let name = "watt-generation-unit.service";
+    let member = format!("0::/private/{name}\n");
+    check_generation(name, &member)?;
+    assert!(check_generation("watt-generation-other.service", &member).is_err());
+    assert!(check_generation(name, &format!("0::/private/{name}/nested\n")).is_err());
+    for lifetime in [None, Some("bad".to_owned()), Some("0".to_owned())] {
+        assert_eq!(
+            gate_deadline(lifetime).unwrap_err().to_string(),
+            "invalid operator gate lifetime"
+        );
+    }
+    let scratch = Scratch::new()?;
+    let executable = scratch.tool("gate", "exit 1")?;
+    let end = gate_deadline(Some("5000".into()))?;
+    let digest = hash_image(executable.path(), &mut File::open(executable.path())?, end)?;
+    let remaining = gate_remaining(end)?;
+    assert_eq!(digest, executable.digest());
+    assert!(!remaining.is_zero() && remaining <= Duration::from_secs(5));
+    let (path, mut image) = running_image()?;
+    let expired = Instant::now() - Duration::from_secs(1);
+    assert_eq!(
+        hash_image(&path, &mut image, expired)
+            .unwrap_err()
+            .to_string(),
+        "gate lifetime exceeded"
+    );
+    let mut old = File::open(executable.path())?;
+    fs::rename(executable.path(), scratch.0.join("old"))?;
+    let replacement = scratch.tool("gate", "exit 1")?;
+    assert_eq!(replacement.digest(), digest);
+    assert_eq!(
+        hash_image(replacement.path(), &mut old, end)
+            .unwrap_err()
+            .to_string(),
+        "running gate image changed"
+    );
+    Ok(())
+}
+
+#[test]
 fn gate_poll_rejects_timeout_short_identity_and_nonaffirmative_release() -> Result<()> {
     use std::net::Shutdown;
     let address = SocketAddr::from_abstract_name(
@@ -912,6 +964,30 @@ fn gate_poll_rejects_timeout_short_identity_and_nonaffirmative_release() -> Resu
     )
     .expect("generated gate address");
     let listener = UnixListener::bind_addr(&address)?;
+    assert_eq!(
+        gate_variable("").unwrap_err().to_string(),
+        "missing operator gate environment"
+    );
+    assert_eq!(
+        gate_parent("1x").unwrap_err().to_string(),
+        "invalid supervisor PID"
+    );
+    let pid = gate_parent(&std::process::id().to_string())?;
+    let unit = std::str::from_utf8(address.as_abstract_name().unwrap()).unwrap();
+    let timeout = Duration::from_secs(1);
+    for invalid in ["x".repeat(32), "a".repeat(31), "0".repeat(32)] {
+        assert_eq!(
+            connect_named_gate(unit, pid, &invalid, timeout)
+                .unwrap_err()
+                .to_string(),
+            "invalid operator invocation"
+        );
+    }
+    let mut client = connect_named_gate(unit, pid, &"a".repeat(32), timeout)?;
+    let (mut peer, invocation) = accept_gate(&listener, timeout)?;
+    assert_eq!(invocation, [b'a'; 32]);
+    peer.write_all(&[1])?;
+    wait_for_go(&mut client)?;
     assert_eq!(
         accept_gate(&listener, Duration::from_millis(15))
             .unwrap_err()
@@ -1071,6 +1147,20 @@ fn stop_requires_manager_collection_and_an_empty_or_deleted_original_leaf() -> R
     let plan = prepared();
     let leaf = scratch.local_leaf(&manager, &plan)?;
     let held = pin_path(&leaf.cgroup)?;
+    let unbounded = Limits {
+        stop: Duration::MAX,
+        runtime: Duration::MAX,
+        ..LIMITS
+    };
+    assert_eq!(
+        manager
+            .stop_verified(&leaf, &held, unbounded)
+            .err()
+            .unwrap()
+            .to_string(),
+        "stop deadline overflow"
+    );
+    assert!(!scratch.0.join("stopped").try_exists()?);
     let stop = || manager.stop_verified(&leaf, &held, LIMITS);
     let listed = scratch.0.join("listed");
     fs::write(&listed, b"")?;

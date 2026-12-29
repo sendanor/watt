@@ -1097,7 +1097,23 @@ fn broker_requires_a_separate_install_grant_and_never_replaces_output() -> Resul
         .dispatch(&writer, pull("first", "../escaped"))
         .is_err());
     assert!(fs::read_dir(&out)?.next().is_none());
-    let result = broker.dispatch(&writer, request())?;
+    // A reply that cannot fit the transport must leave the destination free.
+    let install = |broker: &mut Broker, budget: usize| {
+        broker.dispatch_checked(&writer, request(), |reply| {
+            assert!(matches!(reply, Response::Pull {job,artifact,destination}
+                if job=="first" && artifact.length==8 && destination=="out.wasm"));
+            let encoded = serde_json::to_vec(reply)?;
+            anyhow::ensure!(encoded.len() <= budget, "pull reply exceeds budget");
+            Ok(())
+        })
+    };
+    let refused = install(&mut broker, 32);
+    assert_eq!(
+        refused.err().unwrap().to_string(),
+        "pull reply exceeds budget"
+    );
+    assert!(fs::read_dir(&out)?.next().is_none());
+    let result = install(&mut broker, 4096)?;
     assert!(matches!(result, Response::Pull {job,artifact,destination}
         if job=="first" && artifact.length==8 && destination=="out.wasm"));
     let file = out.join("out.wasm");
@@ -1184,6 +1200,15 @@ fn abandoned_install_leaves_a_replacement_file_alone() -> Result<()> {
         path: path.clone(),
     };
     fs::rename(&path, p.output.join("moved"))?;
+    // A second abandoned stage may already have lost its name altogether.
+    let orphan = crate::build_jobs::Staged {
+        file: fs::File::create_new(&path)?,
+        path: path.clone(),
+    };
+    fs::remove_file(&path)?;
+    drop(orphan);
+    assert!(!path.try_exists()?);
+    assert!(p.output.join("moved").is_file());
     fs::write(&path, b"replacement")?;
     drop(staged);
     assert_eq!(fs::read(path)?, b"replacement");
@@ -2178,6 +2203,32 @@ fn durable_queue_retires_only_exact_never_started_ticket_and_preserves_generatio
                 job: first.job.clone()
             }
         )?,
+        Response::Status {
+            status: Status::Queued,
+            ..
+        }
+    ));
+    // A second, unresolved publication must block even a queued status read.
+    let staged = root.join("journal.next");
+    let prior = fs::read(root.join("journal"))?;
+    fs::write(&staged, b"unresolved")?;
+    let status = || Request::Status {
+        job: first.job.clone(),
+    };
+    assert_eq!(
+        broker
+            .dispatch(&session, status())
+            .err()
+            .unwrap()
+            .to_string(),
+        "journal files are missing or unsettled"
+    );
+    assert_eq!(fs::read(&staged)?, b"unresolved");
+    assert_eq!(fs::read(root.join("journal"))?, prior);
+    assert!(scratch.is_dir() && !scratch.join("input").exists());
+    fs::remove_file(staged)?;
+    assert!(matches!(
+        broker.dispatch(&session, status())?,
         Response::Status {
             status: Status::Queued,
             ..

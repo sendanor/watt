@@ -825,3 +825,146 @@ fn only_explicit_cooperative_storage_accepts_an_uncapped_volume() -> Result<()> 
     assert!(grant(&json, approved).is_err());
     Ok(())
 }
+
+pub(super) fn service_ledger(value: &mut Value) -> Result<()> {
+    // Match this test thread's actual affinity without changing it.
+    let allowed = rustix::thread::sched_getaffinity(None)?;
+    let cpus = (0..rustix::thread::CpuSet::MAX_CPU)
+        .filter(|&n| allowed.is_set(n))
+        .map(u32::try_from)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let admission = &mut value["admission"];
+    admission["budget"]["cpus"] = json!(cpus);
+    admission["worker"]["cpus"] = json!(cpus);
+    let ledger = PathBuf::from(admission["ledger"].as_str().unwrap());
+    Pool::initialize_new(
+        &ledger,
+        Budget {
+            cpus,
+            tasks: 16,
+            memory: 100,
+            disk: 100,
+            jobs: 1,
+        },
+    )?;
+    let text = fs::read_to_string(ledger.join("ledger"))?;
+    admission["epoch"] = json!(text.split_whitespace().nth(3).context("fixture epoch")?);
+    Ok(())
+}
+
+#[test]
+fn direct_service_refuses_cooperative_and_unverifiable_capacity() -> Result<()> {
+    let (root, mut value) = fixture()?;
+    service_ledger(&mut value)?;
+    let compiler = root.0.join("compiler");
+    fs::write(&compiler, b"sealed")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    value["compiler_sha256"] = json!(digest(&compiler)?);
+    let parent = &root.0;
+    value["admission"]["host"]["cgroup_root"] = json!(parent);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(parent.join("unit"))?;
+    value["grants"]["cancel"] = json!(true);
+    let unit = json!({
+        "path": parent.join("unit"), "cpu_quota_us": 50_000, "cpu_period_us": 100_000,
+        "memory_bytes": 64, "swap_bytes": 0, "tasks": 12,
+        "storage": "trusted-cooperative", "free_floor_bytes": 1
+    });
+    let decline = |value: &Value, disconnect: bool| -> Result<String> {
+        let config: Config = serde_json::from_value(value.clone())?;
+        let project = config.reserved_project(compiler.clone())?;
+        let (reader, writer) = io::pipe()?;
+        if disconnect {
+            drop(writer);
+        }
+        let error = direct_startup(&config, project, reader).unwrap_err();
+        assert!(!config.socket.try_exists()?);
+        assert!(fs::read_dir(&config.scratch)?.next().is_none());
+        Ok(error.to_string())
+    };
+    let mut capped = value.clone();
+    capped["admission"]["host"]["service_unit"] = unit;
+    assert_eq!(
+        decline(&capped, false)?,
+        "cooperative storage requires the supervised build adapter"
+    );
+    let fields = capped["admission"]["host"]["service_unit"]
+        .as_object_mut()
+        .unwrap();
+    fields.remove("storage");
+    fields.remove("free_floor_bytes");
+    fields.insert("volume_bytes".into(), json!(64));
+    let refusal = decline(&capped, false)?;
+    assert!(refusal.contains("cgroup"), "{refusal}");
+    assert_eq!(
+        decline(&value, true)?,
+        "build supervisor disconnected at startup"
+    );
+    assert_eq!(decline(&value, false)?, "check build host admission");
+
+    // Model loss of the host counters after startup. A socket client can
+    // submit and query a real queued job, but no sample can authorize GO.
+    let config: Config = serde_json::from_value(value)?;
+    let project = config.reserved_project(compiler)?;
+    let (policy, budget) = config.admission.policy(&config.profiles)?;
+    let policy = policy.enforce()?;
+    fs::write(config.source.join("main.watt"), "(module)")?;
+    let (read, writer) = io::pipe()?;
+    let pipe = supervisor(read)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let c = &config;
+        let client = scope.spawn(move || -> Result<()> {
+            let _supervisor = writer;
+            let start = Instant::now();
+            let conn = loop {
+                if let Ok(conn) = Connection::open(&c.socket, c.settings()) {
+                    break conn;
+                }
+                ensure!(
+                    start.elapsed() < c.settings().timeout,
+                    "listener did not start"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            let submitted = conn.send(Request::Submit {
+                recipe: Recipe::Build,
+                entry: "main.watt".into(),
+            })?;
+            let job = submitted["identity"]["job"]
+                .as_str()
+                .context("missing job")?
+                .to_owned();
+            let status = conn.send(Request::Status { job: job.clone() })?;
+            assert_eq!(status["job"], job);
+            assert_eq!(status["status"], "Queued");
+
+            // A cancellation cannot be confirmed until this exact ticket retires.
+            // A contended maintenance turn must keep serving the same client.
+            let gate = File::open(c.admission.ledger.join("gate"))?;
+            gate.try_lock()?;
+            let denied = conn.send(Request::Cancel { job: job.clone() }).unwrap_err();
+            assert!(matches!(
+                denied.downcast_ref::<crate::build_jobs::Unconfirmed>(),
+                Some(crate::build_jobs::Unconfirmed::Cancel)
+            ));
+            assert_eq!(
+                conn.send(Request::Status { job: job.clone() })
+                    .unwrap_err()
+                    .to_string(),
+                "build operation declined"
+            );
+            drop(gate);
+            assert_eq!(conn.send(Request::Status { job })?["status"], "Cancelled");
+            Ok(())
+        });
+        listen_direct(&config, project, &policy, &budget, pipe)?;
+        client.join().unwrap()
+    })?;
+    assert!(!config.socket.try_exists()?);
+    assert!(fs::read_dir(&config.scratch)?.next().is_none());
+    assert!(fs::read_dir(&config.output)?.next().is_none());
+    let ledger = fs::read_to_string(config.admission.ledger.join("ledger"))?;
+    assert_eq!(ledger.lines().count(), 1);
+    Ok(())
+}

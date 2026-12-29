@@ -1181,3 +1181,171 @@ fn invalid_launch_deadline_retires_an_admitted_job_without_starting_it() -> Resu
     );
     Ok(())
 }
+
+#[test]
+fn journal_binding_tracks_both_sealed_saved_modules() -> Result<()> {
+    use crate::build_jobs::snapshot::{SavedPair, SUITE, TARGET};
+
+    let f = Fixture::new()?;
+    let policy = f.policy(0)?;
+    let mut p = f.project("saved")?;
+    let base = policy.journal_binding(&p)?;
+    let seal = |path: &Path, name: &str, value: u8| -> Result<()> {
+        let bytes = wat::parse_str(format!(
+            r#"(module (func (export "{name}") (result i32) i32.const {value}))"#
+        ))?;
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, bytes)?;
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o400))?;
+        fs::rename(temp, path)?;
+        Ok(())
+    };
+    let suite = p.root.join(SUITE);
+    let target = p.root.join(TARGET);
+    let open = |project: &mut Project| -> Result<_> {
+        let pins = [digest(&suite)?, digest(&target)?];
+        project.saved = Some(Arc::new(SavedPair::open(
+            &project.root,
+            pins,
+            project.limits.input_bytes,
+        )?));
+        policy.journal_binding(project)
+    };
+    seal(&suite, "test_one", 1)?;
+    seal(&target, "value", 42)?;
+    let original = open(&mut p)?;
+    assert_ne!(base, original);
+    assert_eq!(open(&mut p)?, original);
+    seal(&target, "value", 43)?;
+    assert_ne!(open(&mut p)?, original);
+    seal(&target, "value", 42)?;
+    assert_eq!(open(&mut p)?, original);
+    seal(&suite, "test_two", 1)?;
+    assert_ne!(open(&mut p)?, original);
+
+    // Making a sealed target writable must prevent a
+    // reservation before any publication, even if its digest is unchanged.
+    let ledger = f.root.0.join("ledger/ledger");
+    let work = p.storage.join("saved-job");
+    let prepare = || -> Result<_> {
+        DirBuilder::new().mode(0o700).create(&work)?;
+        policy.prepare(&p, "saved-job", Scratch(work.clone()), true, None)
+    };
+    prepare()?.settle()?;
+    let before = fs::read(&ledger)?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+    assert_eq!(
+        prepare().err().unwrap().to_string(),
+        "expected read-only sealed artifact"
+    );
+    assert_eq!(fs::read(ledger)?, before);
+    assert!(!work.try_exists()?);
+    assert!(!f.profiles.join("saved-job").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn queued_rust_job_cannot_claim_profiles_before_the_worker_runs() -> Result<()> {
+    use crate::build_jobs::{
+        compiler_features as feature, profile_manifest::Completion, AdmissionMode, Input,
+    };
+
+    let f = Fixture::new()?;
+    let mut p = f.project("rust-project")?;
+    let source = b"unit: one, two";
+    let manifest = p.root.join("compiler.snapshot");
+    let executable = f.root.0.join("unit");
+    // This fixture only exercises registration and queue ownership. It is
+    // never dispatched, so neither expected profile should exist.
+    fs::copy(&f.compiler, &executable)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o500))?;
+    let build: [u8; 32] = Sha256::digest(fs::read(&executable)?).into();
+    let candidate = feature::Identity {
+        snapshot: Sha256::digest(source).into(),
+        build,
+        toolchain: Sha256::digest(fs::read(&p.compiler)?).into(),
+        adapter: feature::rust_llvm_adapter_id(),
+    };
+    let id = feature::ProfileId {
+        name: "unit".into(),
+        version: 1,
+    };
+    let cases = ["one", "two"].map(|name| feature::Case {
+        phase: feature::Phase::Rust,
+        target: "unit".into(),
+        name: name.into(),
+    });
+    let profile = feature::Profile {
+        id: id.clone(),
+        cases: cases.to_vec(),
+        artifacts: ["profile-manifest", "stdout"]
+            .map(|name| feature::ArtifactId {
+                phase: feature::Phase::Rust,
+                kind: feature::ArtifactKind::Report,
+                name: name.into(),
+            })
+            .into(),
+    };
+    let registry =
+        Arc::new(feature::Registry::new(p.id.clone(), candidate, vec![profile]).unwrap());
+    let artifact = feature::RustArtifact {
+        target: "unit".into(),
+        sha256: build,
+        inventory: cases.iter().map(|case| case.name.clone()).collect(),
+    };
+    let register = || {
+        feature::RustTarget::register(&p, registry.clone(), artifact.clone(), executable.clone())
+    };
+    fs::write(&manifest, b"unit: one")?;
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o400))?;
+    assert_eq!(
+        register().err().unwrap().to_string(),
+        "compiler input digest mismatch"
+    );
+    fs::remove_file(&manifest)?;
+    fs::write(&manifest, source)?;
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o400))?;
+    let target = Arc::new(register()?);
+    let allowed = rustix::thread::sched_getaffinity(None)?;
+    let cpu = (0..rustix::thread::CpuSet::MAX_CPU)
+        .find(|&n| allowed.is_set(n))
+        .context("test CPU")? as u32;
+    let budget = admission::Budget {
+        cpus: cpus(&[cpu]),
+        memory: 1 << 20,
+        disk: 1 << 20,
+        tasks: 5,
+        jobs: 1,
+    };
+    let pool = admission::Pool::initialize_new(&f.root.0.join("rust-pool"), budget)?;
+    let policy = Policy::new(pool, cpus(&[cpu]), 1 << 20, 1 << 20, f.profiles.clone())?
+        .tasks(5)
+        .enforce()?;
+    let identity = p.submit_inner(
+        Recipe::Test,
+        Input::Rust(target, &id),
+        None,
+        Some((&policy, AdmissionMode::Queue(1))),
+        crate::build_jobs::tests::check_submission_reply,
+    )?;
+    let reservation = &p.reservations[&identity.job];
+    let bound = p.pending.as_ref().unwrap().rust.as_ref().unwrap();
+    let placement = reservation.resources.as_ref().unwrap();
+    let mut plan = bound
+        .profiles(&identity, &reservation.profiles, placement)?
+        .unwrap();
+    let error = plan
+        .listed(Completion::Unconfirmed, &|| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "missing coverage output slot");
+    let error = plan
+        .finish(Completion::Unconfirmed, &[], &|| Ok(()))
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "missing coverage output slot");
+    assert_eq!(fs::read_dir(&reservation.profiles)?.count(), 0);
+    assert_eq!(p.cancel(&identity.job)?, Status::Cancelled);
+    assert!(p.reservations.is_empty());
+    assert!(!f.profiles.join(identity.job).try_exists()?);
+    Ok(())
+}

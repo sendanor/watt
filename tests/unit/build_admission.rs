@@ -1705,3 +1705,142 @@ fn release_refuses_a_rolled_back_pending_ticket_and_can_retry() -> Result<()> {
     assert!(Pool::open(&pool.root, budget())?.load()?.entries.is_empty());
     Ok(())
 }
+
+#[test]
+fn incomplete_kernel_records_do_not_supply_resource_identities() -> Result<()> {
+    assert_eq!(parse_mount_id("pos:\t0\nmnt_id:\t42\n")?, 42);
+    assert_eq!(
+        parse_mount_id("pos:\t42").unwrap_err().to_string(),
+        "missing resource mount ID"
+    );
+    assert_eq!(
+        parse_mount_id("mnt_id:\t42\nmnt_id:\t42")
+            .unwrap_err()
+            .to_string(),
+        "ambiguous resource mount ID"
+    );
+    let mount = "42 3 0:1 / /tmp/a\\040b rw - tmpfs tmpfs rw";
+    assert_eq!(parse_mountpoints(mount)?, [PathBuf::from("/tmp/a b")]);
+    assert_eq!(
+        parse_mountpoints(&format!("{mount}\n43 3 0:2 /"))
+            .unwrap_err()
+            .to_string(),
+        "invalid mountinfo"
+    );
+    let epoch = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    assert_eq!(parse_epoch(&format!("{epoch}\n"))?, [0xaa; 16]);
+    for invalid in [epoch.replace('-', "a"), epoch.replacen("aa", "--", 1)] {
+        assert_eq!(
+            parse_epoch(&invalid).unwrap_err().to_string(),
+            "invalid kernel epoch"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn overflow_owner_is_trusted_only_above_the_private_single_uid_anchor() -> Result<()> {
+    const CHILD: &str = "WATT_TEST_ADMISSION_HOME";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        let home = PathBuf::from(directory);
+        let path = home.join("ledger");
+        let uid = uid()?;
+        let map = format!("{uid} {uid} 1");
+        for other in [
+            format!("{uid} {uid} 2"),
+            format!("{map}\n1 1 1"),
+            "invalid".into(),
+        ] {
+            assert!(namespace_anchor(&path, uid, &other)?.is_none());
+        }
+        if std::env::var_os("HOME").is_none() {
+            assert_eq!(
+                namespace_anchor(&path, uid, &map).unwrap_err().to_string(),
+                "missing private host HOME"
+            );
+            return Ok(());
+        }
+        for outside in [&home, &home.with_extension("sibling")] {
+            assert_eq!(
+                namespace_anchor(outside, uid, &map)
+                    .unwrap_err()
+                    .to_string(),
+                "ledger must be under private host HOME"
+            );
+        }
+        let overflow: u32 = num(fs::read_to_string("/proc/sys/kernel/overflowuid")?.trim())?;
+        if overflow == 0 || overflow == uid {
+            assert_eq!(
+                namespace_anchor(&path, uid, &map).unwrap_err().to_string(),
+                "invalid namespace overflow UID"
+            );
+            return Ok(());
+        }
+        let anchor = namespace_anchor(&path, uid, &map)?;
+        assert_eq!(anchor, Some((home.clone(), overflow)));
+        assert_eq!(namespace_anchor(&path, uid, &format!("{uid} 0 1"))?, anchor);
+        let parent = home.parent().unwrap();
+        assert!(trusted_owner(parent, overflow, uid, anchor.as_ref()));
+        assert!(!trusted_owner(parent, overflow, uid, None));
+        for other in [&home, &path, &home.with_extension("sibling")] {
+            assert!(!trusted_owner(other, overflow, uid, anchor.as_ref()));
+        }
+        return Ok(());
+    }
+
+    // Only the child sees the fixture HOME. Keep the real process namespace intact.
+    let f = Fixture::new();
+    for present in [true, false] {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.args(["--exact", "build_jobs::admission::tests::overflow_owner_is_trusted_only_above_the_private_single_uid_anchor"])
+            .env(CHILD, &f.0).env_remove("HOME");
+        if present {
+            command.env("HOME", &f.0);
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
+            "{output:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn activation_staging_failure_never_commits_or_overwrites_a_collision() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let ticket = pool.submit(f.light("work", &f.artifact("sealed"), &[0], 1, 1))?;
+    let before = fs::read(pool.root.join("ledger"))?;
+    let saved = f.0.join("original");
+    let error = pool
+        .try_start_with(ticket, &free(), LOCK_WAIT, || {
+            fs::rename(&pool.root, &saved)
+        })
+        .err()
+        .expect("missing ledger parent must block activation");
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(!may_be_published(&error));
+    fs::rename(saved, &pool.root)?;
+
+    // All candidate names are occupied. Even the final slot belongs to another operation.
+    let slot = |n| pool.root.join(format!("stage-{}-{n}", std::process::id()));
+    for n in 0..1000 {
+        std::os::unix::fs::symlink("other-operation", slot(n))?;
+    }
+    let error = pool
+        .try_start(ticket, &free())
+        .err()
+        .expect("stage slots exhausted");
+    assert_eq!(error.to_string(), "cannot reserve admission ledger");
+    assert!(!may_be_published(&error));
+    assert_eq!(fs::read(pool.root.join("ledger"))?, before);
+    fs::remove_file(slot(999))?;
+    let pool = Pool::open(&pool.root, budget())?;
+    let mut lease = pool.try_start(ticket, &free())?.unwrap();
+    lease.release()?;
+    assert_eq!(fs::read_link(slot(998))?, Path::new("other-operation"));
+    assert!(!pool.root.join("other-operation").exists());
+    Ok(())
+}
