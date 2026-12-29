@@ -95,7 +95,8 @@ On EOF the server stops accepting connections, revokes its session,
 cancels its own unfinished jobs and waits for cleanup. The ledger keeps
 uncertain claims for recovery. A client closing its socket or an MCP
 client exiting leaves the service running. Retrieve outputs before
-stopping the server. Receipts and products live only in this process.
+stopping an ordinary service. Only an explicitly configured durable
+service can reopen verified products from a previous process.
 
 Each service needs one operator-owned regular JSON file with mode 0600,
 one hard link, a private parent directory and no symlink. Use one socket
@@ -108,16 +109,17 @@ directories. Access to a socket conveys its entire grant set.
 | `project`, `source`, `scratch`, `output`, `profiles`, `socket` | Give a project name and absolute paths. Use distinct private roots on one mount, empty scratch and a fresh socket name. |
 | `compiler_sha256` | Pin the exact executable. Keep it sealed outside all five roots on the same mount as the source, scratch, output, profiles and admission ledger. |
 | `immutable_source`, `grants` | Supply a boolean and explicit booleans for `build`, `test`, `read`, `cancel` and `pull`. |
-| `limits` | Set positive `files`, `input_bytes`, `output_bytes`, `time_ms` and `jobs`. The latter bounds retained jobs for this session. |
+| `limits` | Set positive `files`, `input_bytes`, `output_bytes`, `time_ms` and `jobs`. The latter bounds retained jobs including imported history. |
 | `transport` | Set `message_bytes`, `clients` and `timeout_ms` for the private socket. |
 | `admission.ledger`, `admission.epoch` | Supply the existing canonical ledger directory and exact 32-digit hexadecimal epoch. The server never initializes a replacement. |
 | `admission.budget`, `admission.worker` | Set explicit `cpus` arrays of CPU IDs, `memory_bytes` and `disk_bytes` in both. The shared budget also requires `jobs` (ledger capacity, including waiting tickets) and `tasks` (concurrent threads across all workers). |
 | `admission.host` | Set `cgroup_root`, `memory_floor` in bytes, `pid_floor`, `pid_headroom`, `scratch_available_bytes`, `tasks` and `pressure`. The latter has `cpu`, `memory` and `io` ceilings in hundredths of a percent for the 10-second pressure average. |
 
-The version 3 host ledger counts concurrent tasks in addition to memory,
-disk and disjoint CPU sets. The service refuses an earlier ledger. Drain
-the previous host and preserve its ledger before provisioning a fresh
-epoch. For each job, `admission.host.tasks` includes a launcher, two
+The host ledger counts concurrent tasks, memory, disk and disjoint CPU
+sets. A ledger without retained stores uses version 3. Version 4 adds
+pinned product roots, their owners and storage charges. Both encodings
+preserve the epoch. Drain and archive any older unsupported ledger before
+provisioning a fresh epoch. For each job, `admission.host.tasks` includes a launcher, two
 pipe readers and at least one child thread. Reserve the service itself
 and other host users separately when setting headroom.
 
@@ -131,8 +133,9 @@ require independent kernel limits.
 The supervisor must verify the full cgroup v2 hierarchy, reserve the
 reported headroom, enforce resource limits and arrange recovery outside
 the service. Admission measures availability and coordinates cooperating
-workers. Kernel enforcement, durable recovery and migration of the existing
-build locks remain open. Use the same host ledger for every cooperating
+workers. The ordinary reservation service samples its direct worker. The durable
+build service additionally verifies dedicated kernel controls and retains
+receipts. Keep the existing host locks until all workers participate. Use the same host ledger for every cooperating
 worktree. SSH worker enrollment requires a separate host authorization.
 
 Set `immutable_source` only when the operator excludes every writer for
@@ -199,7 +202,11 @@ omit the saved pair. Never accept these settings from a submission.
   `control_ms` and `stop_ms` within the job lifetime. Keep both directories
   on the admission mount and outside all mutable work roots.
 - Select `action` as `initialize` only for a new journal with an empty product
-  store. Select `open` for the same verified worker and storage identity.
+  store. Select `open` for the existing ledger binding, worker, retained
+  directory identity and exact charge. A reader needs no new dispatch
+  capacity. A rejected directory must leave the ledger unchanged.
+- Choose `limits.time_ms` within the dispatch frame's unsigned 64-bit
+  nanosecond representation (at most 18,446,744,073,709 ms).
   Read-only recovery requires a fresh session with `read` alone. It verifies
   retained bytes and manifests before listing or retrieving products.
   An unresolved generation cannot be converted into a successful job by
@@ -414,8 +421,9 @@ feature and dependency scope, and QA outcome. For example a split compiler
 semantic-type family is one reviewed profile with all its current exact test
 names, not a broad `cargo test` invocation for every edit. The local worker
 candidate supports typed WATT recipes. Its saved-test option requires the
-operator to pin both the suite and its target. A compiler Cargo profile
-still requires an adapter. Do not add a free-form command or reinterpret an untrusted manifest as code.
+operator to pin both the suite and its target. The [compiler project adapter](#compiler-project-adapter) registers
+one reviewed, prebuilt Rust target internally. There is no client-supplied
+Cargo command or executable manifest.
 
 For example, the following is an illustrative **adapter selection record**
 for the fixed-v2 benchmark regression family, with exact case names present
@@ -533,8 +541,8 @@ Provisioning and source transfer still require separate authorization.
 
 The service publishes only declared outputs after sealing an execution
 receipt. Each artifact has a job ID, logical output name, byte length,
-media type and content digest. Its immutable bytes are stored
-content-addressably. Publication never includes arbitrary worker
+media type and content digest. The durable store keeps immutable bytes under a job-specific directory
+and verifies the digest and file identity on retrieval. Publication never includes arbitrary worker
 files, ambient environment data, logs containing secrets or input
 source merely because it was reachable. A failed or cancelled job can
 expose its declared diagnostic reports, labelled with the job's actual
@@ -863,12 +871,10 @@ sandbox against same-UID mutation. One machine-local ledger does not coordinate
 other VMs on the same physical host; the owning admission service must include
 those reservations in its capacity policy. Existing global locks and gates
 continue to apply until all overlapping actions are migrated to the shared
-admission service. This component is not yet attached to the public broker,
-remote worker, or developer acceptance runs.
+admission service. The private socket broker uses this ledger. A separately managed
+developer run still requires explicit outer admission.
 
-The focused std-only unit fixture can be checked without rebuilding WATT:
-compile `src/build_jobs/admission.rs` as a Rust test executable, then run that
-executable. The tests cover admission while an active heavy reservation remains,
+On the matching native unit binary, select `build_jobs::admission::tests::`. The tests cover admission while an active heavy reservation remains,
 a distinct worker process using the same ledger, same mutable path/CPU denial,
 RAM and disk admission, queue fairness, cancellation/release, private resource
 identity changes, active-root drift, epoch replacement, bounded contention,
@@ -934,7 +940,7 @@ upper bound on admission waiting; execution time begins after reservation.
 Pending cancellation removes only that exact ticket without launching a child.
 The trusted controller must arrange recovery after process loss; a retained
 ledger entry without a live broker fails closed and cannot be replayed.
-Cross-restart receipt recovery and OS-level enforcement remain open.
+Use the durable profile below for supervised source builds and recovery.
 
 Source-only regressions exercise an actual sealed test fixture subprocess held
 at a FIFO rendezvous, a separate short fixture worker admitted while the long
@@ -944,9 +950,8 @@ exact release retry and absent-reap proof. These fixture profiles are synthetic
 and not counted as production coverage. The socket service binds worker CPU affinity before launching the CLI.
 It samples memory, task counts and allocated disk blocks. The
 [direct worker checks](../tests/build-service/scheduler/README.md) observed both workers on their
-assigned CPUs. Physical host and VM accounting, hard resource limits,
-process-tree containment and recovery, queue persistence and real profile
-collection still need independent acceptance. Do not expose the pilot as a public
+assigned CPUs. These direct-worker tests cannot establish cross-VM accounting, process-tree
+retirement or durable recovery. Do not expose the pilot as a public
 operation or bypass current run locks until those gates and all cooperating
 controllers are migrated.
 
@@ -1086,7 +1091,8 @@ same supervisor. A failed command can publish its bounded diagnostics,
 never a module.
 
 The operator assigns a dedicated mode-0700 directory on the admission
-mount with `Policy::retained_products`. This store has its own exclusive
+mount with `Policy::retained_products`. Use `Policy::open_retained_products`
+to reopen only the original store. This store has its own exclusive
 lock. Its path, device, inode and mount identity bind the journal. Keep it
 disjoint from the ledger, journal, source tree, compiler, output, scratch
 and profile roots. The broker flushes each job's products to a fresh private
@@ -1101,7 +1107,11 @@ The metadata budget must leave room for every bound worker's largest
 stop record before dispatch and again before a recovery stop.
 After a verified stop, `Stopped` preserves both records and the retirement
 evidence even when capture fails or a late cancellation prevents publication.
-All four states block queue activation on restart. A complete
+All four states block queue activation on restart. After dispatch, a
+confirmed cancellation requires the original signal, bound generation,
+trusted retirement and a verified stop or complete capture. Its
+`WorkerCancelled` record carries neither an exit code nor products.
+A missing or truncated reply cannot attest success. A complete
 `WorkerTerminal` record also includes the product directory identity, child
 PID, generation proof, receipt and exact manifest. The writer validates the
 prospective record and metadata capacity. It locks and verifies the exact
@@ -1134,12 +1144,15 @@ conflicting transitions, different project/epoch binding, malformed and
 interrupted state, live state replacement, symlink/root replacement and
 explicit metadata limits. Run the `journal::tests` native unit filter on a
 matching candidate. The [separate operator proof](../tests/build-service/containment/BROKER.md)
-requires a verified capped service volume. It compares all live receipts,
-manifests and bytes after the producer exits and a second process reopens
-the broker. Operational acceptance still needs this physical proof,
-real process-crash recovery and independent exact profile inventory checks.
+checks the configured storage policy, including the free-space floor
+in trusted cooperative mode. It compares all live receipts, manifests
+and bytes after the producer exits and a second process reopens the broker.
+The [service trials](../tests/build-service/containment/service-run.py)
+also exercise active cancellation and supervisor EOF with a live compiler,
+followed by a fresh read-only process. An uncertain cancellation reply
+requires a status check.
 
-### Required external worker containment (operator contract; not implemented)
+### External worker containment
 
 Direct child wait and actual pipe EOF are necessary, not sufficient, for a
 complete process-tree proof. A descendant can close both pipes or escape its
@@ -1148,11 +1161,14 @@ run locks on the strength of these checks alone. Do not rely on PID reuse-prone
 signals, a process-group broadcast, an apparent empty pipe or a fixed sleep
 as proof of whole-tree retirement.
 
-A supported production launcher needs one independently identified,
-non-delegated cgroup2 worker service leaf with the configured CPU set and
-memory/PID ceilings enforced by its trusted supervisor outside the leaf.
+The cooperative Linux launcher checks the generation's own cgroup v2
+leaf, invocation, main process, CPU bandwidth, memory and task ceilings.
+It verifies placement separately by affinity. A bandwidth ceiling alone
+cannot restrict the set of usable CPUs.
 The [storage policy](#verify-a-capped-worker-service) applies to all writes.
-Unprivileged work must not be able to migrate processes out of that leaf.
+The delegated user manager cannot prevent a hostile same-UID program
+from migrating. Require a stronger independent security boundary for
+untrusted work and reject it on this adapter.
 The supervisor must retain exact ledger epoch/ticket, service/process identity
 and resource roots. On loss or cancellation it must stop the contained tree
 within the configured deadline, verify it is empty and reap owned children,
@@ -1187,4 +1203,9 @@ mount identities even at the same path. A launched job retains its own
 profile directory even when the ordinary binary emitted no profiles.
 These checks cover the remote MCP route. The version 1 worker stream
 has separate loopback tests for framing, authorization and retrieval.
-These SSH checks predate the durable adapter. They do not prove recovery on a remote service or a physical storage quota.
+The [second fixture](../tests/build-service/scheduler/short/main.watt)
+uses an immutable private project and a separate installation grant on
+the ordinary route. The client checks both original test cases and the
+module bytes, installs `short.wasm` once and verifies that the same name
+cannot be replaced. The operator checks that the installed module returns
+42. Never enable installation on a mutable project or durable reader.
