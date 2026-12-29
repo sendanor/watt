@@ -218,21 +218,30 @@ mod tests {
         assert!(!above_anchor(Path::new("/tmp"), anchor));
     }
 
-    #[test]
-    fn only_a_private_exact_run_configuration_is_accepted() -> Result<()> {
-        // The helper uses a newly reserved directory even if a stale
-        // directory has the same process ID.
-        let uid = fs::metadata("/proc/self")?.uid();
-        let temp = if namespace_overflow_owner(uid).is_some() {
+    fn fixture_parent(uid: u32) -> Result<PathBuf> {
+        if namespace_overflow_owner(uid).is_some() {
             let home = private_home(uid)?;
             let outside = std::env::temp_dir().canonicalize()?.join("outside-home");
             if !under_anchor(&outside, &home) {
                 assert!(trusted_ancestors(&outside, uid).is_err());
             }
-            home
+            Ok(home)
         } else {
-            std::env::temp_dir().canonicalize()?
-        };
+            Ok(std::env::temp_dir().canonicalize()?)
+        }
+    }
+
+    #[test]
+    fn only_a_private_exact_run_configuration_is_accepted() -> Result<()> {
+        // The helper uses a newly reserved directory even if a stale
+        // directory has the same process ID.
+        let uid = fs::metadata("/proc/self")?.uid();
+        // A nonmatching identity cannot qualify for the one-UID exception.
+        // Verify its portable fallback without creating anything there.
+        let other = uid.wrapping_add(1);
+        assert_eq!(namespace_overflow_owner(other), None);
+        assert_eq!(fixture_parent(other)?, std::env::temp_dir().canonicalize()?);
+        let temp = fixture_parent(uid)?;
         let root = (0..1000)
             .map(|n| temp.join(format!("watt-jit-control-{}-{n}", std::process::id())))
             .find(|path| fs::create_dir(path).is_ok())
@@ -270,6 +279,10 @@ mod tests {
         assert_eq!(checked, text);
         assert!(configuration(&root, &"b".repeat(64), uid).is_err());
         assert!(configuration(&root, "invalid", uid).is_err());
+        // A right-sized token must still be lowercase hexadecimal.
+        let upper = "A".repeat(64);
+        let reason = configuration(&root, &upper, uid).unwrap_err();
+        assert_eq!(reason.to_string(), "missing or invalid test JIT run token");
         assert!(configuration(&root, &token, uid.wrapping_add(1)).is_err());
 
         fs::set_permissions(&modules, fs::Permissions::from_mode(0o755))?;
@@ -282,6 +295,18 @@ mod tests {
         fs::create_dir(&child)?;
         fs::set_permissions(&child, fs::Permissions::from_mode(0o700))?;
         assert!(trusted_ancestors(&child, uid).is_err());
+        // A mismatched UID cannot qualify for the one-UID exception.
+        // On a root-run test the parent is still trusted as root, but
+        // its writable mode must independently deny this path.
+        let reason = trusted_ancestors(&child, other).unwrap_err();
+        let expected = [
+            "test JIT cache parent has an untrusted owner",
+            "test JIT cache parent is writable without sticky protection",
+        ];
+        assert_eq!(reason.to_string(), expected[usize::from(uid == 0)]);
+
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o1777))?;
+        trusted_ancestors(&child, uid)?;
         write_private(&config, b"[cache]\nenabled = true\n")?;
         assert!(configuration(&root, &token, uid).is_err());
         write_private(&config, text.as_bytes())?;
