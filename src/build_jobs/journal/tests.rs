@@ -1,0 +1,892 @@
+use super::*;
+use std::os::unix::fs::{symlink, DirBuilderExt};
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Result<Self> {
+        let root = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        let path = root.join(format!(".watt-journal-test-{}", uuid.trim()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+const B: Binding = [7; 32];
+fn binding(job: &str, generation: u64) -> JobBinding {
+    JobBinding {
+        generation,
+        submission: Sha256::digest(job.as_bytes()).into(),
+        ticket: Sha256::new_with_prefix(b"ticket")
+            .chain_update(job.as_bytes())
+            .finalize()
+            .into(),
+    }
+}
+const LIMIT: Budget = Budget {
+    bytes: 16384,
+    jobs: 8,
+};
+
+#[test]
+fn exact_terminal_and_unsettled_states_survive_restart() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let generation = journal.allocate_generation()?;
+    assert_eq!(generation, 1);
+    journal.queue("complete", binding("complete", generation))?;
+    journal.running("complete", binding("complete", 1))?;
+    let envelope = b"sealed canonical receipt and product digest".to_vec();
+    journal.publish_terminal(
+        "complete",
+        binding("complete", 1),
+        TerminalStatus::Succeeded,
+        envelope.clone(),
+    )?;
+    journal.publish_terminal(
+        "complete",
+        binding("complete", 1),
+        TerminalStatus::Succeeded,
+        envelope.clone(),
+    )?;
+    assert!(journal
+        .publish_terminal(
+            "complete",
+            binding("complete", 1),
+            TerminalStatus::Failed,
+            envelope.clone()
+        )
+        .is_err());
+    journal.queue("waiting", binding("waiting", generation))?;
+    journal.queue("possibly-running", binding("possibly-running", generation))?;
+    journal.running("possibly-running", binding("possibly-running", 1))?;
+    assert_eq!(journal.allocate_generation()?, 2); // reserved but unused
+    let observed = journal.records()?.to_vec();
+    assert!(Journal::open(&scratch.0, B, LIMIT).is_err()); // exclusive writer
+    drop(journal);
+    assert!(Journal::initialize(&scratch.0, B, LIMIT).is_err());
+    assert!(Journal::open(&scratch.0, [8; 32], LIMIT).is_err());
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert_eq!(journal.records()?, observed);
+    assert_eq!(
+        journal.records()?[0].state,
+        State::Terminal {
+            status: TerminalStatus::Succeeded,
+            envelope
+        }
+    );
+    assert_eq!(journal.records()?[1].state, State::Queued);
+    assert_eq!(journal.records()?[2].state, State::Running);
+    assert_eq!(journal.allocate_generation()?, 3);
+    let mut wrong = binding("waiting", 1);
+    wrong.ticket = [99; 32];
+    assert!(journal.running("waiting", wrong).is_err());
+    assert!(journal
+        .publish_terminal("waiting", wrong, TerminalStatus::Cancelled, vec![1])
+        .is_err());
+    let mut wrong = binding("waiting", 1);
+    wrong.submission = [99; 32];
+    assert!(journal.record("waiting", wrong).is_err());
+    assert!(journal.queue("complete", binding("complete", 3)).is_err());
+    assert!(journal.queue("bad", binding("bad", 4)).is_err());
+    assert!(journal.queue("../unsafe", binding("../unsafe", 3)).is_err());
+    assert!(journal
+        .publish_terminal(
+            "waiting",
+            binding("waiting", 1),
+            TerminalStatus::Succeeded,
+            vec![1]
+        )
+        .is_err());
+    assert!(journal.running("complete", binding("complete", 1)).is_err());
+    assert!(journal
+        .publish_terminal(
+            "possibly-running",
+            binding("possibly-running", 1),
+            TerminalStatus::Failed,
+            vec![]
+        )
+        .is_err());
+    assert!(journal
+        .publish_terminal(
+            "unknown",
+            binding("unknown", 1),
+            TerminalStatus::Failed,
+            vec![1]
+        )
+        .is_err());
+    journal.publish_terminal(
+        "waiting",
+        binding("waiting", 1),
+        TerminalStatus::Cancelled,
+        vec![1],
+    )?;
+    assert_eq!(
+        journal.records()?[1].state,
+        State::Terminal {
+            status: TerminalStatus::Cancelled,
+            envelope: vec![1]
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn corrupted_or_unsettled_state_never_restarts_empty() -> Result<()> {
+    let scratch = Scratch::new()?;
+    assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    let journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    drop(journal);
+    let state = scratch.0.join(STATE);
+    let original = fs::read(&state)?;
+    let mut changed = original.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&state, changed)?;
+    assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    fs::write(&state, &original)?;
+    fs::write(scratch.0.join(STAGED), b"interrupted")?;
+    assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    fs::remove_file(scratch.0.join(STAGED))?;
+    fs::rename(&state, scratch.0.join("other"))?;
+    symlink("other", &state)?;
+    assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    fs::remove_file(&state)?;
+    fs::rename(scratch.0.join("other"), &state)?;
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    fs::write(scratch.0.join(STAGED), b"unexpected staging file")?;
+    assert!(journal.allocate_generation().is_err());
+    assert!(journal.records().is_err());
+    assert_eq!(fs::read(&state)?, original);
+    assert_eq!(
+        fs::read(scratch.0.join(STAGED))?,
+        b"unexpected staging file"
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_metadata_budgets_leave_last_durable_state_intact() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let limit = Budget {
+        bytes: 1024,
+        jobs: 1,
+    };
+    let mut journal = Journal::initialize(&scratch.0, B, limit)?;
+    let g = journal.allocate_generation()?;
+    journal.queue("one", binding("one", g))?;
+    journal.running("one", binding("one", g))?;
+    let before = fs::read(scratch.0.join(STATE))?;
+    assert!(journal.queue("two", binding("two", g)).is_err());
+    assert!(journal
+        .publish_terminal(
+            "one",
+            binding("one", g),
+            TerminalStatus::Succeeded,
+            vec![0; 1024]
+        )
+        .is_err());
+    assert_eq!(fs::read(scratch.0.join(STATE))?, before);
+    assert_eq!(journal.records()?[0].state, State::Running);
+    journal.publish_terminal("one", binding("one", g), TerminalStatus::Failed, vec![42])?;
+    drop(journal);
+    assert!(Journal::open(&scratch.0, B, Budget { bytes: 64, jobs: 1 }).is_err());
+    assert_eq!(
+        Journal::open(&scratch.0, B, limit)?.records()?[0].state,
+        State::Terminal {
+            status: TerminalStatus::Failed,
+            envelope: vec![42]
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn changed_live_state_cannot_be_overwritten_or_read() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let state = scratch.0.join(STATE);
+    let original = fs::read(&state)?;
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&state, &corrupt)?;
+    assert!(journal.allocate_generation().is_err());
+    assert!(journal.records().is_err());
+    assert_eq!(fs::read(&state)?, corrupt);
+    fs::write(&state, &original)?;
+    fs::rename(&state, scratch.0.join("replacement"))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&state)?
+        .write_all(&original)?;
+    fs::remove_file(scratch.0.join("replacement"))?;
+    assert!(journal.allocate_generation().is_err());
+    assert!(journal.records().is_err());
+    assert_eq!(fs::read(&state)?, original);
+    Ok(())
+}
+
+#[test]
+fn single_symlink_and_replaced_root_are_denied() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let other = Scratch::new()?;
+    drop(Journal::initialize(&other.0, B, LIMIT)?);
+    symlink(other.0.join(STATE), scratch.0.join(STATE))?;
+    assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    fs::remove_file(scratch.0.join(STATE))?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let moved = other.0.join("moved-root");
+    fs::rename(&scratch.0, &moved)?;
+    fs::DirBuilder::new().mode(0o700).create(&scratch.0)?;
+    assert!(journal.allocate_generation().is_err());
+    assert!(journal.records().is_err());
+    assert!(fs::read_dir(&scratch.0)?.next().is_none());
+    assert!(moved.join(STATE).is_file());
+    Ok(())
+}
+
+#[test]
+fn restrictive_umask_does_not_publish_an_unusable_journal() -> Result<()> {
+    const CHILD: &str = "WATT_JOURNAL_UMASK_TEST_DIR";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(path);
+        let mut journal = Journal::initialize(&path, B, LIMIT)?;
+        let generation = journal.allocate_generation()?;
+        journal.queue("one", binding("one", generation))?;
+        drop(journal);
+        assert_eq!(fs::metadata(path.join(STATE))?.mode() & 0o7777, 0o600);
+        assert_eq!(Journal::open(&path, B, LIMIT)?.records()?.len(), 1);
+        return Ok(());
+    }
+
+    let scratch = Scratch::new()?;
+    // The test runner's umask must not change under other tests.
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask 777; exec \"$@\"", "watt-journal-umask"])
+        .arg(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "build_jobs::journal::tests::restrictive_umask_does_not_publish_an_unusable_journal",
+        ])
+        .env(CHILD, &scratch.0)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        scratch.0.join(STATE).is_file(),
+        "child did not exercise the journal"
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_directory_sync_after_rename_is_not_a_prewrite_refusal() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let generation = journal.allocate_generation()?;
+    let before = fs::read(scratch.0.join(STATE))?;
+    let mut next = journal.contents.clone();
+    next.records.push(Record {
+        job: "one".into(),
+        binding: binding("one", generation),
+        state: State::Queued,
+    });
+
+    let error = journal
+        .commit_with_sync(next, |file| {
+            if file.metadata()?.is_dir() {
+                return Err(io::Error::other("injected directory sync failure"));
+            }
+            file.sync_all()
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "injected directory sync failure");
+    assert!(!rejected_before_write(&error));
+    assert_ne!(before, fs::read(scratch.0.join(STATE))?);
+    assert!(!scratch.0.join(STAGED).try_exists()?);
+    assert!(
+        journal.records().is_err(),
+        "uncertain handle must remain poisoned"
+    );
+    drop(journal);
+    assert_eq!(
+        Journal::open(&scratch.0, B, LIMIT)?.records()?[0].state,
+        State::Queued
+    );
+    Ok(())
+}
+
+#[test]
+fn staged_drift_leaves_prior_journal_and_evidence_intact() -> Result<()> {
+    for fault in ["bytes", "length", "mode", "inode"] {
+        let scratch = Scratch::new()?;
+        let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+        let prior = fs::read(scratch.0.join(STATE))?;
+        let staged = scratch.0.join(STAGED);
+        let mut next = journal.contents.clone();
+        next.generation += 1;
+        let error = journal
+            .commit_with_sync(next, |file| {
+                file.sync_all()?;
+                assert!(file.metadata()?.is_file());
+                match fault {
+                    "bytes" => {
+                        let mut data = fs::read(&staged)?;
+                        data[0] ^= 1;
+                        fs::write(&staged, data)?;
+                    }
+                    "length" => file.set_len(1)?,
+                    "mode" => file.set_permissions(fs::Permissions::from_mode(0o400))?,
+                    "inode" => {
+                        let substitute = scratch.0.join("substitute");
+                        fs::copy(&staged, &substitute)?;
+                        fs::rename(substitute, &staged)?;
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(!rejected_before_write(&error));
+        assert!(journal.records().is_err());
+        assert_eq!(fs::read(scratch.0.join(STATE))?, prior);
+        assert!(staged.is_file());
+        drop(journal);
+        assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let input = b"control".to_vec();
+    let mut ticket = binding("generation", journal.allocate_generation()?);
+    ticket.submission = Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+        .chain_update(&input)
+        .finalize()
+        .into();
+    let leaf = LeafIdentity {
+        binding: ticket,
+        plan: Some([5; 32]),
+        unit: "expected.service".into(),
+        invocation: "a".repeat(32),
+        cgroup: "/fixture/expected.service".into(),
+        device: 1,
+        inode: 2,
+        mount: 3,
+        gate_mount: 4,
+        main_pid: 4,
+    };
+    let seal = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
+    journal.queue("generation", ticket)?;
+    journal.admitting("generation", ticket, input.clone())?;
+    journal.plan_worker("generation", &seal, input)?;
+    let planned = journal.contents.clone();
+    journal.bind_worker("generation", &leaf)?;
+    let bound = fs::metadata(scratch.0.join(STATE))?.len();
+    let extra = journal.record("generation", ticket)?.state.stop_reserve()? as u64;
+    assert!(extra > 0);
+    journal.commit(planned)?;
+    let prior = fs::read(scratch.0.join(STATE))?;
+    journal.budget.bytes = bound + extra - 1;
+    let err = journal.bind_worker("generation", &leaf).unwrap_err();
+    assert!(rejected_before_write(&err));
+    assert_eq!(fs::read(scratch.0.join(STATE))?, prior);
+    journal.budget.bytes += 1;
+    journal.bind_worker("generation", &leaf)?;
+    let exact = journal.budget;
+    // Generation ten adds exactly one byte to the journal. That byte
+    // fits in the current snapshot but belongs to the stop reserve.
+    for expected in 2..=9 {
+        assert_eq!(journal.allocate_generation()?, expected);
+    }
+    assert!(rejected_before_write(
+        &journal.allocate_generation().unwrap_err()
+    ));
+    drop(journal);
+
+    let reduced = Journal::open(
+        &scratch.0,
+        B,
+        Budget {
+            bytes: bound,
+            ..LIMIT
+        },
+    )?;
+    reduced.bound_worker("generation", ticket)?;
+    assert!(rejected_before_write(
+        &reduced.check_stop_capacity().unwrap_err()
+    ));
+    drop(reduced);
+    let mut journal = Journal::open(&scratch.0, B, exact)?;
+    journal.check_stop_capacity()?;
+    let retired = Retired::fixture(leaf, std::time::Duration::MAX);
+    journal.mark_retired("generation", &retired, None)?;
+    journal.stopped_worker("generation", &retired)?;
+    Ok(())
+}
+
+#[test]
+fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let input = br#"{"entry":"main.watt"}"#.to_vec();
+    let mut ticket = binding("generation", journal.allocate_generation()?);
+    ticket.submission = Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+        .chain_update(&input)
+        .finalize()
+        .into();
+    journal.queue("generation", ticket)?;
+    let mut leaf = LeafIdentity {
+        binding: ticket,
+        plan: Some([5; 32]),
+        unit: "expected.service".into(),
+        invocation: "a".repeat(32),
+        cgroup: "/fixture/expected.service".into(),
+        device: 1,
+        inode: 2,
+        mount: 3,
+        gate_mount: 4,
+        main_pid: 4,
+    };
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    assert!(journal.admitting("generation", ticket, vec![1]).is_err());
+    journal.admitting("generation", ticket, input.clone())?;
+    drop(journal);
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert!(
+        matches!(&journal.record("generation",ticket)?.state,State::Admitting {identity} if identity == &input)
+    );
+    assert!(journal
+        .publish_terminal("generation", ticket, TerminalStatus::Cancelled, vec![1])
+        .is_err());
+    assert!(journal.bound_worker("generation", ticket).is_err());
+    let plan = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
+    assert!(journal.plan_worker("generation", &plan, vec![1]).is_err());
+    journal.plan_worker("generation", &plan, input.clone())?;
+    drop(journal);
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert!(journal
+        .plan_worker("generation", &plan, input.clone())
+        .is_err());
+    assert!(journal.bound_worker("generation", ticket).is_err());
+    assert!(
+        matches!(&journal.record("generation", ticket)?.state, State::Starting {worker:Some(worker),..} if worker.seal == plan && worker.identity == input)
+    );
+    leaf.unit = "different.service".into();
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    leaf.unit = "expected.service".into();
+    leaf.binding.ticket = [9; 32];
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    leaf.binding = ticket;
+    leaf.plan = Some([6; 32]);
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    leaf.plan = Some([5; 32]);
+    journal.bind_worker("generation", &leaf)?;
+    drop(journal);
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert_eq!(journal.worker("generation", ticket)?, &leaf);
+    let (observed, _) = journal.bound_worker("generation", ticket)?;
+    assert_eq!(observed.seal, plan);
+    assert_eq!(observed.identity, input);
+    let mut changed = journal.contents.clone();
+    if let State::Bound {
+        worker: Some(worker),
+        ..
+    } = &mut changed.records[0].state
+    {
+        worker.seal.plan[0] ^= 1;
+    }
+    assert!(journal.commit(changed).is_err());
+    let original = journal.contents.clone();
+    let mut legacy = original.clone();
+    if let State::Bound { worker, .. } = &mut legacy.records[0].state {
+        *worker = None;
+    }
+    journal.commit(legacy)?;
+    assert!(journal.bound_worker("generation", ticket).is_err());
+    assert!(journal.bind_worker("generation", &leaf).is_err());
+    assert!(journal
+        .publish_terminal("generation", ticket, TerminalStatus::Succeeded, vec![1])
+        .is_err());
+    journal.commit(original)?;
+    let elapsed = std::time::Duration::from_millis(30);
+    let mut sibling = leaf.clone();
+    sibling.invocation = "b".repeat(32);
+    let wrong = Retired::fixture(sibling, elapsed);
+    assert!(journal.mark_retired("generation", &wrong, None).is_err());
+    let retired = Retired::fixture(leaf.clone(), elapsed);
+    journal.mark_retired("generation", &retired, None)?;
+    drop(journal);
+    let mut journal = Journal::open(&scratch.0, B, LIMIT)?;
+    assert!(journal.bound_worker("generation", ticket).is_err());
+    assert!(journal.mark_retired("generation", &retired, None).is_err());
+    let stopped = journal.stopped_worker("generation", &retired)?;
+    assert_eq!(stopped.worker.seal, plan);
+    assert_eq!(stopped.worker.identity, input);
+    assert_eq!(stopped.elapsed, elapsed);
+    assert_eq!(stopped.captured, None);
+    assert!(journal
+        .prepare_retired(
+            "generation",
+            &retired,
+            (1, 2, 3),
+            5,
+            TerminalStatus::Succeeded,
+            vec![1]
+        )
+        .is_err());
+    assert!(journal
+        .publish_terminal("generation", ticket, TerminalStatus::Cancelled, vec![1])
+        .is_err());
+    Ok(())
+}
+
+// Construct a synthetic on-disk fixture through the private codec, never
+// a retirement capability. This exercises the real startup and read paths
+// independently of the external systemd proof.
+#[test]
+fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result<()> {
+    use crate::build_jobs::{
+        admission,
+        broker::{Broker, Grants, Request, Response},
+        reserved, retained_products, Identity as JobIdentity, Limits, Product, Project, Receipt,
+        Recipe, Status,
+    };
+    use std::time::Duration;
+    let scratch = Scratch::new()?;
+    let make = |name: &str| -> Result<PathBuf> {
+        let path = scratch.0.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(path)
+    };
+    let compiler = scratch.0.join("compiler");
+    fs::write(&compiler, b"sealed fixture")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let pin = crate::build_jobs::digest(&compiler)?;
+    let source = make("source")?;
+    let storage = make("storage")?;
+    let output = make("output")?;
+    let journal_root = make("journal")?;
+    let new_project = || {
+        Project::open_reserved(
+            "restore".into(),
+            source.clone(),
+            storage.clone(),
+            output.clone(),
+            Limits {
+                files: 1,
+                input_bytes: 4096,
+                output_bytes: 4096,
+                jobs: 1,
+                time: Duration::from_secs(8),
+            },
+            compiler.clone(),
+            &pin,
+        )
+    };
+    let allowed = rustix::thread::sched_getaffinity(None)?;
+    let cpu = (0..rustix::thread::CpuSet::MAX_CPU)
+        .find(|&n| allowed.is_set(n))
+        .unwrap() as u32;
+    let pool = admission::Pool::initialize_new(
+        &scratch.0.join("ledger"),
+        admission::Budget {
+            cpus: [cpu].into_iter().collect(),
+            tasks: 4,
+            jobs: 1,
+            disk: 100,
+            memory: 100,
+        },
+    )?;
+    let profiles = make("profiles")?;
+    let make_policy = || {
+        reserved::Policy::new(
+            pool.clone(),
+            [cpu].into_iter().collect(),
+            50,
+            50,
+            profiles.clone(),
+        )
+        .map(|p| p.tasks(4))
+    };
+    let products = make("products")?;
+    let policy = make_policy()?
+        .enforce()?
+        .retained_products(products.clone())?;
+    assert!(make_policy()?.retained_products(products.clone()).is_err());
+    assert!(make_policy()?.retained_products(profiles.clone()).is_err());
+    assert!(policy.journal_separate(&products).is_err());
+    let project = new_project()?;
+    let epoch = policy.journal_binding(&project)?;
+    let mut journal = Journal::initialize(&journal_root, epoch, LIMIT)?;
+    let identity = JobIdentity {
+        version: 1,
+        project: project.id.clone(),
+        job: "saved".into(),
+        recipe: Recipe::Build,
+        generation: journal.allocate_generation()?,
+        entry: "example.watt".into(),
+        snapshot: "b".repeat(64),
+        compiler_sha256: pin.clone(),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        limits: project.limits,
+        host_limits: project.host_limits.clone(),
+    };
+    let charged = pool.submit(
+        admission::Claim::isolated(
+            [cpu].into_iter().collect(),
+            50,
+            50,
+            &[(&compiler, &pin)],
+            &make("work")?,
+            &make("raw")?,
+        )?
+        .with_tasks(4)?,
+    )?;
+    let mut lease = pool
+        .try_start(
+            charged,
+            &admission::Available {
+                cpus: [cpu].into_iter().collect(),
+                tasks: 4,
+                disk: 100,
+                memory: 100,
+            },
+        )?
+        .unwrap();
+    let ticket = JobBinding {
+        generation: identity.generation,
+        submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+            .chain_update(serde_json::to_vec(&identity)?)
+            .finalize()
+            .into(),
+        ticket: charged.journal_digest(),
+    };
+    let receipt = Receipt {
+        identity,
+        status: Status::Succeeded,
+        exit_code: Some(0),
+        elapsed: Duration::from_secs(1),
+        queued_for: Some(Duration::ZERO),
+        error: None,
+    };
+    let leaf = LeafIdentity {
+        binding: ticket,
+        plan: Some([5; 32]),
+        unit: "fixture.service".into(),
+        invocation: "a".repeat(32),
+        cgroup: "/sys/fs/cgroup/fixture.service".into(),
+        device: 1,
+        inode: 2,
+        mount: 3,
+        gate_mount: 4,
+        main_pid: 4,
+    };
+    let bytes = b"\0asm\x01\0\0\0";
+    let module = Product::new("module.wasm", "application/wasm", bytes.to_vec());
+    let root = make("products/receipt-saved")?;
+    let manifest = [module.info().clone()];
+    retained_products::seal(&root, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
+    let (dev, ino) = admission::checked_private_root(&root)?;
+    let mount = admission::fd_mount_id(&admission::pin_path(&root)?)?;
+    let envelope = serde_json::to_vec(&(&receipt, &manifest, "supervised-build-v1", &leaf, 5u32))?;
+    let mut next = journal.contents.clone();
+    next.records.push(Record {
+        job: "saved".into(),
+        binding: ticket,
+        state: State::WorkerTerminal {
+            evidence: Some(Box::new(StopEvidence {
+                worker: WorkerPlan {
+                    seal: PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]),
+                    identity: serde_json::to_vec(&receipt.identity)?,
+                },
+                elapsed: Duration::from_millis(10),
+                captured: Some((5, 0)),
+            })),
+            leaf: Box::new(leaf),
+            products: (dev, ino, mount),
+            child_pid: 5,
+            status: TerminalStatus::Succeeded,
+            envelope,
+        },
+    });
+    // A valid envelope cannot transfer an active worker receipt to a
+    // policy which never enforced its placements.
+    let weak = make_policy()?;
+    let mut unprotected = new_project()?;
+    let weak_binding = weak.journal_binding(&unprotected)?;
+    let mut weak_journal = Journal::initialize(&make("weak")?, weak_binding, LIMIT)?;
+    let mut saved = next.clone();
+    saved.binding = weak_binding;
+    weak_journal.commit(saved)?;
+    assert!(unprotected
+        .attach_durable_queue(&weak, weak_journal)
+        .unwrap_err()
+        .to_string()
+        .contains("enforced host reservation"));
+    assert!(unprotected.jobs.is_empty());
+
+    // Both stages of a failed settlement prevent activation. Even after
+    // a successful rename, an unsynced absence is not retirement proof.
+    journal.commit(next.clone())?;
+    let mut blocked = new_project()?;
+    assert!(blocked
+        .attach_durable_queue(&policy, journal)
+        .unwrap_err()
+        .to_string()
+        .contains("remains in ledger"));
+    pool.inject_sync_failure(true);
+    assert!(admission::may_be_published(&lease.release().unwrap_err()));
+    let reopen = || Journal::open(&journal_root, epoch, LIMIT);
+    assert!(blocked
+        .attach_durable_queue(&policy, reopen()?)
+        .unwrap_err()
+        .to_string()
+        .contains("directory sync failure"));
+    pool.inject_sync_failure(false);
+    blocked.attach_durable_queue(&policy, reopen()?)?;
+    pool.inject_sync_failure(true);
+    assert!(blocked
+        .restore_durable_history(&policy)
+        .unwrap_err()
+        .to_string()
+        .contains("directory sync failure"));
+    assert!(blocked.jobs.is_empty());
+    pool.inject_sync_failure(false);
+    blocked.restore_durable_history(&policy)?;
+    assert_eq!(blocked.jobs.len(), 1);
+    drop(blocked);
+    let mut journal = reopen()?;
+
+    // A canonical, correctly checksummed envelope carrying a different
+    // snapshot still fails the original submission digest.
+    let mut altered = next.clone();
+    let State::WorkerTerminal { envelope, .. } = &mut altered.records[0].state else {
+        unreachable!()
+    };
+    let slot = envelope.windows(64).position(|w| w == [b'b'; 64]).unwrap();
+    envelope[slot] = b'c';
+    journal.commit(altered)?;
+    let mut wrong = new_project()?;
+    wrong.attach_durable_queue(&policy, journal)?;
+    assert!(wrong.restore_durable_history(&policy).is_err());
+    assert!(wrong.jobs.is_empty());
+    drop(wrong);
+    let mut journal = Journal::open(&journal_root, epoch, LIMIT)?;
+    journal.commit(next)?;
+    drop(journal);
+
+    // Replacing an authorized workspace or storage root at the same path
+    // must not transfer its history even to an otherwise correct policy.
+    assert!(fs::read_dir(&storage)?.next().is_none());
+    for dir in [&source, &storage, &products] {
+        let original = scratch.0.join("original");
+        fs::rename(dir, &original)?;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+        let mut changed = new_project()?;
+        assert!(changed
+            .attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)
+            .is_err());
+        fs::remove_dir(dir)?;
+        fs::rename(original, dir)?;
+    }
+    // Equal validated bytes under a replacement inode do not describe
+    // the product directory sealed for this exact generation.
+    let saved_root = products.join("original");
+    fs::rename(&root, &saved_root)?;
+    let replacement = make("products/receipt-saved")?;
+    retained_products::seal(&replacement, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
+    let mut swapped = new_project()?;
+    swapped.attach_durable_queue(&policy, reopen()?)?;
+    assert!(swapped
+        .restore_durable_history(&policy)
+        .unwrap_err()
+        .to_string()
+        .contains("retained product directory replaced"));
+    assert!(swapped.jobs.is_empty());
+    drop(swapped);
+    fs::rename(&replacement, products.join("replacement"))?;
+    fs::rename(saved_root, &root)?;
+
+    let mut recovered = new_project()?;
+    recovered.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
+    recovered.restore_durable_history(&policy)?;
+    assert!(recovered
+        .pull("saved", "module.wasm", "stale.wasm")
+        .is_err());
+    let mut broker = Broker::new(1, 2)?;
+    broker.register(recovered)?;
+    let read = Grants {
+        build: false,
+        test: false,
+        read: true,
+        cancel: false,
+    };
+    let denied = broker.authorize(
+        "restore",
+        Grants {
+            read: false,
+            ..read
+        },
+    )?;
+    let fresh = broker.authorize("restore", read)?;
+    let get = || Request::Get {
+        job: "saved".into(),
+        artifact: "module.wasm".into(),
+        offset: 0,
+        length: 8,
+    };
+    assert!(broker.dispatch(&denied, get()).is_err());
+    assert!(
+        matches!(broker.dispatch(&fresh, Request::Result { job:"saved".into() })?, Response::Result{receipt} if receipt.status==Status::Succeeded)
+    );
+    assert!(
+        matches!(broker.dispatch(&fresh, Request::List { job:"saved".into() })?, Response::List{artifacts,..} if artifacts==manifest)
+    );
+    let path = root.join("module.wasm");
+    fs::remove_file(&path)?;
+    fs::write(&path, b"tampered")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+    assert!(
+        matches!(broker.dispatch(&fresh, get())?, Response::Get{bytes: actual,..} if actual==bytes)
+    );
+    broker.revoke(&fresh)?;
+    assert!(broker.dispatch(&fresh, get()).is_err());
+    drop(broker);
+    let mut corrupt = new_project()?;
+    corrupt.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
+    assert!(corrupt.restore_durable_history(&policy).is_err());
+    assert!(corrupt.jobs.is_empty());
+    assert!(!output.join("stale.wasm").exists());
+    Ok(())
+}
+
+#[test]
+fn revoked_after_staging_preserves_prior_journal_and_evidence() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let generation = journal.allocate_generation()?;
+    journal.queue("worker", binding("worker", generation))?;
+    let original = fs::read(scratch.0.join(STATE))?;
+    let mut next = journal.contents.clone();
+    next.records[0].state = State::Running;
+    let refused = journal.commit_checked(next, File::sync_all, || {
+        assert_ne!(fs::read(scratch.0.join(STAGED))?, original);
+        Err(invalid("grant revoked at commit"))
+    });
+    assert_eq!(refused.unwrap_err().to_string(), "grant revoked at commit");
+    assert_eq!(fs::read(scratch.0.join(STATE))?, original);
+    assert!(scratch.0.join(STAGED).is_file());
+    assert!(journal.records().is_err());
+    drop(journal);
+    assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    Ok(())
+}

@@ -283,7 +283,10 @@ pub fn checked_private_root(path: &Path) -> Result<Identity> {
 }
 fn control(meta: &fs::Metadata) -> Result<()> {
     check(
-        meta.is_file() && meta.uid() == uid()? && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1,
+        meta.is_file()
+            && meta.uid() == uid()?
+            && meta.mode() & 0o7777 == 0o600
+            && meta.nlink() == 1,
         "invalid admission control file",
     )
 }
@@ -549,6 +552,29 @@ pub struct Ticket {
     gate: Identity,
     epoch: Epoch,
     number: u64,
+}
+impl Ticket {
+    pub(super) fn journal_digest(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::new_with_prefix(b"watt-admission-ticket-v1\0")
+            .chain_update(self.journal_bytes())
+            .finalize()
+            .into()
+    }
+    /// Exact opaque identity for a host recovery record, never a reconstructed
+    /// authority token. The journal stores a domain-separated digest of it.
+    pub(super) fn journal_bytes(&self) -> [u8; 56] {
+        let mut bytes = [0; 56];
+        for (i, n) in [self.pool.0, self.pool.1, self.gate.0, self.gate.1]
+            .into_iter()
+            .enumerate()
+        {
+            bytes[i * 8..i * 8 + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        bytes[32..48].copy_from_slice(&self.epoch);
+        bytes[48..].copy_from_slice(&self.number.to_le_bytes());
+        bytes
+    }
 }
 #[derive(Clone, Debug)]
 struct Entry {
@@ -850,8 +876,80 @@ pub struct Pool {
     namespace: Identity,
     mount: u64,
     budget: Budget,
+    #[cfg(test)]
+    fail_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Pool {
+    #[cfg(test)]
+    pub(super) fn inject_sync_failure(&self, fail: bool) {
+        self.fail_sync
+            .store(fail, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn journal_epoch_bytes(&self) -> Result<[u8; 56]> {
+        Ok(Ticket {
+            pool: self.identity,
+            gate: self.gate.ok_or_else(|| invalid("missing admission gate"))?,
+            epoch: self
+                .epoch
+                .ok_or_else(|| invalid("missing admission epoch"))?,
+            number: 0,
+        }
+        .journal_bytes())
+    }
+    // A terminal record is inconsistent if the original epoch still
+    // charges its ticket. Recheck the live gate and ledger without minting
+    // authority from the journal or changing any reservation.
+    pub(super) fn check_retired(&self, tickets: &BTreeSet<[u8; 32]>) -> Result<()> {
+        self.transaction(|ledger| {
+            for number in ledger.entries.keys() {
+                let ticket = Ticket {
+                    pool: self.identity,
+                    gate: ledger.gate,
+                    epoch: ledger.epoch,
+                    number: *number,
+                };
+                check(
+                    !tickets.contains(&ticket.journal_digest()),
+                    "historical reservation remains in ledger",
+                )?;
+            }
+            // An earlier retirement may have renamed the ledger and
+            // failed its directory sync. Visible absence alone is not a
+            // durable release. Confirm it under the same ledger gate.
+            self.sync_root()
+        })
+    }
+
+    /// Reconcile an external supervisor observation against this epoch.
+    /// No matching digest creates a Lease or conveys release authority.
+    pub(super) fn confirm_active(&self, digest: [u8; 32], claim: &Claim) -> Result<()> {
+        self.transaction(|ledger| {
+            let mut matching = ledger.entries.iter().filter(|(number, _)| {
+                Ticket {
+                    pool: self.identity,
+                    gate: ledger.gate,
+                    epoch: ledger.epoch,
+                    number: **number,
+                }
+                .journal_digest()
+                    == digest
+            });
+            check(
+                matching
+                    .next()
+                    .is_some_and(|(_, entry)| entry.active && entry.claim == *claim)
+                    && matching.next().is_none(),
+                "missing or different active recovery claim",
+            )?;
+            claim.verify(self, &self.mount_view()?)?;
+            self.sync_root()
+        })
+    }
+
+    pub(super) fn journal_root(&self) -> &Path {
+        &self.root
+    }
+
     pub(super) fn mount_id(&self) -> u64 {
         self.mount
     }
@@ -931,6 +1029,8 @@ impl Pool {
             namespace: namespace_id()?,
             mount: mount_probe(root, identity)?.1,
             budget,
+            #[cfg(test)]
+            fail_sync: Default::default(),
         };
         pool.mount_view()?;
         Ok(pool)
@@ -949,6 +1049,17 @@ impl Pool {
         no_nested_mount(&self.root, &points)?;
         Ok(points)
     }
+    pub(super) fn retention_identity(&self, path: &Path) -> Result<Identity> {
+        trusted_ancestors(path)?;
+        let identity = private_directory(path)?;
+        check(
+            mount_probe(path, identity)?.1 == self.mount,
+            "retained store crosses admission mount",
+        )?;
+        no_nested_mount(path, &self.mount_view()?)?;
+        Ok(identity)
+    }
+
     fn lock(&self, initialize: bool, wait: std::time::Duration) -> Result<(File, bool)> {
         trusted_ancestors(&self.root)?;
         self.mount_view()?;
@@ -1064,19 +1175,46 @@ impl Pool {
             })
             .ok_or_else(|| invalid("cannot reserve admission ledger"))??;
         let result = (|| {
+            use std::os::unix::fs::PermissionsExt;
+            // Creation modes are masked, even when replacing a previously
+            // usable ledger. Correct only the descriptor we just created.
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
+            let meta = file.metadata()?;
+            control(&meta)?;
+            let mut observed = Vec::new();
+            File::open(descriptor(&file))?
+                .take(MAX_LEDGER + 1)
+                .read_to_end(&mut observed)?;
+            let named = fs::symlink_metadata(&temp)?;
+            control(&named)?;
+            check(
+                same_meta(&meta, &named)
+                    && named.len() == text.len() as u64
+                    && observed == text.as_bytes()
+                    && private_directory(&self.root)? == self.identity,
+                "staged admission ledger changed",
+            )?;
             fs::rename(&temp, self.root.join("ledger"))?;
             self.sync_root()
                 .map_err(|e| io::Error::other(Published(e)))?;
             Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_file(temp);
+            if let (Ok(opened), Ok(named)) = (file.metadata(), fs::symlink_metadata(&temp)) {
+                if id(&opened) == id(&named) {
+                    let _ = fs::remove_file(temp);
+                }
+            }
         }
         result
     }
     fn sync_root(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_sync.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::other("injected ledger directory sync failure"));
+        }
         let (pinned, meta) = checked_pin(&self.root, Some(self.identity))?;
         check(meta.is_dir(), "admission root not a directory")?;
         // Reopen only the already-pinned directory, never a pathname
@@ -1154,16 +1292,17 @@ impl Pool {
         })
     }
     pub fn try_start(&self, ticket: Ticket, available: &Available) -> Result<Option<Lease>> {
-        self.try_start_with(ticket, available, LOCK_WAIT)
+        self.try_start_with(ticket, available, LOCK_WAIT, || Ok(()))
     }
     pub fn try_start_now(&self, ticket: Ticket, available: &Available) -> Result<Option<Lease>> {
-        self.try_start_with(ticket, available, std::time::Duration::ZERO)
+        self.try_start_with(ticket, available, std::time::Duration::ZERO, || Ok(()))
     }
-    fn try_start_with(
+    pub(super) fn try_start_with(
         &self,
         ticket: Ticket,
         available: &Available,
         wait: std::time::Duration,
+        before_activation: impl FnOnce() -> Result<()>,
     ) -> Result<Option<Lease>> {
         let n = self.ticket(ticket)?;
         let granted = self.transaction_with(wait, |l| {
@@ -1180,6 +1319,9 @@ impl Pool {
             if !l.ready(n, available) {
                 return Ok(false);
             }
+            // Only a ready job needs the durable handoff marker. Commit
+            // it before an active row can become visible in the ledger.
+            before_activation()?;
             l.entries.get_mut(&n).unwrap().active = true;
             Ok(true)
         })?;
@@ -1222,6 +1364,39 @@ pub struct Lease {
     released: bool,
 }
 impl Lease {
+    // A generation supervisor may proceed only with the same issued
+    // ticket and exact live claim. Recheck under the ledger gate, including
+    // during the final retirement mutation. An absent ticket is ambiguous
+    // on this path and cannot authorize publication.
+    pub(super) fn with_worker(
+        &self,
+        ticket: [u8; 32],
+        claim: &Claim,
+        operation: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        check(
+            !self.released && self.ticket.journal_digest() == ticket,
+            "different generation lease",
+        )?;
+        let n = self.pool.ticket(self.ticket)?;
+        self.pool.transaction(|ledger| {
+            check(
+                ledger
+                    .entries
+                    .get(&n)
+                    .is_some_and(|entry| entry.active && entry.claim == *claim),
+                "active generation claim differs",
+            )?;
+            claim.verify(&self.pool, &self.pool.mount_view()?)?;
+            // The final authority check and journal commit run with this
+            // exact claim locked. An error keeps the reservation intact.
+            if operation()? {
+                ledger.entries.remove(&n);
+            }
+            Ok(())
+        })
+    }
+
     /// Call only after the actual owned process tree has been stopped/reaped
     /// and all writes and private profile flushes have ended.
     pub fn release(&mut self) -> Result<()> {

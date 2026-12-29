@@ -544,6 +544,33 @@ impl Broker {
         self.submit_checked(session, recipe, entry, policy, Some(available), |_| Ok(()))
     }
 
+    /// Host-only synchronous pilot. Authorization cannot be concurrently
+    /// replaced while this broker is borrowed. The external owner must
+    /// supply live cancellation, authority and physical quota checks.
+    /// A busy claim leaves the original ticket queued and returns false.
+    pub fn run_supervised_build(
+        &mut self,
+        session: &Session,
+        job: &str,
+        available: &super::admission::Available,
+        owner: &mut super::SupervisedBuild<'_>,
+    ) -> Result<bool> {
+        let auth = self.authorization(session)?;
+        ensure!(auth.grants.build, "recipe denied");
+        let project_id = auth.project.clone();
+        self.check_mounts(std::iter::empty())?;
+        ensure!(
+            self.reservation_pool
+                .as_ref()
+                .is_some_and(|pool| pool.same_epoch(owner.policy.pool())),
+            "broker reservation pool differs"
+        );
+        self.projects
+            .get_mut(&project_id)
+            .context("project unavailable")?
+            .run_durable_build(session.id, job, available, owner)
+    }
+
     pub(super) fn submit_checked(
         &mut self,
         session: &Session,

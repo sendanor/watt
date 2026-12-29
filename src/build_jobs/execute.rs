@@ -41,6 +41,10 @@ pub(super) struct Execution {
 pub struct HostLimits(BTreeMap<&'static str, u64>);
 
 impl HostLimits {
+    pub(super) fn worker_settings(&self) -> &BTreeMap<&'static str, u64> {
+        &self.0
+    }
+
     pub(super) fn case_limit(&self) -> u64 {
         self.0
             .get("WATT_TEST_CASES")

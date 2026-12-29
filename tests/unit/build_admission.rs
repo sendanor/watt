@@ -953,3 +953,166 @@ fn pending_cancel_retries_same_ticket_without_reusing_or_changing_active_tickets
     assert!(pool.cancel_now(future).is_err());
     lease.release().unwrap();
 }
+
+#[test]
+fn restrictive_umask_preserves_cancelled_ledger_and_next_ticket() -> Result<()> {
+    const CHILD: &str = "WATT_UMASK_LEDGER_FIXTURE";
+    let mut limit = budget();
+    limit.jobs = 1;
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(path);
+        let ledger = root.join("ledger");
+        for number in 1..=2 {
+            let pool = Pool::open(&ledger, limit.clone())?;
+            let claim = Claim::isolated(
+                cpu(&[0]),
+                10,
+                10,
+                &[(&root.join("sealed"), PIN)],
+                &root.join("scratch"),
+                &root.join("profiles"),
+            )?;
+            let ticket = pool.submit(claim)?;
+            assert_eq!(ticket.number, number);
+            let fresh = Pool::open(&ledger, limit.clone())?;
+            assert!(fresh.same_epoch(&pool));
+            fresh.cancel(ticket)?;
+            let reopened = Pool::open(&ledger, limit.clone())?;
+            let state = reopened.load()?;
+            assert!(state.entries.is_empty());
+            assert_eq!(state.next, number + 1);
+            assert_eq!(fs::metadata(ledger.join("ledger"))?.mode() & 0o7777, 0o600);
+        }
+        return Ok(());
+    }
+
+    // Provision the host first. Only the independently launched controller
+    // has a restrictive umask, never another thread in this test process.
+    let f = Fixture::new();
+    f.artifact("sealed");
+    f.dir("scratch");
+    f.dir("profiles");
+    let pool = Pool::initialize_new(&f.0.join("ledger"), limit)?;
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask 777; exec \"$@\"", "watt-ledger-umask"])
+        .arg(std::env::current_exe()?)
+        .args(["--exact", "build_jobs::admission::tests::restrictive_umask_preserves_cancelled_ledger_and_next_ticket"])
+        .env(CHILD, &f.0)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let state = pool.load()?;
+    assert!(state.entries.is_empty());
+    assert_eq!(state.next, 3, "the child must exercise both tickets");
+    Ok(())
+}
+
+#[test]
+fn generation_retirement_checks_exact_active_claim_before_removal() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let artifact = f.artifact("sealed");
+    let claim = f.light("one", &artifact, &[0], 10, 10);
+    let sibling = f.light("other", &artifact, &[1], 10, 10);
+    let ticket = pool.submit(claim.clone())?;
+    let other = pool.submit(sibling.clone())?;
+    let lease = pool.try_start(ticket, &free())?.unwrap();
+    let mut second = pool.try_start(other, &free())?.unwrap();
+    let original = pool.load()?.encode();
+    assert!(lease
+        .with_worker(other.journal_digest(), &claim, || Ok(true))
+        .is_err());
+    assert!(lease
+        .with_worker(ticket.journal_digest(), &sibling, || Ok(true))
+        .is_err());
+    lease.with_worker(ticket.journal_digest(), &claim, || Ok(false))?;
+    let denied = lease.with_worker(ticket.journal_digest(), &claim, || {
+        assert_eq!(
+            pool.lock(false, std::time::Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        Err(invalid("grant revoked during publication"))
+    });
+    assert_eq!(
+        denied.unwrap_err().to_string(),
+        "grant revoked during publication"
+    );
+    assert_eq!(pool.load()?.encode(), original);
+    lease.with_worker(ticket.journal_digest(), &claim, || Ok(true))?;
+    assert!(lease
+        .with_worker(ticket.journal_digest(), &claim, || Ok(true))
+        .is_err());
+    second.with_worker(other.journal_digest(), &sibling, || Ok(false))?;
+    second.release()?;
+    assert!(pool.load()?.entries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn recovery_observation_requires_the_original_active_claim_and_never_releases() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let artifact = f.artifact("compiler");
+    let own = f.light("main", &artifact, &[0], 10, 10);
+    let sibling = f.light("sibling", &artifact, &[1], 10, 10);
+    let ticket = pool.submit(own.clone())?;
+    let digest = ticket.journal_digest();
+    assert!(pool.confirm_active(digest, &own).is_err());
+    let mut lease = pool.try_start(ticket, &free())?.unwrap();
+    let other_ticket = pool.submit(sibling.clone())?;
+    let mut other = pool.try_start(other_ticket, &free())?.unwrap();
+    let before = pool.load()?.encode();
+    let reopened = Pool::open(&f.0.join("ledger"), budget())?;
+    assert!(reopened.confirm_active(digest, &sibling).is_err());
+    assert!(reopened
+        .confirm_active(other_ticket.journal_digest(), &own)
+        .is_err());
+    let mut changed = own.clone();
+    changed.tasks += 1;
+    assert!(reopened.confirm_active(digest, &changed).is_err());
+    reopened.inject_sync_failure(true);
+    assert!(reopened.confirm_active(digest, &own).is_err());
+    reopened.inject_sync_failure(false);
+    reopened.confirm_active(digest, &own)?;
+    assert_eq!(pool.load()?.encode(), before);
+    lease.release()?;
+    assert!(reopened.confirm_active(digest, &own).is_err());
+    reopened.confirm_active(other_ticket.journal_digest(), &sibling)?;
+    other.release()?;
+    assert!(pool.load()?.entries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ready_handoff_records_before_activation_and_never_while_waiting() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let artifact = f.artifact("compiler");
+    let ticket = pool.submit(f.light("main", &artifact, &[0], 10, 10))?;
+    let mut full = free();
+    full.tasks = 0;
+    let wait = std::time::Duration::ZERO;
+    assert!(pool
+        .try_start_with(ticket, &full, wait, || panic!("busy handoff"))?
+        .is_none());
+    let before = pool.load()?.encode();
+    assert!(pool
+        .try_start_with(ticket, &free(), wait, || Err(invalid(
+            "journal unavailable"
+        )))
+        .is_err());
+    assert_eq!(pool.load()?.encode(), before);
+    let mut recorded = false;
+    let mut lease = pool
+        .try_start_with(ticket, &free(), wait, || {
+            assert_eq!(pool.load()?.encode(), before);
+            recorded = true;
+            Ok(())
+        })?
+        .unwrap();
+    assert!(recorded);
+    assert_ne!(pool.load()?.encode(), before);
+    lease.release()?;
+    Ok(())
+}

@@ -11,11 +11,16 @@ pub mod cli;
 pub mod client;
 mod commands;
 pub mod compiler_features;
+mod durable_queue;
 mod execute;
 pub mod frontend;
+pub mod generation_supervisor;
+pub mod journal;
 pub mod local;
 mod product;
+pub mod profile_manifest;
 pub mod reserved;
+pub mod retained_products;
 mod rpc;
 pub mod server;
 mod snapshot;
@@ -23,6 +28,7 @@ mod tools;
 pub mod wire;
 
 use anyhow::{ensure, Context, Result};
+pub use durable_queue::SupervisedBuild;
 pub use execute::HostLimits;
 use product::Product;
 use serde::Serialize;
@@ -449,6 +455,7 @@ pub struct Project {
     host_limits: HostLimits,
     editor: Option<Arc<broker::WorkspaceState>>,
     current: Option<Arc<Generation>>,
+    durable: Option<durable_queue::DurableQueue>,
     jobs: BTreeMap<String, Job>,
     reservations: BTreeMap<String, reserved::Reservation>,
     pending: Option<PendingAdmission>,
@@ -565,6 +572,7 @@ impl Project {
             host_limits: HostLimits::read()?,
             editor: None,
             current: None,
+            durable: None,
             jobs: BTreeMap::new(),
             reservations: BTreeMap::new(),
             pending: None,
@@ -628,6 +636,9 @@ impl Project {
                 .checked_add(1)
                 .context("generation exhausted")?;
         }
+        if let Some(durable) = &self.durable {
+            number = durable.allocate()?;
+        }
         Ok(Arc::new(Generation {
             number,
             edit,
@@ -639,6 +650,10 @@ impl Project {
     /// Observe the authorized local sources before asking the remote worker
     /// to submit a job. This neither starts work nor materializes an output.
     pub fn prepare_remote(&mut self, recipe: Recipe, entry: &Path) -> Result<RemoteSubmission> {
+        ensure!(
+            self.durable.is_none(),
+            "durable queue remote launch requires a verified supervisor"
+        );
         ensure!(
             entry.as_os_str() != snapshot::SUITE,
             "saved tests require a reserved local worker"
@@ -691,6 +706,9 @@ impl Project {
         self.settle_reservation_with(id, true)
     }
     fn settle_reservation_with(&mut self, id: &str, wait: bool) -> Result<()> {
+        if self.durable.is_some() {
+            return self.settle_durable_queue(id, wait);
+        }
         if let Some(reservation) = self.reservations.get_mut(id) {
             if wait {
                 reservation.settle()?;
@@ -760,6 +778,13 @@ impl Project {
         check_reply: impl FnOnce(&Identity) -> Result<()>,
     ) -> Result<Identity> {
         self.retry_settled_reservations()?;
+        if let Some(durable) = &self.durable {
+            let Some((policy, AdmissionMode::Queue(_))) = admit else {
+                anyhow::bail!("durable jobs require queued reserved admission");
+            };
+            durable.check_policy(self, policy)?;
+            durable.ready()?;
+        }
         ensure!(
             self.reservations.is_empty(),
             "project has an unsettled reserved job"
@@ -848,6 +873,33 @@ impl Project {
                 rust.as_deref(),
             )?;
             self.reservations.insert(name.clone(), reservation);
+            if let Some(durable) = &self.durable {
+                let reservation = self
+                    .reservations
+                    .get_mut(&name)
+                    .context("missing durable reservation")?;
+                if let Err(error) = durable.queue(&identity, reservation) {
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(journal::rejected_before_write)
+                    {
+                        // This exact ticket has no published journal record
+                        // and cannot have started. Keep it if ledger
+                        // cancellation itself has an uncertain outcome.
+                        ensure!(
+                            reservation.never_started(),
+                            "durable reservation may have started"
+                        );
+                        reservation
+                            .settle()
+                            .context("retain unsettled rejected durable reservation")?;
+                        self.reservations.remove(&name);
+                    }
+                    // An uncertain or inconsistent journal retains the
+                    // untouched ticket and scratch for operator recovery.
+                    return Err(error);
+                }
+            }
             let available = match available {
                 AdmissionMode::Immediate(free) => free,
                 AdmissionMode::Queue(session) => {
@@ -912,6 +964,14 @@ impl Project {
         queued_for: Option<Duration>,
         rust: Option<Box<compiler_features::BoundRust>>,
     ) -> Result<Job> {
+        // Current launcher is inside the service-wide unit, not an external
+        // per-generation supervisor. Never set Running or spawn here for a
+        // durable queue. Future launcher must durably mark the exact binding
+        // Running before launch and prove retirement before terminal output.
+        ensure!(
+            self.durable.is_none(),
+            "durable active launch requires a verified generation supervisor"
+        );
         let name = identity.job.clone();
         let dir = self.storage.join(&name);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1098,6 +1158,18 @@ impl Project {
         };
         let id = pending.id.clone();
         let waited = pending.since.elapsed();
+        if let Some(durable) = &self.durable {
+            let job = self.jobs.get(&id).context("missing durable queued job")?;
+            let reservation = self
+                .reservations
+                .get(&id)
+                .context("missing durable queued reservation")?;
+            durable.check_queued(&job.receipt.identity, reservation)?;
+            // Keep the original queued ticket without acquiring an active
+            // lease. Explicit cancellation and the existing queue deadline
+            // remain available while the external launcher is absent.
+            return Ok(());
+        }
         self.jobs
             .get_mut(&id)
             .context("missing queued job")?
@@ -1191,6 +1263,22 @@ impl Project {
             job.finish(false);
         }
         let status = job.receipt.status;
+        // A supervised launch owns the broker synchronously. A Running
+        // record observable after it returns means its evidence is unsettled.
+        ensure!(
+            self.durable.is_none() || status != Status::Running,
+            "durable generation remains unresolved"
+        );
+        if status == Status::Queued {
+            if let Some(durable) = &self.durable {
+                durable.check_queued(
+                    &job.receipt.identity,
+                    self.reservations
+                        .get(id)
+                        .context("missing durable queued reservation")?,
+                )?;
+            }
+        }
         if job.worker.is_none() && !matches!(status, Status::Queued | Status::Running) {
             self.settle_reservation_with(id, wait)?;
         }
@@ -1270,6 +1358,9 @@ impl Project {
         // local reader sees a receipt, list or product. Only copy metadata.
         let manifest: Vec<_> = job.products.iter().map(|p| p.info().clone()).collect();
         check_manifest(&job.receipt, &manifest, self.limits.output_bytes)?;
+        if let Some(durable) = &self.durable {
+            durable.verified_terminal(job)?;
+        }
         Ok(job)
     }
 
@@ -1297,6 +1388,11 @@ impl Project {
 
 impl Drop for Project {
     fn drop(&mut self) {
+        if self.durable.is_some() {
+            if let Some(id) = self.pending.as_ref().map(|pending| pending.id.clone()) {
+                let _ = self.stop_pending(&id);
+            }
+        }
         for job in self.jobs.values_mut() {
             job.finish(true);
         }
