@@ -253,12 +253,68 @@ fn completed_reserved_receipt_waits_for_durable_release_and_retries_same_lease()
 fn reservation_without_reap_evidence_preserves_token_and_private_roots() -> Result<()> {
     let f = Fixture::new()?;
     let p = f.project("short")?;
+    // Recovery may authenticate an active ticket only for this exact
+    // enforced reservation, never a pending ticket or a retired one.
+    let allowed = rustix::thread::sched_getaffinity(None)?;
+    let cpu = (0..rustix::thread::CpuSet::MAX_CPU)
+        .find(|&n| allowed.is_set(n))
+        .context("test CPU")? as u32;
+    let mut capacity = available();
+    capacity.cpus = cpus(&[cpu]);
+    let pool = admission::Pool::initialize_new(
+        &f.root.0.join("recovery-pool"),
+        admission::Budget {
+            cpus: capacity.cpus.clone(),
+            memory: capacity.memory,
+            disk: capacity.disk,
+            tasks: capacity.tasks,
+            jobs: 1,
+        },
+    )?;
+    let products = f.root.0.join("products");
+    DirBuilder::new().mode(0o700).create(&products)?;
+    let recovery = Policy::new(pool, capacity.cpus.clone(), 40, 40, f.profiles.clone())?
+        .tasks(4)
+        .enforce()?
+        .retained_products(products)?;
+    let work = p.storage.join("recovery");
+    DirBuilder::new().mode(0o700).create(&work)?;
+    let mut active = recovery.prepare(&p, "recovery", Scratch(work), false, None)?;
+    let digest = active.journal_ticket()?;
+    assert!(recovery
+        .confirm_build_claim(&p, "recovery", digest)
+        .is_err());
+    assert!(active.start(&capacity)?);
+    recovery.confirm_build_claim(&p, "recovery", digest)?;
+    let mut changed = digest;
+    changed[0] ^= 1;
+    assert!(recovery
+        .confirm_build_claim(&p, "recovery", changed)
+        .is_err());
+    active.settle()?;
+    assert!(recovery
+        .confirm_build_claim(&p, "recovery", digest)
+        .is_err());
+    drop(active);
+    drop(recovery);
     let policy = f.policy(0)?;
     let dir = p.storage.join("reserved-proof");
     DirBuilder::new().mode(0o700).create(&dir)?;
     let mut reservation =
         policy.prepare(&p, "reserved-proof", Scratch(dir.clone()), false, None)?;
+    let ticket = reservation.journal_ticket()?;
+    assert!(reservation.check_worker(ticket).is_err());
+    let mut busy = available();
+    busy.memory = 0;
+    assert!(!reservation.start_recorded(&busy, || panic!("busy job cannot activate"))?);
+    assert_eq!(reservation.journal_ticket()?, ticket);
     assert!(reservation.start(&available())?);
+    assert!(reservation.journal_ticket().is_err());
+    assert!(reservation.start(&available()).is_err());
+    assert!(reservation.start_now(&available()).is_err());
+    assert!(reservation
+        .start_recorded(&available(), || panic!("cannot activate twice"))
+        .is_err());
     reservation.before_spawn();
     assert!(reservation.settle().is_err());
     assert!(dir.is_dir());
@@ -266,6 +322,7 @@ fn reservation_without_reap_evidence_preserves_token_and_private_roots() -> Resu
     // Simulate a verified spawn failure, not a process which may still exist.
     reservation.spawn_failed();
     reservation.settle()?;
+    reservation.settle_now()?;
     drop(reservation);
     assert!(!dir.exists());
     Ok(())
@@ -286,6 +343,30 @@ fn host_only_broker_pilot_binds_one_pool_and_requires_reviewed_compiler() -> Res
         &"0".repeat(64),
     );
     assert!(invalid.is_err());
+    // A queued job must time out before dispatch when its wait has
+    // already expired, even if a fresh sample would now admit it.
+    let mut queued = f.project("expired")?;
+    let admission = f.policy(0)?;
+    let id = queued.submit_inner(
+        Recipe::Test,
+        crate::build_jobs::Input::Source(Path::new("short.watt")),
+        None,
+        Some((&admission, crate::build_jobs::AdmissionMode::Queue(1))),
+        |_| Ok(()),
+    )?;
+    queued.pending.as_mut().unwrap().since = Instant::now()
+        .checked_sub(queued.limits.time)
+        .context("fixture monotonic time")?;
+    queued.advance_pending(&available())?;
+    let expired = queued.result(&id.job)?;
+    assert_eq!(expired.status, Status::Failed);
+    assert_eq!(
+        expired.error.as_deref(),
+        Some("host admission wait deadline exceeded")
+    );
+    assert!(expired.exit_code.is_none());
+    assert!(queued.reservations.is_empty());
+    assert!(!queued.storage.join(&id.job).exists());
     let mut broker = Broker::new(2, 2)?;
     broker.register(a)?;
     broker.register(b)?;
@@ -982,6 +1063,7 @@ fn cooperative_volume_charges_all_reservations_and_floor_on_real_mount() -> Resu
     assert_eq!(mount, fd_mount_id(&work)?);
     assert_eq!(capacity, 32);
     assert!(ServiceUnit::volume(&work, &profiles, StorageGrant::Quota(1)).is_err());
+    assert!(ServiceUnit::volume_identity(&work, &profiles, StorageGrant::Quota(1)).is_err());
 
     // Recovery can still authenticate the original mount even when the
     // requested free space is unavailable for another dispatch.
@@ -993,6 +1075,101 @@ fn cooperative_volume_charges_all_reservations_and_floor_on_real_mount() -> Resu
     assert_eq!(
         ServiceUnit::volume_identity(&work, &profiles, full)?,
         (mount, 32)
+    );
+    Ok(())
+}
+
+#[test]
+fn uncertain_reservation_writes_preserve_the_exact_ticket_and_private_roots() -> Result<()> {
+    use crate::build_jobs::{AdmissionMode, Input};
+
+    for activate in [false, true] {
+        let f = Fixture::new()?;
+        let mut p = f.project("uncertain")?;
+        let policy = f.policy(0)?;
+        let mut name = String::new();
+        // Fail directory sync after the ledger rename, either on submission
+        // or on activation. No child is ever launched in either case.
+        f.pool.inject_sync_failure(!activate);
+        let queued = p.submit_inner(
+            Recipe::Test,
+            Input::Source(Path::new("short.watt")),
+            None,
+            Some((&policy, AdmissionMode::Queue(1))),
+            |identity| {
+                name.clone_from(&identity.job);
+                Ok(())
+            },
+        );
+        let error = if activate {
+            assert_eq!(queued?.job, name);
+            f.pool.inject_sync_failure(true);
+            let error = p.advance_pending(&available()).unwrap_err();
+            let job = &p.jobs[&name];
+            assert_eq!(job.receipt.status, Status::Failed);
+            assert_eq!(
+                job.receipt.error.as_deref(),
+                Some("host admission outcome uncertain")
+            );
+            assert!(job.worker.is_none());
+            assert!(p.result(&name).is_err());
+            error
+        } else {
+            assert!(p.jobs.is_empty());
+            queued.unwrap_err()
+        };
+        assert!(admission::may_be_published(
+            error.downcast_ref::<std::io::Error>().unwrap()
+        ));
+        assert!(p.pending.is_none());
+        f.pool.inject_sync_failure(false);
+        let path = f.root.0.join("ledger/ledger");
+        let before = fs::read_to_string(&path)?;
+        assert_eq!(before.lines().count(), 2);
+        let row = before.lines().nth(1).unwrap();
+        assert!(row.starts_with(if activate { "1\t1\t" } else { "1\t0\t" }));
+        let scratch = p.storage.join(&name);
+        drop(p);
+        assert!(scratch.is_dir() && f.profiles.join(&name).is_dir());
+        assert!(!scratch.join("input").exists());
+        assert_eq!(fs::read_to_string(path)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_launch_deadline_retires_an_admitted_job_without_starting_it() -> Result<()> {
+    use crate::build_jobs::{AdmissionMode, Input};
+    let f = Fixture::new()?;
+    let mut p = f.project("deadline")?;
+    let policy = f.policy(0)?;
+    p.limits.time = Duration::MAX;
+    let id = p.submit_inner(
+        Recipe::Test,
+        Input::Source(Path::new("short.watt")),
+        None,
+        Some((&policy, AdmissionMode::Queue(1))),
+        |_| Ok(()),
+    )?;
+    let error = p.advance_pending(&available()).unwrap_err();
+    assert_eq!(error.to_string(), "invalid job deadline");
+    assert!(p.pending.is_none() && p.jobs[&id.job].worker.is_none());
+    let receipt = p.result(&id.job)?;
+    assert_eq!(receipt.status, Status::Failed);
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some("could not launch admitted job")
+    );
+    assert!(receipt.exit_code.is_none());
+    assert!(p.list(&id.job)?.is_empty());
+    assert!(p.reservations.is_empty());
+    assert!(!p.storage.join(&id.job).exists());
+    assert!(!f.profiles.join(&id.job).exists());
+    assert_eq!(
+        fs::read_to_string(f.root.0.join("ledger/ledger"))?
+            .lines()
+            .count(),
+        1
     );
     Ok(())
 }

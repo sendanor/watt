@@ -1365,6 +1365,10 @@ mod tests {
         );
         assert_eq!(plan[0].artifact_sha256(), &[7; 32]);
         assert_eq!(
+            plan[0].cases(),
+            ["benchmark_v2_roundtrips_typed_inputs_and_observations"]
+        );
+        assert_eq!(
             plan[0].arguments(),
             vec![
                 "--show-output",
@@ -1556,6 +1560,9 @@ mod tests {
     fn invalid_registry_and_unsafe_ids_rejected() {
         let p = fixture();
         let mut q = p.clone();
+        q.cases.retain(|case| case.phase != Phase::Studio);
+        assert_eq!(registry(vec![q]).unwrap_err(), Error::UnexpectedArtifact);
+        let mut q = p.clone();
         q.cases.clear();
         assert_eq!(registry(vec![q]).unwrap_err(), Error::InvalidProfile);
         let mut q = p.clone();
@@ -1586,6 +1593,12 @@ mod tests {
         let p = fixture();
         let id = identity();
         let r = registry(vec![p.clone()]).unwrap();
+        let mut invalid = p.cases.clone();
+        invalid.push(case(Phase::Rust, "watt", "--list"));
+        assert_eq!(
+            r.select(&p.id, &id, &id, &invalid, JOB).unwrap_err(),
+            Error::InvalidCase
+        );
         let mut wrong = p.id.clone();
         wrong.version = 2;
         assert_eq!(
@@ -1755,6 +1768,24 @@ mod tests {
             .unwrap()
             .verify(&request, pass)
             .unwrap();
+        let mut invalid = request.clone();
+        invalid.compiler_sha256.pop();
+        assert_eq!(
+            SavedFeature::prepare(&invalid, &captured)
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid saved suite pin"
+        );
+        captured.files.insert("extra.wasm".into(), target.clone());
+        assert_eq!(
+            SavedFeature::prepare(&request, &captured)
+                .err()
+                .unwrap()
+                .to_string(),
+            "expected only the registered suite and target"
+        );
+        captured.files.remove("extra.wasm");
         let original = captured.files.remove("target.wasm").unwrap();
         captured.files.insert("other.wasm".into(), original);
         assert!(SavedFeature::prepare(&request, &captured).is_err());

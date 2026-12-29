@@ -158,6 +158,11 @@ mod tests {
 
     #[test]
     fn mount_scope_refuses_nested_aliases_and_ambiguous_mappings() -> Result<()> {
+        assert_eq!(
+            path(br"/tab\011line\012slash\134")?,
+            Path::new("/tab\tline\nslash\\")
+        );
+        assert!(path(br"/incomplete\01").is_err());
         // Synthetic mountinfo only: never mount, bind or change the real host.
         let table = parse(b"1 0 8:1 / / rw - ext4 /dev/x rw\n2 1 8:1 /same /alias rw - ext4 /dev/x rw\n3 1 8:1 /other /a/child rw - ext4 /dev/x rw\n4 1 8:1 /space /a\\040b rw - ext4 /dev/x rw\n")?;
         assert_eq!(covering(&table, Path::new("/different"))?, 1);

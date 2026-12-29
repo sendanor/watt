@@ -65,6 +65,11 @@ fn operator_policy_is_private_explicit_and_never_issued_by_a_request() -> Result
         .mode(0o700)
         .create(&c.admission.ledger)?;
     c.paths(&path, &fake)?;
+    // The operator document pins the wrong compiler. Admission must fail
+    // before claiming scratch or starting a listener.
+    assert!(serve(&path).is_err());
+    assert!(!c.socket.try_exists()?);
+    assert!(fs::read_dir(&c.scratch)?.next().is_none());
     c.socket = c.source.join("socket");
     assert!(c.paths(&path, &fake).is_err());
     let link = root.0.join("link");
@@ -190,6 +195,17 @@ fn operator_policy_requires_objects_and_keeps_cpu_arrays() -> Result<()> {
 fn supervisor_eof_is_distinct_from_unexpected_input_and_busy_scratch() -> Result<()> {
     let (read, mut writer) = io::pipe()?;
     assert!(supervisor(&writer).is_err());
+    let mut write_only = File::from(std::os::fd::OwnedFd::from(writer.try_clone()?));
+    assert_eq!(
+        connected(&mut write_only)
+            .unwrap_err()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(rustix::io::Errno::BADF.raw_os_error())
+    );
+    // EOF requires closing every writer, including the invalid-read control.
+    drop(write_only);
     let mut control = supervisor(read)?;
     assert!(connected(&mut control)?);
     writer.write_all(b"x")?;
@@ -271,6 +287,7 @@ exit 1
     c.admission.worker.cpus = vec![0, 0];
     assert!(c.admission.policy(&c.profiles).is_err());
     c.admission.worker.cpus = vec![0];
+    assert!(c.admission.policy(&base.join("missing-profiles")).is_err());
     let (policy, _) = c.admission.policy(&c.profiles)?;
     assert!(policy.pool().same_epoch(&pool));
     c.grants.pull = true;
@@ -285,10 +302,29 @@ exit 1
         memory: 100,
         disk: 100,
     };
+    // Loss of the socket is a service failure, not a transient host sample.
+    let stopped = run(
+        &c,
+        project(&c)?,
+        &policy,
+        || Ok(available()),
+        || {
+            fs::remove_file(&c.socket)?;
+            Ok(true)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        stopped.downcast_ref::<io::Error>().map(|err| err.kind()),
+        Some(io::ErrorKind::NotFound)
+    );
+    assert!(!c.socket.try_exists()?);
+
     let (read, writer) = io::pipe()?;
     let mut writer = Some(writer);
     let mut control = supervisor(read)?;
     let mut observed = 0;
+    let mut missing_samples = 0;
     let end = Instant::now() + Duration::from_secs(8);
     std::thread::scope(|scope| -> Result<()> {
         let mut client = None;
@@ -297,6 +333,13 @@ exit 1
             project(&c)?,
             &policy,
             || {
+                // A failed observation can repeat without dropping the
+                // client or admitting a worker on stale information.
+                if missing_samples < 2 {
+                    assert!(!base.join("ready").exists());
+                    missing_samples += 1;
+                    anyhow::bail!("host counters unavailable");
+                }
                 observed += 1;
                 Ok(available())
             },
@@ -325,6 +368,7 @@ exit 1
         assert_eq!(reply["identity"]["compiler_sha256"], pin);
         Ok(())
     })?;
+    assert_eq!(missing_samples, 2);
     assert_eq!(observed, 1);
     assert!(writer.is_none());
     assert_eq!(fs::read(base.join("ready"))?, b"ready");
@@ -513,7 +557,7 @@ fn queued_saved_pair_replacement_retires_the_original_ticket_without_launch() ->
             Path::new(snapshot::SUITE),
             &policy,
             None,
-            |_| Ok(()),
+            crate::build_jobs::tests::check_submission_reply,
         )?;
         let ledger = c.admission.ledger.join("ledger");
         let parked = fs::read_to_string(&ledger)?;

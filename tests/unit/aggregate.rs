@@ -304,6 +304,40 @@ fn memory64_reference_rejects_width_mismatches_and_overflowing_limits_without_al
 
 #[test]
 fn memory64_operator_grant_uses_host_representability_without_widening_ordinary() -> Result<()> {
+    use crate::compiler::{validate_with_profile, ExecutionProfile::Memory64};
+    let bytes = wat::parse_str(include_str!("../memory64/access.wat.txt"))?;
+    assert_eq!(super::run_with_profile(&bytes, "main", Memory64)?, 42);
+    let error = super::run(&bytes, "main").unwrap_err();
+    assert!(error.is::<super::Rejection>());
+    assert!(error.to_string().contains("memory64 is not supported"));
+
+    // A present, empty import section conveys no authority. The WAT
+    // encoder normally omits this section altogether.
+    let empty_imports = b"\0asm\x01\0\0\0\x02\x01\0\x05\x03\x01\x04\x01";
+    validate_with_profile(empty_imports, Memory64)?;
+    for (source, reason) in [
+        (
+            "(module (memory 1))",
+            "requires a 64-bit memory declaration",
+        ),
+        (
+            "(module (memory i64 1) (table i64 1 funcref))",
+            "table64 remains unsupported",
+        ),
+        (
+            r#"(module (import "device" "read" (func)) (memory i64 1))"#,
+            "requires a closed module without imports",
+        ),
+        (
+            "(module (memory i64 1) (func i32.const 0 i32.load drop))",
+            "invalid WebAssembly or unsupported memory64 operator feature",
+        ),
+    ] {
+        let bytes = wat::parse_str(source)?;
+        let error = validate_with_profile(&bytes, Memory64).unwrap_err();
+        assert!(error.to_string().contains(reason), "{source}: {error:#}");
+    }
+
     assert_eq!(super::memory_grant_width(PAGE as u64, false)?, PAGE);
     assert_eq!(super::memory_grant_width(PAGE as u64, true)?, PAGE);
     let beyond = (1u64 << 32) + 1;

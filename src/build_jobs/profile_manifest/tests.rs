@@ -203,17 +203,34 @@ fn malformed_expected_plan_fails_before_any_result_can_be_accepted() {
     check(&cases, bad);
 }
 
+// A valid inventory must open every slot. A metadata refusal must open none.
+fn check_open_boundary(expected: &Expected, records: Vec<Observed>, valid: bool) {
+    let count = records.len();
+    let mut opened = 0;
+    let result = expected.verify_successful(records, |record| {
+        assert!(
+            valid,
+            "invalid metadata or failed producer opened a profile"
+        );
+        opened += 1;
+        read(record)
+    });
+    assert_eq!(result.is_ok(), valid);
+    assert_eq!(opened, if valid { count } else { 0 });
+}
+
 #[test]
 fn rejects_missing_duplicates_swaps_wrong_job_and_failed_cases_before_open() -> Result<()> {
     let (cases, producers, observed) = fixtures();
     let expected = Expected::new(job(), &cases, producers, 4096)?;
-    let check = |bad| {
-        assert!(expected
-            .verify_successful::<Cursor<Vec<u8>>>(bad, |_| panic!(
-                "invalid metadata opened a profile"
-            ))
-            .is_err())
-    };
+    check_open_boundary(&expected, observed.clone(), true);
+    let check = |bad| check_open_boundary(&expected, bad, false);
+    let mut overflow = observed.clone();
+    overflow[1].length = u64::MAX;
+    check(overflow);
+    let mut unconfirmed = observed.clone();
+    unconfirmed[1].completion = Completion::Unconfirmed;
+    check(unconfirmed);
     let mut bad = observed.clone();
     bad.pop();
     check(bad);
@@ -322,7 +339,30 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
     let expected = Expected::new(job(), &cases, producers.clone(), 4096)?;
     let bytes = b"same bytes can come from independent producers";
     let pin = pin_path(&scratch.0)?;
+    assert_eq!(
+        ProfileDirectory::for_worker(&scratch.0.join("%p"), &pin)
+            .err()
+            .unwrap()
+            .to_string(),
+        "invalid LLVM profile root"
+    );
+    let parent = pin_path(scratch.0.parent().unwrap())?;
+    assert_eq!(
+        ProfileDirectory::for_worker(&scratch.0, &parent)
+            .err()
+            .unwrap()
+            .to_string(),
+        "profile directory differs from reservation"
+    );
     let store = ProfileDirectory::for_worker(&scratch.0, &pin)?;
+    assert_eq!(
+        store
+            .open_slot(producers[0].id, producers[0].format)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
     let listing = |check: &dyn Fn() -> Result<()>| {
         store.capture(
             &expected,
@@ -333,7 +373,8 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
             check,
         )
     };
-    assert!(listing(&|| Ok(())).is_err());
+    let allowed = || Ok(());
+    assert!(listing(&allowed).is_err());
     let first = scratch
         .0
         .join(slot_name(producers[0].id, producers[0].format));
@@ -346,7 +387,27 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
         .write_all(bytes)?;
     assert!(ProfileDirectory::for_worker(&scratch.0, &pin).is_err());
     assert!(listing(&|| Err(invalid("cancelled"))).is_err());
-    let discovery = listing(&|| Ok(()))?;
+    for length in [0, 4097] {
+        fs::write(&first, vec![0; length])?;
+        assert_eq!(
+            listing(&allowed).unwrap_err().to_string(),
+            "invalid coverage output size"
+        );
+    }
+    fs::write(&first, bytes)?;
+    let discovery = listing(&allowed)?;
+    assert_eq!(
+        hash_bytes(&mut Cursor::new(bytes), u64::MAX)
+            .unwrap_err()
+            .to_string(),
+        "coverage output size overflow"
+    );
+    let mut stale = discovery.clone();
+    stale.length += 1;
+    assert_eq!(
+        store.open_record(&stale).err().unwrap().to_string(),
+        "coverage output identity or size changed"
+    );
     assert_eq!(discovery.sha256, observed[0].sha256);
     fs::remove_file(first)?;
     for record in &mut observed {
@@ -368,7 +429,7 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
             &[],
             observed[0].completion,
             vec![],
-            &|| Ok(())
+            &allowed
         )
         .is_err());
     assert!(store
@@ -463,11 +524,7 @@ fn final_pass_and_raw_output_cannot_hide_a_later_failed_or_unknown_exit() -> Res
     ] {
         let mut bad = observed.clone();
         bad[1].completion = completion;
-        assert!(expected
-            .verify_successful::<Cursor<Vec<u8>>>(bad, |_| panic!(
-                "failed producer opened profiles"
-            ))
-            .is_err());
+        check_open_boundary(&expected, bad, false);
     }
     let mut bad = producers.clone();
     bad[1].expected_exit = 1;

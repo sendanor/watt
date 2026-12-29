@@ -14,6 +14,11 @@ fn disabled(error: &anyhow::Error) {
 
 #[test]
 fn native_exception_host_pure_route_preserves_default_and_distinguishes_errors() -> Result<()> {
+    // A lost store object must remain distinguishable in diagnostics.
+    assert_eq!(
+        UncaughtException { pending: false }.to_string(),
+        "uncaught WebAssembly exception (missing pending object)"
+    );
     // Exercise actual C0 output, not merely an independently encoded module.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let built = crate::compiler::build(&root.join("tests/exceptions.wat.txt"), root)?;
@@ -136,6 +141,63 @@ fn native_exception_host_direct_wasi_route_preserves_exit_trap_and_owning_store(
         panic!("ordinary command admitted exceptions");
     };
     disabled(&error);
+
+    // A status raised at instantiation must not call the trapping _start.
+    // The WASIp1 boundary accepts 125 but rejects the next value.
+    for status in [42, 125, 126] {
+        let bytes = wat::parse_str(format!(
+            r#"(module
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1) (tag $value)
+                (func $init i32.const {status} call $exit) (start $init)
+                (func (export "_start") unreachable))"#
+        ))?;
+        let result = execute_command_with_profile(
+            &path,
+            &[],
+            Workspace::Isolated(&bytes),
+            Role::Plain,
+            None,
+            false,
+            PROFILE,
+        );
+        if status == 126 {
+            let error = result
+                .err()
+                .context("accepted an invalid WASI start status")?;
+            assert!(
+                format!("{error:#}").contains("exit with invalid exit status outside of [0..126)"),
+                "{error:#}"
+            );
+            assert!(error.downcast_ref::<UncaughtException>().is_none());
+        } else {
+            let (actual, mount) = result?;
+            assert_eq!(actual, status);
+            assert!(mount.is_none());
+        }
+    }
+
+    // On the ordinary route an instantiation trap is still a trap.
+    let trap = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+        (func $init unreachable) (start $init) (func (export "_start")))"#,
+    )?;
+    let error = execute_command_with_profile(
+        &path,
+        &[],
+        Workspace::Isolated(&trap),
+        Role::Plain,
+        None,
+        false,
+        NativeExecutionProfile::Deterministic,
+    )
+    .err()
+    .context("accepted a trapping start section")?;
+    assert_eq!(
+        error.downcast_ref::<Trap>(),
+        Some(&Trap::UnreachableCodeReached)
+    );
+    assert!(error.downcast_ref::<UncaughtException>().is_none());
 
     // A start function raises before the explicit WASI entry. The owning
     // store must still classify the exception, not publish a command status.

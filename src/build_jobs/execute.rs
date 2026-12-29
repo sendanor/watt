@@ -981,6 +981,33 @@ mod tests {
             }
             .disk(&limits)
         };
+        // A reaped, owned child no longer has a readable proc entry.
+        // Only its wait status can discharge the missing sample.
+        let mut exited = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?;
+        assert!(exited.wait()?.success());
+        let observer = ResourceMonitor {
+            work: WatchedTree::new(&work)?,
+            profiles: WatchedTree::new(&profiles)?,
+            budget: &budget,
+        };
+        assert!(observer.process_ended(&mut exited, limits.deadline)?);
+        // Failing to exec must preserve the startup error and must not
+        // require evidence from a process that never existed.
+        let mut child_safe = false;
+        let error = run_monitored(
+            Command::new(root.0.join("missing-worker")),
+            &limits,
+            None,
+            true,
+            &mut child_safe,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "start WATT job");
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(child_safe);
         sample(&budget)?;
         budget.disk -= 1;
         assert!(sample(&budget)
@@ -1019,6 +1046,25 @@ mod tests {
         assert!(!eof.load(Ordering::Acquire));
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(writer);
+        // A read error cannot stand in for EOF. An oversized completed
+        // write, however, must drain to EOF without returning partial bytes.
+        let read_error = limits
+            .collect_pipe(File::open(".")?, &done, &eof)
+            .unwrap_err();
+        assert_eq!(
+            read_error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::IsADirectory
+        );
+        assert!(!eof.load(Ordering::Acquire));
+        let (reader, mut writer) = io::pipe()?;
+        std::io::Write::write_all(&mut writer, &[0; 33])?;
+        drop(writer);
+        let error = limits
+            .collect_pipe(nonblocking_pipe(reader)?, &done, &eof)
+            .unwrap_err();
+        assert!(error.to_string().contains("output exceeds 32 bytes"));
+        assert!(eof.load(Ordering::Acquire));
+        eof.store(false, Ordering::Release);
         // A genuine EOF is distinct even during a cancelled operation.
         cancelled.store(true, Ordering::Release);
         let (reader, writer) = io::pipe()?;

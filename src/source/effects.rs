@@ -336,7 +336,8 @@ mod gc_effect_tests {
         check_linked(&ordinary_references, &empty, &linked)?;
         let linear = wat::parse_str(
             "(module (memory 1) (func (export \"root\") i32.const 0 i32.load drop))",
-        )?;
+        )
+        .expect("parse the fixed linear memory fixture");
         let error = check(&linear, &declared).unwrap_err();
         assert_eq!(error.to_string(), "UNDECLARED_EFFECT root: memory.read");
         check(
@@ -345,7 +346,8 @@ mod gc_effect_tests {
                 "root".to_owned(),
                 BTreeSet::from(["memory.read".to_owned()]),
             )]),
-        )?;
+        )
+        .expect("the explicit memory.read contract must allow the load");
         Ok(())
     }
 }

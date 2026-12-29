@@ -663,3 +663,195 @@ fn compiled_extensionless_sources_keep_legacy_build_verb_names() {
         assert_eq!(p.read(name), source.as_bytes());
     }
 }
+
+/// A private peer can reply or decline but cannot grant a worker. Exercise the
+/// actual CLI transport, including the EOF that delimits each single request.
+#[cfg(target_os = "linux")]
+#[test]
+fn build_clients_validate_replies_and_do_not_retry_declined_mutations() {
+    use serde_json::{json, Value};
+    use std::fs::{self, File, Permissions};
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let home = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+    let serial = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = home.join(format!("watt-ux-{}-{serial}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let project = Project(dir);
+    let path = project.0.join("jobs");
+    let client = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_watt"));
+        command
+            .current_dir(&project.0)
+            .env("WATT_BUILD_SOCKET", &path)
+            .env("WATT_MCP_MAX_TIMEOUT_MS", "5000")
+            .env("WATT_MCP_MESSAGE_BYTES", "4096")
+            .arg("build")
+            .args(args);
+        command
+    };
+    let status = ["status", "--job", "one"];
+    let missing = client(&status).output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("No request sent"));
+    let invalid = client(&["serve", "--config", "missing.json"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty() && !invalid.stderr.is_empty());
+
+    // A long authorized HOME may exceed the Unix socket address limit.
+    let parent = File::open(&project.0).unwrap();
+    let socket = UnixListener::bind(format!("/proc/self/fd/{}/jobs", parent.as_raw_fd())).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    // A failed send, parse or assertion must also reap the client.
+    struct ClientGuard(Option<std::process::Child>);
+    impl Drop for ClientGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let round_trip = |args: &[&str], input: &[u8], request: Value, result: Value| {
+        let child = client(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut guard = ClientGuard(Some(child));
+        let child = guard.0.as_mut().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let start = Instant::now();
+        let mut stream = loop {
+            match socket.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(8)
+                        && child.try_wait().unwrap().is_none() =>
+                {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                _ => {
+                    let _ = child.kill();
+                    panic!(
+                        "client did not connect: {:?}",
+                        guard.0.take().unwrap().wait_with_output().unwrap()
+                    );
+                }
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        (&mut stream).take(4097).read_to_end(&mut bytes).unwrap();
+        let received: Value = serde_json::from_slice(&bytes).unwrap();
+        serde_json::to_writer(&stream, &json!({"version":1,"result":result})).unwrap();
+        drop(stream);
+        let output = guard.0.take().unwrap().wait_with_output().unwrap();
+        assert_eq!(
+            received,
+            json!({"version":1,"reply_bytes":4096,"request":request})
+        );
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        output
+    };
+    let job = json!({"op":"status","job":"one"});
+    let queued = json!({"op":"status","job":"one","project":"demo","worker":"local","status":"Queued","queued_for":{"secs":1,"nanos":25_000_000}});
+    let accepted = round_trip(&status, b"", job.clone(), queued.clone());
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert!(accepted.stderr.is_empty());
+    assert_eq!(
+        accepted.stdout,
+        b"one  queued\nProject  demo\nWorker   local\nQueue    1.025 s\n"
+    );
+
+    let submit = ["submit", "--source", "x.watt", "--recipe", "build"];
+    let build = json!({"op":"submit","entry":"x.watt","recipe":"Build"});
+    let submitted = round_trip(
+        &submit,
+        b"",
+        build.clone(),
+        json!({"op":"submit","identity":{"job":"one","entry":"x.watt","recipe":"Build","project":"demo","os":"linux","arch":"x86_64"}}),
+    );
+    assert!(submitted.status.success(), "{submitted:?}");
+    assert_eq!(
+        submitted.stdout,
+        b"one  submitted\nProject  demo\nWorker platform  linux/x86_64\n"
+    );
+    for (args, request, hint) in [
+        (&submit[..], build, "before submitting again"),
+        (
+            &["cancel", "--job", "one"][..],
+            json!({"op":"cancel","job":"one"}),
+            "Cancellation unconfirmed",
+        ),
+        (
+            &[
+                "artifact",
+                "pull",
+                "--job",
+                "one",
+                "--artifact",
+                "stdout",
+                "--destination",
+                "out",
+            ][..],
+            json!({"op":"pull","job":"one","artifact":"stdout","destination":"out"}),
+            "Pull never overwrites",
+        ),
+        (&status[..], job.clone(), "job identifier"),
+    ] {
+        let output = round_trip(args, b"", request, Value::Null);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            err.contains("build operation declined") && err.contains(hint),
+            "{err}"
+        );
+    }
+    assert!(!project.0.join("out").exists());
+
+    let input = concat!(
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"build_status","arguments":{"job":"one"},"_meta":{"other":[false,null,-1,2.5]}}}"#,
+        "\n"
+    );
+    let mcp = round_trip(
+        &["mcp", "--socket", path.to_str().unwrap()],
+        input.as_bytes(),
+        job,
+        queued.clone(),
+    );
+    assert!(mcp.status.success() && mcp.stderr.is_empty(), "{mcp:?}");
+    let replies = serde_json::Deserializer::from_slice(&mcp.stdout)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["id"], 0);
+    assert_eq!(replies[1]["id"], 1);
+    assert_eq!(replies[1]["result"]["structuredContent"], queued);
+}

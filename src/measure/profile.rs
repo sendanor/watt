@@ -798,6 +798,32 @@ fn encode_counters(
 
 #[test]
 fn profile_checks_affected_bodies_and_section_boundaries() -> Result<()> {
+    // Both the original and the counted module need the same memory width.
+    // Verify that selecting it here leaves the ordinary validator unchanged.
+    let wide = wat::parse_str(include_str!("../../tests/memory64/access.wat.txt"))
+        .expect("parse the fixed memory64 profiling fixture");
+    let report = profile_wasm(
+        &wide,
+        &mut Invocation::new("main", 2, Some(&[])),
+        "json",
+        false,
+        None,
+        false,
+        ExecutionProfile::Memory64,
+    )
+    .expect("profile the wide module under its selected profile");
+    let report: Value = serde_json::from_str(&report.json)?;
+    assert_eq!(report["results"], json!([42, 42]));
+    assert_eq!(report["wasm_sha256"], sha(&wide));
+    let counted = report["instrumented_sha256"]
+        .as_str()
+        .expect("counted digest");
+    assert_eq!(counted.len(), 64);
+    assert_ne!(counted, sha(&wide));
+    let error = compiler::validate(&wide).unwrap_err();
+    assert!(error.is::<host::Rejection>());
+    assert!(error.to_string().contains("memory64 is not supported"));
+
     let target = r#"(module
         (import "source" "f" (func))
         (@custom "metadata.code.branch_hint" (before code) "HINTS")

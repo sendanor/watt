@@ -1693,7 +1693,20 @@ mod recursive_type_site_tests {
             (rec (type $node (struct)) (type $items (array i32)))
             (type $after (func (param (ref null $node) anyref)))
             (func $implicit (param (ref null $items) eqref)))";
+        // The group reserves two member indices even though it occupies
+        // just one entry in the type section.
+        let source = parse(
+            r#"(module
+            (type $before (func))
+            (rec (type $node (struct)) (type $items (array i32)))
+            (import-source "provider.watt" "value" (type $value (func (result i32)))))"#,
+        )
+        .expect("parse a signature after a recursion group");
+        assert_eq!(source.type_imports.len(), 1);
+        assert_eq!(source.type_imports[0].type_index, 3);
+
         let bytes = wat::parse_str(wat)?;
+        let mut sections = 0;
         for item in wasmparser::Parser::new(0).parse_all(&bytes) {
             if let wasmparser::Payload::TypeSection(reader) = item? {
                 let groups = reader
@@ -1719,9 +1732,10 @@ mod recursive_type_site_tests {
                     .context("missing synthesized type site")?;
                 assert_eq!(site.group_ordinal, 3);
                 assert_eq!(site.member_base, 4);
-                return Ok(());
+                sections += 1;
             }
         }
-        bail!("missing type section")
+        assert_eq!(sections, 1, "expected exactly one type section");
+        Ok(())
     }
 }

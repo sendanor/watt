@@ -142,3 +142,40 @@ fn build_rpc_rejects_bad_envelopes_and_preserves_safe_ids() {
         assert_eq!(reply["error"]["code"], -32602);
     }
 }
+
+#[test]
+fn build_rpc_keeps_bad_arguments_and_private_transport_errors_out_of_replies() {
+    // All requests share one initialized session. A malformed call must
+    // neither reach the transport nor poison the next valid call.
+    let mut client = ready();
+    let mut sent = Vec::new();
+    for (params, error) in [
+        (json!({}), Some("Invalid build tool or arguments.")),
+        (json!({"name":"build_status","extra":false}), Some("Invalid build tool or arguments.")),
+        (json!({"name":"unknown"}), Some("Invalid build tool or arguments.")),
+        (json!({"name":"build_cancel","arguments":{"job":"one"}}), Some("Cancellation outcome uncertain. Host reservation release unconfirmed. Check job status.")),
+        (json!({"name":"build_status","arguments":{"job":"private"}}), Some("Build operation failed.")),
+        (json!({"name":"build_status","arguments":{"job":"ok"}}), None),
+    ] {
+        let reply = client.handle(rpc("tools/call", params), |request| {
+            let job = match &request {
+                Request::Status { job } | Request::Cancel { job } => job,
+                _ => panic!("unexpected operation"),
+            };
+            sent.push(job.clone());
+            match request {
+                Request::Cancel { .. } => Err(super::super::Unconfirmed::Cancel.into()),
+                Request::Status { job } if job == "ok" => Ok(json!({"job":"ok"})),
+                _ => Err(anyhow::anyhow!("sensitive transport detail")),
+            }
+        }).unwrap();
+        assert_eq!(reply["result"]["isError"],error.is_some());
+        if let Some(message)=error {
+            assert_eq!(reply["result"]["content"][0]["text"],message);
+            assert!(reply["result"].get("structuredContent").is_none());
+        } else {
+            assert_eq!(reply["result"]["structuredContent"],json!({"job":"ok"}));
+        }
+    }
+    assert_eq!(sent, ["one", "private", "ok"]);
+}

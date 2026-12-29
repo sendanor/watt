@@ -24,6 +24,9 @@ fn build_cli_preserves_ordinary_file_builds_and_explains_each_job_verb() -> Resu
             assert!(action(&format!("{name} {options}"))?.is_none());
         }
     }
+    for input in ["serve", "mcp", "artifact unknown", "artifact list"] {
+        assert!(action(input)?.is_none(), "{input}");
+    }
     assert!(parse(&[])?.is_none());
     assert!(action("submit")?.is_none());
     assert!(action("status --json")?.is_none());
@@ -116,6 +119,7 @@ fn build_cli_rejects_malformed_selected_commands_with_local_help() {
         ("mcp --socket /a/socket --config /a/path", "mcp"),
         ("submit --source main.watt --recipe test -o out", "submit"),
         ("submit --source main.watt", "submit"),
+        ("submit --format text", "submit"),
         ("submit --source ../escape.watt --recipe build", "submit"),
         ("status --format --job id", "status"),
         ("status --job id --format xml", "status"),
@@ -162,7 +166,24 @@ fn build_cli_renders_known_statuses_and_terminal_outcomes_without_guessing() -> 
         )
     );
 
+    let build = Request::Submit {
+        recipe: super::super::Recipe::Build,
+        entry: "app/main.watt".into(),
+    };
+    assert!(render(&build, &accepted, Format::Text).is_err());
+    let mut submitted = accepted.clone();
+    submitted["identity"]["recipe"] = json!("Build");
+    assert_eq!(
+        render(&build, &submitted, Format::Text)?,
+        render(&submit, &accepted, Format::Text)?
+    );
     let request = Request::Status { job: "one".into() };
+    let queued = json!({"op":"status","job":"one","project":"demo","worker":"local-linux",
+        "status":"Queued","queued_for":{"secs":3,"nanos":25_000_000}});
+    assert_eq!(
+        render(&request, &queued, Format::Text)?.0,
+        "one  queued\nProject  demo\nWorker   local-linux\nQueue    3.025 s\n"
+    );
     for (state, word) in [
         ("Running", "running"),
         ("Cancelled", "cancelled"),
@@ -199,6 +220,14 @@ fn build_cli_renders_known_statuses_and_terminal_outcomes_without_guessing() -> 
     let (text, passed) = render(&result, &failed, Format::Text)?;
     assert!(!passed);
     assert!(text.contains("Exit     2\n"));
+    let mut malformed = failed.clone();
+    malformed["receipt"]["exit_code"] = json!("2");
+    for format in [Format::Json, Format::Text] {
+        assert!(render(&result, &malformed, format)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid build response exit code"));
+    }
     let host = json!({"op":"result","receipt":{"identity":identity,"status":"Failed","exit_code":null,"error":"bad\nline"}});
     let (text, passed) = render(&result, &host, Format::Text)?;
     assert!(!passed && text.contains("Error    bad\\nline\n"));

@@ -1149,18 +1149,46 @@ fn retained_charges_survive_reopen_and_block_overlapping_cache_writes() -> Resul
     };
     let prior = pool.load()?.encode();
     assert!(prior.starts_with("watt-admission-v4\t"));
-    assert!(lease
-        .with_retention(issued.journal_digest(), &work, update(61), || panic!(
-            "overclaim"
-        ))
-        .is_err());
-    assert!(lease
-        .with_retention(issued.journal_digest(), &work, update(40), || Err(invalid(
-            "publication refused"
-        )))
-        .is_err());
+    let approvals = std::cell::Cell::new(0);
+    let retire = |id, claim: &Claim, reservation: Option<Retention<'_>>, outcome| {
+        lease.with_retention(id, claim, reservation, || {
+            approvals.set(approvals.get() + 1);
+            outcome
+        })
+    };
+    let id = issued.journal_digest();
+    assert!(retire([0; 32], &work, update(40), Ok(true)).is_err());
+    let mut wrong = work.clone();
+    wrong.disk -= 1;
+    assert!(retire(id, &wrong, update(40), Ok(true)).is_err());
+    let missing = Retention {
+        root: &parent,
+        owner,
+        previous: 0,
+        additional: 40,
+    };
+    assert_eq!(
+        retire(id, &work, Some(missing), Ok(true))
+            .unwrap_err()
+            .to_string(),
+        "missing retained store at retirement"
+    );
+    assert!(retire(id, &work, update(61), Ok(true)).is_err());
+    assert_eq!(
+        approvals.get(),
+        0,
+        "invalid grant must not reach publication"
+    );
+    assert!(retire(id, &work, update(40), Err(invalid("publication refused"))).is_err());
+    assert_eq!(
+        retire(id, &work, update(40), Ok(false))
+            .unwrap_err()
+            .to_string(),
+        "retention requires retirement"
+    );
     assert_eq!(pool.load()?.encode(), prior);
-    lease.with_retention(issued.journal_digest(), &work, update(40), || Ok(true))?;
+    retire(id, &work, update(40), Ok(true))?;
+    assert_eq!(approvals.get(), 3);
     let retained = pool.load()?.encode();
     assert!(retained.starts_with("watt-admission-v5\t"));
     assert!(retained.ends_with("\t40\n"));
@@ -1342,6 +1370,217 @@ fn two_projects_keep_charges_across_uncertain_release_and_reopen() -> anyhow::Re
             None if request > remaining => pool.cancel(ticket)?,
             _ => panic!("incorrect aggregate retained charge for {request}"),
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_ticket_fields_and_store_aliases_are_rejected() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let store = f.dir("store");
+    pool.protect_store(&store)?;
+    pool.protect_store(&store)?;
+    fs::write(store.join("unregistered"), b"bytes")?;
+    assert_eq!(
+        pool.bind_store(&store, [1; 32], 0).unwrap_err().to_string(),
+        "cannot adopt existing retained products"
+    );
+    fs::remove_file(store.join("unregistered"))?;
+    pool.bind_store(&store, [1; 32], 0)?;
+    let ticket = pool.submit(f.light("job", &f.artifact("sealed"), &[0], 1, 1))?;
+    let raw = fs::read_to_string(pool.root.join("ledger"))?;
+    let entry = raw.lines().find(|line| line.starts_with("1\t")).unwrap();
+    let retained = raw
+        .lines()
+        .find(|line| line.starts_with("store\t"))
+        .unwrap();
+    for (text, reason) in [
+        (format!("{raw}{retained}\n"), "overlapping retained store"),
+        (format!("{raw}{entry}\n"), "duplicate/invalid ticket"),
+        (format!("{raw}1\t0\n"), "invalid ledger entry"),
+        (
+            format!("{raw}2\t0\t1\t1\t1\t1\tp:2\n"),
+            "invalid ledger resource",
+        ),
+        (
+            raw.replace(
+                &format!("\n{entry}"),
+                &format!("\n1\t2\t{}", entry.strip_prefix("1\t0\t").unwrap()),
+            ),
+            "invalid active flag",
+        ),
+    ] {
+        assert_eq!(Ledger::decode(&text).err().unwrap().to_string(), reason);
+    }
+    assert!(unhex("a").is_err());
+    assert!(unhex("zz").is_err());
+    assert!(!pool.load()?.ready(ticket.number + 1, &free()));
+    pool.cancel(ticket)
+}
+
+#[test]
+fn aggregate_overflow_and_invalid_resource_roles_fail_closed() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let sealed = f.artifact("sealed");
+    let scratch = f.dir("scratch");
+    let profiles = f.dir("profiles");
+    assert!(checked_sealed_artifact(&sealed, PIN).is_err());
+    assert!(Claim::isolated(cpu(&[0]), 1, 1, &[], &scratch, &profiles).is_err());
+    assert!(Claim::mutating(cpu(&[0]), 1, 1, &[], &[], &scratch, &profiles).is_err());
+    assert!(Claim::isolated(cpu(&[0]), 1, 1, &[(&sealed, PIN)], &scratch, &scratch).is_err());
+    let file = f.0.join("file");
+    fs::write(&file, b"plain file")?;
+    assert!(Claim::mutating(cpu(&[0]), 1, 1, &[], &[&file], &scratch, &profiles).is_err());
+    assert!(pin_path(&file.join("child")).is_err());
+    assert!(pin_path(&scratch.join("..")).is_err());
+    assert!(private_directory(&sealed).is_err());
+    let a = f.light("a", &sealed, &[0], 1, 1);
+    let mut b = f.light("b", &sealed, &[1], 1, 1);
+    let mut ledger = pool.load()?;
+    assert!(ledger.fits([&a, &b].into_iter(), &free()));
+    b.memory = u64::MAX;
+    assert!(!ledger.fits([&a, &b].into_iter(), &free()));
+    b.memory = 1;
+    b.disk = u64::MAX;
+    assert!(!ledger.fits([&a, &b].into_iter(), &free()));
+    b.resources[1].mode = Mode::Write;
+    assert_eq!(
+        b.validate().unwrap_err().to_string(),
+        "missing private scratch/profile claim"
+    );
+    for (name, bytes) in [("store1", u64::MAX), ("store2", 1)] {
+        let path = f.dir(name);
+        let identity = private_directory(&path)?;
+        ledger.stores.insert(
+            path,
+            Store {
+                identity,
+                owner: Some([1; 32]),
+                bytes,
+            },
+        );
+    }
+    assert!(!ledger.fits(std::iter::empty(), &free()));
+    Ok(())
+}
+
+#[test]
+fn ledger_collision_and_failed_sync_preserve_unrelated_files() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let stage = pool.root.join(format!("stage-{}-0", std::process::id()));
+    fs::write(&stage, b"prior")?;
+    let claim = f.light("job", &f.artifact("sealed"), &[0], 1, 1);
+    let ticket = pool.submit(claim)?;
+    assert_eq!(fs::read(&stage)?, b"prior");
+    pool.inject_sync_failure(true);
+    let err = pool.cancel(ticket).unwrap_err();
+    assert!(may_be_published(&err));
+    assert!(err.to_string().contains("cannot confirm published ledger"));
+    pool.inject_sync_failure(false);
+    pool.cancel(ticket)?;
+    assert_eq!(fs::read(&stage)?, b"prior");
+    assert!(!pool.lock(true, LOCK_WAIT)?.1);
+    assert!(Pool::open(
+        &pool.root,
+        Budget {
+            memory: 0,
+            ..budget()
+        }
+    )
+    .is_err());
+    let mut wrong = pool.clone();
+    wrong.mount ^= 1;
+    assert!(wrong.mount_view().is_err());
+    let other = f.light("other", &f.artifact("other-compiler"), &[1], 1, 1);
+    assert_eq!(
+        other.verify(&wrong, &[]).unwrap_err().to_string(),
+        "resource crosses host admission mount"
+    );
+    assert!(wrong.retention_identity(&f.dir("wrong-mount")).is_err());
+    let mut ledger = pool.load()?;
+    let oversized = PathBuf::from("/").join("a".repeat(MAX_LEDGER as usize / 2));
+    ledger.stores.insert(
+        oversized,
+        Store {
+            identity: (1, 1),
+            owner: None,
+            bytes: 0,
+        },
+    );
+    assert_eq!(
+        pool.store(&ledger).unwrap_err().to_string(),
+        "admission ledger too large"
+    );
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(pool.root.join("ledger"))?;
+    file.set_len(MAX_LEDGER + 1)?;
+    assert_eq!(
+        pool.load().err().unwrap().to_string(),
+        "admission ledger too large"
+    );
+    Ok(())
+}
+
+#[test]
+fn loss_settlement_rejects_non_build_claims_and_wrong_retention() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let store = f.dir("retained");
+    pool.protect_store(&store)?;
+    pool.bind_store(&store, [1; 32], 0)?;
+    let compiler = f.0.join("compiler");
+    fs::write(&compiler, b"sealed fixture")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let pin = hex(&<sha2::Sha256 as sha2::Digest>::digest(b"sealed fixture"));
+    let two = Claim::isolated(
+        cpu(&[0]),
+        1,
+        1,
+        &[(&compiler, &pin), (&f.artifact("extra"), PIN)],
+        &f.dir("two-work"),
+        &f.dir("two-profiles"),
+    )?;
+    let sealed = Claim::isolated(
+        cpu(&[0]),
+        1,
+        1,
+        &[(&compiler, &pin)],
+        &f.dir("work"),
+        &f.dir("profiles"),
+    )?;
+    for (claim, reason) in [
+        (two, "expected one recovered build compiler"),
+        (
+            f.heavy("mutating", &f.dir("cache"), &[0], 1, 1),
+            "missing sealed recovery compiler",
+        ),
+        (
+            f.light("mismatch", &compiler, &[0], 1, 1),
+            "different recovery compiler",
+        ),
+        (sealed, "different recovery product store"),
+    ] {
+        let ticket = pool.submit(claim.clone())?;
+        let mut lease = pool.try_start(ticket, &free())?.unwrap();
+        let before = pool.load()?.encode();
+        let update = Retention {
+            root: &store,
+            owner: [2; 32],
+            previous: 0,
+            additional: 0,
+        };
+        let error = pool
+            .settle_loss(ticket.journal_digest(), &claim, update, |_| {
+                panic!("rejected claim cannot publish")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), reason);
+        assert_eq!(pool.load()?.encode(), before);
+        lease.release()?;
     }
     Ok(())
 }

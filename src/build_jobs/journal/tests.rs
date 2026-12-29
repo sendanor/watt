@@ -143,6 +143,23 @@ fn corrupted_or_unsettled_state_never_restarts_empty() -> Result<()> {
     drop(journal);
     let state = scratch.0.join(STATE);
     let original = fs::read(&state)?;
+    fs::write(&state, b"wrong version")?;
+    assert_eq!(
+        Journal::open(&scratch.0, B, LIMIT)
+            .err()
+            .unwrap()
+            .to_string(),
+        "invalid journal version"
+    );
+    let malformed = b"{";
+    fs::write(
+        &state,
+        [MAGIC, &Sha256::digest(malformed)[..], malformed].concat(),
+    )?;
+    assert_eq!(
+        Journal::open(&scratch.0, B, LIMIT).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
     let mut changed = original.clone();
     *changed.last_mut().unwrap() ^= 1;
     fs::write(&state, changed)?;
@@ -388,6 +405,14 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
     journal.admitting("generation", ticket, input.clone())?;
     journal.plan_worker("generation", &seal, input)?;
     let planned = journal.contents.clone();
+    let mut mismatched = planned.clone();
+    if let State::Starting { plan, .. } = &mut mismatched.records[0].state {
+        *plan = [8; 32];
+    }
+    assert_eq!(
+        mismatched.validate(B, LIMIT).unwrap_err().to_string(),
+        "different prepared worker or submission"
+    );
     journal.bind_worker("generation", &leaf)?;
     let bound = fs::metadata(scratch.0.join(STATE))?.len();
     let extra = journal
@@ -590,7 +615,10 @@ fn archived_worker_loss_releases_once_without_replay_or_products() -> anyhow::Re
 #[test]
 fn lost_worker_keeps_charge_when_archive_or_authority_changes_at_commit() -> anyhow::Result<()> {
     restore_worker_case(WorkerCase::Withdrawn)?;
-    restore_worker_case(WorkerCase::Drift)
+    restore_worker_case(WorkerCase::Drift)?;
+    restore_worker_case(WorkerCase::JournalDrift)?;
+    restore_worker_case(WorkerCase::LedgerDrift)?;
+    restore_worker_case(WorkerCase::CompilerDrift)
 }
 
 #[test]
@@ -606,12 +634,20 @@ enum WorkerCase {
     Lost,
     Withdrawn,
     Drift,
+    JournalDrift,
+    LedgerDrift,
+    CompilerDrift,
 }
 
 fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     let loss = matches!(
         case,
-        WorkerCase::Lost | WorkerCase::Withdrawn | WorkerCase::Drift
+        WorkerCase::Lost
+            | WorkerCase::Withdrawn
+            | WorkerCase::Drift
+            | WorkerCase::JournalDrift
+            | WorkerCase::LedgerDrift
+            | WorkerCase::CompilerDrift
     );
     use crate::build_jobs::{
         admission,
@@ -830,6 +866,14 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             archive,
             envelope: serde_json::to_vec(&(&failure, LOSS_VERSION, &leaf, archive))?,
         };
+        let mut unsigned = worst.clone();
+        if let State::WorkerLost { archive, .. } = &mut unsigned.records[0].state {
+            *archive = [0; 32];
+        }
+        assert_eq!(
+            unsigned.validate(epoch, LIMIT).unwrap_err().to_string(),
+            "invalid recovered generation"
+        );
         let minimum = (MAGIC.len() + 32 + serde_json::to_vec(&worst)?.len()) as u64;
         journal.commit(planned.clone())?;
         journal.budget.bytes = minimum - 1;
@@ -902,6 +946,22 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
                     if case == WorkerCase::Withdrawn {
                         anyhow::bail!("settlement authority withdrawn");
                     }
+                    if case == WorkerCase::LedgerDrift {
+                        let other = scratch.0.join("replacement-ledger");
+                        fs::copy(&ledger, &other)?;
+                        fs::rename(other, &ledger)?;
+                    }
+                    if case == WorkerCase::JournalDrift {
+                        let staged = journal_root.join(STAGED);
+                        let mut bytes = fs::read(&staged)?;
+                        bytes[0] ^= 1;
+                        fs::write(staged, bytes)?;
+                    }
+                    if case == WorkerCase::CompilerDrift {
+                        // A readable sealed input passes the outer mode check
+                        // but the pinned compiler must keep its execute bit.
+                        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o400))?;
+                    }
                     if case == WorkerCase::Drift {
                         fs::write(raw.join("late"), b"unexpected producer")?;
                     }
@@ -912,6 +972,26 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         assert_eq!(approvals, 2);
         if case != WorkerCase::Lost {
             assert!(result.is_err());
+            let diagnostic = format!("{:#}", result.unwrap_err());
+            if case == WorkerCase::LedgerDrift {
+                assert!(
+                    diagnostic.contains("ledger changed during recovery"),
+                    "{diagnostic}"
+                );
+            }
+            if case == WorkerCase::JournalDrift {
+                assert!(
+                    diagnostic.contains("recovery journal changed during authorization"),
+                    "{diagnostic}"
+                );
+            }
+            if case == WorkerCase::CompilerDrift {
+                assert!(
+                    diagnostic.contains("recovery compiler changed during verification"),
+                    "{diagnostic}"
+                );
+                fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+            }
             pool.confirm_active(ticket.ticket, &claim)?;
             assert_eq!(fs::read(&ledger)?, original);
             assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
@@ -1119,6 +1199,20 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             envelope,
         },
     });
+    for captured in [(6, 0), (5, 1)] {
+        let mut changed = next.clone();
+        if let State::WorkerTerminal {
+            evidence: Some(evidence),
+            ..
+        } = &mut changed.records[0].state
+        {
+            evidence.captured = Some(captured);
+        }
+        assert_eq!(
+            changed.validate(epoch, LIMIT).unwrap_err().to_string(),
+            "terminal command differs from retired capture"
+        );
+    }
     // A valid envelope cannot transfer an active worker receipt to a
     // policy which never enforced its placements.
     let weak = make_policy()?;
@@ -1322,5 +1416,122 @@ fn revoked_after_staging_preserves_prior_journal_and_evidence() -> Result<()> {
     assert!(journal.records().is_err());
     drop(journal);
     assert!(Journal::open(&scratch.0, B, LIMIT).is_err());
+    Ok(())
+}
+
+#[test]
+fn restart_rejects_repeated_identities_and_stale_publication() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let root = &scratch.0;
+    for invalid in [
+        Budget { jobs: 0, ..LIMIT },
+        Budget {
+            bytes: MAGIC.len() as u64 + 32,
+            ..LIMIT
+        },
+    ] {
+        assert_eq!(
+            Journal::initialize(root, B, invalid)
+                .err()
+                .unwrap()
+                .to_string(),
+            "missing journal metadata budget"
+        );
+    }
+    let mut journal = Journal::initialize(root, B, LIMIT)?;
+    assert_eq!(
+        journal.pin_file(STAGED).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    let stale = Publication {
+        next: journal.contents.clone(),
+        previous: journal.state_seal,
+    };
+    let approvals = std::cell::Cell::new(0);
+    let approve = || {
+        approvals.set(approvals.get() + 1);
+        Ok(())
+    };
+    let initial = Publication {
+        next: journal.contents.clone(),
+        previous: journal.state_seal,
+    };
+    journal.publish_retired(initial, approve)?;
+    assert_eq!(approvals.get(), 1);
+    let generation = journal.allocate_generation()?;
+    for name in ["first", "second"] {
+        journal.queue(name, binding(name, generation))?;
+    }
+    let mut exhausted = journal.contents.clone();
+    exhausted.generation = u64::MAX;
+    journal.commit(exhausted)?;
+    let prior = fs::read(root.join(STATE))?;
+    assert_eq!(
+        journal.allocate_generation().unwrap_err().to_string(),
+        "journal generation exhausted"
+    );
+    assert_eq!(
+        journal
+            .record("absent", binding("absent", generation))
+            .unwrap_err()
+            .to_string(),
+        "unknown journal job"
+    );
+    assert_eq!(
+        journal
+            .publish_retired(stale, approve)
+            .unwrap_err()
+            .to_string(),
+        "journal changed before publication"
+    );
+    assert_eq!(approvals.get(), 1);
+    for duplicate_ticket in [true, false] {
+        let mut changed = journal.contents.clone();
+        let first = changed.records[0].binding;
+        if duplicate_ticket {
+            changed.records[1].binding.ticket = first.ticket;
+        } else {
+            changed.records[1].binding.submission = first.submission;
+        }
+        assert_eq!(
+            journal.commit(changed).unwrap_err().to_string(),
+            "duplicate journal reservation or submission identity"
+        );
+    }
+    assert_eq!(fs::read(root.join(STATE))?, prior);
+    drop(journal);
+    assert_eq!(
+        Journal::open(root, B, Budget { jobs: 1, ..LIMIT })
+            .err()
+            .unwrap()
+            .to_string(),
+        "journal job budget exceeded"
+    );
+    assert_eq!(Journal::open(root, B, LIMIT)?.records()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn published_replacement_is_detected_before_success() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
+    let mut next = journal.contents.clone();
+    next.generation += 1;
+    let state = scratch.0.join(STATE);
+    let error = journal
+        .commit_with_sync(next, |file| {
+            if file.metadata()?.is_dir() {
+                let other = scratch.0.join("other");
+                fs::copy(&state, &other)?;
+                fs::rename(other, &state)?;
+            }
+            file.sync_all()
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "published journal differs from committed state"
+    );
+    assert!(journal.records().is_err());
     Ok(())
 }

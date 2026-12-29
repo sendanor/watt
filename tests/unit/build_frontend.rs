@@ -122,3 +122,22 @@ fn build_mcp_message_bound_and_distinct_keys_apply_before_dispatch() -> Result<(
     assert_eq!(replies[3]["result"], json!({}));
     Ok(())
 }
+
+#[test]
+fn build_frontend_preserves_json_scalars_and_rejects_non_json_values() -> Result<()> {
+    use serde::de::value::{BytesDeserializer, Error};
+    let message = br#"{"id":-3,"arguments":[true,false,1.5,null,"x",7]}"#;
+    let Unique(decoded) = serde_json::from_slice(message)?;
+    assert_eq!(decoded, serde_json::from_slice::<Value>(message)?);
+    let binary = BytesDeserializer::<Error>::new(b"not JSON");
+    let Err(error) = Unique::deserialize(binary) else {
+        panic!("binary input must not be interpreted as a JSON string")
+    };
+    assert!(error.to_string().contains("JSON without duplicate keys"));
+    let invalid = ["artifact", "unknown", "--job", "id"].map(str::to_owned);
+    assert_eq!(
+        command(&invalid).err().unwrap().to_string(),
+        "expected artifact list, get or pull"
+    );
+    Ok(())
+}

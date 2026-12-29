@@ -1,4 +1,5 @@
 use super::*;
+use crate::build_jobs::tests::check_submission_reply;
 use crate::build_jobs::{execute, Job, Limits, Product, Scratch};
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
@@ -488,12 +489,46 @@ impl MaintenanceFixture {
 fn maintenance_tick_attempts_one_reservation_and_advances_even_on_busy_gate() -> Result<()> {
     let f = MaintenanceFixture::new()?;
     let mut b = Broker::new(2, 2)?;
+    // A listener can drain maintenance before its first registration.
+    b.reap_finished()?;
+    b.maintain_pending(|| anyhow::bail!("no project to observe"))?;
     b.register(f.project("a")?)?;
     b.register(f.project("b")?)?;
     let p0 = f.policy(0)?;
     let p1 = f.policy(1)?;
     let a = f.held(b.projects.get_mut("a").unwrap(), &p0, "a-held", true)?;
     let c = f.held(b.projects.get_mut("b").unwrap(), &p1, "b-held", true)?;
+    // The same immediate submission must distinguish temporary contention
+    // from a replaced active root. Neither failure may strand a new ticket.
+    let mut candidate = f.project("candidate")?;
+    let submit = |project: &mut Project| {
+        project.submit_inner(
+            Recipe::Test,
+            crate::build_jobs::Input::Source(Path::new("short.watt")),
+            None,
+            Some((
+                &p0,
+                crate::build_jobs::AdmissionMode::Immediate(&f.available()),
+            )),
+            check_submission_reply,
+        )
+    };
+    let busy = submit(&mut candidate).unwrap_err();
+    assert_eq!(
+        busy.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert!(candidate.reservations.is_empty());
+    let saved = a.with_extension("original");
+    fs::rename(&a, &saved)?;
+    DirBuilder::new().mode(0o700).create(&a)?;
+    let drift = submit(&mut candidate).unwrap_err();
+    assert!(drift
+        .to_string()
+        .contains("resource changed opening pinned identity"));
+    assert!(candidate.reservations.is_empty());
+    fs::remove_dir(&a)?;
+    fs::rename(&saved, &a)?;
     let gate = std::fs::File::open(f.root.0.join("ledger/gate"))?;
     gate.lock()?;
     let err = b.reap_finished().unwrap_err();
@@ -501,6 +536,13 @@ fn maintenance_tick_attempts_one_reservation_and_advances_even_on_busy_gate() ->
         err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
         Some(std::io::ErrorKind::WouldBlock)
     );
+    assert!(a.is_dir() && c.is_dir());
+    // B fails during submission, then A fails again on the host tick.
+    b.maintain_on_submit();
+    let combined = b.reap_finished().unwrap_err();
+    let detail = format!("{combined:#}");
+    assert!(detail.contains("first failure: reap project b"));
+    assert!(detail.contains("reap project a"));
     assert!(a.is_dir() && c.is_dir());
     drop(gate);
     // Cursor advances after failed A, so B releases on the second tick only.
@@ -510,6 +552,9 @@ fn maintenance_tick_attempts_one_reservation_and_advances_even_on_busy_gate() ->
     b.reap_finished()?;
     assert!(!a.exists());
     assert!(b.projects["a"].reservations.is_empty());
+    let admitted = submit(&mut candidate)?;
+    assert_eq!(candidate.result(&admitted.job)?.status, Status::Succeeded);
+    assert!(candidate.reservations.is_empty());
     Ok(())
 }
 
@@ -1093,6 +1138,12 @@ fn broker_observes_editor_revisions_even_when_the_bytes_return_to_the_original()
     fs::write(&source, "(module $b)")?;
     assert!(broker.dispatch(&writer, pull("last", "invalid")).is_err());
     assert!(fs::read_dir(out)?.next().is_none());
+    // A panic while saving must permanently withhold subsequent edits.
+    let interrupted =
+        std::panic::catch_unwind(|| editor.edit::<()>(|_| panic!("save interrupted")));
+    assert!(interrupted.is_err());
+    let refused = editor.edit(|_| Ok(())).unwrap_err();
+    assert_eq!(refused.to_string(), "workspace edit interrupted");
     Ok(())
 }
 
@@ -1132,7 +1183,7 @@ fn queued_admission_wait_deadline_retires_only_its_ticket() -> Result<()> {
         Path::new("short.watt"),
         &policy,
         None,
-        |_| Ok(()),
+        check_submission_reply,
     )?;
     let job = &identity.job;
     let project = broker.projects.get_mut("queued").unwrap();
@@ -1163,7 +1214,7 @@ fn queued_admission_wait_deadline_retires_only_its_ticket() -> Result<()> {
 
 #[test]
 fn queued_owner_revocation_or_cancellation_removes_start_authority_before_release() -> Result<()> {
-    for revoke in [true, false] {
+    for (revoke, detached) in [(true, false), (false, false), (false, true)] {
         let f = MaintenanceFixture::new()?;
         let mut b = Broker::new(1, 2)?;
         b.register(f.project("work")?)?;
@@ -1182,7 +1233,7 @@ fn queued_owner_revocation_or_cancellation_removes_start_authority_before_releas
                 Path::new("short.watt"),
                 &f.policy(0)?,
                 None,
-                |_| Ok(()),
+                check_submission_reply,
             )?
             .job;
         let scratch = b.projects["work"].storage.join(&id);
@@ -1196,6 +1247,7 @@ fn queued_owner_revocation_or_cancellation_removes_start_authority_before_releas
             .maintain_pending(|| anyhow::bail!("malformed host sample"))
             .unwrap_err();
         assert!(error.is::<PendingObservationFailure>());
+        assert_eq!(error.to_string(), "queued build host observation failed");
         assert!(matches!(
             b.dispatch(&other, Request::Status { job: id.clone() })?,
             Response::Status {
@@ -1207,7 +1259,18 @@ fn queued_owner_revocation_or_cancellation_removes_start_authority_before_releas
         assert!(b
             .dispatch(&other, Request::Result { job: id.clone() })
             .is_err());
-        if revoke {
+        if detached {
+            // If session ownership has already disappeared, maintenance
+            // must withdraw the queued ticket before consulting the host.
+            b.sessions.remove(&owner.id).unwrap();
+            let err = b
+                .maintain_pending(|| anyhow::bail!("unexpected observation"))
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                Some(std::io::ErrorKind::WouldBlock)
+            );
+        } else if revoke {
             b.revoke(&owner)?;
         } else {
             let Err(error) = b.dispatch(&owner, Request::Cancel { job: id.clone() }) else {
@@ -1268,7 +1331,7 @@ fn rejected_ticket_leaves_no_private_paths_or_blocked_service() -> Result<()> {
             Path::new("short.watt"),
             &policy,
             None,
-            |_| Ok(()),
+            check_submission_reply,
         )
     };
     let one = submit(&mut a, &sa)?;
@@ -1755,8 +1818,29 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
     )
     .unwrap();
     let mut broker = Broker::new(1, 2)?;
-    broker.register(project)?;
+    if profiled {
+        broker.register(project)?;
+    } else {
+        broker.register_coordinated(project)?;
+    }
     broker.register_compiler_features(registry)?;
+    let mut stale_build = build;
+    stale_build[0] ^= 1;
+    let rejected = broker
+        .register_rust_target(
+            "rust",
+            feature::RustArtifact {
+                target: target.into(),
+                sha256: stale_build,
+                inventory: inventory.clone(),
+            },
+            executable.clone(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        rejected.to_string(),
+        "compiler project or build identity mismatch"
+    );
     broker.register_rust_target(
         "rust",
         feature::RustArtifact {
@@ -1791,6 +1875,21 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
     let job = broker.submit_rust_feature(&session, &profile, &policy)?.job;
     assert!(broker.has_pending(&session)?);
     let ticket = broker.projects["rust"].reservations[&job].journal_ticket()?;
+    if profiled {
+        let project = &broker.projects["rust"];
+        let pending = project.pending.as_ref().unwrap();
+        let bound = pending.rust.as_ref().unwrap();
+        let reservation = &project.reservations[&job];
+        let placement = reservation.resources.as_ref().unwrap();
+        let mut changed = project.jobs[&job].receipt.identity.clone();
+        changed.generation += 1;
+        let error = bound
+            .profiles(&changed, &reservation.profiles, placement)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Rust worker submission changed");
+        assert_eq!(fs::read_dir(&reservation.profiles)?.count(), 0);
+    }
     let list = |job: &str| Request::List { job: job.into() };
     assert!(broker.dispatch(&reader, list(&job)).is_err());
     broker.maintain_pending(|| Ok(available.clone()))?;
@@ -1896,6 +1995,29 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
         }
         return Ok(());
     }
+    // A checked Rust acknowledgement reserves only the selected target.
+    // Cancel before dispatch, then exercise the public feature API as usual.
+    let target = broker.rust_targets["rust"].clone();
+    let acknowledged = broker.submit_input(
+        &session,
+        Recipe::Test,
+        crate::build_jobs::Input::Rust(target, &profile),
+        &policy,
+        None,
+        check_submission_reply,
+    )?;
+    assert!(matches!(
+        broker.dispatch(
+            &session,
+            Request::Cancel {
+                job: acknowledged.job
+            }
+        )?,
+        Response::Cancel {
+            status: Status::Cancelled,
+            ..
+        }
+    ));
     let cancelled = broker.submit_rust_feature(&session, &profile, &policy)?.job;
     assert!(matches!(
         broker.dispatch(
@@ -1914,6 +2036,13 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
     fs::rename(&snapshot, snapshot.with_extension("prior"))?;
     fs::write(&snapshot, source)?;
     fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o400))?;
+    // Even an identical replacement must fail the target's own seal
+    // check, independently of admission's subsequent inode check.
+    let stale_input = broker.rust_targets["rust"]
+        .snapshot(&profile)
+        .err()
+        .unwrap();
+    assert_eq!(stale_input.to_string(), "sealed compiler input changed");
     broker.maintain_pending(|| Ok(available.clone()))?;
     let project = &broker.projects["rust"];
     assert_eq!(project.jobs[&stale].receipt.status, Status::Failed);
@@ -1941,6 +2070,19 @@ fn durable_queue_retires_only_exact_never_started_ticket_and_preserves_generatio
         jobs: 8,
     };
     project.attach_durable_queue(&policy, Journal::initialize(&root, binding, budget)?)?;
+    let refusal = project
+        .submit_inner(
+            Recipe::Test,
+            crate::build_jobs::Input::Source(Path::new("short.watt")),
+            None,
+            None,
+            check_submission_reply,
+        )
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "durable jobs require queued reserved admission"
+    );
     assert!(project
         .submit(Recipe::Test, Path::new("short.watt"))
         .is_err());
@@ -1970,7 +2112,7 @@ fn durable_queue_retires_only_exact_never_started_ticket_and_preserves_generatio
         Path::new("short.watt"),
         &policy,
         None,
-        |_| Ok(()),
+        check_submission_reply,
     )?;
     let scratch = broker.projects["durable"].storage.join(&first.job);
     assert_eq!(first.generation, 1);
@@ -2020,6 +2162,31 @@ fn durable_queue_retires_only_exact_never_started_ticket_and_preserves_generatio
         .is_err());
     assert!(scratch.is_dir());
     drop(gate);
+    // Neither an unrelated generation nor a forged worker exit may
+    // retire the original pending reservation.
+    let project = broker.projects.get_mut("durable").unwrap();
+    let job = &first.job;
+    project
+        .jobs
+        .get_mut(job)
+        .unwrap()
+        .receipt
+        .identity
+        .generation += 1;
+    let err = project.settle_durable_queue(job, false).unwrap_err();
+    assert!(err.to_string().contains("binding differs"));
+    project
+        .jobs
+        .get_mut(job)
+        .unwrap()
+        .receipt
+        .identity
+        .generation -= 1;
+    project.jobs.get_mut(job).unwrap().receipt.exit_code = Some(0);
+    let err = project.settle_durable_queue(job, false).unwrap_err();
+    assert!(err.to_string().contains("unexpected exit"));
+    project.jobs.get_mut(job).unwrap().receipt.exit_code = None;
+    assert!(project.reservations.contains_key(job) && scratch.is_dir());
     assert!(
         matches!(broker.dispatch(&session,Request::Result{job:first.job.clone()})?,Response::Result{receipt} if receipt.status==Status::Cancelled && receipt.exit_code.is_none())
     );
@@ -2078,7 +2245,7 @@ fn durable_queue_retires_only_exact_never_started_ticket_and_preserves_generatio
         Path::new("short.watt"),
         &policy,
         None,
-        |_| Ok(()),
+        check_submission_reply,
     )?;
     assert_eq!(second.generation, 2);
     drop(broker);
@@ -2123,7 +2290,7 @@ fn durable_queue_never_publishes_or_recovers_after_terminal_write_budget_failure
         Path::new("short.watt"),
         &policy,
         None,
-        |_| Ok(()),
+        check_submission_reply,
     )?;
     assert!(broker
         .dispatch(
@@ -2148,6 +2315,18 @@ fn durable_queue_never_publishes_or_recovers_after_terminal_write_budget_failure
         p.compiler.clone(),
         &p.pin,
     )?;
+    // A history reader sharing the live journal must also refuse the
+    // unresolved record, before an independent reopen can even attach.
+    reopened.durable = p.durable.clone();
+    assert_eq!(
+        reopened
+            .restore_durable_history(&policy)
+            .unwrap_err()
+            .to_string(),
+        "durable journal has unresolved work"
+    );
+    assert!(reopened.jobs.is_empty());
+    reopened.durable = None;
     for request in [
         Request::Status {
             job: id.job.clone(),
@@ -2168,7 +2347,7 @@ fn durable_queue_never_publishes_or_recovers_after_terminal_write_budget_failure
             Path::new("short.watt"),
             &policy,
             None,
-            |_| Ok(())
+            check_submission_reply
         )
         .is_err());
     drop(broker);
@@ -2234,7 +2413,7 @@ fn durable_queue_capacity_refusal_retires_only_the_unpublished_ticket() -> Resul
                     Path::new("short.watt"),
                     &policy,
                     None,
-                    |_| Ok(()),
+                    check_submission_reply,
                 )
                 .unwrap_err();
             assert_eq!(error.to_string(), expected);
@@ -2346,7 +2525,7 @@ fn durable_history_requires_explicit_restore_and_fresh_authorization() -> Result
             Path::new("short.watt"),
             &policy,
             None,
-            |_| Ok(()),
+            check_submission_reply,
         )?;
         if deadline {
             waiting = fs::read(&ledger)?;
@@ -2493,6 +2672,22 @@ fn durable_history_rejects_timeout_before_the_admission_deadline() -> Result<()>
 
 #[test]
 fn supervised_flight_preserves_history_and_cancels_the_original_ticket() -> Result<()> {
+    for fault in [
+        None,
+        Some(SettlementFault::Busy),
+        Some(SettlementFault::WrongGeneration),
+    ] {
+        check_flight_cancellation(fault)?;
+    }
+    Ok(())
+}
+
+enum SettlementFault {
+    Busy,
+    WrongGeneration,
+}
+
+fn check_flight_cancellation(fault: Option<SettlementFault>) -> Result<()> {
     use crate::build_jobs::{
         journal::{Budget, Journal},
         Unconfirmed,
@@ -2526,7 +2721,7 @@ fn supervised_flight_preserves_history_and_cancels_the_original_ticket() -> Resu
             Path::new("short.watt"),
             &policy,
             None,
-            |_| Ok(()),
+            check_submission_reply,
         )
     };
     let prior = submit(&mut broker)?;
@@ -2538,7 +2733,7 @@ fn supervised_flight_preserves_history_and_cancels_the_original_ticket() -> Resu
     )?;
     let current = submit(&mut broker)?;
     assert!(broker.begin_flight(&foreign, &policy).is_err());
-    let (flight, worker) = broker.begin_flight(&session, &policy)?.unwrap();
+    let (flight, mut worker) = broker.begin_flight(&session, &policy)?.unwrap();
     let status = Request::Status {
         job: current.job.clone(),
     };
@@ -2553,6 +2748,15 @@ fn supervised_flight_preserves_history_and_cancels_the_original_ticket() -> Resu
         })
     ));
     assert!(broker.flight_request(&foreign, &flight, &cancel).is_err());
+    assert!(broker
+        .flight_request(
+            &session,
+            &flight,
+            &Request::Status {
+                job: prior.job.clone()
+            }
+        )?
+        .is_none());
     assert!(!flight.cancelled.load(std::sync::atomic::Ordering::Acquire));
     assert!(
         matches!(broker.dispatch(&session, Request::Result {job: prior.job})?,
@@ -2574,7 +2778,34 @@ fn supervised_flight_preserves_history_and_cancels_the_original_ticket() -> Resu
     assert!(flight.cancelled.load(std::sync::atomic::Ordering::Acquire));
     let scratch = worker.storage.join(&current.job);
     assert!(scratch.is_dir());
-    broker.finish_flight(&flight, worker)?;
+    match fault {
+        None => broker.finish_flight(&flight, worker)?,
+        Some(SettlementFault::Busy) => {
+            let gate = fs::File::open(fixture.root.0.join("ledger/gate"))?;
+            gate.lock()?;
+            broker.finish_flight(&flight, worker)?;
+            assert!(scratch.is_dir());
+            drop(gate);
+            broker.reap_finished()?;
+        }
+        Some(SettlementFault::WrongGeneration) => {
+            // A mismatched receipt must surface even though the worker
+            // has returned. Only the original job may release the ticket.
+            worker
+                .jobs
+                .get_mut(&current.job)
+                .unwrap()
+                .receipt
+                .identity
+                .generation += 1;
+            let err = broker.finish_flight(&flight, worker).unwrap_err();
+            assert!(err.to_string().contains("binding differs"));
+            let project = broker.projects.get_mut("flight").unwrap();
+            assert!(project.reservations.contains_key(&current.job));
+            project.jobs.get_mut(&current.job).unwrap().receipt.identity = current.clone();
+            broker.reap_finished()?;
+        }
+    }
     assert!(matches!(
         broker.dispatch(&session, status)?,
         Response::Status {

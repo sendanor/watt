@@ -414,3 +414,44 @@ fn tighter_ancestors_reduce_the_static_unit_capacity() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn permission_errors_are_not_absent_root_controls() {
+    use std::io::ErrorKind;
+    let (root, unit) = (Path::new(ROOT), Path::new(UNIT));
+    let denied = |p: &Path| p == root.join("memory.max");
+    let worker = verify_unit_sample(root, unit, UNIT_CEILINGS, |p, m| {
+        if denied(p) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        read_unit(p, m)
+    });
+    let host = view().sample(|p, m| {
+        if denied(p) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        read(p, m)
+    });
+    assert_eq!(worker.err().unwrap().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(host.err().unwrap().kind(), ErrorKind::PermissionDenied);
+    assert_eq!(
+        read_sample(Path::new("/"), Some(0))
+            .unwrap_err()
+            .to_string(),
+        "invalid cgroup control"
+    );
+    assert!(verify_unit(root, root, UNIT_CEILINGS).is_err());
+    let zero = UnitLimits {
+        tasks: 0,
+        ..UNIT_CEILINGS
+    };
+    assert_eq!(
+        verify_unit_sample(root, unit, zero, |_, _| panic!(
+            "invalid limits must fail before reading controls"
+        ))
+        .err()
+        .unwrap()
+        .to_string(),
+        "invalid operator worker ceilings"
+    );
+}

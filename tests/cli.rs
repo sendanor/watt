@@ -296,6 +296,55 @@ fn comments_i64_and_fresh_state_per_case() {
 #[test]
 fn invalid_features_and_cases_do_not_produce_output() {
     let p = Project::new("negative");
+    // Ordinary requests cannot mint operator capabilities. Distinguish an
+    // incompatible route from a compatible one that lacks authorization.
+    for (profile, file, wasi, reason) in [
+        (
+            "memory64",
+            "missing.wasm",
+            false,
+            "memory64 is not authorized by the native host operator",
+        ),
+        (
+            "memory64",
+            "missing.wasm",
+            true,
+            "memory64 requires a pure native .wasm run",
+        ),
+        (
+            "exceptions",
+            "missing.wasm",
+            false,
+            "exceptions are not authorized by the native host operator",
+        ),
+        (
+            "exceptions",
+            "missing.wasm",
+            true,
+            "exceptions are not authorized by the native host operator",
+        ),
+        (
+            "exceptions",
+            "missing.wat",
+            true,
+            "exceptions require a native pure run or direct WASI command",
+        ),
+    ] {
+        let mut args = vec!["run", file, "--wasm-profile", profile];
+        if wasi {
+            args.push("--wasi");
+        }
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .args(&args)
+            .current_dir(&p.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(reason), "{args:?}: {error}");
+        assert!(!error.contains(file), "{args:?}: {error}");
+    }
     for (body, reason) in [
         ("(func (test (args) (expect 0)))", "exported function"),
         (
@@ -1433,6 +1482,10 @@ fn shared_core_profile_accepts_wat_and_rejects_invalid_input() {
 fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
     use wasmparser::{Operator, Parser, Payload, Validator, WasmFeatures};
     let p = Project::new("memory64-c0-build");
+    p.put(
+        "value.watt",
+        r#"(module (func (export "value") (result i32) i32.const 42))"#,
+    );
     let profile = WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64;
     for (name, source, widths) in [
         (
@@ -1448,6 +1501,12 @@ fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
         (
             "imported",
             r#"(module (import "env" "mem" (memory i64 1 2)) (func (export "size") (result i64) memory.size))"#,
+            &[true][..],
+        ),
+        (
+            "linked",
+            r#"(module (import-source "value.watt" "value" (func $value (result i32)))
+                (memory i64 1) (func (export "main") (result i32) call $value))"#,
             &[true][..],
         ),
         (
@@ -1468,6 +1527,9 @@ fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
         for item in Parser::new(0).parse_all(&bytes) {
             match item.unwrap() {
                 Payload::ImportSection(imports) => {
+                    if name == "linked" {
+                        assert_eq!(imports.count(), 0, "source import must be resolved");
+                    }
                     for item in imports {
                         if let wasmparser::TypeRef::Memory(memory) = item.unwrap().ty {
                             actual.push(memory.memory64);
@@ -1489,6 +1551,17 @@ fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
         }
         assert_eq!(actual.as_slice(), widths, "{name}");
         assert_eq!(far, name == "access");
+        if name == "linked" {
+            // The wide entry cannot extend the library's table profile.
+            p.put(
+                "value.watt",
+                r#"(module (table i64 1 funcref)
+                (func (export "value") (result i32) i32.const 42))"#,
+            );
+            let error = p.cli(&["build", "input.wat", "-o", "out.wasm"], 2);
+            assert!(error.contains("table64 remains unsupported"), "{error}");
+            assert_eq!(p.read("out.wasm"), bytes);
+        }
         if name != "ceiling" {
             let error = p.cli(&["run", "out.wasm"], 2);
             assert!(error.contains("memory64 is not supported"), "{error}");

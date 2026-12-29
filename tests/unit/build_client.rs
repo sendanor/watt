@@ -164,6 +164,15 @@ fn one_connection_and_one_exact_submission_authorize_the_explicit_pull() -> Resu
     assert_eq!(client.result(JOB)?.status, Status::Succeeded);
     assert!(client.get(JOB, MODULE).is_err());
     assert_eq!(client.list(JOB)?.len(), 2);
+    // The verified terminal receipt and manifest are immutable. Re-reading
+    // either must leave the following artifact response unconsumed.
+    let after_list = (client.input.position(), client.output.len(), client.next);
+    assert_eq!(client.result(JOB)?.status, Status::Succeeded);
+    assert_eq!(client.list(JOB)?.len(), 2);
+    assert_eq!(
+        (client.input.position(), client.output.len(), client.next),
+        after_list
+    );
     assert!(client.get(JOB, "../module.wasm").is_err());
     let returned = client.get(JOB, MODULE)?;
     assert_eq!(returned.bytes(), WASM);
@@ -314,6 +323,20 @@ fn denial_is_recoverable_but_disconnect_bad_binding_and_oversize_end_the_session
         assert_eq!(receipt.error.as_deref(), error);
         assert!(client.list(JOB)?.is_empty());
     }
+    // A contradictory response is not a recoverable denial.
+    for inconsistent in [
+        json!({"ok":true,"error":"failed"}),
+        json!({"ok":false,"data":f.identity}),
+    ] {
+        let mut submission = f.submit(Recipe::Build)?;
+        let mut client = f.session(&[inconsistent])?;
+        assert_eq!(
+            client.submit(&mut submission).unwrap_err().to_string(),
+            "invalid worker reply"
+        );
+        assert!(!submission.is_bound());
+        assert!(client.next.is_none());
+    }
     for bad in [
         vec![],
         b"{}".to_vec(),
@@ -352,6 +375,17 @@ fn v1_frames_require_named_unique_fields_before_dispatch() -> Result<()> {
         f.input(&[json!({"ok":false,"error":"recipe not authorized"})])
     );
 
+    // The greeting fits exactly. A write failure on the first reply
+    // must terminate the session without trying the second operation.
+    let mut buffer = vec![0; f.hello.len()];
+    let err = wire::serve(
+        &f._scratch.0,
+        format!("{frame}\n{frame}\n").as_bytes(),
+        buffer.as_mut_slice(),
+    )
+    .unwrap_err();
+    assert!(err.is::<serde_json::Error>() || err.is::<std::io::Error>());
+    assert_eq!(buffer, f.hello);
     // Keep the duplicate keys in the raw text. Even a valid following
     // request must not run after any of these invalid envelopes.
     for bad in [
@@ -371,6 +405,10 @@ fn v1_frames_require_named_unique_fields_before_dispatch() -> Result<()> {
         assert_eq!(reply, f.hello, "{bad}");
     }
     assert_eq!(fs::read_dir(&f.project.storage)?.count(), 0);
+    fs::remove_dir(&f.project.output)?;
+    let mut reply = Vec::new();
+    assert!(wire::serve(&f._scratch.0, &b""[..], &mut reply).is_err());
+    assert!(reply.is_empty());
     Ok(())
 }
 
@@ -394,10 +432,16 @@ fn reserved_worker_reaps_an_active_ticket_on_eof() -> Result<()> {
     loopback_build(Loopback::Eof)
 }
 
+#[test]
+fn reserved_worker_redacts_private_output_failure_after_reaping() -> Result<()> {
+    loopback_build(Loopback::OutputLimit)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loopback {
     Legacy,
     Reserved,
+    OutputLimit,
     Cancel,
     Eof,
 }
@@ -471,6 +515,18 @@ fn reserved_loopback(
     )?
     .tasks(budget.tasks)
     .enforce()?;
+    // Preflight must reject a missing output root before greeting or
+    // sampling the host. Restore the original directory before real use.
+    let output_root = base.join("output");
+    let held = base.join("held-output");
+    fs::rename(&output_root, &held)?;
+    let mut greeting = Vec::new();
+    let result = wire::serve_reserved(base, &b""[..], &mut greeting, &policy, || {
+        panic!("invalid project must not request admission")
+    });
+    fs::rename(held, output_root)?;
+    assert!(result.is_err());
+    assert!(greeting.is_empty());
     wire::serve_reserved(base, input, output, &policy, || {
         Ok(Available {
             cpus: if busy.load(std::sync::atomic::Ordering::SeqCst) {
@@ -585,7 +641,11 @@ exit 1
     let limits = Limits {
         files: 2,
         input_bytes: 4096 + extra,
-        output_bytes: 8192 + extra,
+        output_bytes: if case == Loopback::OutputLimit {
+            1
+        } else {
+            8192 + extra
+        },
         time: Duration::from_secs(30),
         jobs: 1,
     };
@@ -649,6 +709,19 @@ exit 1
             entry,
             pins,
         )?;
+        if case == Loopback::Reserved {
+            // Bypass only the client's local recipe check to exercise the
+            // worker's own permission check. A denial consumes no job slot.
+            let denied = client
+                .exchange(json!({"op":"submit","recipe":"Test"}), 0, |_, _: Value| {
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(
+                denied.to_string(),
+                r#"worker rejected request: "worker request declined""#
+            );
+        }
         if blocked {
             let started = worker_event(&worker.join("gate"), WatchFlags::OPEN)?;
             let identity = client.submit(&mut submission)?;
@@ -744,6 +817,24 @@ exit 1
         }
         let receipt = client.result(&job)?;
         assert_eq!(receipt.identity.job, job);
+        if case == Loopback::OutputLimit {
+            // The real CLI emits a diagnostic and module exceeding the
+            // one-byte allowance. No internal diagnostic crosses the wire.
+            assert_eq!(receipt.status, Status::Failed);
+            assert!(receipt.exit_code.is_none());
+            assert_eq!(receipt.error.as_deref(), Some("build worker failure"));
+            assert!(client.list(&job)?.is_empty());
+            assert!(client.get(&job, MODULE).is_err());
+            drop(client);
+            handle.join().unwrap()?;
+            assert_eq!(
+                fs::read_to_string(worker.join("ledger/ledger"))?
+                    .lines()
+                    .count(),
+                1
+            );
+            return Ok(None);
+        }
         assert_eq!(receipt.status, Status::Succeeded, "{receipt:?}");
         assert_eq!(receipt.exit_code, Some(0));
         let item = client
@@ -771,6 +862,10 @@ exit 1
     })?;
     for dir in ["jobs", "exports", "work", "output"] {
         assert_eq!(fs::read_dir(base.join(dir))?.count(), 0, "{dir}");
+    }
+    if case == Loopback::OutputLimit {
+        assert!(returned.is_none());
+        return Ok(());
     }
     let Some(returned) = returned else {
         assert!(blocked);

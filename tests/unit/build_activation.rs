@@ -123,7 +123,7 @@ fn durable_eof_never_confirms_an_unsettled_worker() -> Result<()> {
     cancelled.store(false, Ordering::Release);
     assert!(continue_serving(true, true, &cancelled, unresolved()).is_err());
     assert!(continue_serving(true, true, &cancelled, contended())?);
-    Ok(())
+    check_controller_refusal()
 }
 
 #[test]
@@ -215,8 +215,18 @@ fn rejected_product_root_leaves_ledger_and_other_projects_usable() -> Result<()>
             compiler.clone(),
             &hash,
         )?;
+        let mut bad: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings_json(&root.0))?)?;
+        bad.action = "unknown".into();
+        assert_eq!(
+            bad.attach(&mut project, &policy).unwrap_err().to_string(),
+            "unknown durable action"
+        );
         settings.attach(&mut project, &policy)
     };
+    settings.action = "invalid".into();
+    assert!(settings.products_policy(policy()?).is_err());
+    settings.action = "initialize".into();
     attach(&settings)?;
     let original = fs::read(ledger.join("ledger"))?;
     settings.action = "open".into();
@@ -254,5 +264,124 @@ fn rejected_product_root_leaves_ledger_and_other_projects_usable() -> Result<()>
     let before = fs::read(ledger.join("ledger"))?;
     assert!(settings.products_policy(policy()?).is_err());
     assert_eq!(fs::read(ledger.join("ledger"))?, before);
+    Ok(())
+}
+
+// Exercise the real supervisor pipe, endpoint and queued ticket without
+// a manager. No authority check here may reach an actual worker launch.
+fn check_controller_refusal() -> Result<()> {
+    use crate::build_jobs::{broker::PendingObservationFailure, digest, Recipe};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let (root, mut input) = fixture()?;
+    let compiler = root.0.join("compiler");
+    fs::write(&compiler, b"sealed")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let pin = digest(&compiler)?;
+    input["compiler_sha256"] = json!(pin);
+    input["durable"] = settings_json(&root.0);
+    input["immutable_source"] = json!(true);
+    input["grants"]["cancel"] = json!(true);
+    // This directory is deliberately not a kernel cgroup mount.
+    input["admission"]["host"]["cgroup_root"] = json!(root.0);
+    let path = root.0.join("service.json");
+    fs::write(&path, serde_json::to_vec(&input)?)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let (authority, config) = Authority::open(&path)?;
+    let settings = config.durable.as_ref().unwrap();
+    for dir in [&settings.products, &settings.journal] {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    let budget = Budget {
+        cpus: [0].into(),
+        tasks: 16,
+        memory: 100,
+        disk: 100,
+        jobs: 1,
+    };
+    let pool = Pool::initialize_new(&config.admission.ledger, budget.clone())?;
+    let policy = settings.products_policy(
+        Policy::new(pool, [0].into(), 40, 40, config.profiles.clone())?.tasks(8),
+    )?;
+    let worker = manager::Tool::open(&compiler, hash(&pin)?)?;
+    let mut project = Project::open_reserved(
+        config.project.clone(),
+        config.source.clone(),
+        config.scratch.clone(),
+        config.output.clone(),
+        config.limits()?,
+        compiler,
+        &pin,
+    )?;
+    settings.attach(&mut project, &policy)?;
+    let source = config.source.join("main.watt");
+    fs::write(&source, "(module)")?;
+    let mut broker = Broker::new(1, 1)?;
+    let session = session(&mut broker, &config, project)?;
+    let mut endpoint = Endpoint::bind(&config.socket, config.settings())?;
+    let controller = Controller {
+        config: &config,
+        authority,
+        policy,
+        budget,
+        worker,
+        manager: None,
+        limits: settings.limits(&config)?,
+        socket: endpoint.witness()?,
+    };
+    let identity = broker.submit_checked(
+        &session,
+        Recipe::Build,
+        Path::new("main.watt"),
+        &controller.policy,
+        None,
+        |_| Ok(()),
+    )?;
+    let (reader, writer) = io::pipe()?;
+    let mut pipe = supervisor(reader)?;
+    let error = controller
+        .poll(&mut pipe, &mut endpoint, &mut broker, &session)
+        .unwrap_err();
+    assert!(error.is::<PendingObservationFailure>());
+    let (flight, mut project) = broker.begin_flight(&session, &controller.policy)?.unwrap();
+    let mut foreign = identity.clone();
+    foreign.generation += 1;
+    assert_eq!(
+        controller
+            .authorize(&flight, &foreign, &mut pipe)
+            .unwrap_err()
+            .to_string(),
+        "supervised build identity changed"
+    );
+    fs::write(&source, "(module $different)")?;
+    assert_eq!(
+        controller
+            .authorize(&flight, &identity, &mut pipe)
+            .unwrap_err()
+            .to_string(),
+        "supervised source changed"
+    );
+    fs::write(&source, "(module)")?;
+    let observation = controller.observe().unwrap_err().to_string();
+    assert_eq!(
+        controller
+            .authorize(&flight, &identity, &mut pipe)
+            .unwrap_err()
+            .to_string(),
+        observation
+    );
+    assert_eq!(
+        controller
+            .attempt(&mut project, &flight, pipe.try_clone()?)
+            .unwrap_err()
+            .to_string(),
+        observation
+    );
+    drop(writer);
+    controller.poll(&mut pipe, &mut endpoint, &mut broker, &session)?;
+    flight.interrupt();
+    broker.finish_flight(&flight, project)?;
+    assert!(fs::read_dir(&config.scratch)?.next().is_none());
+    assert!(fs::read_dir(&settings.products)?.next().is_none());
     Ok(())
 }

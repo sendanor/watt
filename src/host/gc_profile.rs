@@ -91,7 +91,8 @@ mod tests {
             (type $S (struct (field i32)))
             (func (export "main") (result i32) i32.const 42 struct.new $S struct.get $S 0)
             (func (export "ref") (result (ref i31)) i32.const 42 ref.i31))"#,
-        )?;
+        )
+        .expect("parse the fixed scalar GC boundary fixture");
         assert_eq!(run(&bytes, "main")?, 42);
         assert_eq!(run(&bytes, "main")?, 42);
         assert!(super::super::run(&bytes, "main").is_err());
@@ -111,11 +112,11 @@ mod tests {
         }
         let imported = wat::parse_str(
             r#"(module (import "host" "f" (func $f)) (func (export "main") (result i32) call $f i32.const 42))"#,
-        )?;
+        ).expect("parse the fixed host import denial fixture");
         validate(&imported)?;
-        let Err(error) = prepare(&imported) else {
-            panic!("accepted a host import in the pure GC profile");
-        };
+        let error = prepare(&imported)
+            .err()
+            .context("accepted a host import in the pure GC profile")?;
         assert!(error.to_string().contains("import-free"));
         Ok(())
     }
@@ -128,7 +129,7 @@ mod tests {
             (memory 1)
             (func (export "allocate") (param i32) (result i32) local.get 0 array.new_default $A array.len)
             (func (export "grow") (result i32) i32.const 1 memory.grow))"#,
-        )?;
+        ).expect("parse the fixed aggregate GC heap fixture");
         let (engine, module) = prepare(&bytes)?;
         let mut limited = store(&engine, Some(2 * PAGE), 1_000_000)?;
         assert_eq!(limited.gc_heap_capacity(), 0);
@@ -171,7 +172,8 @@ mod tests {
             (local $node (ref null $Node))
             ref.null $Node local.get 0 array.new_default $A struct.new $Node
             local.tee $node local.get $node struct.set $Node $self i32.const 1))"#,
-        )?;
+        )
+        .expect("parse the fixed cyclic GC heap fixture");
         let (engine, module) = prepare(&bytes)?;
         let mut limited = store(&engine, Some(2 * PAGE), 1_000_000)?;
         let instance = Instance::new(&mut limited, &module, &[])?;
@@ -218,7 +220,8 @@ mod tests {
           (type $A (array i32))
           (func (export "main") (result i32)
             (loop $again i32.const 1 array.new_default $A drop br $again) unreachable))"#,
-        )?;
+        )
+        .expect("parse the fixed GC fuel exhaustion fixture");
         let (engine, module) = prepare(&bytes)?;
         let mut limited = store(&engine, None, 1000)?;
         let instance = Instance::new(&mut limited, &module, &[])?;

@@ -202,3 +202,86 @@ fn full_build_queue_declines_without_waiting_for_a_free_slot() -> Result<()> {
     drop(conn.connect()?);
     Ok(())
 }
+
+#[test]
+fn a_blocked_reply_is_not_dispatched_twice_and_redacts_private_errors() -> Result<()> {
+    use crate::build_jobs::{HostLimits, Identity, Limits, Receipt, Recipe};
+    let (stream, mut peer) = UnixStream::pair()?;
+    stream.set_nonblocking(true)?;
+    peer.set_read_timeout(Some(config().timeout))?;
+    let request = Call {
+        version: 1,
+        reply_bytes: 4096,
+        request: Request::Result { job: "one".into() },
+    };
+    serde_json::to_writer(&peer, &request)?;
+    peer.shutdown(Shutdown::Write)?;
+    let mut pending = Pending {
+        stream,
+        accepted: Instant::now(),
+        bytes: Vec::new(),
+        written: None,
+    };
+    let mut sends = 0;
+    let mut send = |request, _| -> Result<Response> {
+        sends += 1;
+        assert!(matches!(request,Request::Result { job } if job=="one"));
+        let receipt = Receipt {
+            identity: Identity {
+                version: 1,
+                project: "app".into(),
+                job: "one".into(),
+                generation: 1,
+                recipe: Recipe::Build,
+                entry: "main.watt".into(),
+                snapshot: "a".repeat(64),
+                compiler_sha256: "b".repeat(64),
+                os: std::env::consts::OS,
+                arch: std::env::consts::ARCH,
+                limits: Limits {
+                    files: 1,
+                    input_bytes: 100,
+                    output_bytes: 512,
+                    time: Duration::from_secs(1),
+                    jobs: 1,
+                },
+                host_limits: HostLimits::read()?,
+            },
+            status: Status::Failed,
+            exit_code: None,
+            elapsed: Duration::ZERO,
+            queued_for: None,
+            error: Some("private host path".into()),
+        };
+        Ok(Response::Result { receipt })
+    };
+    while pending.written.is_none() {
+        assert!(pending.advance(config(), &mut send)?);
+    }
+    // Saturate the socket before its first reply. Retrying a blocked write
+    // must keep the original cursor and must not invoke the broker again.
+    let mut filled = 0u64;
+    loop {
+        match pending.stream.write(&[0; 8192]) {
+            Ok(0) => anyhow::bail!("unexpected socket closure"),
+            Ok(n) => filled += n as u64,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    assert!(filled > 0);
+    assert!(pending.advance(config(), &mut send)?);
+    assert_eq!(pending.written, Some(0));
+    assert_eq!(
+        io::copy(&mut (&mut peer).take(filled), &mut io::sink())?,
+        filled
+    );
+    while pending.advance(config(), &mut send)? {}
+    drop(pending);
+    assert_eq!(sends, 1);
+    let response: Reply = serde_json::from_reader(peer)?;
+    let value = response.result.context("missing result")?;
+    assert_eq!(value["receipt"]["error"], "build worker failure");
+    assert!(!value.to_string().contains("private host path"));
+    Ok(())
+}

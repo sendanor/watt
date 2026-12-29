@@ -396,6 +396,19 @@ mod tests {
         let products = [(module.info().clone(), WASM)];
         assert!(seal(&path, &receipt, &products, 7).is_err());
         assert_eq!(fs::read_dir(&path)?.count(), 0);
+        let empty = File::open(&path)?;
+        let missing = read_product(
+            &empty,
+            empty.metadata()?.uid(),
+            fd_mount_id(&empty)?,
+            module.info(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            missing.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::NOENT)
+        );
         let sealed = seal(&path, &receipt, &products, 8)?;
         let file = path.join("module.wasm");
         let before = fs::metadata(&file)?;
@@ -416,7 +429,13 @@ mod tests {
         let module = Product::new("module.wasm", "application/wasm", WASM.to_vec());
         let sealed = seal(&path, &receipt, &[(module.info().clone(), WASM)], 8)?;
         let charge = sealed.retained_bytes(&path)?;
-        sealed.verify_after_grant(&path, &receipt, charge, || Ok(()))?;
+        let approve = || Ok(());
+        sealed.verify_after_grant(&path, &receipt, charge, approve)?;
+        let wrong = sealed.verify_after_grant(&path, &receipt, charge - 1, approve);
+        assert!(wrong
+            .unwrap_err()
+            .to_string()
+            .contains("identity or allocation"));
         let file = path.join("module.wasm");
         let saved = root.0.join("original");
         let swapped = sealed.verify_after_grant(&path, &receipt, charge, || {
@@ -429,7 +448,7 @@ mod tests {
             .contains("identity or allocation"));
         fs::remove_file(&file)?;
         fs::rename(&saved, &file)?;
-        sealed.verify_after_grant(&path, &receipt, charge, || Ok(()))?;
+        sealed.verify_after_grant(&path, &receipt, charge, approve)?;
         let changed = sealed.verify_after_grant(&path, &receipt, charge, || {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
             fs::write(&file, b"tampered")?;

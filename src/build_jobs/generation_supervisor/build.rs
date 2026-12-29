@@ -1146,7 +1146,8 @@ mod tests {
                 stderr: b"err".to_vec(),
                 module: (status == 0).then(|| b"\0asm\x01\0\0\0".to_vec()),
             },
-        )?;
+        )
+        .expect("send fixture receipt");
         let mut bytes = Vec::new();
         client.read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -1173,13 +1174,35 @@ mod tests {
         // EOF after GO is never a Captured value eligible for publication,
         // even when only the last byte of a valid module is missing.
         for cut in [0, 1, 4, 5, data.len() - 1] {
-            let Err(error) = parse(&plan, &data[..cut]) else {
-                panic!("partial receipt accepted at cut {cut}");
-            };
+            let error = parse(&plan, &data[..cut])
+                .err()
+                .expect("partial receipt accepted");
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "cut {cut}");
             assert_eq!(error.to_string(), "truncated build receipt", "cut {cut}");
         }
         assert!(parse(&plan, &[0xff; 4]).is_err());
+        // Refuse the length prefix before trying to consume missing bytes.
+        let mut oversized = vec![GATE_RESULT];
+        oversized.extend_from_slice(&(CONTROL_OUTPUT as u32 + 1).to_le_bytes());
+        assert_eq!(
+            parse(&plan, &oversized).err().unwrap().to_string(),
+            "build receipt header exceeds allowance"
+        );
+        let mut diagnostic = vec![GATE_ERROR];
+        diagnostic.extend_from_slice(&(ERROR_BYTES as u16 + 1).to_le_bytes());
+        assert_eq!(
+            parse(&plan, &diagnostic).err().unwrap().to_string(),
+            "gate diagnostic exceeds limit"
+        );
+        // Same fields and stream bytes, with legal JSON whitespace.
+        let mut padded = data.clone();
+        let length = u32::from_le_bytes(data[1..5].try_into().unwrap());
+        padded[1..5].copy_from_slice(&(length + 1).to_le_bytes());
+        padded.insert(5, b' ');
+        assert_eq!(
+            parse(&plan, &padded).err().unwrap().to_string(),
+            "noncanonical build receipt"
+        );
         let mut corrupt = data.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(parse(&plan, &corrupt).is_err());
@@ -1284,6 +1307,25 @@ mod tests {
 
     #[test]
     fn short_plan_frames_report_eof_without_readiness_or_products() -> Result<()> {
+        let (mut client, mut gate) = UnixStream::pair()?;
+        client.write_all(&[BUILD_STAGE])?;
+        client.write_all(&(CONTROL_OUTPUT as u32 + 1).to_le_bytes())?;
+        client.shutdown(Shutdown::Write)?;
+        assert_eq!(
+            read_plan(&mut gate).unwrap_err().to_string(),
+            "excessive build dispatch"
+        );
+        let mut oversized = request();
+        oversized.leaf.plan = Some(oversized.plan.digest()?);
+        oversized.leaf.unit = "x".repeat(CONTROL_OUTPUT as usize);
+        assert_eq!(
+            oversized
+                .plan
+                .request(&oversized.leaf)
+                .unwrap_err()
+                .to_string(),
+            "build dispatch exceeds allowance"
+        );
         let payload = serde_json::to_vec(&request())?;
         let mut data = vec![BUILD_STAGE];
         data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1320,12 +1362,16 @@ mod tests {
             path: &'a Path,
             action: &'static str,
             cancelled: &'a Arc<AtomicBool>,
+            recorded: Option<[u8; 32]>,
         }
         impl Authorization for Change<'_> {
-            fn record_running(&mut self, _: &Prepared) -> Result<()> {
-                unreachable!()
+            fn record_running(&mut self, prepared: &Prepared) -> Result<()> {
+                assert!(self.recorded.is_none(), "dispatch tried to prepare twice");
+                self.recorded = Some(prepared.plan().expect("prepared build plan"));
+                Ok(())
             }
-            fn bind_leaf(&mut self, _: &LeafIdentity) -> Result<()> {
+            fn bind_leaf(&mut self, leaf: &LeafIdentity) -> Result<()> {
+                assert_eq!(self.recorded, leaf.plan);
                 Ok(())
             }
             fn authorize_dispatch(&mut self, _: &LeafIdentity) -> Result<()> {
@@ -1385,7 +1431,9 @@ mod tests {
                 path: &path,
                 action,
                 cancelled: &cancelled,
+                recorded: None,
             };
+            approval.record_running(&active.prepared)?;
             let outcome = dispatch(active, &mut approval, |_| Ok(()), Some(&pending));
             assert_eq!(outcome.is_ok(), action == "accept");
             drop(outcome);
@@ -1467,6 +1515,118 @@ mod tests {
     }
 
     #[test]
+    fn materialized_build_requires_the_exact_nested_tree_and_pinned_roots() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let mut plan = request().plan;
+        plan.work = private(&scratch.0, "work")?;
+        plan.profiles = private(&scratch.0, "profiles")?;
+        plan.work_id = checked_private_root(&plan.work)?;
+        plan.profile_id = checked_private_root(&plan.profiles)?;
+        plan.host_limits.insert("WATT_MEMORY_BYTES".into(), 65536);
+        let input = private(&plan.work, "input")?;
+        let nested = private(&input, "nested")?;
+        let source = nested.join("main.watt");
+        plan.entry = "nested/main.watt".into();
+        fs::create_dir(&source)?;
+        assert_eq!(
+            plan.check().unwrap_err().to_string(),
+            "invalid build entry or profile mount"
+        );
+        fs::remove_dir(&source)?;
+        let bytes = b"(module)";
+        fs::write(&source, bytes)?;
+        let name = plan.entry.as_bytes();
+        let mut hash = Sha256::new_with_prefix(b"watt-source-snapshot-v1\0");
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name);
+        hash.update(1u64.to_le_bytes());
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name);
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(Sha256::digest(bytes));
+        plan.snapshot = format!("{:x}", hash.finalize());
+        plan.check_start()?;
+        plan.verify_sources(&|| Ok(()))?;
+        let stale = plan.work.join("result.wasm");
+        fs::write(&stale, b"prior")?;
+        assert_eq!(
+            plan.check_start().unwrap_err().to_string(),
+            "unexpected previous build result"
+        );
+        assert_eq!(fs::read(&stale)?, b"prior");
+        fs::remove_file(stale)?;
+        let extra = nested.join("other.watt");
+        fs::write(&extra, bytes)?;
+        plan.files = 1;
+        assert_eq!(
+            plan.verify_sources(&|| Ok(())).unwrap_err().to_string(),
+            "too many build inputs"
+        );
+        fs::remove_file(extra)?;
+        let alias = scratch.0.join("alias");
+        fs::hard_link(&source, &alias)?;
+        assert_eq!(
+            plan.verify_sources(&|| Ok(())).unwrap_err().to_string(),
+            "unexpected build source type"
+        );
+        fs::remove_file(alias)?;
+        // The check immediately before the first read is after the pin.
+        // Swap in a different inode even though every byte is unchanged.
+        let checks = std::cell::Cell::new(0);
+        let replace = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 5 {
+                let replacement = scratch.0.join("replacement");
+                fs::write(&replacement, bytes)?;
+                fs::rename(replacement, &source)?;
+            }
+            Ok(())
+        };
+        assert_eq!(
+            plan.verify_sources(&replace).unwrap_err().to_string(),
+            "source changed while hashing"
+        );
+        plan.verify_sources(&|| Ok(()))?;
+        fs::rename(&input, scratch.0.join("previous"))?;
+        fs::write(&input, bytes)?;
+        assert_eq!(
+            plan.verify_sources(&|| Ok(())).unwrap_err().to_string(),
+            "invalid build source directory"
+        );
+        fs::rename(&plan.profiles, scratch.0.join("original-profiles"))?;
+        private(&scratch.0, "profiles")?;
+        assert_eq!(
+            plan.check().unwrap_err().to_string(),
+            "build roots or grant differ"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capture_distinguishes_blocked_closed_and_broken_descriptors() -> Result<()> {
+        let (mut stream, mut peer) = UnixStream::pair()?;
+        stream.set_nonblocking(true)?;
+        let mut bytes = Vec::new();
+        let mut remaining = 1;
+        assert!(!drain(&mut stream, &mut bytes, &mut remaining)?);
+        assert_eq!(remaining, 1);
+        peer.write_all(b"x")?;
+        peer.shutdown(Shutdown::Write)?;
+        assert!(!drain(&mut stream, &mut bytes, &mut remaining)?);
+        assert!(drain(&mut stream, &mut bytes, &mut remaining)?);
+        let scratch = super::super::tests::Scratch::new()?;
+        let mut write_only = File::create(scratch.0.join("output"))?;
+        let err = drain(&mut write_only, &mut bytes, &mut remaining).unwrap_err();
+        assert_eq!(
+            err.raw_os_error(),
+            Some(rustix::io::Errno::BADF.raw_os_error())
+        );
+        assert_eq!(remaining, 0);
+        assert_eq!(bytes, b"x");
+        Ok(())
+    }
+
+    #[test]
     fn volume_watch_charges_all_private_trees_and_shared_headroom() -> Result<()> {
         let scratch = super::super::tests::Scratch::new()?;
         let work = private(&scratch.0, "work")?;
@@ -1477,10 +1637,9 @@ mod tests {
         assert!(VolumeWatch::open(&work, &profiles, cap, 0, cap).is_err());
         assert!(VolumeWatch::open(&work, &profiles, cap, 1, cap - 1).is_err());
         assert!(VolumeWatch::open(&work, &profiles, cap, u64::MAX, cap).is_err());
-        let Some(error) = VolumeWatch::open(&work, &profiles, cap, u64::MAX - cap, cap).err()
-        else {
-            panic!("impossible free space was accepted");
-        };
+        let error = VolumeWatch::open(&work, &profiles, cap, u64::MAX - cap, cap)
+            .err()
+            .expect("impossible free space was accepted");
         assert_eq!(error.to_string(), "insufficient volume headroom");
         let monitor = VolumeWatch::open(&work, &profiles, cap, 1, cap)?;
         assert!(monitor.reserve_products(1, 0).is_err());
@@ -1570,7 +1729,8 @@ mod tests {
         fs::write(
             input.join("main.watt"),
             b"(module (func (result i32) i32.const 42))",
-        )?;
+        )
+        .expect("materialize capture fixture");
         let watch = VolumeWatch::open(&work, &profiles, 8 << 20, 1, 8 << 20)?;
         let spec = BuildCapture {
             worker: &worker,
@@ -1587,7 +1747,7 @@ mod tests {
         let mut plan = request();
         plan.plan = spec.plan()?;
         plan.leaf.plan = Some(plan.plan.digest()?);
-        for action in ["wait", "deny", "pass"] {
+        for action in ["wait", "deny", "pass", "capture"] {
             let (channel, mut gate) = UnixStream::pair()?;
             channel.set_nonblocking(true)?;
             if action != "wait" {
@@ -1605,6 +1765,14 @@ mod tests {
                     cancelled: cancelled.clone(),
                 }),
             };
+            if action == "capture" {
+                let other = Arc::new(AtomicBool::new(false));
+                assert!(spec.capture(&mut active, &other).is_err());
+                let received = spec.capture(&mut active, &cancelled)?;
+                assert_eq!(received.identity(), &plan.leaf);
+                assert_eq!(received.module.unwrap(), b"\0asm\x01\0\0\0");
+                continue;
+            }
             let mut samples = 0;
             let result = spec.capture_monitored(&mut active, &cancelled, || {
                 samples += 1;

@@ -1,6 +1,17 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
+// All transports must be able to acknowledge the same submission identity
+// before admission, regardless of the recipe or worker selected.
+pub(super) fn check_submission_reply(identity: &Identity) -> Result<()> {
+    let reply = serde_json::to_value(identity)?;
+    ensure!(
+        reply["version"] == 1 && reply["job"] == identity.job && !identity.job.is_empty(),
+        "invalid submission acknowledgement"
+    );
+    Ok(())
+}
+
 fn project() -> Result<(Scratch, Project)> {
     let dir = std::env::var_os("WATT_TEST_SCRATCH")
         .map(PathBuf::from)
@@ -189,11 +200,51 @@ fn materialization_checks_input_grant_and_stop_before_writing() -> Result<()> {
 #[test]
 fn cancellation_timeout_and_failed_build_leave_no_publishable_module() -> Result<()> {
     let (_cleanup, mut p) = project()?;
+    assert!(Project::open(
+        String::new(),
+        p.root.clone(),
+        p.storage.clone(),
+        p.output.clone(),
+        p.limits
+    )
+    .is_err());
+    let idle = admission::Available {
+        cpus: Default::default(),
+        memory: 0,
+        disk: 0,
+        tasks: 0,
+    };
+    p.advance_pending(&idle)?;
+    assert!(p.pending.is_none());
     let entry = Path::new("main.watt");
     let job = p.submit(Recipe::Build, entry)?;
     assert!(p.list(&job.job).is_err());
     assert_eq!(p.cancel(&job.job)?, Status::Cancelled);
     assert!(p.list(&job.job)?.is_empty());
+    // A panic is a worker failure even if a cancellation races the join.
+    let mut interrupted = Job {
+        receipt: Receipt {
+            identity: job.clone(),
+            status: Status::Running,
+            exit_code: None,
+            elapsed: Duration::ZERO,
+            queued_for: None,
+            error: None,
+        },
+        cancel: Arc::new(AtomicBool::new(true)),
+        worker: Some(std::thread::spawn(|| {
+            panic!("intentional test worker loss")
+        })),
+        products: Vec::new(),
+    };
+    interrupted.finish(false);
+    assert_eq!(interrupted.receipt.status, Status::Failed);
+    assert_eq!(
+        interrupted.receipt.error.as_deref(),
+        Some("local build worker stopped unexpectedly")
+    );
+    assert!(interrupted.receipt.exit_code.is_none());
+    assert!(interrupted.products.is_empty());
     let time = p.limits.time;
     p.limits.time = Duration::ZERO;
     let job = p.submit(Recipe::Test, entry)?;

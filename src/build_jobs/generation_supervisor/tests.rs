@@ -67,6 +67,17 @@ fn manager_rejects_timeout_oversized_output_nonzero_and_tool_replacement() -> Re
     let scratch = Scratch::new()?;
     let run = |tool: &Tool, ms| success(tool, &scratch.0, &[], Duration::from_millis(ms));
     let initial = scratch.tool("ctl", "printf 'complete'")?;
+    assert_eq!(
+        Tool::open(Path::new("ctl"), initial.digest())
+            .err()
+            .unwrap()
+            .to_string(),
+        "noncanonical supervisor tool"
+    );
+    assert_eq!(
+        run(&initial, 0).unwrap_err().to_string(),
+        "supervisor tool verification exceeded deadline"
+    );
     assert_eq!(run(&initial, 2000)?, "complete");
     assert!(run(&scratch.tool("failed", "printf 'complete'; exit 2")?, 2000).is_err());
     let mut long = "printf '".to_owned();
@@ -178,23 +189,58 @@ ControlGroup=/manager/{unit}",
     }
     fs::write(scratch.0.join("cgroup.events"), "populated 0\npopulated 1")?;
     assert!(populated(dir, manager.mount).is_err());
+    fs::write(scratch.0.join("cgroup.events"), "populated 2")?;
+    assert_eq!(
+        populated(dir, manager.mount).unwrap_err().to_string(),
+        "invalid cgroup populated state"
+    );
+    fs::write(
+        scratch.0.join("cgroup.events"),
+        vec![b'x'; CONTROL_OUTPUT as usize + 1],
+    )
+    .expect("create oversized cgroup control fixture");
+    assert_eq!(
+        populated(dir, manager.mount).unwrap_err().to_string(),
+        "cgroup metadata exceeded allowance"
+    );
+    assert_eq!(
+        populated(dir, manager.mount ^ 1).unwrap_err().to_string(),
+        "invalid cgroup control path"
+    );
+    fs::remove_file(scratch.0.join("cgroup.events"))?;
+    assert_eq!(
+        populated(dir, manager.mount).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
     Ok(())
 }
 
+#[derive(Default)]
 struct Approval {
+    recorded: Option<String>,
     saved: Option<LeafIdentity>,
     fail_at: &'static str,
+    cancel: bool,
+    launch_only: bool,
 }
 impl Authorization for Approval {
-    fn record_running(&mut self, _: &Prepared) -> Result<()> {
-        unreachable!()
+    fn record_running(&mut self, prepared: &Prepared) -> Result<()> {
+        BuildCapture::check_cancelled(&std::sync::atomic::AtomicBool::new(self.cancel))?;
+        assert!(self.recorded.replace(prepared.unit().to_owned()).is_none());
+        Ok(())
     }
     fn bind_leaf(&mut self, leaf: &LeafIdentity) -> Result<()> {
+        assert!(!self.launch_only, "unexpected binding after launch refusal");
+        assert_eq!(self.recorded.as_deref(), Some(leaf.unit.as_str()));
         require(self.fail_at != "persist", "cannot persist")?;
         self.saved = Some(leaf.clone());
         Ok(())
     }
     fn authorize_dispatch(&mut self, leaf: &LeafIdentity) -> Result<()> {
+        assert!(
+            !self.launch_only,
+            "unexpected dispatch after launch refusal"
+        );
         assert_eq!(self.saved.as_ref(), Some(leaf));
         require(self.fail_at != "revoke", "grant revoked")
     }
@@ -230,7 +276,9 @@ fn one_go_only_after_two_observations_and_exact_durable_binding() -> Result<()> 
         let mut approval = Approval {
             saved: None,
             fail_at,
+            ..Approval::default()
         };
+        approval.record_running(&active.prepared)?;
         let mut observations = 0;
         let result = dispatch(
             active,
@@ -267,14 +315,18 @@ fn recovery_needs_exact_bound_phase_and_refuses_a_vanished_generation() -> Resul
     let scratch = Scratch::new()?;
     let mut manager = scratch.manager()?;
     manager.manager_path = scratch.0.clone();
-    manager.systemctl = scratch.tool(
-        "ctl-check",
-        r#"printf 'unexpected' > "$XDG_RUNTIME_DIR/contacted"; exit 1"#,
-    )?;
-    manager.systemd_run = scratch.tool(
-        "run-check",
-        r#"printf 'unexpected' > "$XDG_RUNTIME_DIR/contacted"; exit 1"#,
-    )?;
+    manager.systemctl = scratch
+        .tool(
+            "ctl-check",
+            r#"printf 'unexpected' > "$XDG_RUNTIME_DIR/contacted"; exit 1"#,
+        )
+        .expect("pin recovery control sentinel");
+    manager.systemd_run = scratch
+        .tool(
+            "run-check",
+            r#"printf 'unexpected' > "$XDG_RUNTIME_DIR/contacted"; exit 1"#,
+        )
+        .expect("pin recovery launch sentinel");
     let gate = scratch.tool("gate", "exit 1")?;
     let worker = scratch.tool("compiler", "exit 1")?;
     let work = scratch.0.join("work");
@@ -286,7 +338,8 @@ fn recovery_needs_exact_bound_phase_and_refuses_a_vanished_generation() -> Resul
     fs::write(
         input.join("main.watt"),
         b"(module (func (result i32) i32.const 42))",
-    )?;
+    )
+    .expect("materialize recovery input");
     let build = BuildCapture {
         worker: &worker,
         entry: Path::new("main.watt"),
@@ -341,6 +394,220 @@ fn recovery_needs_exact_bound_phase_and_refuses_a_vanished_generation() -> Resul
     let missing = manager.retire_recovered(&recovered, &leaf, &gate, &build, |_, _| Ok(()));
     assert_eq!(missing.err().unwrap().kind(), io::ErrorKind::NotFound);
     assert!(!scratch.0.join("contacted").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn recovery_keeps_the_bound_claim_when_the_source_grant_or_live_gate_is_missing(
+) -> anyhow::Result<()> {
+    use crate::build_jobs::{
+        self, admission, journal, reserved, Identity, Project, Recipe, RecoveryStop,
+    };
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+
+    // Exercise the Project adapter with a real private journal and ledger.
+    // The test manager has no such generation. No job should start or stop.
+    let scratch = Scratch::new()?;
+    let make = |name: &str| -> Result<PathBuf> {
+        let path = scratch.0.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(path)
+    };
+    let mut manager = scratch.manager()?;
+    manager.manager_path = scratch.0.clone();
+    let sentinel = r#"printf 'unexpected' > "$XDG_RUNTIME_DIR/contacted"; exit 1"#;
+    manager.systemctl = scratch.tool("control", sentinel)?;
+    manager.systemd_run = scratch.tool("launch", sentinel)?;
+    let worker = scratch.tool("compiler", sentinel)?;
+    let pin = build_jobs::digest(worker.path())?;
+    let entry = Path::new("main.watt");
+    let source = make("source")?;
+    let original = "(module (func (result i32) i32.const 42))";
+    fs::write(source.join(entry), original)?;
+    let limits = build_jobs::Limits {
+        files: 1,
+        input_bytes: 4096,
+        output_bytes: 4096,
+        jobs: 1,
+        time: LIMITS.runtime,
+    };
+    let project = Project::open_reserved(
+        "recovery".into(),
+        source.clone(),
+        make("work")?,
+        make("output")?,
+        limits,
+        worker.path().to_owned(),
+        &pin,
+    )
+    .expect("open recovery project");
+    let allowed = rustix::thread::sched_getaffinity(None)?;
+    let cpus: std::collections::BTreeSet<u32> = (0..rustix::thread::CpuSet::MAX_CPU)
+        .filter(|&n| allowed.is_set(n))
+        .map(|n| n as u32)
+        .collect();
+    let memory = LIMITS.memory_bytes;
+    let tasks = LIMITS.tasks;
+    let disk = 1 << 20;
+    let ledger = scratch.0.join("ledger");
+    let budget = admission::Budget {
+        cpus: cpus.clone(),
+        memory,
+        tasks,
+        disk: disk * 2,
+        jobs: 1,
+    };
+    let pool = admission::Pool::initialize_new(&ledger, budget)?;
+    let policy =
+        reserved::Policy::new(pool.clone(), cpus.clone(), memory, disk, make("profiles")?)?
+            .tasks(tasks)
+            .enforce()?
+            .retained_products(make("products")?)?;
+    let root = make("journal")?;
+    let epoch = policy.journal_binding(&project)?;
+    let capacity = journal::Budget {
+        bytes: 131072,
+        jobs: 1,
+    };
+    let mut journal = journal::Journal::initialize(&root, epoch, capacity)?;
+    policy.bind_store(&journal)?;
+    let job = "bound";
+    let work = make("work/bound")?;
+    let profiles = make("profiles/bound")?;
+    let input = project.capture(entry)?;
+    let identity = Identity {
+        version: 1,
+        project: project.id.clone(),
+        job: job.into(),
+        recipe: Recipe::Build,
+        generation: journal.allocate_generation()?,
+        entry: input.entry.clone(),
+        snapshot: input.digest.clone(),
+        compiler_sha256: pin,
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        limits,
+        host_limits: project.host_limits.clone(),
+    };
+    let submitted = serde_json::to_vec(&identity)?;
+    let ticket = pool.submit(policy.recovery_claim(&project, job)?)?;
+    let binding = JobBinding {
+        generation: identity.generation,
+        submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+            .chain_update(&submitted)
+            .finalize()
+            .into(),
+        ticket: ticket.journal_digest(),
+    };
+    journal.queue(job, binding)?;
+    let available = admission::Available {
+        cpus,
+        memory,
+        tasks,
+        disk,
+    };
+    let lease = pool
+        .try_start_with(ticket, &available, Duration::from_secs(1), || {
+            journal.admitting(job, binding, submitted.clone())
+        })?
+        .expect("reserve the private test ticket");
+    let deadline = Instant::now() + limits.time;
+    build_jobs::materialize(
+        &work,
+        &input,
+        limits.input_bytes,
+        deadline,
+        &AtomicBool::new(false),
+    )
+    .expect("materialize the original snapshot");
+    let capture = BuildCapture {
+        worker: &worker,
+        entry,
+        work: &work,
+        profiles: &profiles,
+        snapshot: &input.digest,
+        files: limits.files,
+        input_limit: limits.input_bytes,
+        output_limit: limits.output_bytes,
+        deadline,
+        host_limits: identity.host_limits.worker_settings(),
+    };
+    let mut plan = manager.prepare(binding, LIMITS)?;
+    plan.plan = Some(capture.plan_digest()?);
+    let seal = manager.seal_build(&plan, &worker, &capture)?;
+    journal.plan_worker(job, &seal, submitted.clone())?;
+    let calls = Cell::new(0);
+    let denied = Cell::new(false);
+    let mut authorize = |observed: &Identity| -> anyhow::Result<()> {
+        assert_eq!(serde_json::to_vec(observed)?, submitted);
+        calls.set(calls.get() + 1);
+        anyhow::ensure!(!denied.get(), "recovery permission withdrawn");
+        Ok(())
+    };
+    let mut owner = RecoveryStop {
+        policy: &policy,
+        supervisor: &manager,
+        worker: &worker,
+        gate: &worker,
+        limits: LIMITS,
+        authorize_retirement: &mut authorize,
+    };
+    let refuse = |journal: &mut journal::Journal, owner: &mut RecoveryStop<'_>| {
+        project
+            .retire_bound_build(journal, job, binding, owner)
+            .err()
+            .expect("unverified retirement")
+            .to_string()
+    };
+    assert_eq!(
+        refuse(&mut journal, &mut owner),
+        "worker identity not durably bound"
+    );
+    let leaf = LeafIdentity {
+        binding,
+        unit: seal.unit.clone(),
+        invocation: "1".repeat(32),
+        cgroup: scratch.0.join(&seal.unit),
+        device: 1,
+        inode: 2,
+        mount: manager.mount,
+        gate_mount: manager.mount,
+        main_pid: std::process::id(),
+        plan: Some(seal.plan),
+    };
+    journal.bind_worker(job, &leaf)?;
+    drop(journal);
+    drop(lease);
+    let mut journal = journal::Journal::open(&root, epoch, capacity)?;
+    let before = fs::read(root.join("journal"))?;
+    let charged = fs::read(ledger.join("ledger"))?;
+    fs::write(source.join(entry), original.replace("42", "43"))?;
+    assert_eq!(refuse(&mut journal, &mut owner), "changed recovery source");
+    assert_eq!(calls.get(), 0);
+    fs::write(source.join(entry), original)?;
+    denied.set(true);
+    assert_eq!(
+        refuse(&mut journal, &mut owner),
+        "recovery permission withdrawn"
+    );
+    assert_eq!(calls.get(), 1);
+    denied.set(false);
+    let missing = project
+        .retire_bound_build(&mut journal, job, binding, &mut owner)
+        .err()
+        .expect("vanished gate accepted");
+    assert_eq!(
+        missing.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(journal.worker(job, binding)?, &leaf);
+    policy.confirm_build_claim(&project, job, binding.ticket)?;
+    assert_eq!(fs::read(root.join("journal"))?, before);
+    assert_eq!(fs::read(ledger.join("ledger"))?, charged);
+    assert!(!scratch.0.join("contacted").try_exists()?);
+    assert!(fs::read_dir(policy.retained_root()?)?.next().is_none());
     Ok(())
 }
 
@@ -401,9 +668,10 @@ impl Scratch {
         let mut manager = self.manager()?;
         fs::create_dir(&manager.manager_path)?;
         manager.manager_pin = pin_path(&manager.manager_path)?;
-        manager.systemctl = self.tool(
-            "manager-control",
-            r#"
+        manager.systemctl = self
+            .tool(
+                "manager-control",
+                r#"
 [ "$1" = --user ] || exit 3
 case "$2" in
     list-units)
@@ -415,13 +683,16 @@ case "$2" in
         printf '%s' "$3" > "$XDG_RUNTIME_DIR/stopped" ;;
     *) exit 4 ;;
 esac"#,
-        )?;
-        manager.systemd_run = self.tool(
-            "manager-launch",
-            r#"
+            )
+            .expect("pin test manager");
+        manager.systemd_run = self
+            .tool(
+                "manager-launch",
+                r#"
 printf '%s\n' "$@" > "$XDG_RUNTIME_DIR/launched"
 exit 5"#,
-        )?;
+            )
+            .expect("pin launch refusal");
         Ok(manager)
     }
 
@@ -456,26 +727,6 @@ exit 5"#,
 
 #[test]
 fn start_checks_ownership_limits_and_typed_cancellation_before_launch() -> Result<()> {
-    use std::sync::atomic::AtomicBool;
-    #[derive(Default)]
-    struct Grant {
-        recorded: Option<String>,
-        cancel: bool,
-    }
-    impl Authorization for Grant {
-        fn record_running(&mut self, prepared: &Prepared) -> Result<()> {
-            BuildCapture::check_cancelled(&AtomicBool::new(self.cancel))?;
-            self.recorded = Some(prepared.unit().to_owned());
-            Ok(())
-        }
-        fn bind_leaf(&mut self, _: &LeafIdentity) -> Result<()> {
-            unreachable!()
-        }
-        fn authorize_dispatch(&mut self, _: &LeafIdentity) -> Result<()> {
-            unreachable!()
-        }
-    }
-
     let scratch = Scratch::new()?;
     let manager = scratch.local_manager()?;
     let gate = scratch.tool("gate", "exit 1")?;
@@ -521,9 +772,12 @@ fn start_checks_ownership_limits_and_typed_cancellation_before_launch() -> Resul
     ] {
         assert!(timespan(invalid).is_err(), "{invalid}");
     }
-    let mut grant = Grant::default();
+    let mut grant = Approval {
+        launch_only: true,
+        ..Approval::default()
+    };
     let launch =
-        |plan, grant: &mut Grant| manager.start(plan, &gate, &scratch.0, grant).err().unwrap();
+        |plan, grant: &mut Approval| manager.start(plan, &gate, &scratch.0, grant).err().unwrap();
     assert_eq!(
         launch(prepared(), &mut grant).to_string(),
         "different supervisor generation"
@@ -546,6 +800,18 @@ fn start_checks_ownership_limits_and_typed_cancellation_before_launch() -> Resul
     )));
     assert!(grant.recorded.is_none());
     let log = scratch.0.join("launched");
+    assert!(!log.try_exists()?);
+    let mut changed = manager.prepare(BINDING, LIMITS)?;
+    changed.affinity.push_str(",invalid");
+    let mut withdrawn = Approval {
+        launch_only: true,
+        ..Approval::default()
+    };
+    assert_eq!(
+        launch(changed, &mut withdrawn).to_string(),
+        "worker root or CPU reservation changed before gate"
+    );
+    assert!(withdrawn.recorded.is_some() && withdrawn.saved.is_none());
     assert!(!log.try_exists()?);
     grant.cancel = false;
     let error = launch(manager.prepare(BINDING, LIMITS)?, &mut grant);
@@ -570,13 +836,60 @@ fn start_checks_ownership_limits_and_typed_cancellation_before_launch() -> Resul
 }
 
 #[test]
+fn operator_commands_require_a_deadline_and_the_original_runtime_directory() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let mut manager = scratch.manager()?;
+    manager.manager_path = scratch.0.clone();
+    manager.check_manager()?;
+    let plan = prepared();
+    assert_eq!(
+        manager.show(plan.unit()).unwrap_err().to_string(),
+        "systemd manager command failed"
+    );
+    assert_eq!(
+        manager.absent(plan.unit()).unwrap_err().to_string(),
+        "systemd manager command failed"
+    );
+    let leaf = scratch.local_leaf(&manager, &plan)?;
+    let pin = pin_path(&leaf.cgroup)?;
+    assert_eq!(
+        manager
+            .stop_verified(&leaf, &pin, plan.limits())
+            .err()
+            .unwrap()
+            .to_string(),
+        "systemd manager command failed"
+    );
+    assert!(populated(&pin, manager.mount)?);
+    let replacement = scratch.0.join("replacement");
+    fs::DirBuilder::new().mode(0o700).create(&replacement)?;
+    manager.runtime = replacement;
+    assert_eq!(
+        manager.check_manager().unwrap_err().to_string(),
+        "runtime directory replaced"
+    );
+    let denied = Supervisor::connect(
+        Trust::CooperativeUserManager,
+        manager.systemctl,
+        manager.systemd_run,
+        Duration::ZERO,
+    );
+    assert_eq!(
+        denied.err().unwrap().to_string(),
+        "missing supervisor command deadline"
+    );
+    Ok(())
+}
+
+#[test]
 fn gate_poll_rejects_timeout_short_identity_and_nonaffirmative_release() -> Result<()> {
     use std::net::Shutdown;
     let address = SocketAddr::from_abstract_name(
         fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
             .as_bytes(),
-    )?;
+    )
+    .expect("generated gate address");
     let listener = UnixListener::bind_addr(&address)?;
     assert_eq!(
         accept_gate(&listener, Duration::from_millis(15))
@@ -652,6 +965,40 @@ ControlGroup=/manager/{}
         plan.unit, leaf.invocation, plan.unit
     );
     let properties = scratch.0.join("props");
+    assert_eq!(
+        manager
+            .verify_leaf(&prepared(), &leaf, &dir)
+            .unwrap_err()
+            .to_string(),
+        "wrong supervisor generation"
+    );
+    assert_eq!(
+        gate_mount(leaf.main_pid, &leaf.cgroup, (leaf.device, leaf.inode ^ 1))
+            .unwrap_err()
+            .to_string(),
+        "gate cgroup identity or mount differs"
+    );
+    for (state, reason) in [
+        ("inactive", "worker not observed active"),
+        ("active", "worker leaf not populated on manager mount"),
+    ] {
+        fs::write(
+            &properties,
+            template.replace("ActiveState=active", &format!("ActiveState={state}")),
+        )
+        .expect("record manager state");
+        fs::write(leaf.cgroup.join("cgroup.events"), "populated 0")?;
+        let (channel, _other) = UnixStream::pair()?;
+        assert_eq!(
+            manager
+                .observe(prepared(), channel)
+                .err()
+                .unwrap()
+                .to_string(),
+            reason
+        );
+    }
+    fs::write(leaf.cgroup.join("cgroup.events"), "populated 1")?;
     let wrong = format!("MainPID={}\n", std::process::id() + 1);
     for (pid, reason) in [
         ("", "missing manager property"),
