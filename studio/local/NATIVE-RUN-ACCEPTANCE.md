@@ -1,6 +1,7 @@
 # WATT-133: proposed local native run admission and acceptance
 
-**Design only.** No production selection, endpoint or grant is enabled.
+**Acceptance in progress.** The internal local listener has an optional run
+adapter. An ordinary local launch and Sites retain the interpreter.
 The scoped fixture adapter at bf27a7b is evidence for supervision, not
 production authorization or runtime acceptance. WATT-142's locked native
 engine and the checks below are prerequisites to actual operator opt-in.
@@ -24,7 +25,9 @@ engine and the checks below are prerequisites to actual operator opt-in.
   scope: exact main, no arguments, compiler override, suite, coverage or
   alternate toolset. In shell.mjs::shell, select only a single trusted
   pure-run plan for a saved artifact (no temporary binaries, pending outputs,
-  dirty editor, alternate toolset, changes or other commands). Existing
+  dirty editor, alternate toolset, changes or other commands). An unused
+  compiler flag has no effect on a saved Wasm launch. A compiler override
+  that produced the input excludes the native adapter. Existing
   dirty-save behavior, dispatch and compute accounting stay in place.
   All read, compile, test, profile, WASI, replacement tool, write/commit and
   compound command paths remain existing.
@@ -67,6 +70,27 @@ shell, env, host grant or limit injection. Do not copy fixture-specific
 unsupported; no arbitrary new general language memory cap. The supervisor's
 allowlisted environment and one Rayon thread are part of the current scoped
 child; general native execution policy needs separate review.
+
+## Local run profiles
+
+The operator selects the native adapter and supplies its positive active-job
+and retained-receipt counts. They apply across the local listener. A full
+listener rejects new native admissions. It never retries a refused job in
+another engine. Old terminal receipts expire in completion order. If teardown
+cannot be confirmed the slot stays occupied even after receipt eviction.
+
+Selected runs include an `executionProfile` with engine, version, effective
+fuel and unit. The Wasmtime 48.0.12 ceiling is 1,000,000 fuel. Lower operator
+and host limits win. Wasmi 0.46.0 retains its 2,000,000 fuel budget. The units
+are specific to each engine. In the fixed countdown in
+[check-engine-fuel.mjs](check-engine-fuel.mjs), Wasmtime finishes 200,000
+iterations and exhausts its default fuel at 200,001. Wasmi finishes 999,998
+and exhausts its fuel at 999,999. These values apply to these bytes only.
+
+The local adapter reports `fuel_exhausted`, `wasm_trap`, `timeout`,
+`cancelled` or `host_error` in `errorCode` with a short message in `output`.
+Only confirmed process teardown permits a cancellation receipt. Stderr,
+operator paths and private identifiers stay on the host.
 
 ## Hard compatibility gate before enabling
 

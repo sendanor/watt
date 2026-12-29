@@ -89,7 +89,7 @@ const message = (e) =>
 
 const capped = () => json({ error: "Request limit reached. Try again later." }, 429);
 const compute = (name) => ["build", "check", "run", "test", "repl", "review", "query"].includes(name);
-async function mcp(body, env, owner, modules, writable, availableTools) {
+async function mcp(body, env, owner, modules, writable, availableTools, localRun) {
   const { id, method, params } = body;
   const respond = (result) => json({ jsonrpc: "2.0", id, result });
   const fail = (code, message) => json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
@@ -122,7 +122,7 @@ async function mcp(body, env, owner, modules, writable, availableTools) {
   try {
     if (!(await allowed(env.DB, owner, compute(tool.name) ? "compute" : "general")))
       return fail(-32029, "Request limit reached");
-    const result = await operate(env, owner, tool.name, args, modules, availableTools === localTools);
+    const result = await operate(env, owner, tool.name, args, modules, availableTools === localTools, localRun);
     return respond({
       content: [{ type: "text", text: JSON.stringify(result) }],
       structuredContent: result,
@@ -133,11 +133,11 @@ async function mcp(body, env, owner, modules, writable, availableTools) {
   }
 }
 
-async function browser(body, env, owner, modules, audience) {
+async function browser(body, env, owner, modules, audience, localRun) {
   const db = env.DB;
   const { action } = body;
   if (assistantActions.includes(action)) return assistant(env, owner, body);
-  if (action === "shell") return shell(env, owner, body, modules);
+  if (action === "shell") return shell(env, owner, body, modules, localRun);
   if (action === "download") return download(db, owner, body);
   if (action === "workspace") {
     const { revision, files, directories, artifacts = {}, toolset } = typeof body.focus === "string"
@@ -255,7 +255,7 @@ async function browser(body, env, owner, modules, audience) {
     );
     return { output };
   }
-  return operate(env, owner, action, body, modules);
+  return operate(env, owner, action, body, modules, false, localRun);
 }
 
 // Verify local isolation, denied capabilities and cancellation through both entry points.
@@ -323,6 +323,7 @@ export async function serve(request, env, modules, localIdentity) {
         modules,
         !external || connection.writable === 1,
         localIdentity === undefined ? tools : localTools,
+        localIdentity?.run,
       );
     if (
       !["forget", "disconnect", "erase"].includes(body.action) &&
@@ -335,7 +336,7 @@ export async function serve(request, env, modules, localIdentity) {
       ))
     )
       return capped();
-    return json(await browser(body, env, owner, modules, audience));
+    return json(await browser(body, env, owner, modules, audience, localIdentity?.run));
   } catch (e) {
     return json({ error: message(e) }, 400);
   }

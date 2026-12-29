@@ -1,7 +1,7 @@
 import { collectCounters, encodeProfile, profileDetails, readLocations } from "./pprof.mjs";
 import { candidate, evaluate, invoke, stripCustom } from "./wasm.mjs";
 import { dispatch, libraryCommand, tool, compiler as compileWith, encode, decode } from "./toolset.mjs";
-import { editablePath, snapshot, loadTools, loadSources, loadArtifacts, projectSources, commit, diskToken, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
+import { editablePath, snapshot, loadTools, loadSources, loadArtifacts, projectSources, commit, localMain, diskToken, parents, pathOf, DiskError, operate, maxSourceBytes, validateText } from "./disk.mjs";
 import { absolute, directory, entries, resolvePath, parent } from "./paths.mjs";
 import { indexSources } from "./index-sources.mjs";
 import { openMount, readMount, readMounted, replaceEntries } from "./mount.mjs";
@@ -30,7 +30,7 @@ function queryRecord(output) {
   return { edges, body: output.slice(end + 1) };
 }
 
-export async function shell(env, owner, body, modules) {
+export async function shell(env, owner, body, modules, localRun) {
   const { raw, cwd = "", current = "" } = body;
   requireInput(
     typeof raw === "string" && !/[\r\n\0]/.test(raw) && utf8.encode(raw).length < 3584,
@@ -824,7 +824,15 @@ export async function shell(env, owner, body, modules) {
           );
           testOrigin = undefined;
         } else {
-          result.output = invoke(modules.runtime, binary(path), undefined, args.slice(1));
+          const bytes = binary(path);
+          // The shell omits an unused compiler flag for an existing module.
+          // A real compilation has a separate launch and a temporary output.
+          if (mode === 1 && calls.length === 1 && !changed && !pending.size &&
+              (args.length === 1 || (args.length === 2 && args[1] === "main"))) {
+            const selected = await localMain(localRun, owner, disk, bytes);
+            if (selected) return { revision, ...selected };
+          }
+          result.output = invoke(modules.runtime, bytes, undefined, args.slice(1));
         }
         result.passed = !/^Error:|^FAIL /m.test(result.output);
       }

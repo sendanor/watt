@@ -17,10 +17,19 @@ function sameActor(start, current, writesWorkspace) {
     current.key === start.key && current.grantId === start.grantId && (!writesWorkspace || current.writable);
 }
 
-// Internal entry point for a future local job handler. Requests come from
+// Private registry for local jobs. Requests come from
 // the local ingress. Neither a request body nor an identity header can
 // choose the starting principal, snapshot or job identifier.
-export function localJobs({ origin, auth, database, env: { DB } }) {
+export function localJobs({ origin, auth, database, env: { DB } }, limits) {
+  const bounded = limits !== undefined;
+  const activeLimit = limits?.active, retainedLimit = limits?.retained;
+  if (bounded && (!limits || !Object.hasOwn(limits, "active") || !Object.hasOwn(limits, "retained") ||
+      ![activeLimit, retainedLimit].every(n => Number.isSafeInteger(n) && n > 0)))
+    throw Error("Invalid native job limits");
+  // One registry serves all credentials. Track terminal IDs in completion
+  // order independently of live jobs, which must never be evicted.
+  let active = 0;
+  const terminal = new Set();
   const jobs = new Map();
   // Indexed disks keep the head apart from file and artifact payloads.
   const head = database.prepare(`SELECT revision,
@@ -70,10 +79,10 @@ export function localJobs({ origin, auth, database, env: { DB } }) {
     return { kind: "session", owner: session.owner, key: session.hash, writable: true };
   }
 
-  async function authorized(request, id) {
-    const current = await actor(request);
+  function authorized(current, id) {
     const record = jobs.get(id);
-    return record && sameActor(record.start, current, record.writesWorkspace) ? record : null;
+    return record && sameActor(record.start, current, record.writesWorkspace) &&
+      credentialIsLive(record.start, record.writesWorkspace) ? record : null;
   }
 
   function publicationError(record) {
@@ -113,22 +122,41 @@ export function localJobs({ origin, auth, database, env: { DB } }) {
   }
 
   return {
-    async start(request, { revision, writesWorkspace = false, stopAndReap, canPublish }) {
+    async start(request, { revision, writesWorkspace = false, stopAndReap, canPublish, expectedOwner }, stamp) {
       const start = await actor(request);
-      if (!start || (writesWorkspace && !start.writable)) return null;
+      // Only the original two-argument fixture may capture a head here.
+      // Compare the selected head and reserve capacity without another await.
+      const pinned = bounded || arguments.length > 2;
+      if (!start || (expectedOwner !== undefined && start.owner !== expectedOwner) ||
+          (writesWorkspace && !start.writable) || !credentialIsLive(start, writesWorkspace) ||
+          (bounded && active >= activeLimit) ||
+          (pinned && (request.signal.aborted || typeof stamp !== "string" || !stamp))) return null;
       const snapshot = workspacePin(head, start.owner);
-      if (revision !== snapshot.revision) return null;
+      if (revision !== snapshot.revision || (pinned && snapshot.identity !== "stamp:" + stamp)) return null;
       let jobId;
       do { jobId = randomBytes(32).toString("hex"); } while (jobs.has(jobId));
       if (writesWorkspace && typeof canPublish !== "function") throw Error("Missing native publication guard");
       const job = nativeJob(jobId, stopAndReap, canPublish);
       const record = { start, snapshot, writesWorkspace, job, initiatingSignal: request.signal };
       jobs.set(jobId, record);
-      void job.result.then(() => { record.initiatingSignal = undefined; });
+      if (bounded) active++;
+      void job.result.then(receipt => {
+        record.initiatingSignal = undefined;
+        if (!bounded) return;
+        // Even after receipt eviction, an unconfirmed worker still owns a slot.
+        if (receipt.reason !== "teardown_unconfirmed") active--;
+        terminal.add(jobId);
+        if (terminal.size > retainedLimit) {
+          const oldest = terminal.values().next().value;
+          terminal.delete(oldest);
+          jobs.delete(oldest);
+        }
+      });
       // Only the trusted caller receives these control handles. Public
       // cancellation still goes through authorized() for this exact actor.
       function completeResult(output) {
         if (job.status().status !== "pending") return job.result;
+        if (pinned && record.initiatingSignal.aborted) return job.cancel();
         if (!credentialIsLive(start, false)) return job.fail("authorization_changed");
         if (!matchesHead(record)) return job.fail("stale_workspace");
         return job.completeResult(snapshot.revision, output);
@@ -155,13 +183,13 @@ export function localJobs({ origin, auth, database, env: { DB } }) {
         publishWorkspace: writesWorkspace ? publishWorkspace : undefined });
     },
     async status(request, id) {
-      return (await authorized(request, id))?.job.status() ?? null;
+      return authorized(await actor(request), id)?.job.status() ?? null;
     },
     async cancel(request, id) {
-      return (await authorized(request, id))?.job.cancel() ?? null;
+      return authorized(await actor(request), id)?.job.cancel() ?? null;
     },
     async publication(request, id) {
-      const record = await authorized(request, id);
+      const record = authorized(await actor(request), id);
       return record?.writesWorkspace ? publicationFor(record) : null;
     },
   };

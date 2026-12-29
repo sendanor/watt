@@ -21,7 +21,15 @@ function hostLimits() {
   return env;
 }
 
-// Wrap the host's fixture adapter once, including runners that construct a
+// Tighten, never widen, the operator's pure-run budget. Capture it at
+// setup and check again after admission in case the host lowered it.
+export function nativeFuel(fuel, limits = hostLimits()) {
+  if (!Number.isInteger(fuel) || fuel < 1 || fuel > 1_000_000)
+    throw Error("Invalid native run fuel");
+  return Math.min(fuel, Number(limits.WATT_RUN_FUEL ?? fuel));
+}
+
+// Wrap the host's trusted adapter once, including runners that construct a
 // fresh supervisor for each private directory. No credential or PID lookup
 // is needed to stop only this adapter's own admitted jobs. Await shutdown
 // before closing the registry's database. False means teardown was uncertain.
@@ -43,11 +51,12 @@ export function supervisedAdapter(adapter) {
   }
 
   return Object.freeze({
+    ...(adapter.profile ? { profile: adapter.profile } : {}),
     select: (path, body) => adapter.select(path, body),
-    start(scope, request, revision) {
+    start(scope, ...args) {
       const owned = {
-        start: (candidate, options) => enter(async () => {
-          const job = await scope.start(candidate, options);
+        start: (...admission) => enter(async () => {
+          const job = await scope.start(...admission);
           if (!job) return null;
           active.add(job);
           job.result.then(receipt => {
@@ -59,7 +68,7 @@ export function supervisedAdapter(adapter) {
           return job;
         }),
       };
-      return enter(() => adapter.start(owned, request, revision));
+      return enter(() => adapter.start(owned, ...args));
     },
     shutdown() {
       if (!draining) {
@@ -77,7 +86,8 @@ export function supervisedAdapter(adapter) {
 // Its private control pipe stays open through execution. No new public ABI.
 // inspect must synchronously verify the exact bounded response after close.
 // A result-only job returns verified UTF-8 stdout without a workspace batch.
-export function localSupervisor({ executable, args, ticket, cwd, timeoutMs, outputBytes, inspect, writesWorkspace = true }) {
+export function localSupervisor({ executable, args, ticket, cwd, timeoutMs, outputBytes, inspect,
+  writesWorkspace = true, fuel, beforeSpawn, classifyFailure }) {
   const c0 = ticket === null;
   if (!isAbsolute(executable) || !Array.isArray(args) || args.some(arg => typeof arg !== "string") ||
       (c0 ? (writesWorkspace || !isAbsolute(cwd) || args.length !== 2 ||
@@ -90,6 +100,7 @@ export function localSupervisor({ executable, args, ticket, cwd, timeoutMs, outp
     throw Error("Invalid native supervisor configuration");
   const argv = [...args];
   const env = hostLimits();
+  if (fuel !== undefined) fuel = nativeFuel(fuel, env);
   const budget = Math.min(timeoutMs, Number(env.WATT_COMMAND_TIMEOUT_MS ?? timeoutMs));
   env.WATT_COMMAND_TIMEOUT_MS = String(budget);
 
@@ -148,7 +159,10 @@ export function localSupervisor({ executable, args, ticket, cwd, timeoutMs, outp
       noChild();
     } else {
       try {
-        child = spawn(executable, argv, { cwd, stdio: [c0 ? "ignore" : "pipe", "pipe", "pipe"], env, shell: false });
+        if (fuel !== undefined) env.WATT_RUN_FUEL = String(nativeFuel(fuel));
+        if (beforeSpawn && beforeSpawn() !== true) throw Error("Native preflight failed");
+        if (expired()) noChild();
+        else child = spawn(executable, argv, { cwd, stdio: [c0 ? "ignore" : "pipe", "pipe", "pipe"], env, shell: false });
       } catch {
         noChild();
         failed();
@@ -179,8 +193,13 @@ export function localSupervisor({ executable, args, ticket, cwd, timeoutMs, outp
         closed.resolve(Object.freeze({ confirmed, pid, code, signal }));
         progress.resolve(false);
         if (job.signal.aborted || expired()) return;
-        if (!confirmed || !exit || code !== 0 || signal !== null) return failed();
+        if (!confirmed || !exit || signal !== null) return failed();
         try {
+          if (code !== 0) {
+            if (code === 2 && !stdout.length && classifyFailure)
+              return job.fail(classifyFailure(Buffer.concat(stderr), env.WATT_RUN_FUEL));
+            return failed();
+          }
           const out = Buffer.concat(stdout);
           // Keep the accepted output independent from the inspector's input.
           const output = writesWorkspace ? undefined : new TextDecoder("utf-8", { fatal: true }).decode(out);
@@ -201,6 +220,7 @@ export function localSupervisor({ executable, args, ticket, cwd, timeoutMs, outp
 
     // Private evidence for the host. A progress marker is never a verdict.
     return Object.freeze({ jobId: job.jobId, signal: job.signal, result: job.result, pid: child?.pid ?? null,
+      ...(fuel !== undefined && { fuel: Number(env.WATT_RUN_FUEL ?? fuel) }),
       progress: progress.promise, closed: closed.promise, ready: ready.promise });
   };
 }

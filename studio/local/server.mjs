@@ -12,6 +12,7 @@ import { d1, openDatabase } from "./database.mjs";
 import { initOwner, localAuth } from "./auth.mjs";
 import { localHandler } from "./handler.mjs";
 import { localJobService } from "./job-service.mjs";
+import { nativeService } from "./native-service.mjs";
 import { privateDirectory, privateFile, readPrivateFile, secureAncestors } from "./ui/paths.mjs";
 import { checkInputs, inventory, sameInventory, sha, stageFile } from "./ui/integrity.mjs";
 // TODO WATT-133 Gate native local execution on host controls and the fixed-memory worker proof.
@@ -99,7 +100,7 @@ export function loadStage(path, revision = cleanCheckout(root)) {
       assets["library.json"]?.sha256 !== manifest.files["public/library.json"])
     throw Error("Local UI receipt, inventory or catalog mismatch");
   // Only serve the verified asset set and validate bytes again on read.
-  return { modules, publicRoot, stage: dir, assets };
+  return { modules, publicRoot, stage: dir, assets, wattSha256: manifest.watt_sha256 };
 }
 
 // Bridge Node HTTP streams to Fetch Request/Response without reading an
@@ -108,6 +109,9 @@ export function listener(context) {
   const { jobAdapter } = context;
   if (jobAdapter && (typeof jobAdapter.select !== "function" || typeof jobAdapter.start !== "function"))
     throw Error("Invalid local job fixture adapter");
+  if (context.nativeConfig !== undefined && (jobAdapter || context.service))
+    throw Error("Select only one local execution adapter");
+  const native = context.nativeConfig === undefined ? undefined : nativeService(context);
   let jobOrigin, jobService;
   const server = createServer({ maxHeaderSize: 16384, requestTimeout: 30_000 }, async (incoming, outgoing) => {
     try {
@@ -139,7 +143,7 @@ export function listener(context) {
         jobOrigin = origin;
       }
       const response = await localHandler({ ...context, env, origin,
-        service: jobService ?? context.service })(request);
+        service: native?.service ?? jobService ?? context.service })(request);
       if (outgoing.destroyed) {
         await response.body?.cancel();
         return;
@@ -156,6 +160,7 @@ export function listener(context) {
       else outgoing.destroy();
     }
   });
+  server.shutdownJobs = () => native?.shutdown() ?? Promise.resolve(true);
   return server;
 }
 

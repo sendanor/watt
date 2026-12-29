@@ -444,7 +444,16 @@ export async function projectSources(disk, modules, roots, root = "", buffer) {
   return sources;
 }
 
-export async function operate(env, owner, name, args, modules, localMcp = false) {
+// The local host can select a pure call only from an already authorized,
+// revision-pinned disk. No stamp, executable or capability comes from JSON.
+// Only a declined selection may continue to the existing interpreter.
+export function localMain(run, owner, disk, bytes) {
+  const state = states.get(disk);
+  if (!run || disk.toolset || !state?.head.stamp || state.owner !== owner || bytes.length + 4 > 1048576) return;
+  return run(owner, disk.revision, state.head.stamp, bytes);
+}
+
+export async function operate(env, owner, name, args, modules, localMcp = false, localRun) {
   const selection = ["read_source", "review", "query", "move_source", "copy_source"].includes(name)
     ? [editablePath(args.path)] : [];
   const disk = await snapshot(env.DB, owner, selection);
@@ -588,6 +597,10 @@ export async function operate(env, owner, name, args, modules, localMcp = false)
         bytes: binary.length,
         wasm: btoa(Array.from(binary, (v) => String.fromCharCode(v)).join("")),
       };
+    if (name === "run" && !program && command === "main" && !suite && args.coverage === undefined) {
+      const selected = await localMain(localRun, owner, disk, binary);
+      if (selected) return { revision, path, ...selected };
+    }
     const measure = () => cover(modules, disk.toolset, inputs, path, override);
     const output = invoke(modules.runtime, binary, suite, command, args.coverage ? measure() : undefined, measure, origin);
     return { revision, path, output, passed: !/^Error:|^FAIL /m.test(output) };
