@@ -6692,3 +6692,202 @@ test("local MCP check and build match the shell's saved type diagnostic", async 
   assert.ok((await call("build")).structuredContent.bytes > 0);
   assert.equal((await snapshot(env.DB, owner)).revision, 3);
 });
+
+test("Studio binds C0 fixed and mixed benchmark wrappers before invoking any case", async t => {
+  const owner = "fixed-bench";
+  const temp = mkdtempSync(resolve(tmpdir(), "studio-fixed-"));
+  const cli = resolve(process.env.WATT || "target/debug/watt");
+  const source = read("tests/measurement-args.wat.txt", "utf8").replace("(module",
+    '(module (func (export "id") (param i32) (result i32) local.get 0)');
+  const cases = '(interface $Api (func $sum (param i32 i32) (result i64))' +
+    '(func $echo (param i32 i64 f32 f64 v128) (result i32 i64 f32 f64 v128))' +
+    '(func $advance (param i64) (result i64)) (func $discard (param i32))' +
+    '(func $id (param i32) (result i32)))' +
+    '(benchmark-suite $B (target $Api)' +
+    '(benchmark $sum "signed" (args 42 -1) (expect 41))' +
+    '(benchmark $echo "bits" (args -1 -1 -0.0 -nan:0x8000000000001 (v128.const i32x4 1 2 -1 0x03020100))' +
+    '(expect -1 -1 -0.0 -nan:0x8000000000001 (v128.const i64x2 0x200000001 0x03020100ffffffff)))' +
+    '(benchmark $advance "order" (args 1)) (benchmark $discard "empty" (args 9) (expect))' +
+    '(benchmark $id "scalar" (args 4) (expect 4) (range -1 -1)))';
+  const build = (text, name) => compile(modules.compiler, { [name]: text }, name);
+  function emit(text) {
+    writeFileSync(resolve(temp, "suite.watt"), text);
+    execFileSync(cli, ["bench", "suite.watt", "--emit-wasm", "-o", "suite.wasm"], { cwd: temp });
+    return read(resolve(temp, "suite.wasm"));
+  }
+  let mixed, sum, empty, warm, wide;
+  try {
+    mixed = emit(cases);
+    sum = emit(read("tests/measurement-bench.wat.txt"));
+    wide = emit(read("tests/measurement-bench.wat.txt", "utf8")
+      .replace("(args 42 -1) (expect 41)", "(args 0x80000000 -2147483646) (expect -4294967294)"));
+    warm = emit('(interface $I (func $advance (param i64) (result i64)))' +
+      '(benchmark-suite $B (target $I) (benchmark $advance "warm" (args 1) (expect 1)))');
+    empty = emit('(interface $I (func $discard (param i32)))' +
+      '(benchmark-suite $B (target $I) (benchmark $discard "zero" (args 1) (expect)))');
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+  const bad = source.replace("(i64.add", "unreachable (i64.add").replaceAll("i64 f32 f64", "i64 i32 f64");
+  const artifacts = { "mixed.wasm": encode(mixed), "sum.wasm": encode(sum), "empty.wasm": encode(empty),
+    "warm.wasm": encode(warm),
+    "forged.wasm": encode(Buffer.concat([mixed, Buffer.from([0, 1, 0])])),
+    "wrong.wasm": encode(build(bad, "wrong.wat")), "values.wasm": encode(build(source, "values.wat")) };
+  await commit(env.DB, owner, { revision: 0, directories: [], files: {}, artifacts });
+  const cmd = (raw, revision = 2) => post({ action: "shell", raw, revision }, owner);
+  let clock = 0, stop = Infinity;
+  t.mock.method(performance, "now", () => Math.min(++clock, stop));
+  const options = " --target values.wasm --iterations 2 --samples 2";
+  const mixedRun = "bench mixed.wasm" + options;
+  const first = await cmd(mixedRun + " --json --report row.json", 1);
+  assert.equal(first.revision, 2, first.error);
+  const old = await snapshot(env.DB, owner);
+  const report = JSON.parse(first.output);
+  assert.equal(Buffer.from(old.artifacts["row.json"], "base64").toString(), first.output);
+  assert.equal(report.format, "watt.bench.v2");
+  assert.equal(report.environment.generator, "lcg64-v1+fixed-v2");
+  assert.equal(report.harness_sha256, createHash("sha256").update(mixed).digest("hex"));
+  const [signed, echo, order, zero, scalar] = report.runtime;
+  assert.deepEqual(signed.result, ["0x0000000000000029"]);
+  const bits = ["0xffffffff", "0xffffffffffffffff", "0x80000000", "0xfff8000000000001",
+    "0x03020100ffffffff0000000200000001"];
+  assert.deepEqual(echo.result, bits);
+  assert.deepEqual(echo.results, [bits, bits, bits, bits]);
+  assert.deepEqual(order.result, ["0x0000000000000001"]);
+  assert.deepEqual(order.results, [34, 35, 36, 37].map(n => ["0x" + n.toString(16).padStart(16, "0")]));
+  assert.deepEqual(zero.results, [[], [], [], []]);
+  assert.equal(zero.checksum, 0);
+  assert.equal(scalar.result, 4);
+  assert.equal(scalar.checksum, -30784);
+  assert.equal(scalar.results, undefined);
+  const checked = "bench --recheck row.json --max-ns ";
+  assert.equal((await cmd(checked + "500001")).passed, true);
+  assert.equal((await cmd(checked + "500000 --report prior.json")).passed, false);
+  assert.match((await cmd("bench sum.wasm" + options)).output, /signed result=\[0x0000000000000029\]/);
+  assert.match((await cmd(mixedRun + " --baseline row.json")).output, /ENVIRONMENT_CHANGED_OR_UNKNOWN/);
+  assert.equal((await cmd(mixedRun + " --max-ns 500000 --report row.json")).passed, false);
+  for (const [command, error] of [
+    ["bench mixed.wasm --target wrong.wasm", /Incompatible benchmark signature/],
+    ["bench warm.wasm" + options, /Unexpected benchmark result bits/],
+    ["bench forged.wasm" + options, /does not match declarations/],
+    ["bench empty.wasm --target values.wasm --iterations 1000000 --samples 1", /report limit/],
+    ["bench mixed.wasm --target values.wasm --iterations 100000 --samples 1", /report limit/],
+  ]) assert.match((await cmd(command + " --report row.json")).error, error);
+  const wrapped = ["bench", "", "mixed.wasm", "values.wasm", "", "4294967297", "1", "42",
+    "", "text", "", "", "", "", ""];
+  await assert.rejects(benchmark(modules, { files: {} }, wrapped, x => x,
+    x => Buffer.from(artifacts[x], "base64")), /Invalid fixed benchmark parameters/);
+  // Raw JSON fits the report bound. Its base64 disk representation
+  // cannot fit next to these sources even if row.json is replaced.
+  const tight = "fixed-bench-quota";
+  const fill = ";".repeat(900000);
+  await commit(env.DB, tight, { revision: 0, directories: [],
+    files: { "one.wat": fill, "two.wat": fill }, artifacts: { ...old.artifacts } });
+  const prior = await snapshot(env.DB, tight);
+  const atLimit = raw => post({ action: "shell", raw, revision: 1 }, tight);
+  const request = "bench sum.wasm --target values.wasm --iterations 8000 --samples 1 --json";
+  const stream = await atLimit(request);
+  assert.equal(stream.passed, true, stream.error);
+  assert.equal(stream.revision, 1);
+  assert.ok(Buffer.byteLength(stream.output) < 2000000);
+  assert.ok(2 * fill.length + Buffer.from(stream.output).toString("base64").length > 2000000);
+  const emitted = JSON.parse(stream.output);
+  assert.equal(emitted.format, "watt.bench.v2");
+  assert.equal(emitted.runtime[0].results.length, 8000);
+  assert.deepEqual(emitted.runtime[0].results.at(-1), signed.result);
+  const denied = await atLimit(request + " --report row.json");
+  assert.match(denied.error, /Disk limit exceeded/);
+  assert.equal(denied.output, undefined);
+  assert.deepEqual(await snapshot(env.DB, tight), prior);
+  assert.equal(prior.artifacts["row.json"], old.artifacts["row.json"]);
+
+  // Six signed i64 results, folded byte-by-byte in little-endian order.
+  // Both adjacent checksums round to the same binary64 value. Mutate the
+  // raw token only, never reserialize the report through a JS number.
+  const precision = "fixed-bench-precision";
+  await commit(env.DB, precision, { revision: 0, directories: [], files: {},
+    artifacts: { "wide.wasm": encode(wide), "values.wasm": artifacts["values.wasm"] } });
+  const wideRun = "bench wide.wasm --target values.wasm --iterations 3 --samples 2";
+  const probe = (raw, revision) => post({ action: "shell", raw, revision }, precision);
+  const measured = await probe(wideRun + " --json --report row.json", 1);
+  assert.equal(measured.revision, 2, measured.error);
+  const validRow = await snapshot(env.DB, precision);
+  const saved = Buffer.from(validRow.artifacts["row.json"], "base64").toString();
+  assert.equal(saved, measured.output);
+  const checksum = -6774391780431280396n;
+  const token = '"checksum":' + checksum;
+  assert.ok(saved.includes(token + ","));
+  const exact = text => JSON.parse(text, (key, value, {source}) =>
+    key === "checksum" ? BigInt(source) : value).runtime[0];
+  const row = exact(saved);
+  assert.equal(row.checksum, checksum);
+  assert.deepEqual(row.results, Array(6).fill(["0xffffffff00000002"]));
+  const corrupted = {};
+  for (const [file, delta] of [["lower.json", -1n], ["upper.json", 1n]]) {
+    const changed = checksum + delta;
+    assert.equal(Number(checksum), Number(changed));
+    corrupted[file] = encode(new TextEncoder().encode(saved.replace(token, '"checksum":' + changed)));
+  }
+  await commit(env.DB, precision, { ...validRow, artifacts: { ...validRow.artifacts, ...corrupted } });
+  const original = await snapshot(env.DB, precision);
+  for (const command of [file => "bench --recheck " + file + " --max-ns 1000000000",
+    file => wideRun + " --baseline " + file]) {
+    const ok = await probe(command("row.json") + " --json", original.revision);
+    assert.equal(ok.passed, true, ok.error);
+    assert.equal(exact(ok.output).checksum, checksum);
+    for (const file of Object.keys(corrupted)) {
+      const rejected = await probe(command(file) + " --json --report row.json", original.revision);
+      assert.match(rejected.error, /Invalid benchmark checksum/);
+      assert.equal(rejected.output, undefined);
+      assert.deepEqual(await snapshot(env.DB, precision), original);
+    }
+  }
+
+  // One sample of 26,215 echo calls fills a 1 MiB span (40 bytes/row)
+  // and a one-row tail. Let sum and the first echo span advance, then
+  // stop on the tail. A later case must not be needed to detect this.
+  stop = clock + 4;
+  const split = await cmd("bench mixed.wasm --target values.wasm --iterations 26215 --samples 1");
+  assert.equal(split.error, "Benchmark clock did not advance.");
+  assert.equal(clock - stop, 2);
+
+  // Advance through all four fixed cases. Only the final scalar case
+  // has a stopped clock. No threshold is needed to reject that report.
+  stop = clock + 2 * report.workload.samples * (report.runtime.length - 1);
+  assert.equal((await cmd(mixedRun + " --report row.json")).error, "Benchmark clock did not advance.");
+  assert.equal(clock - stop, 2 * report.workload.samples);
+  assert.deepEqual(await snapshot(env.DB, owner), old);
+  assert.match((await cmd("bench sum.wasm" + options + " --report row.json")).error, /clock did not advance/);
+  assert.deepEqual(await snapshot(env.DB, owner), old);
+
+  // Exercise an untrusted shell request directly, without the bundled
+  // parser screening the proposed threshold first.
+  const inspect = (text, limit = "1") => benchmark(modules,
+    { artifacts: { "row.json": encode(new TextEncoder().encode(text)) } },
+    ["bench", "", "", "", "", "1000", "7", "42", limit, "json", "", "", "", "row.json", ""],
+    x => x);
+  for (const limit of ["", "-1", "18446744073709551616", "18446744073710051617"])
+    await assert.rejects(inspect(first.output, limit), /Invalid fixed benchmark parameters/);
+  assert.equal((await inspect(first.output, "0")).passed, false);
+  const largest = await inspect(first.output, "18446744073709551615");
+  assert.equal(largest.passed, true);
+  assert.match(largest.json, /"max_ns":18446744073709551615/);
+  const changed = edit => {
+    const data = JSON.parse(first.output, (key, value, {source}) =>
+      key === "checksum" ? JSON.rawJSON(source) : value);
+    edit(data);
+    return inspect(JSON.stringify(data));
+  };
+  await assert.rejects(changed(r => { r.runtime[2].results.pop(); }), /result count/);
+  await assert.rejects(changed(r => { r.runtime[0].results[1][0] = "0x0000000000000028"; }), /result\./);
+  await assert.rejects(changed(r => { r.runtime[2].checksum = 0; }), /checksum/);
+  await assert.rejects(changed(r => { r.workload.cases[0].args[1] = "0xFFFFffff"; }), /metadata/);
+  await assert.rejects(changed(r => { delete r.format; }), /format/);
+});
+
+import { checkReportSize } from "./site/worker/benchmark-v2.mjs";
+test("Studio's fixed benchmark report allowance counts UTF-8 bytes", () => {
+  const full = '"' + "λ".repeat(999999) + '"';
+  checkReportSize(full);
+  assert.throws(() => checkReportSize(full + " "), /report limit/);
+});
