@@ -542,7 +542,11 @@ impl Broker {
                         status,
                     })?;
                 }
-                let status = p.cancel(&job)?;
+                let status = if p.reservations.contains_key(&job) {
+                    p.request_reserved_cancel(&job)?
+                } else {
+                    p.cancel(&job)?
+                };
                 Response::Cancel { job, status }
             }
             Request::Result { job } => {

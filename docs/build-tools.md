@@ -545,6 +545,15 @@ requires all reservations retired. They join only finished workers and retry
 durable release without a client poll or extra read/cancellation grants. A
 standalone project performs a bounded retry for its own reservation before its
 next submission. The private service also advances maintenance while clients are idle.
+Reserved broker cancellation signals the live worker and reports the existing
+unconfirmed outcome without joining it on the socket event loop. The host
+maintenance/status path joins only a finished worker and retries the same
+durable lease. A child exit without actual EOF on both output pipes is not
+reap evidence: bounded nonblocking drains stop after the deadline/grace,
+preserve the reservation and suppress terminal publication. Discarding excess
+or cancelled output is not counted as EOF. The legacy unreserved worker path
+keeps its existing behavior and exclusion.
+
 Terminal receipts, artifact reads and publication remain blocked until the
 lease is durably retired. Profiles are kept separately for the trusted operator;
 this pilot does not yet turn them into authenticated coverage receipts. A denied
@@ -579,3 +588,27 @@ Local and remote installation continue to revalidate before publishing; the
 wire protocol and remote client verification are unchanged. This scope is
 in-process immutable lifetime only, not durable artifact storage or a remote
 streaming protocol; persistence across service restart remains separate.
+
+
+### Required external worker containment (operator contract; not implemented)
+
+Direct child wait and actual pipe EOF are necessary, not sufficient, for a
+complete process-tree proof. A descendant can close both pipes or escape its
+process group. The private socket pilot must not be used to replace developer
+run locks on the strength of these checks alone. Do not rely on PID reuse-prone
+signals, a process-group broadcast, an apparent empty pipe or a fixed sleep
+as proof of whole-tree retirement.
+
+A supported production launcher needs one independently identified,
+non-delegated cgroup2 worker service leaf with the configured CPU set and
+memory/PID ceilings enforced by its trusted supervisor outside the leaf.
+Scratch/profile storage needs a verified quota or distinct reserved volume.
+Unprivileged work must not be able to migrate processes out of that leaf.
+The supervisor must retain exact ledger epoch/ticket, service/process identity
+and resource roots. On loss or cancellation it must stop the contained tree
+within the configured deadline, verify it is empty and reap owned children,
+verify output closure and profile completion, preserve failure evidence and
+only then permit explicit durable lease retirement. An uncertain or
+unavailable controller keeps the reservation; it does not clean or overwrite
+a potentially live scratch directory. The current service shutdown still
+joins outstanding workers and needs this bounded external reaper.

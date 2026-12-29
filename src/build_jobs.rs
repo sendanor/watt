@@ -231,10 +231,12 @@ impl Job {
         let Some(worker) = self.worker.take() else {
             return;
         };
-        let cancelled = cancel && !worker.is_finished();
-        if cancelled {
+        if cancel && !worker.is_finished() {
             self.cancel.store(true, Ordering::Release);
         }
+        // A reserved socket request may have signalled asynchronously.
+        // Preserve the same cancelled-vs-failed classification on reap.
+        let cancelled = self.cancel.load(Ordering::Acquire);
         let receipt = &mut self.receipt;
         let (elapsed, outcome) = worker.join().unwrap_or_else(|_| {
             (
@@ -855,6 +857,26 @@ impl Project {
         // Only a failure after addressing a real job can be ambiguous.
         // Leave the exact lease and the original cause for host maintenance.
         self.settle_reservation(id).context(Unconfirmed::Cancel)?;
+        Ok(status)
+    }
+
+    // Host socket cancellation must never join a live reserved worker on
+    // the broker's event loop. An early request is explicitly unconfirmed;
+    // the existing maintenance/status path owns terminal publication.
+    fn request_reserved_cancel(&mut self, id: &str) -> Result<Status> {
+        let job = self.jobs.get_mut(id).context("unknown build job")?;
+        if job
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            job.cancel.store(true, Ordering::Release);
+            return Err(Unconfirmed::Cancel.into());
+        }
+        job.finish(false);
+        let status = job.receipt.status;
+        self.settle_reservation_with(id, false)
+            .context(Unconfirmed::Cancel)?;
         Ok(status)
     }
 

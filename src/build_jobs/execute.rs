@@ -5,6 +5,8 @@ use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -67,6 +69,8 @@ impl HostLimits {
 
 // Charge both pipes as they drain, then the artifact against the same
 // allowance. A limit violation never returns a truncated success.
+const PIPE_GRACE: Duration = Duration::from_millis(250);
+
 struct Limits<'a> {
     used: AtomicU64,
     limit: u64,
@@ -97,6 +101,59 @@ impl Limits<'_> {
         }
     }
 
+    // Output pipes may remain open in a descendant after the direct child
+    // exits. Bound drain time; do not mistake a closed reader for observed
+    // EOF. A cancelled/over-budget job still drains into a discard buffer so
+    // ordinary cancellation can prove EOF without retaining extra output.
+    fn collect_pipe(
+        &self,
+        mut source: File,
+        child_done: &AtomicBool,
+        eof: &AtomicBool,
+    ) -> Result<Vec<u8>> {
+        let hard = self
+            .deadline
+            .checked_add(PIPE_GRACE)
+            .unwrap_or(self.deadline);
+        let mut after_exit = None;
+        let mut failure = None;
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let now = Instant::now();
+            if child_done.load(Ordering::Acquire) && after_exit.is_none() {
+                after_exit = now.checked_add(PIPE_GRACE);
+            }
+            ensure!(
+                now < hard && after_exit.is_none_or(|end| now < end),
+                "WATT output pipe did not close; process-tree completion unconfirmed"
+            );
+            match source.read(&mut chunk) {
+                Ok(0) => {
+                    eof.store(true, Ordering::Release);
+                    return failure.map_or(Ok(bytes), Err);
+                }
+                Ok(n) => {
+                    if failure.is_none() {
+                        self.used.fetch_add(n as u64, Ordering::Relaxed);
+                        match self
+                            .check()
+                            .and_then(|_| bytes.try_reserve(n).map_err(anyhow::Error::from))
+                        {
+                            Ok(()) => bytes.extend_from_slice(&chunk[..n]),
+                            Err(error) => failure = Some(error),
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     fn collect(&self, mut source: impl Read) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut chunk = [0; 8192];
@@ -111,6 +168,27 @@ impl Limits<'_> {
             bytes.extend_from_slice(&chunk[..n]);
         }
     }
+}
+
+// Reopen only our own read end with O_NONBLOCK. The writer has a distinct
+// open description and retains blocking semantics. Never read a substituted
+// descriptor or a pathname supplied by a project.
+fn nonblocking_pipe(source: io::PipeReader) -> Result<File> {
+    let path = format!("/proc/self/fd/{}", source.as_raw_fd());
+    let before = std::fs::metadata(&path)?;
+    const O_NONBLOCK: i32 = 0x800;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(&path)?;
+    let after = file.metadata()?;
+    ensure!(
+        before.file_type().is_fifo()
+            && after.file_type().is_fifo()
+            && (before.dev(), before.ino()) == (after.dev(), after.ino()),
+        "WATT output pipe identity changed"
+    );
+    Ok(file)
 }
 
 pub(super) fn run(
@@ -169,14 +247,30 @@ pub(super) fn run(
         command.args(["-o", "../result.wasm"]);
     }
 
+    let reserved = profiles.is_some();
     let mut reaped = false;
+    let done = AtomicBool::new(false);
+    let stdout_eof = AtomicBool::new(false);
+    let stderr_eof = AtomicBool::new(false);
     let completed = thread::scope(|scope| -> Result<_> {
         // Set up both readers before spawning the child. Failure to create
         // either thread then closes the pipes without leaving a live job.
         let (out, to_out) = io::pipe()?;
         let (err, to_err) = io::pipe()?;
-        let stdout = thread::Builder::new().spawn_scoped(scope, || limits.collect(out))?;
-        let stderr = thread::Builder::new().spawn_scoped(scope, || limits.collect(err))?;
+        let stdout = thread::Builder::new().spawn_scoped(scope, || {
+            if reserved {
+                limits.collect_pipe(nonblocking_pipe(out)?, &done, &stdout_eof)
+            } else {
+                limits.collect(out)
+            }
+        })?;
+        let stderr = thread::Builder::new().spawn_scoped(scope, || {
+            if reserved {
+                limits.collect_pipe(nonblocking_pipe(err)?, &done, &stderr_eof)
+            } else {
+                limits.collect(err)
+            }
+        })?;
         limits.check()?;
         *child_safe = false;
         let mut child = match command.stdout(to_out).stderr(to_err).spawn() {
@@ -196,17 +290,19 @@ pub(super) fn run(
             // even if the request to terminate it lost that race.
             let _ = child.kill();
         }
-        let status = child.wait().context("reap WATT job")?;
-        reaped = true;
+        let status = child.wait().context("reap WATT job");
+        reaped = status.is_ok();
+        done.store(true, Ordering::Release);
+        let stdout = stdout.join().ok().context("WATT stdout reader panicked")?;
+        let stderr = stderr.join().ok().context("WATT stderr reader panicked")?;
+        let status = status?;
+        ensure!(
+            !reserved || (stdout_eof.load(Ordering::Acquire) && stderr_eof.load(Ordering::Acquire)),
+            "WATT output pipe did not close; process-tree completion unconfirmed"
+        );
         watched?;
-        let stdout = stdout
-            .join()
-            .ok()
-            .context("WATT stdout reader panicked")??;
-        let stderr = stderr
-            .join()
-            .ok()
-            .context("WATT stderr reader panicked")??;
+        let stdout = stdout?;
+        let stderr = stderr?;
         let code = status
             .code()
             .context("WATT job terminated without an exit code")?;
@@ -214,7 +310,13 @@ pub(super) fn run(
     });
     // thread::scope has stopped all output readers, including on an error.
     // A panic or failed wait leaves proof false; no reservation can retire.
-    if reaped {
+    if reaped
+        && (profiles.is_none()
+            || (stdout_eof.load(Ordering::Acquire) && stderr_eof.load(Ordering::Acquire)))
+    {
+        // This is direct-child/pipe evidence, NOT proof against a process
+        // escaping and closing its pipes. Production requires the separate
+        // trusted supervisor containment contract.
         *child_safe = true;
     }
     let (status, stdout, stderr) = completed?;
@@ -233,4 +335,92 @@ pub(super) fn run(
         stderr,
         wasm,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_writer_cannot_turn_a_drain_deadline_into_reap_evidence() -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        let done = AtomicBool::new(true);
+        let eof = AtomicBool::new(false);
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: 32,
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancelled: &cancelled,
+        };
+        let (reader, writer) = io::pipe()?;
+        // Simulate an inherited descriptor which survives the direct child.
+        // The owned writer is held until the bounded drain returns.
+        let started = Instant::now();
+        let result = limits.collect_pipe(nonblocking_pipe(reader)?, &done, &eof);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("completion unconfirmed"));
+        assert!(!eof.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(writer);
+        // A genuine EOF is distinct even during a cancelled operation.
+        cancelled.store(true, Ordering::Release);
+        let (reader, writer) = io::pipe()?;
+        drop(writer);
+        assert!(limits
+            .collect_pipe(nonblocking_pipe(reader)?, &done, &eof)?
+            .is_empty());
+        assert!(eof.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn owned_child_keeps_pipe_open_until_explicitly_reaped() -> Result<()> {
+        let cancelled = AtomicBool::new(false);
+        let done = AtomicBool::new(true);
+        let eof = AtomicBool::new(false);
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: 32,
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancelled: &cancelled,
+        };
+        let (reader, writer) = io::pipe()?;
+        // A real, test-owned pipe writer waits for the owner's stdin EOF.
+        // No arbitrary PID signal, detached process, or timing-only barrier.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "IFS= read -r line || :"])
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        drop(command);
+        let outcome = (|| -> Result<()> {
+            let error = limits
+                .collect_pipe(nonblocking_pipe(reader)?, &done, &eof)
+                .unwrap_err();
+            assert!(error.to_string().contains("completion unconfirmed"));
+            assert!(!eof.load(Ordering::Acquire));
+            assert!(child.try_wait()?.is_none());
+            Ok(())
+        })();
+        // Always release the owned rendezvous and reap only this Child.
+        drop(child.stdin.take());
+        let end = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= end {
+                let _ = child.kill();
+                child.wait()?;
+                anyhow::bail!("owned fixture did not stop after stdin EOF");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success());
+        outcome
+    }
 }
