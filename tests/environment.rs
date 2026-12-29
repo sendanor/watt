@@ -689,9 +689,21 @@ fn command_and_compiler_budgets_are_host_owned() {
         "case.watt",
         "case.wasm",
     ];
+    // A one-file check launches the disk compiler on a temporary image.
+    let check = [
+        "run",
+        "--shell",
+        "--disk",
+        "dev",
+        "shell.wasm",
+        "--",
+        "check",
+        "case.watt",
+    ];
+    let before = p.read("dev");
     p.put("case.wasm", "original");
     let low = [("WATT_COMPILER_FUEL", "1")];
-    for args in [&build[..], &["test", "case.watt"], &nested] {
+    for args in [&build[..], &["test", "case.watt"], &nested, &check] {
         let error = invoke(args, &low, 2);
         assert!(
             error.contains("fuel limit 1, set WATT_COMPILER_FUEL"),
@@ -704,6 +716,7 @@ fn command_and_compiler_budgets_are_host_owned() {
         );
         assert_eq!(error.matches("fuel limit").count(), 1, "{error}");
     }
+    assert_eq!(p.read("dev"), before);
     assert_eq!(p.read("case.wasm"), b"original");
     for (key, value) in [
         ("WATT_COMMAND_TIMEOUT_MS", "0"),

@@ -818,11 +818,11 @@ fn execute_command(
                 Some(bytes) => bytes,
                 None => disk.get(path.to_str().context("invalid command path")?)?,
             };
-            // A guest can replace a tool by name. Use the short-lived
-            // engine only for exact bundled code, including C0's stripped
-            // bootstrap representation. Source reports run the same tool
-            // as a record, a scoped child or a standalone command.
-            let bundled = (role == Role::Checker && bundled_tool(bytes, bundled_compiler()))
+            // WATTLE can check the same input through a scoped checker or
+            // a compiler child. Use one engine across checks and builds so
+            // a mixed session can reuse compiled code. The role and path
+            // alone cannot identify a tool on a writable disk.
+            let bundled = (compiler && bundled_tool(bytes, bundled_compiler()))
                 || bundled_tool(bytes, bundled_source());
             let engine = if bundled {
                 cache::bundled_engine()?
