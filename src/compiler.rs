@@ -34,7 +34,7 @@ struct ValidationError {
 impl From<wasmparser::BinaryReaderError> for ValidationError {
     fn from(error: wasmparser::BinaryReaderError) -> Self {
         Self {
-            message: error.to_string(),
+            message: error.message().to_owned(),
             offset: error.offset(),
         }
     }
@@ -42,7 +42,14 @@ impl From<wasmparser::BinaryReaderError> for ValidationError {
 
 impl std::fmt::Display for ValidationError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(&crate::output::single_line(&self.message))
+        // Preserve the wasmparser display format while keeping the message
+        // and original binary offset independently available for diagnostics.
+        write!(
+            out,
+            "{} (at offset 0x{:x})",
+            crate::output::single_line(&self.message),
+            self.offset
+        )
     }
 }
 
