@@ -92,6 +92,38 @@ fn native_exception_host_direct_wasi_route_preserves_exit_trap_and_owning_store(
     }
     let cleanup = Scratch(root);
     let path = cleanup.0.join("command.wasm");
+    // The closed guest sees a preopen only when this one private directory
+    // is explicitly granted. Query its WASI metadata without opening a file.
+    let probe_dir = cleanup.0.join("preopen");
+    std::fs::create_dir(&probe_dir)?;
+    let probe = wat::parse_str(
+        r#"(module
+        (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "_start")
+          i32.const 3 i32.const 0 call $prestat if unreachable end
+          i32.const 4 i32.load i32.const 5 i32.ne if unreachable end))"#,
+    )?;
+    std::fs::write(&path, probe)?;
+    let (status, mount) = execute_command(
+        &path,
+        &[],
+        Workspace::Host(Some(&probe_dir)),
+        Role::Plain,
+        None,
+        false,
+    )?;
+    assert_eq!(status, 0);
+    assert!(mount.is_none());
+    let refused = execute_command(&path, &[], Workspace::Host(None), Role::Plain, None, false)
+        .err()
+        .context("unexpected preopen without a directory grant")?;
+    assert_eq!(
+        refused.downcast_ref::<Trap>(),
+        Some(&Trap::UnreachableCodeReached)
+    );
+    assert_eq!(std::fs::read_dir(&probe_dir)?.count(), 0);
+
     let run_command = |body: &str| -> Result<u8> {
         let source = format!(
             r#"(module

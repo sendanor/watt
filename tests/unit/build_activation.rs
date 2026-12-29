@@ -235,6 +235,17 @@ fn rejected_product_root_leaves_ledger_and_other_projects_usable() -> Result<()>
     fs::remove_dir(&settings.products)?;
     assert_eq!(fs::read(ledger.join("ledger"))?, original);
     settings.products = products;
+    // A bound store may not acquire a receipt outside its journal. The
+    // failed restart must preserve both the extra file and the accounting.
+    let unexpected = settings.products.join("receipt-unknown");
+    fs::write(&unexpected, b"unpublished")?;
+    assert_eq!(
+        attach(&settings).unwrap_err().to_string(),
+        "retained store differs from journal"
+    );
+    assert_eq!(fs::read(&unexpected)?, b"unpublished");
+    assert_eq!(fs::read(ledger.join("ledger"))?, original);
+    fs::remove_file(unexpected)?;
     attach(&settings)?;
     assert_eq!(fs::read(ledger.join("ledger"))?, original);
 
@@ -377,6 +388,59 @@ fn check_controller_refusal() -> Result<()> {
             .to_string(),
         observation
     );
+    // While the controller owns the job the normal broker has no copy.
+    // Poll the real endpoint for each new connection. Only this flight
+    // can answer status and cancellation, and it cannot admit another job.
+    use crate::build_jobs::{broker::Request, Unconfirmed};
+    let mut exchange = |request| -> Result<Value> {
+        let connection = Connection::open(&config.socket, config.settings())?;
+        thread::scope(|scope| {
+            let client = scope.spawn(move || connection.send(request));
+            let started = Instant::now();
+            while !client.is_finished() {
+                ensure!(
+                    started.elapsed() < config.settings().timeout,
+                    "flight reply timed out"
+                );
+                endpoint.tick_with(
+                    &mut broker,
+                    &session,
+                    &controller.policy,
+                    || panic!("a detached worker cannot admit another job"),
+                    Some(&flight),
+                )?;
+                pause();
+            }
+            client.join().unwrap()
+        })
+    };
+    let job = identity.job.clone();
+    let status = exchange(Request::Status { job: job.clone() })?;
+    assert_eq!(status["job"], job);
+    assert_eq!(status["status"], "Queued");
+    assert_eq!(status["project"], config.project);
+    assert!(status["queued_for"].is_object());
+    for denied in [
+        Request::Status {
+            job: "other".into(),
+        },
+        Request::Submit {
+            recipe: Recipe::Build,
+            entry: "main.watt".into(),
+        },
+    ] {
+        assert_eq!(
+            exchange(denied).unwrap_err().to_string(),
+            "build operation declined"
+        );
+    }
+    assert!(!flight.cancelled.load(Ordering::Acquire));
+    let refused = exchange(Request::Cancel { job }).unwrap_err();
+    assert!(matches!(
+        refused.downcast_ref::<Unconfirmed>(),
+        Some(Unconfirmed::Cancel)
+    ));
+    assert!(flight.cancelled.load(Ordering::Acquire));
     drop(writer);
     controller.poll(&mut pipe, &mut endpoint, &mut broker, &session)?;
     flight.interrupt();

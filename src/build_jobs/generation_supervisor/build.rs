@@ -1545,6 +1545,15 @@ mod tests {
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(Sha256::digest(bytes));
         plan.snapshot = format!("{:x}", hash.finalize());
+        let original_limit = plan.input_limit;
+        plan.input_limit = bytes.len() as u64 - 1;
+        assert_eq!(
+            plan.verify_sources(&|| Ok(())).unwrap_err().to_string(),
+            "build input exceeds grant"
+        );
+        plan.input_limit += 1;
+        plan.verify_sources(&|| Ok(()))?;
+        plan.input_limit = original_limit;
         plan.check_start()?;
         plan.verify_sources(&|| Ok(()))?;
         let stale = plan.work.join("result.wasm");
@@ -1599,6 +1608,106 @@ mod tests {
             plan.check().unwrap_err().to_string(),
             "build roots or grant differ"
         );
+        Ok(())
+    }
+
+    // Exercise the post-authorization collector in isolation. Only this
+    // fixed local fixture is launched. No manager or grant is involved.
+    #[test]
+    fn direct_worker_reaps_and_checks_exit_pipes_and_result_as_one_grant() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let worker = scratch.tool(
+            "compiler",
+            r#"
+case "$1" in
+    signal) kill -KILL "$$" ;;
+    fail) printf 'failed' >&2; exit 2 ;;
+    short) printf 'short' > ../result.wasm ;;
+    extra) printf '12345678901' ;;
+    module) printf 'x'; printf 'y' >&2; printf '\000asm\001\000\000\000' > ../result.wasm ;;
+    *) exit 3 ;;
+esac"#,
+        )?;
+        let work = private(&scratch.0, "work")?;
+        let profiles = private(&scratch.0, "profiles")?;
+        let input = private(&work, "input")?;
+        let entry = Path::new("main.watt");
+        fs::write(
+            input.join(entry),
+            b"(module (func (result i32) i32.const 42))",
+        )?;
+        let end = deadline(Duration::from_secs(5))?;
+        let check = || require(Instant::now() < end, "fixture deadline exceeded");
+        let spec = BuildCapture {
+            worker: &worker,
+            entry,
+            work: &work,
+            profiles: &profiles,
+            files: 1,
+            input_limit: 128,
+            output_limit: 10,
+            deadline: end,
+            host_limits: &BTreeMap::from([("WATT_MEMORY_BYTES", 65536)]),
+            snapshot: "de23b286350d13e97f85783f197120c51e12901b1ddd6f2f927e126f69406794",
+        };
+        let mut job = request();
+        job.plan = spec.plan()?;
+        job.leaf.plan = Some(job.plan.digest()?);
+        assert_eq!(
+            prepare_worker(&job, &worker, &check)
+                .unwrap_err()
+                .to_string(),
+            "build gate identity differs"
+        );
+        let run_case = |case: &str| {
+            job.plan.check_start()?;
+            worker.check()?;
+            let mut command = Command::new(worker.path());
+            command
+                .current_dir(&input)
+                .env_clear()
+                .arg(case)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            match case {
+                "spawn" => {
+                    command.current_dir(input.join("absent"));
+                }
+                "stdout" => {
+                    command.stdout(Stdio::null());
+                }
+                "stderr" => {
+                    command.stderr(Stdio::null());
+                }
+                _ => {}
+            }
+            run(command, &job, &worker, &check)
+        };
+        let spawn = run_case("spawn").err().unwrap();
+        assert_eq!(spawn.kind(), io::ErrorKind::NotFound);
+        assert!(spawn.to_string().starts_with("worker spawn failed:"));
+        for (case, reason) in [
+            ("stdout", "missing gated stdout"),
+            ("stderr", "missing gated stderr"),
+            ("signal", "gated build exited by signal"),
+            ("extra", "build exceeded output grant"),
+            ("short", "invalid gated build result"),
+        ] {
+            assert_eq!(run_case(case).err().unwrap().to_string(), reason, "{case}");
+        }
+        let result = work.join("result.wasm");
+        assert_eq!(fs::read(&result)?, b"short");
+        fs::remove_file(result)?;
+        let failed = run_case("fail")?;
+        assert_eq!(failed.exit_code, 2);
+        assert_eq!(failed.stderr, b"failed");
+        assert!(failed.module.is_none());
+        let passed = run_case("module")?;
+        assert_eq!(passed.exit_code, 0);
+        assert_eq!(passed.stdout, b"x");
+        assert_eq!(passed.stderr, b"y");
+        assert_eq!(passed.module.unwrap(), b"\0asm\x01\0\0\0");
         Ok(())
     }
 
@@ -1721,6 +1830,7 @@ mod tests {
 
     #[test]
     fn capture_checks_volume_while_waiting_and_after_eof() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
         let scratch = super::super::tests::Scratch::new()?;
         let worker = scratch.tool("compiler", "exit 1")?;
         let work = private(&scratch.0, "work")?;
@@ -1747,6 +1857,17 @@ mod tests {
         let mut plan = request();
         plan.plan = spec.plan()?;
         plan.leaf.plan = Some(plan.plan.digest()?);
+        let invalid_entry = Path::new(OsStr::from_bytes(b"bad-\xff.watt"));
+        assert_eq!(
+            BuildCapture {
+                entry: invalid_entry,
+                ..spec
+            }
+            .plan_digest()
+            .unwrap_err()
+            .to_string(),
+            "invalid build entry"
+        );
         for action in ["wait", "deny", "pass", "capture"] {
             let (channel, mut gate) = UnixStream::pair()?;
             channel.set_nonblocking(true)?;
@@ -1766,6 +1887,15 @@ mod tests {
                 }),
             };
             if action == "capture" {
+                let control = active.control.take();
+                assert_eq!(
+                    spec.capture(&mut active, &cancelled)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    "missing gated build control"
+                );
+                active.control = control;
                 let other = Arc::new(AtomicBool::new(false));
                 assert!(spec.capture(&mut active, &other).is_err());
                 let received = spec.capture(&mut active, &cancelled)?;

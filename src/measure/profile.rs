@@ -928,3 +928,55 @@ fn profile_sampling_preserves_deep_wasm_stack_frames() -> Result<()> {
     assert_eq!(*store.data(), (64, true));
     Ok(())
 }
+
+#[test]
+fn mapped_guest_profile_preserves_source_sites_and_sample_accounting() -> Result<()> {
+    // Use the compiler's own mapping section and a bounded loop long enough
+    // for the epoch sampler. No source map can be inferred from raw Wasm.
+    let mut disk = crate::disk::Disk::new(Path::new(""))?;
+    let input = include_str!("../../examples/measure/profile.watt");
+    disk.insert("loop.watt", input.as_bytes().to_vec())?;
+    let built = host::typed(disk, "loop.watt", host::TypedCommand::Mapped)?;
+    let sources = ProfileSources::default();
+    let report = profile_wasm(
+        &built.wasm,
+        &mut Invocation::new("main", 4, Some(&[])),
+        "text",
+        true,
+        Some(&sources),
+        true,
+        ExecutionProfile::Deterministic,
+    )
+    .expect("profile the mapped loop with text, counters and CPU sampling");
+    let json: Value = serde_json::from_str(&report.json)?;
+    assert_eq!(json["results"], json!(vec![1_784_293_664; 4]));
+    assert_eq!(json["growth_bytes"], 4 * 65536);
+    let sites = json["sites"].as_array().expect("mapped sites");
+    let hot = sites
+        .iter()
+        .find(|site| site["line"] == 10 && site["hits"] == 4_000_000)
+        .expect("mapped accumulator on line ten");
+    assert_eq!(hot["file"], "loop.watt");
+    assert!(hot["column"].as_u64().unwrap() > 0);
+    assert!(report.text.as_deref().unwrap().contains("loop.watt:10:"));
+    assert!(report
+        .pprof
+        .windows(b"loop.watt".len())
+        .any(|name| name == b"loop.watt"));
+
+    // Scheduling determines the exact number of samples. Each recorded stack
+    // must be accounted for once, including unattributed frames.
+    let cpu = &json["cpu"];
+    assert_eq!(cpu["enabled"], true);
+    let stacks = cpu["stacks"].as_array().unwrap();
+    assert_eq!(cpu["samples"], stacks.len());
+    let attributed: u64 = sites
+        .iter()
+        .map(|site| site["exclusive"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        attributed + cpu["unattributed"].as_u64().unwrap(),
+        stacks.len() as u64
+    );
+    Ok(())
+}

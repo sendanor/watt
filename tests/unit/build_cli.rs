@@ -323,6 +323,17 @@ fn build_cli_does_not_render_malformed_or_misdirected_responses() {
         length: 1,
     };
     let row = json!({"name":"stdout","media_type":"application/octet-stream","length":1,"sha256":"0".repeat(64)});
+    for bad_length in [Value::Null, json!(-1), json!("1")] {
+        let mut malformed = row.clone();
+        malformed["length"] = bad_length;
+        let reply = json!({"op":"list","job":"one","artifacts":[malformed]});
+        for format in [Format::Json, Format::Text] {
+            assert_eq!(
+                render(&list, &reply, format).unwrap_err().to_string(),
+                "invalid build response field length"
+            );
+        }
+    }
     let wrong = json!({"op":"get","job":"one","artifact":row,"offset":0,"bytes":[256]});
     assert!(render(&get, &wrong, Format::Json).is_err());
 }

@@ -279,6 +279,9 @@ fn reservation_without_reap_evidence_preserves_token_and_private_roots() -> Resu
         .retained_products(products)?;
     let work = p.storage.join("recovery");
     DirBuilder::new().mode(0o700).create(&work)?;
+    // A work directory alone cannot identify a recoverable claim.
+    assert!(!recovery.recovery_profiles("recovery").exists());
+    assert!(recovery.recovery_claim(&p, "recovery").is_err());
     let mut active = recovery.prepare(&p, "recovery", Scratch(work), false, None)?;
     let digest = active.journal_ticket()?;
     assert!(recovery
@@ -309,6 +312,11 @@ fn reservation_without_reap_evidence_preserves_token_and_private_roots() -> Resu
     assert!(!reservation.start_recorded(&busy, || panic!("busy job cannot activate"))?);
     assert_eq!(reservation.journal_ticket()?, ticket);
     assert!(reservation.start(&available())?);
+    // An active admission alone is not a handoff to a supervised worker.
+    assert_eq!(
+        reservation.check_worker(ticket).unwrap_err().to_string(),
+        "unprotected generation lease"
+    );
     assert!(reservation.journal_ticket().is_err());
     assert!(reservation.start(&available()).is_err());
     assert!(reservation.start_now(&available()).is_err());

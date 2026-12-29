@@ -409,6 +409,41 @@ fn actual_private_output_slots_reject_symlinks_hardlinks_and_unknown_files() -> 
         "coverage output identity or size changed"
     );
     assert_eq!(discovery.sha256, observed[0].sha256);
+    // Capture the second real output at the exact remaining allowance.
+    // Replaying the same prior receipt under a shorter grant must not wrap.
+    let second = scratch
+        .0
+        .join(slot_name(producers[1].id, producers[1].format));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&second)?
+        .write_all(bytes)?;
+    let capture_next = |limit| {
+        let plan = Expected::new(job(), &cases, producers.clone(), limit)?;
+        store.capture(
+            &plan,
+            &producers[1],
+            std::slice::from_ref(&discovery),
+            observed[1].completion,
+            observed[1].results.clone(),
+            &allowed,
+        )
+    };
+    let total = discovery.length + bytes.len() as u64;
+    let executed = capture_next(total)?;
+    assert_eq!(executed.sha256, observed[1].sha256);
+    assert_eq!(executed.length, bytes.len() as u64);
+    assert_eq!(
+        capture_next(total - 1).unwrap_err().to_string(),
+        "invalid coverage output size"
+    );
+    assert_eq!(
+        capture_next(discovery.length - 1).unwrap_err().to_string(),
+        "coverage byte budget exceeded"
+    );
+    fs::remove_file(second)?;
     fs::remove_file(first)?;
     for record in &mut observed {
         let path = scratch.0.join(slot_name(record.producer, record.format));

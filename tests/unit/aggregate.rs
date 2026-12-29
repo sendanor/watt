@@ -338,6 +338,20 @@ fn memory64_operator_grant_uses_host_representability_without_widening_ordinary(
         assert!(error.to_string().contains(reason), "{source}: {error:#}");
     }
 
+    // The build fallback retries a wide module under the broader build
+    // validator. It must still reject a narrow address in wide memory.
+    let wrong = wat::parse_str("(module (memory i64 1) (func i32.const 0 i32.load drop))")?;
+    let rejected = crate::compiler::validate_for_build(&wrong).unwrap_err();
+    let diagnostic = format!("{rejected:#}");
+    assert!(
+        diagnostic.contains("type mismatch") && diagnostic.contains("expected i64"),
+        "{diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("memory64 must be enabled"),
+        "{diagnostic}"
+    );
+
     assert_eq!(super::memory_grant_width(PAGE as u64, false)?, PAGE);
     assert_eq!(super::memory_grant_width(PAGE as u64, true)?, PAGE);
     let beyond = (1u64 << 32) + 1;

@@ -485,13 +485,25 @@ impl MaintenanceFixture {
     }
 }
 
+// A tick may consult the host only for a live, eligible queue.
+fn maintenance_tick(
+    broker: &mut Broker,
+    observation: Option<&crate::build_jobs::admission::Available>,
+) -> Result<()> {
+    broker.maintain_pending(|| {
+        Ok(observation
+            .expect("sampled without an eligible queue")
+            .clone())
+    })
+}
+
 #[test]
 fn maintenance_tick_attempts_one_reservation_and_advances_even_on_busy_gate() -> Result<()> {
     let f = MaintenanceFixture::new()?;
     let mut b = Broker::new(2, 2)?;
     // A listener can drain maintenance before its first registration.
     b.reap_finished()?;
-    b.maintain_pending(|| anyhow::bail!("no project to observe"))?;
+    maintenance_tick(&mut b, None)?;
     b.register(f.project("a")?)?;
     b.register(f.project("b")?)?;
     let p0 = f.policy(0)?;
@@ -552,6 +564,22 @@ fn maintenance_tick_attempts_one_reservation_and_advances_even_on_busy_gate() ->
     b.reap_finished()?;
     assert!(!a.exists());
     assert!(b.projects["a"].reservations.is_empty());
+    // A hold on the first ticket must not starve a later one in the
+    // same project. Both CPU slots are now free.
+    let first = f.held(&mut candidate, &p0, "first", true)?;
+    let second = f.held(&mut candidate, &p1, "second", true)?;
+    let gate = fs::File::open(f.root.0.join("ledger/gate"))?;
+    gate.lock()?;
+    let error = candidate.retry_one_settled_reservation(false).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(gate);
+    candidate.retry_one_settled_reservation(false)?;
+    assert!(first.is_dir() && !second.exists());
+    candidate.retry_one_settled_reservation(false)?;
+    assert!(!first.exists() && candidate.reservations.is_empty());
     let admitted = submit(&mut candidate)?;
     assert_eq!(candidate.result(&admitted.job)?.status, Status::Succeeded);
     assert!(candidate.reservations.is_empty());
@@ -1165,7 +1193,8 @@ fn abandoned_install_leaves_a_replacement_file_alone() -> Result<()> {
 #[test]
 fn queued_admission_wait_deadline_retires_only_its_ticket() -> Result<()> {
     let fixture = MaintenanceFixture::new()?;
-    let mut broker = Broker::new(1, 1)?;
+    let mut broker = Broker::new(2, 1)?;
+    broker.register(fixture.project("idle")?)?;
     broker.register(fixture.project("queued")?)?;
     let session = broker.authorize(
         "queued",
@@ -1194,7 +1223,10 @@ fn queued_admission_wait_deadline_retires_only_its_ticket() -> Result<()> {
     // sleep for the configured deadline or run even the sealed fixture.
     let expired = project.limits.time + Duration::from_secs(1);
     project.pending.as_mut().unwrap().since = std::time::Instant::now() - expired;
-    broker.maintain_pending(|| anyhow::bail!("expired queue must not observe"))?;
+    maintenance_tick(&mut broker, None)?;
+    assert_eq!(broker.pending_cursor.as_deref(), Some("idle"));
+    assert!(broker.has_pending(&session)?);
+    maintenance_tick(&mut broker, None)?;
     let project = broker.projects.get_mut("queued").unwrap();
     let receipt = project.result(job)?;
     assert_eq!(receipt.status, Status::Failed);
@@ -1263,9 +1295,7 @@ fn queued_owner_revocation_or_cancellation_removes_start_authority_before_releas
             // If session ownership has already disappeared, maintenance
             // must withdraw the queued ticket before consulting the host.
             b.sessions.remove(&owner.id).unwrap();
-            let err = b
-                .maintain_pending(|| anyhow::bail!("unexpected observation"))
-                .unwrap_err();
+            let err = maintenance_tick(&mut b, None).unwrap_err();
             assert_eq!(
                 err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
                 Some(std::io::ErrorKind::WouldBlock)
@@ -1285,7 +1315,7 @@ fn queued_owner_revocation_or_cancellation_removes_start_authority_before_releas
         assert!(project.completed(&id).is_err());
         assert!(!scratch.join("input").exists());
         assert!(scratch.is_dir());
-        b.maintain_pending(|| anyhow::bail!("retired queue must not observe"))?;
+        maintenance_tick(&mut b, None)?;
         drop(gate);
         b.reap_finished()?;
         assert!(!scratch.exists());
@@ -1862,7 +1892,13 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
             ..READER
         },
     )?;
+    let mut unknown = profile.clone();
+    unknown.version += 1;
     let before = fs::read(ledger.join("ledger"))?;
+    let error = broker
+        .submit_rust_feature(&session, &unknown, &policy)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "unknown compiler feature");
     assert!(broker
         .submit_rust_feature(&session, &wrong, &policy)
         .is_err());
@@ -1875,12 +1911,25 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
     let job = broker.submit_rust_feature(&session, &profile, &policy)?.job;
     assert!(broker.has_pending(&session)?);
     let ticket = broker.projects["rust"].reservations[&job].journal_ticket()?;
+    let identity = &broker.projects["rust"].jobs[&job].receipt.identity;
+    let registered = &broker.rust_targets["rust"];
+    let error = registered.bind(&unknown, identity).err().unwrap();
+    assert_eq!(error.to_string(), "unavailable compiler feature cases");
+    // A registered case list cannot be satisfied by an empty result.
+    let unadmitted = registered.bind(&profile, identity)?;
+    let error = unadmitted.verify_result(&[], b"", None).unwrap_err();
+    assert_eq!(error.to_string(), "compiler feature result mismatch");
     if profiled {
         let project = &broker.projects["rust"];
         let pending = project.pending.as_ref().unwrap();
         let bound = pending.rust.as_ref().unwrap();
         let reservation = &project.reservations[&job];
         let placement = reservation.resources.as_ref().unwrap();
+        let error = unadmitted
+            .profiles(identity, &reservation.profiles, placement)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "missing Rust admission ticket");
         let mut changed = project.jobs[&job].receipt.identity.clone();
         changed.generation += 1;
         let error = bound
@@ -1892,7 +1941,7 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
     }
     let list = |job: &str| Request::List { job: job.into() };
     assert!(broker.dispatch(&reader, list(&job)).is_err());
-    broker.maintain_pending(|| Ok(available.clone()))?;
+    maintenance_tick(&mut broker, Some(&available))?;
     let limit = Instant::now() + Duration::from_secs(30);
     while broker.projects["rust"].jobs[&job]
         .worker
@@ -2043,7 +2092,7 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
         .err()
         .unwrap();
     assert_eq!(stale_input.to_string(), "sealed compiler input changed");
-    broker.maintain_pending(|| Ok(available.clone()))?;
+    maintenance_tick(&mut broker, Some(&available))?;
     let project = &broker.projects["rust"];
     assert_eq!(project.jobs[&stale].receipt.status, Status::Failed);
     assert!(project.jobs[&stale].worker.is_none());

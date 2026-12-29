@@ -622,12 +622,30 @@ fn lost_worker_keeps_charge_when_archive_or_authority_changes_at_commit() -> any
 }
 
 #[test]
+fn durable_pending_cancel_retires_only_after_withdrawal() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::PendingCancel)
+}
+
+#[test]
+fn loss_settlement_requires_consistent_sibling_history() -> anyhow::Result<()> {
+    for case in [
+        WorkerCase::QueuedSibling,
+        WorkerCase::IncompleteSibling,
+        WorkerCase::UnchargedSibling,
+    ] {
+        restore_worker_case(case)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn supervised_dispatch_requires_the_recoverable_private_compiler() -> anyhow::Result<()> {
     restore_worker_case(WorkerCase::CompilerMode)
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum WorkerCase {
+    PendingCancel,
     CompilerMode,
     Complete,
     Cancelled,
@@ -637,6 +655,9 @@ enum WorkerCase {
     JournalDrift,
     LedgerDrift,
     CompilerDrift,
+    QueuedSibling,
+    IncompleteSibling,
+    UnchargedSibling,
 }
 
 fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
@@ -648,6 +669,9 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             | WorkerCase::JournalDrift
             | WorkerCase::LedgerDrift
             | WorkerCase::CompilerDrift
+            | WorkerCase::QueuedSibling
+            | WorkerCase::IncompleteSibling
+            | WorkerCase::UnchargedSibling
     );
     use crate::build_jobs::{
         admission,
@@ -759,6 +783,41 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     assert!(configured.bind_activation([1; 32]).is_err());
     let mut journal = Journal::initialize(&journal_root, epoch, LIMIT)?;
     policy.bind_store(&journal)?;
+    if case == WorkerCase::PendingCancel {
+        use crate::build_jobs::{AdmissionMode, Input};
+        fs::write(source.join("pending.watt"), "(module)")?;
+        let mut pending = project;
+        pending.attach_durable_queue(&policy, journal)?;
+        let identity = pending.submit_inner(
+            Recipe::Build,
+            Input::Source(Path::new("pending.watt")),
+            None,
+            Some((&policy, AdmissionMode::Queue(1))),
+            |_| Ok(()),
+        )?;
+        let id = &identity.job;
+        let ledger = scratch.0.join("ledger/ledger");
+        let before = fs::read(&ledger)?;
+        assert_eq!(
+            pending
+                .settle_durable_queue(id, false)
+                .unwrap_err()
+                .to_string(),
+            "durable worker or pending input not retired"
+        );
+        assert_eq!(fs::read(&ledger)?, before);
+        assert!(pending.reservations[id].never_started());
+        assert_eq!(pending.cancel_inner(id, false)?, Status::Cancelled);
+        assert!(pending.reservations.is_empty());
+        assert_ne!(fs::read(&ledger)?, before);
+        drop(pending);
+        let mut reader = new_project()?;
+        reader.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
+        reader.restore_durable_history(&policy)?;
+        assert_eq!(reader.result(id)?.status, Status::Cancelled);
+        assert!(reader.list(id)?.is_empty());
+        return Ok(());
+    }
     let identity = JobIdentity {
         version: 1,
         project: project.id.clone(),
@@ -891,6 +950,69 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         let raw = profiles.join("saved");
         let ledger = scratch.0.join("ledger/ledger");
         let original = fs::read(&ledger)?;
+        // A stopped job cannot be settled in isolation. Simulate an interrupted
+        // earlier publication with a pending record, missing seal or unpaid charge.
+        let sibling_error = match case {
+            WorkerCase::QueuedSibling => Some("durable journal has unresolved work"),
+            WorkerCase::IncompleteSibling => Some("missing supervised build history"),
+            WorkerCase::UnchargedSibling => Some("different recovery product store"),
+            _ => None,
+        };
+        if sibling_error.is_some() {
+            // Budget the additional historical record separately from the one-job boundary above.
+            journal.budget.bytes = 2 * LIMIT.bytes;
+            let mut older = receipt.clone();
+            older.identity.job = "previous".into();
+            older.status = Status::Failed;
+            older.exit_code = Some(2);
+            let submitted = serde_json::to_vec(&older.identity)?;
+            let previous = JobBinding {
+                generation: ticket.generation,
+                ticket: [8; 32],
+                submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+                    .chain_update(&submitted)
+                    .finalize()
+                    .into(),
+            };
+            journal.queue("previous", previous)?;
+            if case != WorkerCase::QueuedSibling {
+                let mut history = journal.contents.clone();
+                let mut observed = leaf.clone();
+                observed.binding = previous;
+                observed.invocation = "b".repeat(32);
+                observed.inode += 1;
+                let root = make("products/receipt-previous")?;
+                let data = retained_products::seal(&root, &older, &[], 4096)?;
+                let (dev, ino) = admission::checked_private_root(&root)?;
+                let mount = admission::fd_mount_id(&admission::pin_path(&root)?)?;
+                let envelope = serde_json::to_vec(&(
+                    &older,
+                    Vec::<crate::build_jobs::Artifact>::new(),
+                    "supervised-build-v1",
+                    &observed,
+                    5u32,
+                ))?;
+                history.records.last_mut().unwrap().state = State::WorkerTerminal {
+                    evidence: Some(Box::new(StopEvidence {
+                        worker: WorkerPlan {
+                            seal: PreparedSeal::fixture(previous, observed.unit.clone(), [5; 32]),
+                            identity: submitted,
+                        },
+                        elapsed: older.elapsed,
+                        captured: Some((5, 2)),
+                        cancelled: false,
+                    })),
+                    leaf: Box::new(observed),
+                    products: (dev, ino, mount),
+                    files: (case == WorkerCase::UnchargedSibling).then_some(data.files().to_vec()),
+                    retained_bytes: Some(data.retained_bytes(&root)?),
+                    child_pid: 5,
+                    status: TerminalStatus::Failed,
+                    envelope,
+                };
+                journal.commit(history)?;
+            }
+        }
         let elapsed = Duration::from_millis(20);
         let retired = Retired::recovered_fixture(leaf.clone(), seal.clone(), elapsed);
         journal.mark_retired("saved", &retired, None)?;
@@ -899,6 +1021,15 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         let settle = |j: &mut Journal, proof: &Retired| {
             project.settle_retired_build(j, "saved", proof, &policy, archive, |_| Ok(archive))
         };
+        if let Some(reason) = sibling_error {
+            let error = settle(&mut journal, &retired).unwrap_err();
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(fs::read(&ledger)?, original);
+            assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
+            assert!(!journal_root.join(STAGED).try_exists()?);
+            pool.confirm_active(ticket.ticket, &claim)?;
+            return Ok(());
+        }
         // A normal retirement or even identical deserialized evidence does
         // not convey this exact live recovery controller's approval.
         let ordinary = Retired::fixture(leaf.clone(), elapsed);
@@ -1213,6 +1344,45 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             "terminal command differs from retired capture"
         );
     }
+    // An older record may lack a charge. Reopening its exact checksummed
+    // journal must not silently count that directory as free disk.
+    let mut legacy = next.clone();
+    if let State::WorkerTerminal { retained_bytes, .. } = &mut legacy.records[0].state {
+        *retained_bytes = None;
+    }
+    let audit_root = make("charge-history")?;
+    let mut audit = Journal::initialize(&audit_root, epoch, LIMIT)?;
+    audit.commit(legacy)?;
+    drop(audit);
+    let mut audit = Journal::open(&audit_root, epoch, LIMIT)?;
+    assert_eq!(
+        audit.retained_bytes().unwrap_err().to_string(),
+        "missing retained disk charge"
+    );
+    let mut overflow = next.clone();
+    let mut second = overflow.records[0].clone();
+    second.job = "previous".into();
+    second.binding = binding("previous", ticket.generation);
+    if let State::WorkerTerminal {
+        leaf,
+        evidence,
+        retained_bytes,
+        ..
+    } = &mut second.state
+    {
+        leaf.binding = second.binding;
+        *evidence = None;
+        *retained_bytes = Some(u64::MAX);
+    }
+    overflow.records.push(second);
+    audit.commit(overflow)?;
+    assert_eq!(
+        audit.retained_bytes().unwrap_err().to_string(),
+        "retained disk charge overflow"
+    );
+    audit.commit(next.clone())?;
+    assert_eq!(audit.retained_bytes()?, sealed.retained_bytes(&root)?);
+    drop(audit);
     // A valid envelope cannot transfer an active worker receipt to a
     // policy which never enforced its placements.
     let weak = make_policy()?;
@@ -1258,6 +1428,13 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         .contains("directory sync failure"));
     pool.inject_sync_failure(false);
     blocked.attach_durable_queue(&policy, reopen()?)?;
+    assert_eq!(
+        blocked
+            .settle_durable_queue("absent", false)
+            .unwrap_err()
+            .to_string(),
+        "missing durable job; retain reservation"
+    );
     pool.inject_sync_failure(true);
     assert!(blocked
         .restore_durable_history(&policy)

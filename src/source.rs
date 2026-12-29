@@ -1732,6 +1732,10 @@ mod recursive_type_site_tests {
                     .into_iter_with_offsets()
                     .collect::<Result<Vec<_>, _>>()?;
                 assert_eq!(groups.len(), 4);
+                assert_eq!(
+                    binary_location(wat, &bytes, groups[0].0),
+                    wat.find("(type $before")
+                );
                 assert_eq!(binary_location(wat, &bytes, groups[1].0), wat.find("(rec"));
                 for ((offset, _), spelling) in groups[1]
                     .1
@@ -1754,6 +1758,65 @@ mod recursive_type_site_tests {
             }
         }
         assert_eq!(sections, 1, "expected exactly one type section");
+        // A synthesized signature after a recursion group must still point
+        // to the first written operand or the owning tag. The memory import
+        // consumes neither a function index nor a tag ordinal.
+        for (fields, marker) in [
+            (r#"(import "m" "bad" (func (param anyref)))"#, "anyref"),
+            (
+                r#"(import "m" "bad" (tag $bad (param anyref)))"#,
+                "(tag $bad",
+            ),
+            ("(tag $bad (param anyref))", "(tag $bad"),
+            (
+                "(tag $bad (param anyref)) (func (param anyref))",
+                "(tag $bad",
+            ),
+            ("(func (param anyref)) (tag $bad (param anyref))", "anyref"),
+            (
+                "(func block (result i32 anyref) unreachable end drop drop)",
+                "anyref",
+            ),
+        ] {
+            let text = format!(
+                r#"(module
+                (rec (type $node (struct)) (type $items (array i32)))
+                (import "m" "memory" (memory 1))
+                (import "m" "notice" (tag (param i32)))
+                {fields})"#
+            );
+            let image = wat::parse_str(&text)?;
+            let expected = text.find(marker).expect("missing signature marker");
+            let mut found = 0;
+            for section in wasmparser::Parser::new(0).parse_all(&image) {
+                let wasmparser::Payload::TypeSection(types) = section? else {
+                    continue;
+                };
+                for group in types.into_iter_with_offsets() {
+                    let (offset, group) = group?;
+                    for ty in group.types() {
+                        let wasmparser::CompositeInnerType::Func(sig) = &ty.composite_type.inner
+                        else {
+                            continue;
+                        };
+                        if sig
+                            .params()
+                            .iter()
+                            .chain(sig.results())
+                            .any(|ty| matches!(ty, wasmparser::ValType::Ref(_)))
+                        {
+                            assert_eq!(
+                                binary_location(&text, &image, offset),
+                                Some(expected),
+                                "{text}"
+                            );
+                            found += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(found, 1, "{text}");
+        }
         Ok(())
     }
 }

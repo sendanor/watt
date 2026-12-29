@@ -1777,6 +1777,16 @@ mod tests {
                 .to_string(),
             "invalid saved suite pin"
         );
+        // A full-width pin still needs valid hex in the final byte.
+        invalid.compiler_sha256.push('g');
+        assert_eq!(invalid.compiler_sha256.len(), 64);
+        assert_eq!(
+            SavedFeature::prepare(&invalid, &captured)
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid saved suite pin"
+        );
         captured.files.insert("extra.wasm".into(), target.clone());
         assert_eq!(
             SavedFeature::prepare(&request, &captured)

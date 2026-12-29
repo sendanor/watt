@@ -872,11 +872,22 @@ mod tests {
 
     #[test]
     fn terminal_sample_needs_a_reap_and_live_sample_errors_keep_their_reason() -> Result<()> {
+        // A complete live sample never asks for exit evidence. Missing
+        // samples and terminal states share the same wait-status contract.
+        let sample = |status: &str, reap: &mut dyn FnMut() -> io::Result<bool>| {
+            verified_process_sample(process_usage(status), Instant::now(), reap)
+        };
+        assert_eq!(
+            sample("State: R\nVmRSS: 21 kB\nThreads: 1\n", &mut || panic!(
+                "live sample requested a reap"
+            ))?,
+            Some((21 * 1024, 1))
+        );
         for state in ["Z", "X", "x"] {
             let status = format!("State: {state}\nThreads: 1\n");
             let mut replies = [false, true].into_iter();
             assert_eq!(
-                verified_process_sample(process_usage(&status), Instant::now(), || {
+                sample(&status, &mut || {
                     Ok(replies
                         .next()
                         .expect("unbounded wait for a terminal sample"))
@@ -884,24 +895,19 @@ mod tests {
                 None
             );
             assert_eq!(replies.next(), None);
-            let error =
-                verified_process_sample(process_usage(&status), Instant::now(), || Ok(false))
-                    .unwrap_err();
+            let error = sample(&status, &mut || Ok(false)).unwrap_err();
             assert!(error
                 .to_string()
                 .contains("terminal process state without a confirmed reap"));
         }
 
         let malformed = "State: R\nThreads: 1\n";
-        let error = verified_process_sample(process_usage(malformed), Instant::now(), || Ok(false))
-            .unwrap_err();
+        let error = sample(malformed, &mut || Ok(false)).unwrap_err();
         assert!(error
             .to_string()
             .contains("missing WATT process resident memory"));
-        let error = verified_process_sample(process_usage(malformed), Instant::now(), || {
-            Err(io::Error::other("exit unavailable"))
-        })
-        .unwrap_err();
+        let error =
+            sample(malformed, &mut || Err(io::Error::other("exit unavailable"))).unwrap_err();
         assert!(error
             .to_string()
             .contains("missing WATT process resident memory"));
@@ -1007,6 +1013,16 @@ mod tests {
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::NotFound
         );
+        assert!(child_safe);
+        // Unreserved workers still have to drain both streams and preserve
+        // a nonzero exit code separately from an exec failure.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf out; printf err >&2; exit 7"]);
+        child_safe = false;
+        let (code, out, err) = run_monitored(command, &limits, None, false, &mut child_safe)?;
+        assert_eq!(code, 7);
+        assert_eq!(out, b"out");
+        assert_eq!(err, b"err");
         assert!(child_safe);
         sample(&budget)?;
         budget.disk -= 1;

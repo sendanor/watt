@@ -79,6 +79,15 @@ fn manager_rejects_timeout_oversized_output_nonzero_and_tool_replacement() -> Re
         "supervisor tool verification exceeded deadline"
     );
     assert_eq!(run(&initial, 2000)?, "complete");
+    assert_eq!(
+        deadline(Duration::MAX).unwrap_err().to_string(),
+        "supervisor deadline overflow"
+    );
+    let binary = scratch.tool("non-utf8", r"printf '\377'")?;
+    assert_eq!(
+        run(&binary, 2000).unwrap_err().to_string(),
+        "non-UTF8 manager metadata"
+    );
     assert!(run(&scratch.tool("failed", "printf 'complete'; exit 2")?, 2000).is_err());
     let mut long = "printf '".to_owned();
     long.push_str(&"X".repeat(CONTROL_OUTPUT as usize + 1));
@@ -354,6 +363,13 @@ fn recovery_needs_exact_bound_phase_and_refuses_a_vanished_generation() -> Resul
     };
     let mut planned = manager.prepare(BINDING, LIMITS)?;
     assert!(planned.seal().is_err());
+    assert_eq!(
+        manager
+            .seal_build(&planned, &gate, &build)
+            .unwrap_err()
+            .to_string(),
+        "missing prepared build plan"
+    );
     planned.plan = Some(build.plan_digest()?);
     planned.seal = Some(Box::new(manager.seal_build(&planned, &gate, &build)?));
     let bytes = serde_json::to_vec(planned.seal()?)?;
@@ -761,6 +777,11 @@ fn start_checks_ownership_limits_and_typed_cancellation_before_launch() -> Resul
         )
         .is_err());
     assert_eq!(timespan("1h 2min 3.004s 5ms 6us")?, 3_723_009_006);
+    assert_eq!(timespan("18446744073709.551615s")?, u64::MAX);
+    assert_eq!(
+        timespan("18446744073709.551616s").unwrap_err().to_string(),
+        "manager timespan overflow"
+    );
     for invalid in [
         "0s",
         "1.1us",

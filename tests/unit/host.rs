@@ -292,3 +292,190 @@ fn oversized_explanation_does_not_spend_the_request_grant() -> Result<()> {
     assert_eq!(empty.to_string(), "AI request budget exhausted");
     Ok(())
 }
+
+// The command sets these grants after instantiation, before _start.
+// Check their values inside the guest, independently of the mount records.
+fn grant_probe(explain: u32, lint: u32, disconnected: bool) -> Result<Vec<u8>> {
+    let cases = suite::case_limit()? as i32;
+    let check_input = if disconnected {
+        // A zero-length transfer checks the descriptor without consuming input.
+        "i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $read
+         i32.const 8 i32.ne if unreachable end"
+    } else {
+        ""
+    };
+    Ok(wat::parse_str(format!(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (global $cases (export "watt_test_cases") (mut i32) (i32.const 0))
+          (global $explain (export "watt_explain_bytes") (mut i32) (i32.const 0))
+          (global $lint (export "watt_lint_diagnostics") (mut i32) (i32.const 0))
+          (func (export "_start")
+            global.get $cases i32.const {cases} i32.ne if unreachable end
+            global.get $explain i32.const {explain} i32.ne if unreachable end
+            global.get $lint i32.const {lint} i32.ne if unreachable end
+            {check_input}))"#
+    ))?)
+}
+
+#[test]
+fn command_mounts_isolate_role_records_and_limits() -> Result<()> {
+    let run = |role, name: &str, args: &[&str], bytes: Vec<u8>| -> Result<Mount> {
+        let mut disk = Disk::new(Path::new(""))?;
+        disk.insert(name, bytes)?;
+        let revision = disk.revision()?;
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        let (status, mount) = execute(Path::new(name), &args, Workspace::Image(disk), role, None)?;
+        assert_eq!(status, 0, "{name} {args:?}");
+        let mount = mount.context("missing role mount")?;
+        assert_eq!(mount.disk.revision()?, revision);
+        Ok(mount)
+    };
+    let record = run(
+        Role::Record,
+        "source.wasm",
+        &["explain"],
+        grant_probe(explain_limit()?, 0, true)?,
+    )?;
+    assert_eq!(record.capture, Some(Vec::new()));
+    assert!(record.diagnostics.is_none() && record.catalog.is_none());
+
+    let checker = run(
+        Role::Checker,
+        "compiler.wasm",
+        &["assert-plan"],
+        grant_probe(0, 0, true)?,
+    )?;
+    assert_eq!(checker.diagnostics, Some(Vec::new()));
+    assert_eq!(checker.capture, Some(Vec::new()));
+    assert!(checker.catalog.is_none());
+
+    let library = run(
+        Role::Library,
+        "library.wasm",
+        &["install"],
+        grant_probe(0, 0, false)?,
+    )?;
+    assert_eq!(library.listing, crate::library::destinations());
+    assert_eq!(
+        library.catalog.context("missing catalog")?.into_inner(),
+        crate::library::catalog()?
+    );
+    assert!(library.capture.is_none() && library.diagnostics.is_none());
+
+    let child = run(
+        Role::Child,
+        "source.wasm",
+        &["checked-query", "input.watt", "entry", "lint"],
+        grant_probe(0, lint_limit()?, false)?,
+    )?;
+    assert_eq!(child.listing, ["source.wasm"]);
+    assert!(child.capture.is_none() && child.diagnostics.is_none() && child.catalog.is_none());
+    Ok(())
+}
+
+#[test]
+fn scoped_tools_report_directory_revision_and_copy_identity() -> Result<()> {
+    let mut disk = Disk::new(Path::new(""))?;
+    disk.insert("lib/a.watt", b"(module)".to_vec())?;
+    disk.insert("lib/b.wat", b"(module)".to_vec())?;
+    disk.insert("lib/c.txt", b"old".to_vec())?;
+    let revision = disk.revision()?;
+    let command = grant_probe(0, 0, true)?;
+    let listing = |args: &[&str], pin: Option<&str>| -> Result<Vec<String>> {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        let (status, mount) = execute(
+            Path::new("tools.wasm"),
+            &args,
+            Workspace::Scoped(disk.clone(), &command, pin),
+            Role::Child,
+            None,
+        )?;
+        assert_eq!(status, 0, "{args:?}");
+        let mount = mount.context("missing scoped tool mount")?;
+        assert_eq!(mount.disk.revision()?, revision);
+        Ok(mount.listing)
+    };
+    assert_eq!(listing(&["ls", "lib"], None)?, ["a.watt", "b.wat", "c.txt"]);
+    assert_eq!(
+        listing(&["list"], None)?,
+        ["lib/a.watt", "lib/b.wat", "lib/c.txt"]
+    );
+    assert_eq!(
+        listing(&["snapshot"], None)?,
+        [revision.as_str(), "lib/a.watt", "lib/b.wat"]
+    );
+    // The parent revision can describe more files than this private view.
+    let mut parent = disk.clone();
+    parent.insert("outside", b"not mounted".to_vec())?;
+    let pin = parent.revision()?;
+    assert_ne!(pin, revision);
+    assert_eq!(
+        listing(&["preview", "lib/a.watt", "absent", ""], Some(&pin))?,
+        [pin.as_str(), "0", "8", ""]
+    );
+    assert_eq!(
+        listing(&["put", "lib/a.watt", "lib/b.wat", ""], None)?,
+        [revision.as_str(), "8", "8", "1"]
+    );
+    assert_eq!(
+        listing(&["preview", "lib/a.watt", "lib/c.txt", ""], None)?,
+        [revision.as_str(), "3", "8", "0"]
+    );
+    Ok(())
+}
+
+#[test]
+fn isolated_echo_and_shell_rejections_keep_separate_authority() -> Result<()> {
+    // Echo is a local byte copy. The second complete request must be denied.
+    let echo = wat::parse_str(
+        r#"(module
+        (import "watt_ai_v1" "generate" (func $echo (param i32 i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "*")
+        (func $request (result i32) i32.const 0 i32.const 1 i32.const 8 i32.const 1 call $echo)
+        (func (export "_start")
+          call $request i32.const 1 i32.ne if unreachable end
+          i32.const 8 i32.load8_u i32.const 42 i32.ne if unreachable end
+          call $request i32.const -3 i32.ne if unreachable end))"#,
+    )?;
+    let workspace = Workspace::Isolated(&echo);
+    let grant = ai::Grant::new("echo".into(), &workspace, false, None, 1)?;
+    let path = Path::new("echo.wasm");
+    let (status, mount) = execute(path, &[], workspace, Role::Plain, Some(grant))?;
+    assert_eq!(status, 0);
+    assert!(mount.is_none());
+    let refused = execute(path, &[], Workspace::Isolated(&echo), Role::Plain, None)
+        .err()
+        .context("echo grant leaked")?;
+    assert_eq!(
+        refused.to_string(),
+        "unsupported command import watt_ai_v1.generate"
+    );
+
+    // A real shell callback asking for a missing scalar entry must report
+    // the loader diagnosis without turning a lookup error into a Wasm trap.
+    let shell = wat::parse_str(
+        r#"(module
+        (import "watt_host_v1" "launch" (func $launch (param i32 i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (data (i32.const 0) "\04\00\00\00child.wasm\00")
+        (func (export "_start") i32.const 1 i32.const 1 i32.const 0 call $launch drop))"#,
+    )?;
+    let mut disk = Disk::new(Path::new(""))?;
+    disk.insert("shell.wasm", shell)?;
+    disk.insert("child.wasm", wat::parse_str("(module)")?)?;
+    let failure = execute(
+        Path::new("shell.wasm"),
+        &[],
+        Workspace::Image(disk),
+        Role::Shell,
+        None,
+    )
+    .err()
+    .context("shell accepted a missing export")?;
+    assert_eq!(format!("{failure:#}"), "function not exported");
+    assert!(failure.downcast_ref::<wasmtime::Trap>().is_none());
+    Ok(())
+}

@@ -257,6 +257,9 @@ fn worker_boundaries_reject_changed_pins_jobs_receipts_and_unlisted_bytes() -> R
         (2, "/artifacts/0/length", json!(8192)),
         (3, "/artifact/length", json!(9)),
         (3, "/bytes/4", json!(0)),
+        // Reject out-of-range bytes during transfer decoding, independently
+        // of a valid byte with the wrong digest.
+        (3, "/bytes/4", json!(256)),
         (3, "/job", json!("111-222-1")),
     ] {
         let mut replies = f.replies();
@@ -736,11 +739,23 @@ exit 1
             let scratch = worker.join("work").join(job);
             let retired = worker_event(&scratch, WatchFlags::DELETE_SELF)?;
             if case == Loopback::Cancel {
+                // Hold the real ledger gate across reap. Two separate opens
+                // prove that maintenance retried the busy release, without a
+                // sleep or an intervening status request to drive cleanup.
+                let path_gate = worker.join("ledger/gate");
+                let gate = fs::File::open(&path_gate)?;
+                gate.try_lock()?;
+                let attempted = worker_event(&path_gate, WatchFlags::OPEN)?;
                 let err = client.cancel(job).unwrap_err();
                 assert_eq!(
                     err.to_string(),
                     r#"worker rejected request: "worker cancellation unconfirmed; check status""#
                 );
+                attempted()?;
+                worker_event(&path_gate, WatchFlags::OPEN)?()?;
+                assert_eq!(fs::read_to_string(&path)?, active);
+                assert!(scratch.is_dir());
+                drop(gate);
                 retired()?;
                 assert_eq!(client.status(job)?, Status::Cancelled);
                 let receipt = client.result(job)?;

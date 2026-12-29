@@ -1395,7 +1395,12 @@ fn malformed_ticket_fields_and_store_aliases_are_rejected() -> Result<()> {
         .lines()
         .find(|line| line.starts_with("store\t"))
         .unwrap();
+    let epoch = raw.split('\t').nth(3).unwrap();
+    let owner = retained.split('\t').nth(4).unwrap();
     for (text, reason) in [
+        (String::new(), "missing ledger"),
+        (raw.replacen(epoch, "00", 1), "invalid ledger epoch"),
+        (raw.replacen(owner, "00", 1), "invalid retained owner"),
         (format!("{raw}{retained}\n"), "overlapping retained store"),
         (format!("{raw}{entry}\n"), "duplicate/invalid ticket"),
         (format!("{raw}1\t0\n"), "invalid ledger entry"),
@@ -1440,6 +1445,9 @@ fn aggregate_overflow_and_invalid_resource_roles_fail_closed() -> Result<()> {
     let mut b = f.light("b", &sealed, &[1], 1, 1);
     let mut ledger = pool.load()?;
     assert!(ledger.fits([&a, &b].into_iter(), &free()));
+    b.tasks = u64::MAX;
+    assert!(!ledger.fits([&a, &b].into_iter(), &free()));
+    b.tasks = 1;
     b.memory = u64::MAX;
     assert!(!ledger.fits([&a, &b].into_iter(), &free()));
     b.memory = 1;
@@ -1532,6 +1540,7 @@ fn loss_settlement_rejects_non_build_claims_and_wrong_retention() -> Result<()> 
     let store = f.dir("retained");
     pool.protect_store(&store)?;
     pool.bind_store(&store, [1; 32], 0)?;
+    let absent = f.dir("unregistered");
     let compiler = f.0.join("compiler");
     fs::write(&compiler, b"sealed fixture")?;
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
@@ -1552,23 +1561,30 @@ fn loss_settlement_rejects_non_build_claims_and_wrong_retention() -> Result<()> 
         &f.dir("work"),
         &f.dir("profiles"),
     )?;
-    for (claim, reason) in [
-        (two, "expected one recovered build compiler"),
+    for (claim, root, reason) in [
+        (two, &store, "expected one recovered build compiler"),
         (
             f.heavy("mutating", &f.dir("cache"), &[0], 1, 1),
+            &store,
             "missing sealed recovery compiler",
         ),
         (
             f.light("mismatch", &compiler, &[0], 1, 1),
+            &store,
             "different recovery compiler",
         ),
-        (sealed, "different recovery product store"),
+        (
+            sealed.clone(),
+            &absent,
+            "missing retained store at recovery",
+        ),
+        (sealed, &store, "different recovery product store"),
     ] {
         let ticket = pool.submit(claim.clone())?;
         let mut lease = pool.try_start(ticket, &free())?.unwrap();
         let before = pool.load()?.encode();
         let update = Retention {
-            root: &store,
+            root,
             owner: [2; 32],
             previous: 0,
             additional: 0,
@@ -1582,5 +1598,110 @@ fn loss_settlement_rejects_non_build_claims_and_wrong_retention() -> Result<()> 
         assert_eq!(pool.load()?.encode(), before);
         lease.release()?;
     }
+    Ok(())
+}
+
+#[test]
+fn exhausted_epoch_keeps_the_last_pending_ticket_cancellable() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let sealed = f.artifact("sealed");
+    pool.transaction(|ledger| {
+        ledger.next = u64::MAX - 1;
+        Ok(())
+    })?;
+    let last = pool.submit(f.light("last", &sealed, &[0], 1, 1))?;
+    assert_eq!(last.number, u64::MAX - 1);
+    let reopened = Pool::open(&pool.root, budget())?;
+    let before = fs::read(pool.root.join("ledger"))?;
+    let err = reopened
+        .submit(f.light("overflow", &sealed, &[1], 1, 1))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "ticket exhausted");
+    assert_eq!(fs::read(pool.root.join("ledger"))?, before);
+    reopened.cancel(last)?;
+    let ledger = pool.load()?;
+    assert!(ledger.entries.is_empty());
+    assert_eq!(ledger.next, u64::MAX);
+    Ok(())
+}
+
+#[test]
+fn replaced_ledger_root_aborts_activation_and_discards_only_its_stage() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let ticket = pool.submit(f.light("work", &f.artifact("sealed"), &[0], 1, 1))?;
+    let before = fs::read(pool.root.join("ledger"))?;
+    let saved = f.0.join("original");
+    // The handoff runs under the gate after readiness, before publishing
+    // activation. Keep the original root alive so its inode cannot be reused.
+    let result = pool.try_start_with(ticket, &free(), LOCK_WAIT, || {
+        fs::rename(&pool.root, &saved)?;
+        f.dir("ledger");
+        fs::write(pool.root.join("ledger"), b"unrelated")
+    });
+    let err = result.err().expect("replacement must stop activation");
+    assert_eq!(err.to_string(), "staged admission ledger changed");
+    assert!(!may_be_published(&err));
+    assert_eq!(fs::read(pool.root.join("ledger"))?, b"unrelated");
+    assert_eq!(fs::read_dir(&pool.root)?.count(), 1);
+    assert_eq!(fs::read(saved.join("ledger"))?, before);
+    fs::rename(&pool.root, f.0.join("replacement"))?;
+    fs::rename(saved, &pool.root)?;
+    Pool::open(&pool.root, budget())?.cancel(ticket)
+}
+
+#[test]
+fn incomplete_epoch_and_unregistered_store_cannot_authorize_retention() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let mut pending = Pool::checked(&pool.root, budget())?;
+    assert_eq!(
+        pending.journal_epoch_bytes().unwrap_err().to_string(),
+        "missing admission gate"
+    );
+    pending.gate = pool.gate;
+    assert_eq!(
+        pending.journal_epoch_bytes().unwrap_err().to_string(),
+        "missing admission epoch"
+    );
+    let store = f.dir("store");
+    let before = fs::read(pool.root.join("ledger"))?;
+    assert_eq!(
+        pool.bind_store(&store, [1; 32], 0).unwrap_err().to_string(),
+        "unregistered retained store"
+    );
+    assert_eq!(fs::read(pool.root.join("ledger"))?, before);
+    pool.protect_store(&store)?;
+    assert_eq!(
+        pool.bound_store(&store).unwrap_err().to_string(),
+        "unbound retained store"
+    );
+    pool.bind_store(&store, [1; 32], 0)?;
+    assert_eq!(pool.bound_store(&store)?, ([1; 32], 0));
+    Ok(())
+}
+
+#[test]
+fn release_refuses_a_rolled_back_pending_ticket_and_can_retry() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let ticket = pool.submit(f.light("work", &f.artifact("sealed"), &[0], 1, 1))?;
+    let path = pool.root.join("ledger");
+    let pending = fs::read(&path)?;
+    let mut lease = pool.try_start(ticket, &free())?.unwrap();
+    let active = fs::read(&path)?;
+
+    // Both versions are valid snapshots from this epoch. Only the active
+    // version may be retired by the issued lease.
+    fs::write(&path, &pending)?;
+    assert_eq!(
+        lease.release().unwrap_err().to_string(),
+        "unknown active reservation"
+    );
+    assert_eq!(fs::read(&path)?, pending);
+    fs::write(&path, active)?;
+    lease.release()?;
+    assert!(Pool::open(&pool.root, budget())?.load()?.entries.is_empty());
     Ok(())
 }

@@ -154,6 +154,12 @@ fn never_fall_back_to_host_totals_on_incomplete_evidence() {
         ("/sys/fs/cgroup/pids.max", "10"),
         (MEMBER, "0::/a (deleted)"),
         (MEMBER, "1:cpu:/a\n0::/a"),
+        (CPU, "Cpus_allowed: ffff"),
+        (
+            "/proc/thread-self/mountinfo",
+            "4 2 0:10 / /sys/fs/cgroup ro",
+        ),
+        ("/sys/fs/cgroup/a/pids.current", "18446744073709551616"),
         (CPU, "Cpus_allowed_list: 1-3,3"),
         (CPU, "Cpus_allowed_list: 2-1"),
         (CPU, "Cpus_allowed_list: 4294967296"),
@@ -454,4 +460,23 @@ fn permission_errors_are_not_absent_root_controls() {
         .to_string(),
         "invalid operator worker ceilings"
     );
+}
+
+#[test]
+fn pinned_control_read_requires_the_exact_mount_and_a_regular_file() -> Result<()> {
+    // Use a real procfs file, independent of cgroup delegation and quotas.
+    let file = Path::new("/proc/version");
+    let mount = fd_mount_id(&pin_path(file)?)?;
+    assert_eq!(read_sample(file, Some(mount))?, fs::read_to_string(file)?);
+    assert_eq!(
+        read_sample(file, Some(0)).unwrap_err().to_string(),
+        "invalid cgroup control"
+    );
+    assert_eq!(
+        verify_unit(Path::new("/proc"), file, UNIT_CEILINGS)
+            .unwrap_err()
+            .to_string(),
+        "expected worker cgroup directory"
+    );
+    Ok(())
 }

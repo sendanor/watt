@@ -549,6 +549,29 @@ fn tail_calls_preserve_effect_edges_and_literal_preconditions() {
 #[test]
 fn effect_bounds_cover_transitive_indirect_and_native_calls() {
     let p = Project::new("effects");
+    // Initializer expressions are not function bodies. Validate both the
+    // table default and a nonempty expression element segment before checking
+    // the declared effect of an actual table read.
+    let initialized = r#"(module
+        (table 1 funcref (ref.null func))
+        (elem (i32.const 0) funcref (ref.null func))
+        (func (export "main") (result i32) (effects table.read)
+            i32.const 0 table.get 0 ref.is_null))"#;
+    p.put("initialized.watt", initialized);
+    p.cli(&["build", "initialized.watt", "-o", "initialized.wasm"], 0);
+    assert_eq!(p.cli(&["run", "initialized.wasm"], 0), "1\n");
+    let prior = p.read("initialized.wasm");
+    p.put(
+        "initialized.watt",
+        &initialized.replace("effects table.read", "effects"),
+    );
+    let denied = p.cli(&["build", "initialized.watt", "-o", "initialized.wasm"], 2);
+    assert!(
+        denied.contains("UNDECLARED_EFFECT main: table.read"),
+        "{denied}"
+    );
+    assert_eq!(p.read("initialized.wasm"), prior);
+
     let effects = r#"(module
         (type $none (func))
         (import "device" "flush" (func $flush))
