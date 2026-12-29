@@ -1,5 +1,5 @@
 #!/bin/sh
-# TODO WATT-072 Check standard WAT independently of the common C0, fixed point and WABT profile.
+# WATT-072 Check standard WAT independently of the common C0, fixed point and WABT profile.
 set -eu
 cd "$(dirname "$0")/.."
 watt=${WATT:-target/debug/watt}
