@@ -170,6 +170,29 @@ def private_path(path):
             "need a canonical, private directory owned by the active user")
 
 
+def require_scratch_lease(work, descriptor=9):
+    path = work / ".watt-test-lock"
+    lock = path.lstat()
+    require(stat.S_ISREG(lock.st_mode) and lock.st_nlink == 1 and
+            lock.st_uid == os.getuid() and stat.S_IMODE(lock.st_mode) == 0o600 and
+            os.path.samestat(lock, os.fstat(descriptor)), "scratch ownership descriptor missing")
+    # First prove an independent open conflicts. Then prove that the
+    # inherited descriptor is the held open description, not another
+    # descriptor to the same inode while a foreign owner holds the lease.
+    with path.open("rb") as other:
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise ValueError("scratch is unlocked")
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise ValueError("inherited descriptor does not hold the scratch lease") from error
+    # Do not unlock: descendants must inherit the same held description.
+
+
 def preflight(work, receipt):
     require(sys.platform == "linux" and __debug__, "use Linux with Python assertions enabled")
     private_path(work)
@@ -188,17 +211,7 @@ def preflight(work, receipt):
         text = subprocess.check_output([tool, "--version"], text=True, timeout=10)
         actual = re.search(r"LLVM version:?\s*(\d+\.\d+\.\d+)", text)
         require(actual is not None and actual[1] == version[1], f"incompatible LLVM tool: {tool}")
-    lock = (work / ".watt-test-lock").lstat()
-    require(stat.S_ISREG(lock.st_mode) and lock.st_nlink == 1 and
-            os.path.samestat(lock, os.fstat(9)), "scratch ownership descriptor missing")
-    # Never acquire or release the caller's lock. A separate open must conflict.
-    with (work / ".watt-test-lock").open("rb") as other:
-        try:
-            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass
-        else:
-            raise ValueError("scratch is unlocked")
+    require_scratch_lease(work)
     prefix, _, overflow = mapping_probe()
     anchor = None
     if not prefix:

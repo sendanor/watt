@@ -1,8 +1,11 @@
 """Small inventory and coverage admission controls. No compilation required."""
 from pathlib import Path
 from hashlib import sha256
+import fcntl
+import os
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -74,6 +77,51 @@ class Admission(unittest.TestCase):
                 (stage / f"{name}.profraw").write_bytes(b"fixture")
                 with self.assertRaisesRegex(ValueError, "incomplete unit counters"):
                     gate["export"](stage, "unit", {})
+
+    def test_scratch_lease_requires_the_actual_held_description(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            lock = work / ".watt-test-lock"
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                with self.assertRaisesRegex(ValueError, "scratch is unlocked"):
+                    gate["require_scratch_lease"](work, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                gate["require_scratch_lease"](work, fd)
+                # A different descriptor to the same locked inode cannot
+                # impersonate the inherited open description.
+                with lock.open("rb") as foreign:
+                    with self.assertRaisesRegex(ValueError, "does not hold the scratch lease"):
+                        gate["require_scratch_lease"](work, foreign.fileno())
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(foreign, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A separate process opens its own descriptor while this
+                # process holds the actual lease. Passing the matching
+                # inode alone must not authorize the child.
+                probe = """
+import runpy, sys
+from pathlib import Path
+work = Path(sys.argv[2])
+check = runpy.run_path(sys.argv[1])["require_scratch_lease"]
+with (work / ".watt-test-lock").open("rb") as foreign:
+    try:
+        check(work, foreign.fileno())
+    except ValueError as error:
+        if "does not hold the scratch lease" not in str(error):
+            raise
+    else:
+        raise RuntimeError("foreign process impersonated the lease owner")
+"""
+                subprocess.run([sys.executable, "-IB", "-c", probe,
+                                str(Path(__file__).with_name("coverage-jit.py").resolve()), str(work)],
+                               check=True, timeout=5)
+                lock.chmod(0o644)
+                with self.assertRaisesRegex(ValueError, "ownership descriptor missing"):
+                    gate["require_scratch_lease"](work, fd)
+                lock.chmod(0o600)
+                gate["require_scratch_lease"](work, fd)
+            finally:
+                os.close(fd)
 
     def test_joint_receipt_requires_both_scopes_and_valid_manifest(self):
         helper = Path(__file__).with_name("coverage-evidence.sh").resolve()
