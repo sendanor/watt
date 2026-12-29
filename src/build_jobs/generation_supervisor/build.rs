@@ -8,6 +8,209 @@ use serde::{Deserialize, Serialize};
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// Pin the private roots for the entire job. The compiler runs with an
+// empty environment, TMPDIR under work and --no-cache. An independently
+// writable cache outside those roots would require a separate reservation.
+struct Root {
+    path: PathBuf,
+    pin: File,
+    identity: Id,
+}
+
+/// Sample allocated blocks and a conservative volume reserve for one
+/// trusted cooperative worker. This cannot enforce a quota between samples.
+pub struct VolumeWatch {
+    roots: Vec<Root>,
+    mount: u64,
+    allocation: u64,
+    headroom: Option<u64>,
+}
+
+impl VolumeWatch {
+    /// Cooperative mode retains the full host reservation above the
+    /// operator floor, even if some of those bytes are already allocated.
+    pub fn open(
+        work: &Path,
+        profiles: &Path,
+        allocation_bytes: u64,
+        free_floor: u64,
+        aggregate_bytes: u64,
+    ) -> Result<Self> {
+        require(
+            free_floor > 0 && aggregate_bytes >= allocation_bytes,
+            "invalid cooperative disk reserve",
+        )?;
+        let headroom = free_floor
+            .checked_add(aggregate_bytes)
+            .ok_or_else(|| invalid("disk reserve overflow"))?;
+        Self::new(work, profiles, allocation_bytes, Some(headroom))
+    }
+
+    /// The caller separately verifies the dedicated volume's enforced cap.
+    pub fn quota(work: &Path, profiles: &Path, allocation_bytes: u64) -> Result<Self> {
+        Self::new(work, profiles, allocation_bytes, Some(1))
+    }
+
+    fn new(work: &Path, profiles: &Path, allocation: u64, headroom: Option<u64>) -> Result<Self> {
+        require(allocation > 0, "missing job disk allocation")?;
+        let mut watch = Self {
+            mount: fd_mount_id(&pin_path(work)?)?,
+            roots: Vec::new(),
+            allocation,
+            headroom,
+        };
+        watch.add(work)?;
+        watch.add(profiles)?;
+        watch.observe()?;
+        Ok(watch)
+    }
+
+    fn add(&mut self, path: &Path) -> Result<()> {
+        let identity = checked_private_root(path)?;
+        let pin = pin_path(path)?;
+        require(
+            id(&pin.metadata()?) == identity
+                && fd_mount_id(&pin)? == self.mount
+                && self.roots.iter().all(|other| {
+                    other.identity != identity
+                        && !other.path.starts_with(path)
+                        && !path.starts_with(&other.path)
+                }),
+            "overlapping or changed volume roots",
+        )?;
+        self.roots.push(Root {
+            path: path.to_owned(),
+            pin,
+            identity,
+        });
+        Ok(())
+    }
+
+    /// Include the per-job copies in the retained store before writing.
+    pub fn with_products(mut self, path: &Path) -> Result<Self> {
+        require(self.roots.len() == 2, "already watching retained products")?;
+        self.add(path)?;
+        self.observe()?;
+        Ok(self)
+    }
+
+    /// A read-only reopen must still verify the private retained tree.
+    /// No new space reservation is needed to read existing products.
+    pub fn verify_products(path: &Path, allocation_bytes: u64) -> Result<()> {
+        require(allocation_bytes > 0, "missing job disk allocation")?;
+        let mut watch = Self {
+            mount: fd_mount_id(&pin_path(path)?)?,
+            roots: Vec::new(),
+            allocation: allocation_bytes,
+            headroom: None,
+        };
+        watch.add(path)?;
+        watch.observe()
+    }
+
+    /// Keep the originals charged while writing up to three copies
+    /// (stdout, stderr and module). Each may need its own last fragment.
+    /// Filesystem metadata and compression make this an estimate. Recheck
+    /// actual allocated blocks after syncing the copies, before publication.
+    pub fn reserve_products(&self, logical_bytes: u64) -> Result<()> {
+        require(self.roots.len() == 3, "missing retained product root")?;
+        let volume = rustix::fs::fstatvfs(File::open(descriptor(&self.roots[2].pin))?)?;
+        let fragment = volume.f_frsize;
+        require(fragment > 0, "unknown product fragment size")?;
+        let extra = if logical_bytes == 0 {
+            0
+        } else {
+            logical_bytes
+                .div_ceil(fragment)
+                .checked_add(2)
+                .and_then(|n| n.checked_mul(fragment))
+                .ok_or_else(|| invalid("retained product estimate overflow"))?
+        };
+        self.sample(extra)
+    }
+
+    fn check_roots(&self, extra: u64) -> Result<()> {
+        for root in &self.roots {
+            let named = pin_path(&root.path)?;
+            require(
+                id(&named.metadata()?) == root.identity
+                    && fd_mount_id(&named)? == self.mount
+                    && checked_private_root(&root.path)? == root.identity,
+                "monitored volume root changed",
+            )?;
+        }
+        let Some(reserve) = self.headroom else {
+            return Ok(());
+        };
+        let volume = rustix::fs::fstatvfs(File::open(descriptor(&self.roots[0].pin))?)?;
+        let free = volume
+            .f_bavail
+            .checked_mul(volume.f_frsize)
+            .ok_or_else(|| invalid("volume availability overflow"))?;
+        require(
+            volume.f_frsize > 0
+                && volume.f_bavail <= volume.f_blocks
+                && free.checked_sub(extra).is_some_and(|n| n >= reserve),
+            "insufficient volume headroom",
+        )
+    }
+
+    /// Include directory metadata and actual blocks for sparse files.
+    /// O_PATH never invokes FIFO or device I/O. Any incomplete walk fails
+    /// closed, including a disappearing entry or nested mount.
+    pub fn observe(&self) -> Result<()> {
+        self.sample(0)
+    }
+
+    fn sample(&self, extra: u64) -> Result<()> {
+        use rustix::fs::{openat, Mode, OFlags};
+        self.check_roots(extra)?;
+        let owner = uid()?;
+        let mut remaining = self
+            .allocation
+            .checked_sub(extra)
+            .ok_or_else(|| invalid("retained copy exceeds job reservation"))?;
+        let mut charge = |file: &File| -> Result<bool> {
+            let meta = file.metadata()?;
+            require(
+                fd_mount_id(file)? == self.mount
+                    && meta.uid() == owner
+                    && (meta.is_dir() || (meta.is_file() && meta.nlink() == 1)),
+                "unsupported monitored file, owner, link or mount",
+            )?;
+            remaining = meta
+                .blocks()
+                .checked_mul(512)
+                .and_then(|bytes| remaining.checked_sub(bytes))
+                .ok_or_else(|| invalid("job allocated disk exceeds reservation"))?;
+            Ok(meta.is_dir())
+        };
+        for root in &self.roots {
+            charge(&root.pin)?;
+            // Keep descriptors only for the current ancestry, never for
+            // every sibling in a wide materialized source tree.
+            let mut stack = vec![(root.pin.try_clone()?, fs::read_dir(descriptor(&root.pin))?)];
+            while let Some((dir, entries)) = stack.last_mut() {
+                let Some(entry) = entries.next() else {
+                    stack.pop();
+                    continue;
+                };
+                let child = File::from(openat(
+                    &*dir,
+                    entry?.file_name(),
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?);
+                if charge(&child)? {
+                    let entries = fs::read_dir(descriptor(&child))?;
+                    stack.push((child, entries));
+                }
+            }
+        }
+        self.check_roots(extra)
+    }
+}
+
 /// Host-only capture of an already authorized immutable source snapshot.
 pub struct BuildCapture<'a> {
     pub worker: &'a Tool,
@@ -542,12 +745,37 @@ impl BuildCapture<'_> {
     /// Receive only the result for the exact authorized plan. There is no
     /// dispatch path here. Keep the Active handle for retirement on error.
     pub fn capture(&self, active: &mut Active, cancelled: &Arc<AtomicBool>) -> Result<Captured> {
+        self.capture_monitored(active, cancelled, || Ok(()))
+    }
+
+    /// Monitor the live gate while awaiting the receipt and verifying its
+    /// contents. A failed sample returns no capture. The caller must retire
+    /// the exact active generation even when this operation fails.
+    pub fn capture_monitored(
+        &self,
+        active: &mut Active,
+        cancelled: &Arc<AtomicBool>,
+        observe: impl FnMut() -> Result<()>,
+    ) -> Result<Captured> {
+        use std::cell::{Cell, RefCell};
         active
             .control
             .as_ref()
             .ok_or_else(|| invalid("missing gated build control"))?
             .verify(self.deadline, cancelled)?;
-        let check = || self.check(cancelled);
+        // Nonblocking receive polls every 5 ms. Throttle expensive tree
+        // walks independently of the much more frequent control checks.
+        let observe = RefCell::new(observe);
+        let next = Cell::new(Instant::now());
+        let check = || {
+            self.check(cancelled)?;
+            if Instant::now() >= next.get() {
+                observe.borrow_mut()()?;
+                next.set(Instant::now() + Duration::from_millis(50));
+                self.check(cancelled)?;
+            }
+            Ok(())
+        };
         check()?;
         let plan = self.plan()?;
         let bytes = plan.request(active.identity())?;
@@ -559,7 +787,9 @@ impl BuildCapture<'_> {
         self.worker.check_with(check)?;
         expected.plan.check()?;
         expected.plan.verify_sources(&check)?;
-        check()?;
+        self.check(cancelled)?;
+        observe.into_inner()()?;
+        self.check(cancelled)?;
         Ok(output)
     }
 }
@@ -1187,6 +1417,175 @@ mod tests {
                 assert_eq!(result?, ready + Duration::from_secs(1));
             } else {
                 assert!(result.is_err());
+            }
+        }
+        Ok(())
+    }
+
+    fn private(parent: &Path, name: &str) -> Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = parent.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn volume_watch_charges_all_private_trees_and_shared_headroom() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let work = private(&scratch.0, "work")?;
+        let nested = private(&work, "temporary")?;
+        let profiles = private(&scratch.0, "profiles")?;
+        let products = private(&scratch.0, "products")?;
+        let cap = 8 << 20;
+        assert!(VolumeWatch::open(&work, &profiles, cap, 0, cap).is_err());
+        assert!(VolumeWatch::open(&work, &profiles, cap, 1, cap - 1).is_err());
+        assert!(VolumeWatch::open(&work, &profiles, cap, u64::MAX, cap).is_err());
+        let Some(error) = VolumeWatch::open(&work, &profiles, cap, u64::MAX - cap, cap).err()
+        else {
+            panic!("impossible free space was accepted");
+        };
+        assert_eq!(error.to_string(), "insufficient volume headroom");
+        let monitor = VolumeWatch::open(&work, &profiles, cap, 1, cap)?;
+        assert!(monitor.reserve_products(1).is_err());
+        let monitor = monitor.with_products(&products)?;
+        monitor.reserve_products(0)?;
+        monitor.reserve_products(65536)?;
+        assert!(monitor.reserve_products(cap).is_err());
+        assert!(monitor.reserve_products(u64::MAX).is_err());
+        let output = work.join("result.wasm");
+        let temp = nested.join("temporary");
+        let profile = profiles.join("worker.profraw");
+        let copy = products.join("module.wasm");
+        // Use incompressible blocks so a compression-enabled filesystem
+        // still needs real allocations. Never assume a fixed fragment size.
+        let bytes: Vec<u8> = (0..2048u32)
+            .flat_map(|i| Sha256::digest(i.to_le_bytes()))
+            .collect();
+        for path in [&output, &temp, &profile, &copy] {
+            fs::write(path, &bytes)?;
+            File::open(path)?.sync_all()?;
+        }
+        let allocated = |paths: &[&Path]| -> Result<u64> {
+            paths
+                .iter()
+                .try_fold(0, |sum, path| Ok(sum + fs::metadata(path)?.blocks() * 512))
+        };
+        let total = allocated(&[
+            &work, &nested, &profiles, &products, &output, &temp, &profile, &copy,
+        ])?;
+        let retained = allocated(&[&products, &copy])?;
+        assert!(total > retained && retained > 1);
+        monitor.observe()?;
+        let exact = VolumeWatch::quota(&work, &profiles, total)?.with_products(&products)?;
+        exact.observe()?;
+        assert!(exact.reserve_products(1).is_err());
+        assert!(VolumeWatch::quota(&work, &profiles, total - 1)?
+            .with_products(&products)
+            .is_err());
+        VolumeWatch::verify_products(&products, retained)?;
+        assert!(VolumeWatch::verify_products(&products, retained - 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn volume_watch_rejects_replaced_roots_and_links() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let work = private(&scratch.0, "work")?;
+        let profiles = private(&scratch.0, "profiles")?;
+        let products = private(&scratch.0, "products")?;
+        let cap = 8 << 20;
+        assert!(VolumeWatch::quota(&work, &work, cap).is_err());
+        assert!(VolumeWatch::quota(&work, &profiles, cap)?
+            .with_products(&private(&work, "nested")?)
+            .is_err());
+        let watch = VolumeWatch::quota(&work, &profiles, cap)?.with_products(&products)?;
+        let link = work.join("link");
+        std::os::unix::fs::symlink(&profiles, &link)?;
+        assert!(watch.observe().is_err());
+        fs::remove_file(&link)?;
+        let original = products.join("module.wasm");
+        fs::write(&original, b"payload")?;
+        fs::hard_link(&original, &link)?;
+        assert!(watch.observe().is_err());
+        fs::remove_file(&link)?;
+        watch.observe()?;
+        for path in [&work, &profiles, &products] {
+            let displaced = scratch.0.join("displaced");
+            fs::rename(path, &displaced)?;
+            private(&scratch.0, path.file_name().unwrap().to_str().unwrap())?;
+            assert!(watch.observe().is_err());
+            fs::remove_dir(path)?;
+            fs::rename(&displaced, path)?;
+            watch.observe()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capture_checks_volume_while_waiting_and_after_eof() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let worker = scratch.tool("compiler", "exit 1")?;
+        let work = private(&scratch.0, "work")?;
+        let profiles = private(&scratch.0, "profiles")?;
+        let input = private(&work, "input")?;
+        fs::write(
+            input.join("main.watt"),
+            b"(module (func (result i32) i32.const 42))",
+        )?;
+        let watch = VolumeWatch::open(&work, &profiles, 8 << 20, 1, 8 << 20)?;
+        let spec = BuildCapture {
+            worker: &worker,
+            entry: Path::new("main.watt"),
+            work: &work,
+            profiles: &profiles,
+            files: 1,
+            input_limit: 128,
+            output_limit: 65536,
+            deadline: Instant::now() + Duration::from_secs(5),
+            host_limits: &BTreeMap::new(),
+            snapshot: "de23b286350d13e97f85783f197120c51e12901b1ddd6f2f927e126f69406794",
+        };
+        let mut plan = request();
+        plan.plan = spec.plan()?;
+        plan.leaf.plan = Some(plan.plan.digest()?);
+        for action in ["wait", "deny", "pass"] {
+            let (channel, mut gate) = UnixStream::pair()?;
+            channel.set_nonblocking(true)?;
+            if action != "wait" {
+                gate.write_all(&envelope(&plan, 0)?)?;
+                gate.shutdown(Shutdown::Write)?;
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut active = Active {
+                prepared: super::super::tests::prepared(),
+                identity: plan.leaf.clone(),
+                pin: pin_path(&work)?,
+                channel,
+                control: Some(Control {
+                    deadline: spec.deadline,
+                    cancelled: cancelled.clone(),
+                }),
+            };
+            let mut samples = 0;
+            let result = spec.capture_monitored(&mut active, &cancelled, || {
+                samples += 1;
+                watch.observe()?;
+                require(samples == 1 || action == "pass", "withdrawn disk allowance")
+            });
+            assert!(samples >= 2);
+            if action == "pass" {
+                assert_eq!(result?.module.unwrap(), b"\0asm\x01\0\0\0");
+            } else {
+                assert_eq!(
+                    result.err().unwrap().to_string(),
+                    "withdrawn disk allowance"
+                );
+            }
+            // Even while no response arrives the controller retains the
+            // original, still connected capability for exact retirement.
+            assert_eq!(active.identity(), &plan.leaf);
+            if action == "wait" {
+                gate.write_all(&[GATE_ERROR])?;
             }
         }
         Ok(())
