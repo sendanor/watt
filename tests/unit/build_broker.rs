@@ -1509,7 +1509,7 @@ fn reserved_rust_feature_runs_only_the_registered_libtest_cases() -> Result<()> 
     fs::rename(&snapshot, snapshot.with_extension("prior"))?;
     fs::write(&snapshot, source)?;
     fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o400))?;
-    broker.maintain_pending(|| Ok(available))?;
+    broker.maintain_pending(|| Ok(available.clone()))?;
     let project = &broker.projects["rust"];
     assert_eq!(project.jobs[&stale].receipt.status, Status::Failed);
     assert!(project.jobs[&stale].worker.is_none());
