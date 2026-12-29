@@ -28,9 +28,20 @@ fn new_store(engine: &Engine) -> Result<Store<StoreLimits>> {
     Ok(store)
 }
 fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Result<Instance> {
-    let m = Module::new(store.engine(), bytes)?;
+    instantiate_driver(linker, store, bytes, &mut None)
+}
+fn instantiate_driver<T>(
+    linker: &Linker<T>,
+    store: &mut Store<T>,
+    bytes: &[u8],
+    compiled: &mut Option<Module>,
+) -> Result<Instance> {
+    let module = match compiled {
+        Some(module) => module,
+        None => compiled.insert(Module::new(store.engine(), bytes)?),
+    };
     Ok(linker
-        .instantiate(&mut *store, &m)?
+        .instantiate(&mut *store, module)?
         .ensure_no_start(store)?)
 }
 /// The host supplies the saved snapshot. Only reachable sources enter a compiler call.

@@ -1,6 +1,6 @@
 //! Bounded JSON-RPC transport for the WATT editor. Both runtimes marshal
 //! the same wire format. Only canonical file:///home/ paths can supply imports.
-use super::{fault, new_store, reject_start, Engine, Linker, Module, Result, Scope};
+use super::{fault, instantiate_driver, new_store, Engine, Linker, Result, Scope};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
@@ -492,11 +492,13 @@ pub(super) fn serve(
     mut output: impl Write,
 ) -> Result<u32> {
     let mut store = new_store(engine)?;
-    // Both roles run the same immutable bytes. Compile once per session,
-    // keeping the start check, linker, memory and fuel local to each role.
-    reject_start(driver)?;
-    let module = Module::from_binary(engine, driver)?;
-    let instance = Linker::new(engine).instantiate(&mut store, &module)?;
+    // Bind one immutable driver to this session. Each role still gets a
+    // fresh linker, store, memory and fuel budget and its own start check.
+    let mut compiled = None;
+    let mut instantiate = |store: &mut super::Store<super::StoreLimits>| {
+        instantiate_driver(&Linker::new(engine), store, driver, &mut compiled)
+    };
+    let instance = instantiate(&mut store)?;
     let memory = instance
         .get_memory(&mut store, "memory")
         .ok_or(fault("missing LSP memory"))?;
@@ -511,8 +513,7 @@ pub(super) fn serve(
     // disjoint from the document arena. Its scan budget is per session.
     let mut parser = new_store(engine)?;
     parser.set_fuel(1_000_000_000)?;
-    reject_start(driver)?;
-    let decoder = Linker::new(engine).instantiate(&mut parser, &module)?;
+    let decoder = instantiate(&mut parser)?;
     let input_memory = decoder
         .get_memory(&mut parser, "memory")
         .ok_or(fault("missing decoder memory"))?;

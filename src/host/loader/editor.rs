@@ -16,20 +16,27 @@ fn new_store(engine: &Engine) -> Result<Store<StoreLimits>> {
     Ok(store)
 }
 
-fn reject_start(bytes: &[u8]) -> Result<()> {
+fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Result<Instance> {
+    instantiate_driver(linker, store, bytes, &mut None)
+}
+
+fn instantiate_driver<T>(
+    linker: &Linker<T>,
+    store: &mut Store<T>,
+    bytes: &[u8],
+    compiled: &mut Option<Module>,
+) -> Result<Instance> {
     ensure!(
         !wasmparser::Parser::new(0)
             .parse_all(bytes)
             .any(|p| matches!(p, Ok(wasmparser::Payload::StartSection { .. }))),
         "editor start functions are forbidden"
     );
-    Ok(())
-}
-
-fn instantiate<T>(linker: &Linker<T>, store: &mut Store<T>, bytes: &[u8]) -> Result<Instance> {
-    reject_start(bytes)?;
-    let module = Module::from_binary(store.engine(), bytes)?;
-    linker.instantiate(store, &module)
+    let module = match compiled {
+        Some(module) => module,
+        None => compiled.insert(Module::from_binary(store.engine(), bytes)?),
+    };
+    linker.instantiate(store, module)
 }
 
 /// Only the host can supply this immutable single-file query scope.
