@@ -130,8 +130,15 @@ fn memory64_reference_keeps_wide_addresses_and_memory32_control_under_byte_grant
     use wasmtime::{Instance, Module, Trap};
     let source = include_str!("../memory64/access.wat.txt");
     let bytes = wat::parse_str(source).expect("fixed memory64 access reference");
-    // The feature is not authorized by this reference test.
-    assert!(crate::compiler::validate_for_build(&bytes).is_err());
+    // Build validation now admits memory64, but that does not authorize
+    // the ordinary runtime. Retain the raw engine denial independently.
+    crate::compiler::validate_for_build(&bytes)?;
+    let rejection = crate::compiler::validate(&bytes).unwrap_err();
+    assert!(rejection.is::<crate::host::Rejection>());
+    assert_eq!(
+        rejection.to_string(),
+        "WebAssembly memory64 is not supported by the Wasmtime runtime"
+    );
     assert!(Module::from_binary(&super::engine()?, &bytes).is_err());
     let engine = memory64_reference_engine()?;
     let reference = Module::from_binary(&engine, &bytes)?;

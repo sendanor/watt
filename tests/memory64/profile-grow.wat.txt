@@ -1,3 +1,5 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
 ;; Memory64 profile probes: two distinct grow sites and a wide offset.
 (module
   (memory $left (export "left") 1 2)
