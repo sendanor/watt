@@ -1,0 +1,4 @@
+(module (type $T (func)) (func $hidden (type $T)) (func ref.func $hidden call_ref $T))
+(module (type $T (func)) (func $take (param (ref $T))) (func ref.null $T call $take))
+(module (type $T (func)) (func $wrong (param i32)) (elem declare func $wrong) (func ref.func $wrong call_ref $T))
+(module (type $T (func)) (func (result i32) ref.null $T return_call_ref $T))

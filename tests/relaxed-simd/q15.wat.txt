@@ -1,0 +1,11 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (memory (export "memory") 1 1)
+
+  ;; The host supplies eight signed Q15 multipliers. Store all eight products.
+  (func (export "probe")
+    (v128.store (i32.const 16)
+      (i16x8.relaxed_q15mulr_s
+        (v128.const i16x8 -32768 32767 16384 -16384 -32768 1 -1 0)
+        (v128.load (i32.const 0))))))

@@ -1,0 +1,11 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (memory (export "memory") 1 1)
+
+  ;; The host supplies 16 unsigned indices. Store all selected bytes separately.
+  (func (export "probe")
+    (v128.store (i32.const 16)
+      (i8x16.relaxed_swizzle
+        (v128.const i8x16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)
+        (v128.load (i32.const 0))))))

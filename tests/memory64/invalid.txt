@@ -1,0 +1,21 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+;; One complete module per line. Each changes one width or one limit.
+;; The address and active segment offset must match the memory.
+(module (memory i64 1) (func (result i32) i32.const 0 i32.load))
+(module (memory i64 1) (func i32.const 0 i32.const 42 i32.store))
+(module (memory i64 1) (data (i32.const 0) "x"))
+(module (memory 1) (memory i64 1) (func (result i32) i64.const 0 i32.load 0))
+;; Selecting memory32 restricts the immediate even when memory64 is enabled.
+(module (memory 1) (memory i64 1) (func (result i32) i32.const 0 i32.load 0 offset=4294967296))
+;; The result of size and both sides of grow use the address type.
+(module (memory i64 1) (func (result i32) memory.size))
+(module (memory i64 1) (func (result i64) i32.const 1 memory.grow))
+(module (memory i64 1) (func (result i32) i64.const 1 memory.grow))
+;; Mixed copies take an i32 length, wide fills an i64 length.
+(module (memory 1) (memory i64 1) (func i64.const 0 i32.const 0 i64.const 1 memory.copy 1 0))
+(module (memory i64 1) (func i64.const 0 i32.const 42 i32.const 1 memory.fill))
+;; An inverted maximum and one page beyond 2^48. Never instantiate these.
+(module (memory i64 2 1))
+(module (memory i64 281474976710657))
+(module (memory i64 0 281474976710657))
