@@ -10,6 +10,7 @@ pub mod broker;
 pub mod cli;
 pub mod client;
 mod commands;
+pub mod compiler_features;
 mod execute;
 pub mod frontend;
 pub mod local;

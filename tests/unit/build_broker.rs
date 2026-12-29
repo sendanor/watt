@@ -1181,3 +1181,116 @@ fn rejected_ticket_leaves_no_private_paths_or_blocked_service() -> Result<()> {
     assert_eq!(fs::read_dir(&f.profiles)?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn compiler_feature_admission_is_operator_pinned_and_project_scoped() -> Result<()> {
+    use crate::build_jobs::compiler_features as feature;
+    let (_a, a) = fixture("compiler-a")?;
+    fs::write(a.root.join("existing.watt"), "(module)")?;
+    let (_b, b) = fixture("compiler-b")?;
+    let mut broker = Broker::new(2, 4)?;
+    broker.register(a)?;
+    broker.register(b)?;
+    let grant = Grants {
+        test: true,
+        ..EMPTY
+    };
+    let session = broker.authorize("compiler-a", grant)?;
+    let other = broker.authorize("compiler-b", grant)?;
+    let reader = broker.authorize("compiler-a", READER)?;
+    let identity = feature::Identity {
+        snapshot: [1; 32],
+        build: [2; 32],
+        toolchain: [3; 32],
+        adapter: [4; 32],
+    };
+    let profile = feature::ProfileId {
+        name: "feature-a".into(),
+        version: 1,
+    };
+    let case = feature::Case {
+        phase: feature::Phase::Rust,
+        target: "cli".into(),
+        name: "exact_case".into(),
+    };
+    let make = |project: &str| {
+        feature::Registry::new(
+            project.into(),
+            identity.clone(),
+            vec![feature::Profile {
+                id: profile.clone(),
+                cases: vec![case.clone()],
+                artifacts: vec![feature::ArtifactId {
+                    phase: feature::Phase::Rust,
+                    kind: feature::ArtifactKind::Report,
+                    name: "report".into(),
+                }],
+            }],
+        )
+        .unwrap()
+    };
+    assert!(broker.register_compiler_features(make("unknown")).is_err());
+    broker.register_compiler_features(make("compiler-a"))?;
+    assert!(broker
+        .register_compiler_features(make("compiler-a"))
+        .is_err());
+    let selected = broker.prepare_compiler_feature(
+        &session,
+        &profile,
+        &identity,
+        &identity,
+        std::slice::from_ref(&case),
+        [9; 32],
+    )?;
+    assert_eq!(selected.project(), "compiler-a");
+    assert_eq!(selected.profile().cases, vec![case.clone()]);
+    assert!(broker
+        .prepare_compiler_feature(
+            &other,
+            &profile,
+            &identity,
+            &identity,
+            std::slice::from_ref(&case),
+            [9; 32]
+        )
+        .is_err());
+    assert!(broker
+        .prepare_compiler_feature(
+            &reader,
+            &profile,
+            &identity,
+            &identity,
+            std::slice::from_ref(&case),
+            [9; 32]
+        )
+        .is_err());
+    let mut changed = identity.clone();
+    changed.snapshot = [8; 32];
+    assert!(broker
+        .prepare_compiler_feature(
+            &session,
+            &profile,
+            &changed,
+            &changed,
+            std::slice::from_ref(&case),
+            [9; 32]
+        )
+        .is_err());
+    assert!(broker
+        .prepare_compiler_feature(&session, &profile, &identity, &identity, &[], [9; 32])
+        .is_err());
+    // Public wire protocol deliberately has no compiler-profile submission.
+    assert!(serde_json::from_str::<Request>(
+        r#"{"op":"submit","recipe":"Test","entry":"existing.watt"}"#
+    )
+    .is_ok());
+    assert!(serde_json::from_str::<Request>(
+        r#"{"op":"submit","recipe":"Test","entry":"existing.watt","profile":"feature-a"}"#
+    )
+    .is_err());
+    assert!(broker
+        .projects
+        .values()
+        .all(|project| project.jobs.is_empty()));
+    Ok(())
+}

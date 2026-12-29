@@ -32,6 +32,7 @@ JOB_SOURCES = {
     "src/build_jobs/cli.rs",
     "src/build_jobs/client.rs",
     "src/build_jobs/commands.rs",
+    "src/build_jobs/compiler_features.rs",
     "src/build_jobs/execute.rs",
     "src/build_jobs/frontend.rs",
     "src/build_jobs/local.rs",
@@ -60,12 +61,12 @@ def digest(path):
 
 def inventory(expected, stock):
     paths = set(expected)
-    require(len(expected) == len(paths) == 88 and GUARD in paths,
+    require(len(expected) == len(paths) == 89 and GUARD in paths,
             "review changed production inventory")
     require(JOB_SOURCES <= paths, "missing build job sources")
     base = "".join(f"{path}\n" for path in sorted(paths - JOB_SOURCES))
     require(sha256(base.encode()).hexdigest() == BASE_PATHS_SHA256, "changed base source paths")
-    require(len(stock) == 87 and set(stock) == paths - {GUARD}, "expected exactly 87 stock paths")
+    require(len(stock) == 88 and set(stock) == paths - {GUARD}, "expected exactly 88 stock paths")
 
 
 def report(text, paths):

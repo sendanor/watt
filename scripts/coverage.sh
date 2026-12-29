@@ -136,11 +136,11 @@ find src -type f -name '*.rs' -print | sort > "$work/expected"
 sed -n 's|^SF:.*/src/|src/|p' "$out/rust.lcov" | sort > "$work/measured"
 gate=0
 if [ "$jit_gate" = 1 ]; then
-    # The complete inventory includes all 88 files. The ordinary executable
+    # The complete inventory includes all 89 files. The ordinary executable
     # cannot contain the feature-only guard, whose own counters must follow.
     grep -vxF 'src/host/test_jit_cache.rs' "$work/expected" > "$work/ordinary.expected"
-    [ "$(wc -l < "$work/expected" | tr -d ' ')" = 88 ] &&
-        [ "$(wc -l < "$work/ordinary.expected" | tr -d ' ')" = 87 ] || gate=2
+    [ "$(wc -l < "$work/expected" | tr -d ' ')" = 89 ] &&
+        [ "$(wc -l < "$work/ordinary.expected" | tr -d ' ')" = 88 ] || gate=2
     diff -u "$work/ordinary.expected" "$work/measured" || gate=$?
 else
     diff -u "$work/expected" "$work/measured" || gate=$?

@@ -170,6 +170,7 @@ struct MaintenanceFault {
 pub struct Broker {
     identity: Arc<()>,
     projects: BTreeMap<String, Project>,
+    compiler_features: BTreeMap<String, super::compiler_features::Registry>,
     sessions: BTreeMap<u64, Authorization>,
     next: u64,
     max_projects: usize,
@@ -191,6 +192,7 @@ impl Broker {
         Ok(Self {
             identity: Arc::new(()),
             projects: BTreeMap::new(),
+            compiler_features: BTreeMap::new(),
             sessions: BTreeMap::new(),
             next: 1,
             max_projects,
@@ -365,6 +367,52 @@ impl Broker {
             }
         }
         Ok(())
+    }
+
+    /// Host-only registration of a compiler adapter profile registry bound to
+    /// one exact sealed candidate. No wire request can register or replace it.
+    pub fn register_compiler_features(
+        &mut self,
+        registry: super::compiler_features::Registry,
+    ) -> Result<()> {
+        let project = registry.project().to_owned();
+        ensure!(
+            self.projects.contains_key(&project),
+            "compiler project not registered"
+        );
+        ensure!(
+            !self.compiler_features.contains_key(&project),
+            "compiler profiles already registered"
+        );
+        self.compiler_features.insert(project, registry);
+        Ok(())
+    }
+
+    /// Admission preflight only. The host supplies independently verified
+    /// immutable candidate and runtime inventories, and a fresh job ID.
+    /// The client selection is only a registered name and version. This
+    /// cannot reserve resources, launch work or produce a passing receipt.
+    /// The eventual compiler dispatcher must recheck the sealed identities
+    /// under the existing resource admission and authenticate actual results.
+    pub fn prepare_compiler_feature(
+        &self,
+        session: &Session,
+        profile: &super::compiler_features::ProfileId,
+        candidate: &super::compiler_features::Identity,
+        inventory_identity: &super::compiler_features::Identity,
+        inventory: &[super::compiler_features::Case],
+        job: [u8; 32],
+    ) -> Result<super::compiler_features::Selection> {
+        let auth = self.authorization(session)?;
+        ensure!(auth.grants.test, "recipe denied");
+        self.check_mounts(std::iter::empty())?;
+        let registry = self
+            .compiler_features
+            .get(&auth.project)
+            .context("compiler profiles unavailable")?;
+        registry
+            .select(profile, candidate, inventory_identity, inventory, job)
+            .map_err(|error| anyhow::anyhow!("compiler feature selection rejected: {error:?}"))
     }
 
     fn authorization(&self, session: &Session) -> Result<&Authorization> {

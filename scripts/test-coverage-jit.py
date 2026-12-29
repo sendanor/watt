@@ -23,7 +23,7 @@ class Admission(unittest.TestCase):
     def test_inventory(self):
         all_files = sorted(str(path) for path in Path("src").rglob("*.rs") if path.is_file())
         stock = [path for path in all_files if path != guard]
-        self.assertEqual(len(gate["JOB_SOURCES"]), 18)
+        self.assertEqual(len(gate["JOB_SOURCES"]), 19)
         gate["inventory"](all_files, stock)
         for invalid in (stock[:-1], all_files, stock[:-1] + [shared], stock[:-1] + [guard]):
             with self.assertRaises(ValueError):
