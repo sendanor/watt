@@ -1116,3 +1116,80 @@ fn ready_handoff_records_before_activation_and_never_while_waiting() -> Result<(
     lease.release()?;
     Ok(())
 }
+
+#[test]
+fn retained_charges_survive_reopen_and_block_overlapping_cache_writes() -> Result<()> {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let original = pool.load()?.encode();
+    assert!(original.starts_with("watt-admission-v3\t"));
+    let parent = f.dir("parent");
+    let store = f.dir("parent/store");
+    let occupied = pool.submit(f.heavy("earlier", &parent, &[0], 10, 10))?;
+    assert!(pool.protect_store(&store).is_err());
+    let mut lease = pool.try_start(occupied, &free())?.unwrap();
+    assert!(pool.protect_store(&store).is_err());
+    lease.release()?;
+    pool.protect_store(&store)?;
+    let owner = [4; 32];
+    pool.bind_store(&store, owner, 0)?;
+    assert!(pool.bind_store(&store, [5; 32], 0).is_err());
+    assert!(pool.protect_store(&parent).is_err());
+    let artifact = f.artifact("compiler");
+    let work = f.light("first", &artifact, &[0], 10, 60);
+    let issued = pool.submit(work.clone())?;
+    let lease = pool.try_start(issued, &free())?.unwrap();
+    let update = |additional| {
+        Some(Retention {
+            root: &store,
+            owner,
+            previous: 0,
+            additional,
+        })
+    };
+    let prior = pool.load()?.encode();
+    assert!(lease
+        .with_retention(issued.journal_digest(), &work, update(61), || panic!(
+            "overclaim"
+        ))
+        .is_err());
+    assert!(lease
+        .with_retention(issued.journal_digest(), &work, update(40), || Err(invalid(
+            "publication refused"
+        )))
+        .is_err());
+    assert_eq!(pool.load()?.encode(), prior);
+    lease.with_retention(issued.journal_digest(), &work, update(40), || Ok(true))?;
+    let retained = pool.load()?.encode();
+    assert!(retained.starts_with("watt-admission-v4\t"));
+    assert!(retained.ends_with("\t40\n"));
+    assert!(Ledger::decode(&retained.replace("\t40\n", "\t101\n")).is_err());
+    assert!(Ledger::decode(&retained.replace("admission-v4", "admission-v3")).is_err());
+    assert!(pool.bind_store(&store, owner, 0).is_err());
+    let blocked = pool.submit(f.light("too-large", &artifact, &[1], 10, 61))?;
+    for (name, view) in [
+        ("live", pool.clone()),
+        ("restart", Pool::open(&f.0.join("ledger"), budget())?),
+    ] {
+        assert!(view.try_start(blocked, &free())?.is_none());
+        let exact = view.submit(f.light(name, &artifact, &[1], 10, 60))?;
+        let mut active = view.try_start(exact, &free())?.expect("40 + 60 must fit");
+        active.release()?;
+        assert!(view
+            .submit(f.heavy(&format!("{name}-direct"), &store, &[2], 1, 1))
+            .is_err());
+        assert!(view
+            .submit(f.heavy(&format!("{name}-ancestor"), &parent, &[2], 1, 1))
+            .is_err());
+        assert!(view.try_start(blocked, &free())?.is_none());
+    }
+    pool.cancel(blocked)?;
+    let child = f.dir("parent/store/child");
+    assert!(pool
+        .submit(f.heavy("descendant", &child, &[2], 1, 1))
+        .is_err());
+    fs::rename(&store, parent.join("old"))?;
+    f.dir("parent/store");
+    assert!(Pool::open(&f.0.join("ledger"), budget()).is_err());
+    Ok(())
+}

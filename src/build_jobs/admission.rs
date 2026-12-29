@@ -581,6 +581,23 @@ struct Entry {
     active: bool,
     claim: Claim,
 }
+/// Retained products consume disk after CPU, memory, process and scratch
+/// leases end. A registered store remains protected while its owner is
+/// offline. No client operation can reclaim or transfer it.
+#[derive(Debug)]
+struct Store {
+    identity: Identity,
+    owner: Option<[u8; 32]>,
+    bytes: u64,
+}
+
+pub(super) struct Retention<'a> {
+    pub(super) root: &'a Path,
+    pub(super) owner: [u8; 32],
+    pub(super) previous: u64,
+    pub(super) additional: u64,
+}
+
 #[derive(Debug)]
 struct Ledger {
     gate: Identity,
@@ -590,12 +607,29 @@ struct Ledger {
     budget: Budget,
     next: u64,
     entries: BTreeMap<u64, Entry>,
+    stores: BTreeMap<PathBuf, Store>,
 }
 impl Ledger {
+    fn permits(&self, claim: &Claim) -> bool {
+        self.stores.iter().all(|(path, store)| {
+            claim.resources.iter().all(|resource| {
+                resource.identity != store.identity
+                    && !resource.path.starts_with(path)
+                    && !path.starts_with(&resource.path)
+            })
+        })
+    }
+
     fn fits<'a>(&self, claims: impl Iterator<Item = &'a Claim>, available: &Available) -> bool {
         let mut cpus = BTreeSet::new();
         let mut memory = 0u64;
-        let mut disk = 0u64;
+        let Some(mut disk) = self
+            .stores
+            .values()
+            .try_fold(0u64, |sum, s| sum.checked_add(s.bytes))
+        else {
+            return false;
+        };
         let mut tasks = 0u64;
         for claim in claims {
             if !claim.cpus.is_subset(&self.budget.cpus)
@@ -669,7 +703,12 @@ impl Ledger {
             if ready {
                 eligible.push(current);
             }
-            protected.push(current);
+            // Retained bytes cannot be returned by any active lease.
+            // A request larger than the entire remaining disk waits
+            // without blocking jobs that could actually run.
+            if self.fits([current].into_iter(), &future) {
+                protected.push(current);
+            }
         }
         false
     }
@@ -705,7 +744,8 @@ impl Ledger {
     fn encode(&self) -> String {
         let b = &self.budget;
         let mut text = format!(
-            "watt-admission-v3\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "watt-admission-v{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            if self.stores.is_empty() { 3 } else { 4 },
             self.gate.0,
             self.gate.1,
             hex(&self.epoch),
@@ -719,6 +759,19 @@ impl Ledger {
             b.jobs,
             self.next
         );
+        for (path, store) in &self.stores {
+            text.push_str(&format!(
+                "store\t{}\t{}\t{}\t{}\t{}\n",
+                hex(path.as_os_str().as_bytes()),
+                store.identity.0,
+                store.identity.1,
+                store
+                    .owner
+                    .map(|owner| hex(&owner))
+                    .unwrap_or_else(|| "-".into()),
+                store.bytes
+            ));
+        }
         for (n, e) in &self.entries {
             let c = &e.claim;
             text.push_str(&format!(
@@ -755,7 +808,7 @@ impl Ledger {
             .ok_or_else(|| invalid("missing ledger"))?
             .split('\t')
             .collect();
-        let ["watt-admission-v3", dev, ino, epoch, nsdev, nsino, mount, c, m, d, t, j, n] =
+        let ["watt-admission-v3" | "watt-admission-v4", dev, ino, epoch, nsdev, nsino, mount, c, m, d, t, j, n] =
             head[..]
         else {
             return Err(invalid("invalid ledger header"));
@@ -776,9 +829,43 @@ impl Ledger {
             },
             next: num(n)?,
             entries: BTreeMap::new(),
+            stores: BTreeMap::new(),
         };
         for line in lines {
             let fields: Vec<_> = line.split('\t').collect();
+            if let ["store", path, dev, ino, owner, bytes] = fields[..] {
+                let root = PathBuf::from(OsString::from_vec(unhex(path)?));
+                let identity = (num(dev)?, num(ino)?);
+                let bytes = num(bytes)?;
+                let owner = if owner == "-" {
+                    check(bytes == 0, "unowned retained disk charge")?;
+                    None
+                } else {
+                    Some(
+                        unhex(owner)?
+                            .try_into()
+                            .map_err(|_| invalid("invalid retained owner"))?,
+                    )
+                };
+                check(
+                    root.is_absolute()
+                        && ledger.stores.iter().all(|(other, store)| {
+                            !root.starts_with(other)
+                                && !other.starts_with(&root)
+                                && store.identity != identity
+                        }),
+                    "overlapping retained store",
+                )?;
+                ledger.stores.insert(
+                    root,
+                    Store {
+                        identity,
+                        owner,
+                        bytes,
+                    },
+                );
+                continue;
+            }
             let [n, active, c, m, d, t, ref tail @ ..] = fields[..] else {
                 return Err(invalid("invalid ledger entry"));
             };
@@ -849,7 +936,8 @@ impl Ledger {
         };
         check(
             ledger.entries.values().all(|e| {
-                e.claim.cpus.is_subset(&limit.cpus)
+                ledger.permits(&e.claim)
+                    && e.claim.cpus.is_subset(&limit.cpus)
                     && e.claim.memory <= limit.memory
                     && e.claim.disk <= limit.disk
                     && e.claim.tasks <= limit.tasks
@@ -999,6 +1087,7 @@ impl Pool {
             budget: pool.budget.clone(),
             next: 1,
             entries: BTreeMap::new(),
+            stores: BTreeMap::new(),
         })?;
         pool.load()?;
         drop(gate);
@@ -1062,6 +1151,72 @@ impl Pool {
         )?;
         no_nested_mount(path, &self.mount_view()?)?;
         Ok(identity)
+    }
+
+    pub(super) fn protect_store(&self, root: &Path) -> Result<()> {
+        self.transaction(|ledger| {
+            let identity = self.retention_identity(root)?;
+            if let Some(store) = ledger.stores.get(root) {
+                check(
+                    store.identity == identity,
+                    "retained store identity differs",
+                )?;
+                return self.sync_root();
+            }
+            check(
+                !root.starts_with(&self.root)
+                    && !self.root.starts_with(root)
+                    && ledger.stores.iter().all(|(other, store)| {
+                        !root.starts_with(other)
+                            && !other.starts_with(root)
+                            && store.identity != identity
+                    })
+                    && fs::read_dir(root)?.next().is_none(),
+                "expected a disjoint empty retained store",
+            )?;
+            ledger.stores.insert(
+                root.into(),
+                Store {
+                    identity,
+                    owner: None,
+                    bytes: 0,
+                },
+            );
+            check(
+                ledger
+                    .entries
+                    .values()
+                    .all(|entry| ledger.permits(&entry.claim)),
+                "retained store overlaps a pending or active job",
+            )
+        })
+    }
+
+    pub(super) fn bind_store(&self, root: &Path, owner: [u8; 32], bytes: u64) -> Result<()> {
+        self.transaction(|ledger| {
+            let store = ledger
+                .stores
+                .get_mut(root)
+                .ok_or_else(|| invalid("unregistered retained store"))?;
+            check(
+                store.bytes == bytes,
+                "retained disk charge differs from journal",
+            )?;
+            match store.owner {
+                Some(bound) => {
+                    check(bound == owner, "retained store belongs to another project")?;
+                    self.sync_root()
+                }
+                None => {
+                    check(
+                        bytes == 0 && fs::read_dir(root)?.next().is_none(),
+                        "cannot adopt existing retained products",
+                    )?;
+                    store.owner = Some(owner);
+                    Ok(())
+                }
+            }
+        })
     }
 
     fn lock(&self, initialize: bool, wait: std::time::Duration) -> Result<(File, bool)> {
@@ -1155,6 +1310,12 @@ impl Pool {
                 && self.mount == ledger.mount,
             "host admission policy, epoch, mount or gate identity differs",
         )?;
+        for (path, store) in &ledger.stores {
+            check(
+                self.retention_identity(path)? == store.identity,
+                "retained store changed",
+            )?;
+        }
         Ok(ledger)
     }
     fn store(&self, ledger: &Ledger) -> Result<()> {
@@ -1267,6 +1428,7 @@ impl Pool {
     pub fn submit(&self, claim: Claim) -> Result<Ticket> {
         self.transaction(|l| {
             claim.verify(self, &self.mount_view()?)?;
+            check(l.permits(&claim), "job overlaps retained storage")?;
             check(
                 l.entries.len() < l.budget.jobs
                     && claim.cpus.is_subset(&l.budget.cpus)
@@ -1378,6 +1540,16 @@ impl Lease {
         claim: &Claim,
         operation: impl FnOnce() -> Result<bool>,
     ) -> Result<()> {
+        self.with_retention(ticket, claim, None, operation)
+    }
+
+    pub(super) fn with_retention(
+        &self,
+        ticket: [u8; 32],
+        claim: &Claim,
+        retention: Option<Retention<'_>>,
+        operation: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
         check(
             !self.released && self.ticket.journal_digest() == ticket,
             "different generation lease",
@@ -1392,10 +1564,28 @@ impl Lease {
                 "active generation claim differs",
             )?;
             claim.verify(&self.pool, &self.pool.mount_view()?)?;
+            if let Some(retention) = &retention {
+                let store = ledger
+                    .stores
+                    .get_mut(retention.root)
+                    .ok_or_else(|| invalid("missing retained store at retirement"))?;
+                check(
+                    store.owner == Some(retention.owner)
+                        && store.bytes == retention.previous
+                        && retention.additional <= claim.disk,
+                    "retained storage grant differs from active claim",
+                )?;
+                store.bytes = store
+                    .bytes
+                    .checked_add(retention.additional)
+                    .ok_or_else(|| invalid("retained storage overflow"))?;
+            }
             // The final authority check and journal commit run with this
             // exact claim locked. An error keeps the reservation intact.
             if operation()? {
                 ledger.entries.remove(&n);
+            } else {
+                check(retention.is_none(), "retention requires retirement")?;
             }
             Ok(())
         })

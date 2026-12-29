@@ -112,6 +112,7 @@ impl DurableQueue {
                     | journal::State::WorkerTerminal {
                         evidence: Some(_),
                         files: Some(_),
+                        retained_bytes: Some(_),
                         ..
                     }
             )),
@@ -308,6 +309,9 @@ impl Project {
                 policy.pool().check_retired(&tickets)?;
                 journal.records()?;
             }
+            // Charge and protect retained storage even when the owner
+            // deliberately skips restoring the in-memory history.
+            policy.bind_store(&journal)?;
         }
         self.durable = Some(durable);
         Ok(())

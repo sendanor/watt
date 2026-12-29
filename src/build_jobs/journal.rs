@@ -146,6 +146,8 @@ pub enum State {
         products: (u64, u64, u64),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         files: Option<Vec<(u64, u64, u64)>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained_bytes: Option<u64>,
         child_pid: u32,
         status: TerminalStatus,
         envelope: Vec<u8>,
@@ -159,6 +161,7 @@ pub enum State {
 pub(super) struct ProductSeal {
     pub(super) directory: (u64, u64, u64),
     pub(super) files: Vec<(u64, u64, u64)>,
+    pub(super) bytes: u64,
 }
 
 impl State {
@@ -788,6 +791,7 @@ impl Journal {
             evidence: Some(Box::new(evidence.clone())),
             products: products.directory,
             files: Some(products.files),
+            retained_bytes: Some(products.bytes),
             child_pid,
             status,
             envelope,
@@ -831,6 +835,18 @@ impl Journal {
                     "invalid or conflicting terminal journal transition",
                 )),
             }
+        })
+    }
+
+    pub(super) fn retained_bytes(&self) -> Result<u64> {
+        self.records()?.iter().try_fold(0u64, |total, record| {
+            let State::WorkerTerminal { retained_bytes, .. } = &record.state else {
+                return Ok(total);
+            };
+            let bytes = retained_bytes.ok_or_else(|| invalid("missing retained disk charge"))?;
+            total
+                .checked_add(bytes)
+                .ok_or_else(|| invalid("retained disk charge overflow"))
         })
     }
 

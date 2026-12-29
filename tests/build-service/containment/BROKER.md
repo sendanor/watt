@@ -149,3 +149,19 @@ manifests and full bytes, including diagnostics. Installation must fail.
 Retain all pins and test output for independent review.
 An interrupted proof or an unmet prerequisite cannot count as success.
 Never reset an unsettled ledger or reuse the test's private directories.
+
+## Persistent product reservations
+
+An empty, newly provisioned ledger uses v3. Enrolling the first private
+product store switches that ledger to v4. Each store row includes its
+encoded path, device, inode, owning journal binding and retained byte
+charge. No active ticket remains after a clean proof. The store row stays
+in the ledger when the broker exits, including when a later broker chooses
+to skip history import. Older readers must reject the new ledger.
+
+The launcher compares each receipt directory's allocated blocks and the
+larger of allocated or logical bytes for each sealed file with the journal,
+then checks the aggregate against the ledger. The operator provisions the
+empty parent directory separately. A job that cannot fit alongside retained
+products must wait. A cache or other job may not claim the store, a parent
+directory or any descendant. This proof provides no store reclamation API.

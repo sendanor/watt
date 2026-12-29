@@ -28,6 +28,37 @@ impl Verified {
         &self.files
     }
 
+    /// Keep each receipt's directory blocks and sealed payloads charged
+    /// after releasing the active job. Inline or compressed files still
+    /// consume their logical byte allowance. The empty store itself was
+    /// provisioned by the operator outside this job.
+    pub(super) fn retained_bytes(&self, root: &Path) -> Result<u64> {
+        self.recheck_files(root)?;
+        let directory = checked_private_root(root)?;
+        let blocks = |meta: &Metadata| {
+            meta.blocks()
+                .checked_mul(512)
+                .context("retained allocation overflow")
+        };
+        let mut bytes = blocks(&pin_path(root)?.metadata()?)?;
+        for (product, expected) in self.products.iter().zip(&self.files) {
+            let file = pin_path(&root.join(product.info().name))?;
+            let meta = file.metadata()?;
+            ensure!(
+                (meta.dev(), meta.ino(), fd_mount_id(&file)?) == *expected,
+                "retained product file replaced"
+            );
+            bytes = bytes
+                .checked_add(blocks(&meta)?.max(meta.len()))
+                .context("retained charge overflow")?;
+        }
+        ensure!(
+            checked_private_root(root)? == directory,
+            "retained product directory replaced"
+        );
+        Ok(bytes)
+    }
+
     pub(super) fn recheck_files(&self, root: &Path) -> Result<()> {
         for (product, expected) in self.products.iter().zip(&self.files) {
             let pin = pin_path(&root.join(product.info().name))?;
@@ -41,6 +72,30 @@ impl Verified {
                 "retained product file replaced"
             );
         }
+        Ok(())
+    }
+
+    pub(super) fn verify_after_grant(
+        &self,
+        root: &Path,
+        receipt: &Receipt,
+        charge: u64,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        authorize()?;
+        // The authority callback may block. Authenticate the actual bytes
+        // and original inodes again after it returns, before publication.
+        let manifest = self.manifest().cloned().collect::<Vec<_>>();
+        let current = verify(
+            root,
+            receipt,
+            &manifest,
+            receipt.identity.limits.output_bytes,
+        )?;
+        ensure!(
+            current.files == self.files && current.retained_bytes(root)? == charge,
+            "retained product identity or allocation changed before publication"
+        );
         Ok(())
     }
 
@@ -304,6 +359,38 @@ mod tests {
         drop(sealed);
         let loaded = verify(&path, &receipt, &[module.info().clone()], 8)?;
         assert_eq!(loaded.get("module.wasm")?, WASM);
+        Ok(())
+    }
+
+    #[test]
+    fn final_grant_cannot_substitute_identical_bytes_or_change_a_sealed_file() -> Result<()> {
+        let (root, receipt) = fixture()?;
+        let path = root.0.join("products");
+        DirBuilder::new().mode(0o700).create(&path)?;
+        let module = Product::new("module.wasm", "application/wasm", WASM.to_vec());
+        let sealed = seal(&path, &receipt, &[(module.info().clone(), WASM)], 8)?;
+        let charge = sealed.retained_bytes(&path)?;
+        sealed.verify_after_grant(&path, &receipt, charge, || Ok(()))?;
+        let file = path.join("module.wasm");
+        let saved = root.0.join("original");
+        let swapped = sealed.verify_after_grant(&path, &receipt, charge, || {
+            fs::rename(&file, &saved)?;
+            write(&file, WASM)
+        });
+        assert!(swapped
+            .unwrap_err()
+            .to_string()
+            .contains("identity or allocation"));
+        fs::remove_file(&file)?;
+        fs::rename(&saved, &file)?;
+        sealed.verify_after_grant(&path, &receipt, charge, || Ok(()))?;
+        let changed = sealed.verify_after_grant(&path, &receipt, charge, || {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+            fs::write(&file, b"tampered")?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o400))?;
+            Ok(())
+        });
+        assert!(changed.is_err());
         Ok(())
     }
 
