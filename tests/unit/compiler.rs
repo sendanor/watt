@@ -793,3 +793,135 @@ fn recursive_function_imports_preserve_the_enclosing_group_identity() -> Result<
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+struct GcProject(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl GcProject {
+    fn new() -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let base = std::env::var_os("WATT_TEST_SCRATCH")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = base
+            .canonicalize()?
+            .join(format!("watt-gc-{}-{id}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for GcProject {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_source_operator_compiles_only_confined_valid_graphs() -> Result<()> {
+    let project = GcProject::new()?;
+    let root = &project.0;
+    fs::create_dir(root.join("app"))?;
+    let entry = root.join("app/main.watt");
+    let library = root.join("tree.wat");
+    let raw = r#"(module
+        ;; Strings, comments and identifiers are not (effects) declarations.
+        (import-source "../tree.wat" "visit" (func $visit (param i32) (result i32)))
+        (import-source "../tree.wat" "signed" (func $effects (param i32) (result i32)))
+        (func (export "main") (export "assert") (result i32)
+            i32.const 0 call $visit call $effects))"#;
+    let tree = include_str!("../gc/tree.wat.txt");
+    fs::write(&entry, raw)?;
+    fs::write(&library, tree)?;
+    let bytes = build_gc_source_in(root, &entry)?;
+    assert_eq!(
+        build_gc_source_in(root, Path::new("./app/main.watt"))?,
+        bytes
+    );
+    assert!(validate_for_build(&bytes).is_err());
+    assert_eq!(run_linked_gc_fixture(&bytes)?, 42);
+
+    let invalid = tree.replace("(mut i32)", "i32");
+    fs::write(&library, &invalid)?;
+    let error = format!("{:#}", build_gc_source_in(root, &entry).unwrap_err());
+    assert!(
+        error.contains("struct field is immutable")
+            && error.contains("tree.wat")
+            && error.contains(&format!(
+                "near byte {}",
+                invalid.find("struct.set").unwrap()
+            )),
+        "{error}"
+    );
+    fs::write(&library, tree)?;
+    fs::write(&entry, raw.replace("../tree.wat", "../../tree.wat"))?;
+    let error = format!("{:#}", build_gc_source_in(root, &entry).unwrap_err());
+    assert!(error.contains("source import outside project"), "{error}");
+    assert!(build_gc_source_in(root, &root.parent().unwrap().join("tree.wat")).is_err());
+    fs::write(&entry, raw)?;
+    fs::rename(&library, root.join("other.wat"))?;
+    std::os::unix::fs::symlink("other.wat", library)?;
+    let error = format!("{:#}", build_gc_source_in(root, &entry).unwrap_err());
+    assert!(
+        error.contains("expected a regular source without links"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn gc_source_operator_rejects_contracts_and_unsupported_combinations() -> Result<()> {
+    assert!(build_gc_source(Path::new("unsupported.wasm")).is_err());
+    #[cfg(target_os = "linux")]
+    {
+        let project = GcProject::new()?;
+        let root = &project.0;
+        let entry = root.join("main.wat");
+        for (text, reason) in [
+            (
+                r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func (param i32))))"#,
+                "import-free raw module",
+            ),
+            (
+                "(module (memory i64 1) (func i32.const 42 ref.i31 drop))",
+                "unsupported C0 feature",
+            ),
+            ("(module binary)", "requires text source"),
+            ("(module (assert (i32.const 1)))", "GC_EFFECTS_UNSUPPORTED:"),
+            (
+                "(module (func (effects) i32.const 42 ref.i31 drop))",
+                "GC_EFFECTS_UNSUPPORTED:",
+            ),
+            (
+                "(module (func (param i32) (requires (local.get 0))))",
+                "GC_EFFECTS_UNSUPPORTED:",
+            ),
+        ] {
+            fs::write(&entry, text)?;
+            let error = format!("{:#}", build_gc_source_in(root, &entry).unwrap_err());
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+
+        fs::write(
+            &entry,
+            r#"(module (import-source "lib.watt" "f" (type $F (func))))"#,
+        )?;
+        fs::write(
+            root.join("lib.watt"),
+            r#"(module (func (export "f") (effects)))"#,
+        )?;
+        let error = format!("{:#}", build_gc_source_in(root, &entry).unwrap_err());
+        assert!(
+            error.contains("lib.watt") && error.contains("GC_EFFECTS_UNSUPPORTED:"),
+            "{error}"
+        );
+    }
+    Ok(())
+}

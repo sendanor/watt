@@ -1662,6 +1662,26 @@ fn code_location<'a>(
     None
 }
 
+// Check every source buffer before expansion. In particular, constant
+// assertions would otherwise invoke a guest compiler during parsing.
+// Inspect complete tokens so quoted names, comments and data stay opaque.
+#[cfg(all(target_os = "linux", any(test, feature = "native-operator-profiles")))]
+pub(crate) fn check_gc_operator_source(text: &str) -> Result<()> {
+    for token in lex(text)? {
+        let word = token.src(text);
+        if contract::annotation(word) || word == "assert" {
+            bail!("GC_EFFECTS_UNSUPPORTED: GC operator does not support contracts or effects near byte {}", token.offset);
+        }
+        if matches!(word, "binary" | "quote") {
+            bail!(
+                "GC operator requires text source near byte {}",
+                token.offset
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod recursive_type_site_tests {
     use super::*;
