@@ -1,6 +1,6 @@
 # Studio Execution Service
 
-**Design proposal, 29 December 2026.** This document describes an optional
+**[WATT-075](../PLAN.md) design proposal, 29 December 2026.** This document describes an optional
 operator-controlled remote *execution* backend. It is not implemented or
 enabled by this change. Do not start implementation or external deployment
 without separate owner approval of this design, its limits and its data flow.
@@ -17,7 +17,7 @@ second copy of the Studio runtime. Preserve that architecture, shared shell,
 command semantics, UI, MCP tools and authorization.
 
 Cloudflare is the current hosting adapter because the ChatGPT Sites
-installation uses the Worker and its D1/R2 environment. Sites does not expose
+installation requires a Worker and D1. R2 is optional. Sites does not expose
 Cloudflare Containers as a native deployment option; do not make a container
 platform or a Cloudflare-specific runner a requirement. A remote runner
 would be separately provisioned by its operator, reachable over HTTPS.
@@ -98,7 +98,28 @@ proof of execution support.
 
 The initial operations are `invoke` and `test`. The latter accepts the
 verified suite and, when needed, the coverage-instrumented target/probe
-input according to the existing contracts. A minimal request contains:
+input according to the existing contracts.
+
+A test request must also carry a Studio-authenticated `test_origin` and
+the originating extraction ID. Follow the [existing role rules](../studio/README.md#L245).
+Studio derives the role from objects it holds for this invocation. Neither
+the caller nor the guest may claim a role. A digest identifies bytes alone.
+
+| Origin | Required check | Policy |
+| --- | --- | --- |
+| `temporary_target` (0x04) | Exact target from this trusted compiler invocation | The target can supply a coverage minimum. |
+| `extracted_pair` (0x08) | Both implementation and suite from the same extraction | Only the suite supplies the minimum. Production custom sections stay opaque. |
+| `saved` (0) | No temporary identity, extraction ID absent | Reject ambiguous saved test metadata before reading it as policy. |
+
+Bind the role, extraction ID when present, job ID, revision, owner, compiler
+pin and digests of the target, suite and any probe to the authenticated
+request and receipt. Preserve this binding through a coverage retry and
+bind the new probe to the original request. Reject swapped objects, foreign
+jobs and stale or missing provenance for trusted roles. Never infer trust
+from a section named `watt.tests.v1`. Testing a saved pair can fail even
+when running its implementation as an ordinary module succeeds.
+
+A minimal invocation request follows.
 
 ```json
 {
@@ -300,6 +321,7 @@ and length-bounded before Studio interprets or displays it.
 | Acceptance area | Required evidence |
 | --- | --- |
 | Existing behavior | Identical browser and MCP inputs resolve the same execution request; default internal Wasmi has no remote network use. Same scalar values, tests/traps, source locations, authorization, revision and rollback. |
+| Test provenance | Compare identical bytes as a fresh target, a pair and saved files. Check retries, spoofed roles, mixed extraction IDs, changed probes, opaque names and the strictest real minimum. Keep old output on failure. |
 | Protocol and trust | Exact version/pin/capability negotiation; reject unsupported versions/profiles, changed compiler/target/suite/runtime hashes, truncated/oversized/ambiguous frames, duplicate IDs, stale/replayed auth, revoked service identity, forged responses, redirects/DNS-rebinding and off-allowlist origin. |
 | Data and owner isolation | Inspect outbound/authenticated fixture bytes: only selected artifacts and allowed metadata, no full disk, source dump, keys or tokens. Two owners and read-only grants cannot read, cancel, commit or infer each other's jobs; verify explicit opt-in and erase. |
 | Resources and lifecycle | Admission, queue deadlines, fuel, fixed/aggregate memory, table/instance/thread limits, output cap and hostile/trapping/infinite input. No imports/access beyond grant. Cancel at each state and after worker failure; prove descendant/thread termination and private scratch removal after success, rejection, crash, disconnect and restart. |
@@ -307,13 +329,3 @@ and length-bounded before Studio interprets or displays it.
 | Execution semantics | Exact standard scalar and stable SIMD fixtures with accepted C0/C1/C3 artifacts, valid and rejection controls, typed bit values, suite and expected trap reports and coverage/probe parity. Additional features only on the separately approved matching native and internal profiles. |
 | Performance and measurement | Separate setup/compile/network/queue/run/teardown timings and byte + resource budgets. Report different engines/hosts separately; do not conflate backend overhead, clock or CPU differences with program speed. |
 | Release | Independent QA of exact combined candidate and configuration, unchanged default backend and authorization, verified security and coverage gates; explicit separate external deployment approval. |
-
-## Recommended PLAN entry
-
-Take the next unused WATT work ID in the maintainer's current PLAN. Add a
-doc-linked **Deferred** item (design only approved, implementation gated),
-distinct from the local self-host and WATT-064 items:
-
-```markdown
-- [ ] **WATT-NNN · Studio Execution Service** (Deferred) · [Design](docs/studio-execution-service.md) · **DoD** Review and approve the optional server-side remote execution boundary, exact version/capability/artifact pins, bounded authenticated request/result protocol and owner/permission/revision contracts. After separate implementation approval, use the same Studio browser/MCP service with default internal Wasmi and explicitly configured HTTPS execution. Verify pure run/test parity, minimized input snapshots, profile/resource bounds, cancellation and teardown, stale/failure rollback, auth/SSRF and privacy controls, and independent exact-candidate QA. No silent fallback, full disk transfer, external secrets or external deployment. Remote shared memory and scoped mounts depend on separately accepted profiles and grants.
-```
