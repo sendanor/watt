@@ -348,8 +348,10 @@ fn recovery_needs_exact_bound_phase_and_refuses_a_vanished_generation() -> Resul
 fn recovery_rechecks_authority_and_deadline_after_inspection() -> Result<()> {
     use std::cell::Cell;
     let scratch = Scratch::new()?;
-    for outcome in ["revoked", "expired", "approved"] {
+    for outcome in ["revoked", "expired", "drift", "late", "approved"] {
         let inspected = Cell::new(false);
+        let confirming = Cell::new(false);
+        let generation = Cell::new(1);
         let expired = Cell::new(false);
         let mut approvals = 0;
         let result = recovery_pin(
@@ -358,6 +360,9 @@ fn recovery_rechecks_authority_and_deadline_after_inspection() -> Result<()> {
                 approvals += 1;
                 if approvals == 2 {
                     expired.set(outcome == "expired");
+                    if outcome == "drift" {
+                        generation.set(2);
+                    }
                     require(outcome != "revoked", "recovery revoked")?;
                 }
                 Ok(())
@@ -366,12 +371,23 @@ fn recovery_rechecks_authority_and_deadline_after_inspection() -> Result<()> {
                 inspected.set(true);
                 pin_path(&scratch.0)
             },
+            |held| {
+                confirming.set(true);
+                assert_eq!(id(&held.metadata()?), id(&fs::metadata(&scratch.0)?));
+                expired.set(outcome == "late");
+                require(generation.get() == 1, "invocation changed")
+            },
             || require(!expired.get(), "deadline elapsed"),
         );
         assert_eq!(approvals, 2);
+        assert_eq!(
+            confirming.get(),
+            matches!(outcome, "drift" | "late" | "approved")
+        );
         match outcome {
             "revoked" => assert_eq!(result.unwrap_err().to_string(), "recovery revoked"),
-            "expired" => assert_eq!(result.unwrap_err().to_string(), "deadline elapsed"),
+            "drift" => assert_eq!(result.unwrap_err().to_string(), "invocation changed"),
+            "expired" | "late" => assert_eq!(result.unwrap_err().to_string(), "deadline elapsed"),
             _ => assert_eq!(id(&result?.metadata()?), id(&fs::metadata(&scratch.0)?)),
         }
     }

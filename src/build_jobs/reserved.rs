@@ -555,10 +555,16 @@ impl Policy {
         job: &str,
         ticket: [u8; 32],
     ) -> Result<()> {
+        let claim = self.recovery_claim(project, job)?;
+        self.pool.confirm_active(ticket, &claim)?;
+        Ok(())
+    }
+
+    pub(super) fn recovery_claim(&self, project: &Project, job: &str) -> Result<admission::Claim> {
         self.require_enforced()?;
         self.retained_root()?;
         self.check(project)?;
-        let claim = admission::Claim::isolated(
+        Ok(admission::Claim::isolated(
             self.cpus.clone(),
             self.memory,
             self.disk,
@@ -566,9 +572,7 @@ impl Policy {
             &project.storage.join(job),
             &self.recovery_profiles(job),
         )?
-        .with_tasks(self.tasks)?;
-        self.pool.confirm_active(ticket, &claim)?;
-        Ok(())
+        .with_tasks(self.tasks)?)
     }
 
     pub(super) fn disk_bytes(&self) -> u64 {
@@ -589,6 +593,16 @@ impl Policy {
         Ok(())
     }
 
+    // Loss reconciliation pins this exact private CLI. A read-only
+    // shared executable accepted by the legacy project constructor must
+    // never become a supervised reservation we cannot later settle.
+    pub(super) fn dispatch_compiler(&self, project: &Project) -> Result<()> {
+        if self.retained.is_some() {
+            admission::sealed_input(&project.compiler, &project.pin, true)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare(
         &self,
         project: &Project,
@@ -598,6 +612,7 @@ impl Policy {
         rust: Option<&super::compiler_features::BoundRust>,
     ) -> Result<Reservation> {
         self.check(project)?;
+        self.dispatch_compiler(project)?;
         if let Some(unit) = &self.service_unit {
             unit.verify_paths(&project.storage, &self.profile_root)?;
         }

@@ -425,6 +425,9 @@ pub(super) fn serve(path: &Path) -> Result<()> {
         actual == cpus(&config.admission.worker.cpus)?,
         "service affinity differs from the supervised reservation"
     );
+    if config.grants.build {
+        crate::build_jobs::admission::sealed_input(&compiler, &config.compiler_sha256, true)?;
+    }
     let worker = manager::Tool::open(&compiler, hash(&config.compiler_sha256)?)?;
     let mut project = config.project(compiler)?;
     let (policy, budget) = config.admission.policy(&config.profiles)?;

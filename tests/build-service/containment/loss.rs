@@ -177,6 +177,13 @@ fn launch(job: &Job<'_>, gate: &Tool, binding: JobBinding) -> io::Result<()> {
 
 fn recover(job: &Job<'_>, gate: &Tool, binding: JobBinding) -> io::Result<()> {
     let mut journal = job.open()?;
+    if settlement_reference().is_some() {
+        journal.check_stop_capacity()?;
+        assert_eq!(
+            fs::read(job.root.join("bound.journal"))?,
+            fs::read(job.root.join("journal/journal"))?
+        );
+    }
     let (worker, leaf) = journal.bound_worker(JOB, binding)?;
     let seal = worker.seal.clone();
     let leaf = leaf.clone();
@@ -236,6 +243,9 @@ fn recover(job: &Job<'_>, gate: &Tool, binding: JobBinding) -> io::Result<()> {
         json!({"event":"recovered-exact-stop","pid":std::process::id(),
         "approvals":approvals,"elapsed_us":retired.elapsed().as_micros(),"captured":false})
     );
+    if settlement_reference().is_some() {
+        settle(job, &mut journal, &retired)?;
+    }
     Ok(())
 }
 
@@ -275,6 +285,11 @@ fn controller(
 
 fn coordinate(job: &Job<'_>, gate: &Tool) -> io::Result<()> {
     let mut journal = Journal::initialize(&scratch(job.root, "journal")?, job.epoch, METADATA)?;
+    if settlement_reference().is_some() {
+        let store = job.root.join("retained");
+        job.pool.protect_store(&store)?;
+        job.pool.bind_store(&store, job.epoch, 0)?;
+    }
     let ticket = job.pool.submit(job.claim.clone())?;
     let binding = JobBinding {
         generation: journal.allocate_generation()?,
@@ -352,6 +367,11 @@ fn coordinate(job: &Job<'_>, gate: &Tool) -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     let journal = job.open()?;
+    if settlement_reference().is_some() {
+        // Dropping the coordinator's stale lease must not apply a second release.
+        drop(lease);
+        return verify_terminal(job, &journal, &leaf, &charged);
+    }
     let journal::State::Stopped {
         leaf: observed,
         evidence,
@@ -430,11 +450,28 @@ pub(super) fn run(gate: &Tool, worker: &Tool) -> io::Result<()> {
         host_limits: &BTreeMap::new(),
     };
     let identity = serde_json::to_vec(&(JOB, "fixture-build-v1", build.plan_digest()?, LIMITS))?;
-    let epoch = Sha256::new_with_prefix(b"watt-controller-loss-v1\0")
+    let epoch: journal::Binding = Sha256::new_with_prefix(b"watt-controller-loss-v1\0")
         .chain_update(pool.journal_epoch_bytes()?)
         .chain_update(&identity)
         .finalize()
         .into();
+    let epoch = if let Some(reference) = settlement_reference() {
+        let store = if role.is_none() {
+            scratch(&root, "retained")?
+        } else {
+            root.join("retained")
+        };
+        let (device, inode) = pool.retention_identity(&store)?;
+        Sha256::new_with_prefix(b"watt-controller-loss-settlement-v1\0")
+            .chain_update(epoch)
+            .chain_update(reference)
+            .chain_update(device.to_le_bytes())
+            .chain_update(inode.to_le_bytes())
+            .finalize()
+            .into()
+    } else {
+        epoch
+    };
     let job = Job {
         root: &root,
         build,
@@ -452,4 +489,281 @@ pub(super) fn run(gate: &Tool, worker: &Tool) -> io::Result<()> {
         Some("--loss-recover") => recover(&job, gate, binding()?),
         _ => Err(io::Error::other("unknown loss proof role")),
     }
+}
+
+// A second explicit opt-in authorizes only this fresh disposable proof.
+// The store identity and the independent reference digest are part of
+// the epoch. A historical loss-only journal cannot be adopted this way.
+fn settlement_reference() -> Option<[u8; 32]> {
+    std::env::var_os("WATT_LOSS_SETTLEMENT_PROOF").map(|enabled| {
+        assert_eq!(enabled, "1");
+        digest("LOSS_MODULE")
+    })
+}
+
+const COPIES: [&str; 5] = [
+    "bound.journal",
+    "charged.ledger",
+    "dispatched.json",
+    "starting.json",
+    "stopped.journal",
+];
+
+fn inventory(dir: &Path, expected: &[&str]) -> io::Result<()> {
+    use std::collections::BTreeSet;
+    use std::ffi::OsString;
+    let pin = admission::pin_path(dir)?;
+    let names = fs::read_dir(admission::descriptor(&pin))?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+    let wanted = expected
+        .iter()
+        .copied()
+        .map(OsString::from)
+        .collect::<BTreeSet<_>>();
+    if names != wanted {
+        return Err(io::Error::other("unexpected loss proof inventory"));
+    }
+    Ok(())
+}
+
+fn proof_file(path: &Path, mount: u64) -> io::Result<(Vec<u8>, Value)> {
+    use std::os::unix::fs::MetadataExt;
+    let pin = admission::pin_path(path)?;
+    let meta = pin.metadata()?;
+    assert_eq!(admission::fd_mount_id(&pin)?, mount);
+    assert!(meta.is_file() && meta.nlink() == 1 && meta.len() <= 1 << 20);
+    assert_eq!(meta.uid(), fs::metadata("/proc/self")?.uid());
+    assert!(matches!(meta.mode() & 0o7777, 0o400 | 0o600));
+    let mut file = File::open(admission::descriptor(&pin))?;
+    let mut data = Vec::new();
+    (&mut file).take(meta.len() + 1).read_to_end(&mut data)?;
+    assert_eq!(data.len() as u64, meta.len());
+    let after = admission::pin_path(path)?.metadata()?;
+    assert_eq!(
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+    );
+    let seal = json!({"device":meta.dev(),"inode":meta.ino(),"length":meta.len(),
+        "uid":meta.uid(),"mode":meta.mode(),"sha256":format!("{:x}", Sha256::digest(&data))});
+    Ok((data, seal))
+}
+
+// Inputs and evidence are deliberately tiny. Only the provisional result
+// from this exact fixed scalar and the original source may leave work.
+fn payload(root: &Path, mount: u64) -> io::Result<Value> {
+    let input = root.join("input");
+    let input_id = admission::checked_private_root(&input)?;
+    assert_eq!(
+        admission::fd_mount_id(&admission::pin_path(&input)?)?,
+        mount
+    );
+    inventory(&input, &["main.watt"])?;
+    let (source, source_id) = proof_file(&input.join("main.watt"), mount)?;
+    assert_eq!(source, SOURCE.as_bytes());
+    let (result, result_id) = proof_file(&root.join("result.wasm"), mount)?;
+    assert!(result.starts_with(b"\0asm\x01\0\0\0") && result.len() <= 65536);
+    assert_eq!(
+        Some(<[u8; 32]>::from(Sha256::digest(result))),
+        settlement_reference()
+    );
+    Ok(json!({"input":input_id,"main.watt":source_id,"result.wasm":result_id}))
+}
+
+fn manifest(job: &Job<'_>, binding: JobBinding, sealed: bool) -> io::Result<Vec<u8>> {
+    let archive = job.root.join("archive");
+    let mount = job.pool.mount_id();
+    let mut expected = COPIES.to_vec();
+    expected.extend(["input", "result.wasm"]);
+    if sealed {
+        expected.push("manifest.json");
+    }
+    inventory(&archive, &expected)?;
+    let directory = admission::checked_private_root(&archive)?;
+    assert_eq!(
+        admission::fd_mount_id(&admission::pin_path(&archive)?)?,
+        mount
+    );
+    let mut evidence = BTreeMap::new();
+    for name in COPIES {
+        let (bytes, seal) = proof_file(&archive.join(name), mount)?;
+        assert_eq!(bytes, proof_file(&job.root.join(name), mount)?.0);
+        evidence.insert(name, seal);
+    }
+    let payload = payload(&archive, mount)?;
+    Ok(serde_json::to_vec(
+        &json!({"version":1,"job":JOB,"binding":binding,
+        "epoch":job.epoch,"directory":directory,"mount":mount,"payload":payload,
+        "evidence":evidence}),
+    )?)
+}
+
+fn verify_archive(job: &Job<'_>, binding: JobBinding) -> io::Result<[u8; 32]> {
+    assert!(settlement_reference().is_some());
+    inventory(job.build.work, &[])?;
+    inventory(job.build.profiles, &[])?;
+    inventory(&job.root.join("retained"), &[])?;
+    let (bytes, _) = proof_file(&job.root.join("archive/manifest.json"), job.pool.mount_id())?;
+    assert_eq!(manifest(job, binding, true)?, bytes);
+    Ok(Sha256::digest(bytes).into())
+}
+
+fn archive(job: &Job<'_>, binding: JobBinding) -> io::Result<[u8; 32]> {
+    let work = job.build.work;
+    let mount = job.pool.mount_id();
+    let retained = job.root.join("retained");
+    assert!(settlement_reference().is_some());
+    assert_eq!(job.pool.bound_store(&retained)?, (job.epoch, 0));
+    job.check(binding)?;
+    assert_eq!(
+        fs::read(job.root.join("pool/ledger"))?,
+        fs::read(job.root.join("charged.ledger"))?
+    );
+    inventory(work, &["input", "result.wasm"])?;
+    inventory(job.build.profiles, &[])?;
+    inventory(&retained, &[])?;
+    let original = payload(work, mount)?;
+    save(
+        job.root,
+        "stopped.journal",
+        &fs::read(job.root.join("journal/journal"))?,
+    )?;
+    let archive = scratch(job.root, "archive")?;
+    for name in COPIES {
+        let (bytes, _) = proof_file(&job.root.join(name), mount)?;
+        save(&archive, name, &bytes)?;
+    }
+    // Same filesystem, fresh destination, exclusive operator access.
+    // Keep the entire source directory and output intact. Never clean
+    // unknown files or remove the reservation's original root inodes.
+    for name in ["input", "result.wasm"] {
+        fs::rename(work.join(name), archive.join(name))?;
+    }
+    // The CLI's provisional output was closed but not necessarily synced.
+    // Persist the original file itself before its new directory entry.
+    File::open(archive.join("result.wasm"))?.sync_all()?;
+    for path in [work, &archive, job.root] {
+        File::open(path)?.sync_all()?;
+    }
+    assert_eq!(payload(&archive, mount)?, original);
+    save(&archive, "manifest.json", &manifest(job, binding, false)?)?;
+    verify_archive(job, binding)
+}
+
+fn failed_envelope(binding: JobBinding) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &json!({"fixture":"loss-v1","job":JOB,"binding":binding,
+        "status":"Failed","error":"controller lost","exit_code":null,"products":[]}),
+    )?)
+}
+
+fn settle(
+    job: &Job<'_>,
+    journal: &mut Journal,
+    retired: &generation_supervisor::Retired,
+) -> io::Result<()> {
+    let binding = retired.identity().binding;
+    let evidence = journal.stopped_worker(JOB, retired)?;
+    assert!(!evidence.cancelled && evidence.captured.is_none());
+    let store = job.root.join("retained");
+    let digest = archive(job, binding)?;
+    // Reject even an empty extra entry. Preserve this negative-control
+    // file separately outside the archive before further verification.
+    let extra = job.root.join("archive/unexpected");
+    save(&job.root.join("archive"), "unexpected", b"")?;
+    let error = verify_archive(job, binding).unwrap_err();
+    assert_eq!(error.to_string(), "unexpected loss proof inventory");
+    fs::rename(extra, job.root.join("refused-extra"))?;
+    File::open(job.root.join("archive"))?.sync_all()?;
+    File::open(job.root)?.sync_all()?;
+    assert_eq!(verify_archive(job, binding)?, digest);
+    let authorize = || journal::LossSettlement {
+        pool: &job.pool,
+        claim: &job.claim,
+        products: &store,
+        archive: digest,
+    };
+    let envelope = failed_envelope(binding)?;
+    let rejection = journal
+        .settle_recovered(JOB, retired, authorize(), envelope.clone(), || {
+            let mut wrong = verify_archive(job, binding)?;
+            wrong[0] ^= 1;
+            Ok(wrong)
+        })
+        .unwrap_err();
+    assert_eq!(rejection.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(rejection.to_string(), "recovery archive differs");
+    journal.stopped_worker(JOB, retired)?;
+    job.pool.confirm_active(binding.ticket, &job.claim)?;
+    assert_eq!(
+        fs::read(job.root.join("pool/ledger"))?,
+        fs::read(job.root.join("charged.ledger"))?
+    );
+    assert_eq!(
+        fs::read(job.root.join("journal/journal"))?,
+        fs::read(job.root.join("stopped.journal"))?
+    );
+    let mut approvals = 0;
+    journal.settle_recovered(JOB, retired, authorize(), envelope.clone(), || {
+        approvals += 1;
+        verify_archive(job, binding)
+    })?;
+    assert_eq!(approvals, 2);
+    assert!(journal
+        .settle_recovered(JOB, retired, authorize(), envelope, || verify_archive(
+            job, binding
+        ))
+        .is_err());
+    println!(
+        "{}",
+        json!({"event":"verified-loss-settlement","approvals":approvals,
+        "archive":digest,"extra_file_refused":true,"wrong_archive_refused":true,"replay_refused":true})
+    );
+    Ok(())
+}
+
+fn verify_terminal(
+    job: &Job<'_>,
+    journal: &Journal,
+    leaf: &LeafIdentity,
+    charged: &[u8],
+) -> io::Result<()> {
+    let binding = leaf.binding;
+    let journal::State::WorkerLost {
+        leaf: observed,
+        evidence,
+        archive,
+        envelope,
+    } = &journal.record(JOB, binding)?.state
+    else {
+        return Err(io::Error::other("expected exactly one recovered loss"));
+    };
+    assert_eq!(journal.records()?.len(), 1);
+    assert_eq!(observed.as_ref(), leaf);
+    assert_eq!(evidence.worker.identity, job.identity);
+    assert_eq!(
+        serde_json::to_vec(&evidence.worker.seal)?,
+        fs::read(job.root.join("starting.json"))?
+    );
+    assert!(!evidence.cancelled && evidence.captured.is_none());
+    assert_eq!(*archive, verify_archive(job, binding)?);
+    assert_eq!(*envelope, failed_envelope(binding)?);
+    let pool = Pool::open(&job.root.join("pool"), budget()?)?;
+    pool.check_retired(&[binding.ticket].into_iter().collect())?;
+    assert_eq!(
+        pool.bound_store(&job.root.join("retained"))?,
+        (job.epoch, 0)
+    );
+    // The new single-job ledger keeps its header, counter and store.
+    // Its only change must be removal of the exact active reservation.
+    let rows: Vec<_> = charged.split_inclusive(|&byte| byte == b'\n').collect();
+    assert_eq!(rows.len(), 3);
+    assert!(rows[2].starts_with(b"1\t1\t"));
+    assert_eq!(fs::read(job.root.join("pool/ledger"))?, rows[..2].concat());
+    println!(
+        "{}",
+        json!({"event":"verified-loss-reopen","status":"Failed",
+        "exit_code":null,"products":[],"released_once":true})
+    );
+    Ok(())
 }

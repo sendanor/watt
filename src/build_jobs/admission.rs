@@ -1012,25 +1012,130 @@ impl Pool {
     /// No matching digest creates a Lease or conveys release authority.
     pub(super) fn confirm_active(&self, digest: [u8; 32], claim: &Claim) -> Result<()> {
         self.transaction(|ledger| {
-            let mut matching = ledger.entries.iter().filter(|(number, _)| {
-                Ticket {
-                    pool: self.identity,
-                    gate: ledger.gate,
-                    epoch: ledger.epoch,
-                    number: **number,
-                }
-                .journal_digest()
-                    == digest
-            });
-            check(
-                matching
-                    .next()
-                    .is_some_and(|(_, entry)| entry.active && entry.claim == *claim)
-                    && matching.next().is_none(),
-                "missing or different active recovery claim",
-            )?;
-            claim.verify(self, &self.mount_view()?)?;
+            self.recovery_ticket(ledger, digest, claim)?;
             self.sync_root()
+        })
+    }
+
+    fn recovery_ticket(&self, ledger: &Ledger, digest: [u8; 32], claim: &Claim) -> Result<u64> {
+        let mut matching = ledger.entries.iter().filter(|(number, _)| {
+            Ticket {
+                pool: self.identity,
+                gate: ledger.gate,
+                epoch: ledger.epoch,
+                number: **number,
+            }
+            .journal_digest()
+                == digest
+        });
+        let (number, entry) = matching
+            .next()
+            .ok_or_else(|| invalid("missing or different active recovery claim"))?;
+        check(
+            entry.active && entry.claim == *claim && matching.next().is_none(),
+            "missing or different active recovery claim",
+        )?;
+        claim.verify(self, &self.mount_view()?)?;
+        Ok(*number)
+    }
+
+    // The journal owns the recovery-only retirement proof and the final
+    // archive authorization. Never reconstruct a reusable Lease from a hash.
+    pub(super) fn settle_loss(
+        &self,
+        ticket: [u8; 32],
+        claim: &Claim,
+        retention: Retention<'_>,
+        publish: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<super::journal::LossProof>,
+    ) -> Result<()> {
+        self.confirm_active(ticket, claim)?;
+        // Read the sealed compiler outside the ledger gate. Keep this inode
+        // pinned until settlement and reject even metadata drift while held.
+        let [compiler, work, profiles] = claim.resources.as_slice() else {
+            return Err(invalid("expected one recovered build compiler"));
+        };
+        let Mode::Read(pin) = &compiler.mode else {
+            return Err(invalid("missing sealed recovery compiler"));
+        };
+        let fd = sealed_input(&compiler.path, pin, true)?;
+        let metadata = fd.metadata()?;
+        check(
+            id(&metadata) == compiler.identity,
+            "recovery compiler changed",
+        )?;
+        {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            let mut input = File::open(descriptor(&fd))?;
+            let mut buffer = [0; 65536];
+            loop {
+                let size = input.read(&mut buffer)?;
+                if size == 0 {
+                    break;
+                }
+                hash.update(&buffer[..size]);
+            }
+            check(
+                format!("{:x}", hash.finalize()) == *pin,
+                "different recovery compiler",
+            )?;
+        }
+        self.transaction(|ledger| {
+            let number = self.recovery_ticket(ledger, ticket, claim)?;
+            let store = ledger
+                .stores
+                .get(retention.root)
+                .ok_or_else(|| invalid("missing retained store at recovery"))?;
+            check(
+                store.owner == Some(retention.owner)
+                    && store.bytes == retention.previous
+                    && retention.additional == 0,
+                "different recovery product store",
+            )?;
+            let original = ledger.encode();
+            let ledger_file = pin_path(&self.root.join("ledger"))?;
+            let ledger_id = id(&ledger_file.metadata()?);
+            let verify = || {
+                let gate = fs::symlink_metadata(self.root.join("gate"))?;
+                control(&gate)?;
+                check(
+                    private_directory(&self.root)? == self.identity
+                        && Some(id(&gate)) == self.gate
+                        && id(&fs::symlink_metadata(self.root.join("ledger"))?) == ledger_id
+                        && self.load()?.encode() == original,
+                    "ledger changed during recovery",
+                )?;
+                claim.verify(self, &self.mount_view()?)?;
+                let current = fd.metadata()?;
+                check(
+                    same_meta(&current, &metadata)
+                        && current.len() == metadata.len()
+                        && current.nlink() == 1
+                        && current.ctime() == metadata.ctime()
+                        && current.ctime_nsec() == metadata.ctime_nsec()
+                        && current.mtime() == metadata.mtime()
+                        && current.mtime_nsec() == metadata.mtime_nsec(),
+                    "recovery compiler changed during verification",
+                )?;
+                for resource in [work, profiles] {
+                    let dir = File::open(descriptor(&pin_path(&resource.path)?))?;
+                    check(
+                        resource.mode == Mode::PrivateWrite
+                            && id(&dir.metadata()?) == resource.identity
+                            && fs::read_dir(descriptor(&dir))?.next().is_none(),
+                        "unarchived recovery directory",
+                    )?;
+                    dir.sync_all()?;
+                }
+                Ok(())
+            };
+            verify()?;
+            check(
+                publish(&verify)?.ticket() == ticket,
+                "different settled reservation",
+            )?;
+            ledger.entries.remove(&number);
+            Ok(())
         })
     }
 

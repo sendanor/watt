@@ -390,8 +390,15 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
     let planned = journal.contents.clone();
     journal.bind_worker("generation", &leaf)?;
     let bound = fs::metadata(scratch.0.join(STATE))?.len();
-    let extra = journal.record("generation", ticket)?.state.stop_reserve()? as u64;
-    assert!(extra > 0);
+    let extra = journal
+        .record("generation", ticket)?
+        .state
+        .stop_reserve(true)? as u64;
+    let stop = journal
+        .record("generation", ticket)?
+        .state
+        .stop_reserve(false)? as u64;
+    assert!(extra > stop && stop > 0);
     journal.commit(planned)?;
     let prior = fs::read(scratch.0.join(STATE))?;
     journal.budget.bytes = bound + extra - 1;
@@ -424,7 +431,16 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
         &reduced.check_stop_capacity().unwrap_err()
     ));
     drop(reduced);
-    let mut journal = Journal::open(&scratch.0, B, exact)?;
+    // Only the original stop reserve remains. Authorization to settle
+    // cannot be inferred, but the live gate must still be stoppable.
+    let mut journal = Journal::open(
+        &scratch.0,
+        B,
+        Budget {
+            bytes: bound + stop,
+            ..exact
+        },
+    )?;
     journal.check_stop_capacity()?;
     let retired = Retired::fixture(leaf, std::time::Duration::MAX);
     journal.mark_retired("generation", &retired, None)?;
@@ -557,16 +573,46 @@ fn generation_plan_and_leaf_identity_survive_separate_restarts() -> Result<()> {
 // independently of the external systemd proof.
 #[test]
 fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result<()> {
-    restore_worker_case(false)
+    restore_worker_case(WorkerCase::Complete)
 }
 
 #[test]
 fn active_cancellation_reopens_without_products_only_after_verified_retirement(
 ) -> anyhow::Result<()> {
-    restore_worker_case(true)
+    restore_worker_case(WorkerCase::Cancelled)
 }
 
-fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
+#[test]
+fn archived_worker_loss_releases_once_without_replay_or_products() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::Lost)
+}
+
+#[test]
+fn lost_worker_keeps_charge_when_archive_or_authority_changes_at_commit() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::Withdrawn)?;
+    restore_worker_case(WorkerCase::Drift)
+}
+
+#[test]
+fn supervised_dispatch_requires_the_recoverable_private_compiler() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::CompilerMode)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WorkerCase {
+    CompilerMode,
+    Complete,
+    Cancelled,
+    Lost,
+    Withdrawn,
+    Drift,
+}
+
+fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
+    let loss = matches!(
+        case,
+        WorkerCase::Lost | WorkerCase::Withdrawn | WorkerCase::Drift
+    );
     use crate::build_jobs::{
         admission,
         broker::{Broker, Grants, Request, Response},
@@ -598,7 +644,7 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
                 files: 1,
                 input_bytes: 4096,
                 output_bytes: 4096,
-                jobs: 1,
+                jobs: if loss { 2 } else { 1 },
                 time: Duration::from_secs(8),
             },
             compiler.clone(),
@@ -638,6 +684,27 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
     assert!(make_policy()?.retained_products(profiles.clone()).is_err());
     assert!(policy.journal_separate(&products).is_err());
     let project = new_project()?;
+    if case == WorkerCase::CompilerMode {
+        let ledger = scratch.0.join("ledger/ledger");
+        let before = fs::read(&ledger)?;
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o555))?;
+        let shared = new_project()?;
+        let error = policy
+            .prepare(
+                &shared,
+                "refused",
+                crate::build_jobs::Scratch(make("refused")?),
+                false,
+                None,
+            )
+            .err()
+            .expect("shared CLI cannot be recovered");
+        assert!(error.to_string().contains("sealed input"));
+        assert_eq!(fs::read(&ledger)?, before);
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+        policy.dispatch_compiler(&shared)?;
+        return Ok(());
+    }
     // Receipt verification is possible offline. A fresh worker launch
     // still requires a positively configured controller and disk policy.
     assert!(policy.storage_watch(&storage, &profiles).is_err());
@@ -663,7 +730,12 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
         recipe: Recipe::Build,
         generation: journal.allocate_generation()?,
         entry: "example.watt".into(),
-        snapshot: "b".repeat(64),
+        snapshot: if loss {
+            fs::write(source.join("example.watt"), "(module)")?;
+            project.capture(Path::new("example.watt"))?.digest
+        } else {
+            "b".repeat(64)
+        },
         compiler_sha256: pin.clone(),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -675,8 +747,8 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
         50,
         1 << 20,
         &[(&compiler, &pin)],
-        &make("work")?,
-        &make("raw")?,
+        &make(if loss { "storage/saved" } else { "work" })?,
+        &make(if loss { "profiles/saved" } else { "raw" })?,
     )?
     .with_tasks(4)?;
     let charged = pool.submit(claim.clone())?;
@@ -719,7 +791,194 @@ fn restore_worker_case(cancelled: bool) -> anyhow::Result<()> {
         gate_mount: 4,
         main_pid: 4,
     };
-    if cancelled {
+    if loss {
+        let input = serde_json::to_vec(&receipt.identity)?;
+        let mut seal = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);
+        seal.affinity = cpu.to_string();
+        seal.limits.memory_bytes = 50;
+        seal.limits.tasks = 4;
+        seal.limits.runtime = project.limits.time;
+        journal.queue("saved", ticket)?;
+        journal.admitting("saved", ticket, input.clone())?;
+        journal.plan_worker("saved", &seal, input)?;
+        let planned = journal.contents.clone();
+        journal.bind_worker("saved", &leaf)?;
+        // Independently size the actual typed receipt at both maximum
+        // variable widths. A one-byte-short grant cannot authorize GO.
+        let mut worst = journal.contents.clone();
+        let State::Bound {
+            worker: Some(plan), ..
+        } = &worst.records[0].state
+        else {
+            unreachable!()
+        };
+        let mut failure = receipt.clone();
+        failure.status = Status::Failed;
+        failure.exit_code = None;
+        failure.elapsed = Duration::MAX;
+        failure.queued_for = None;
+        failure.error = Some(NO_CAPTURE.into());
+        let archive = [u8::MAX; 32];
+        worst.records[0].state = State::WorkerLost {
+            leaf: Box::new(leaf.clone()),
+            evidence: Box::new(StopEvidence {
+                worker: *plan.clone(),
+                elapsed: Duration::MAX,
+                captured: None,
+                cancelled: false,
+            }),
+            archive,
+            envelope: serde_json::to_vec(&(&failure, LOSS_VERSION, &leaf, archive))?,
+        };
+        let minimum = (MAGIC.len() + 32 + serde_json::to_vec(&worst)?.len()) as u64;
+        journal.commit(planned.clone())?;
+        journal.budget.bytes = minimum - 1;
+        assert!(rejected_before_write(
+            &journal.bind_worker("saved", &leaf).unwrap_err()
+        ));
+        for budget in [minimum + 1, minimum] {
+            journal.budget.bytes = budget;
+            journal.commit(planned.clone())?;
+            journal.bind_worker("saved", &leaf)?;
+            journal.encode(&worst)?;
+        }
+        drop(lease);
+        let work = storage.join("saved");
+        let raw = profiles.join("saved");
+        let ledger = scratch.0.join("ledger/ledger");
+        let original = fs::read(&ledger)?;
+        let elapsed = Duration::from_millis(20);
+        let retired = Retired::recovered_fixture(leaf.clone(), seal.clone(), elapsed);
+        journal.mark_retired("saved", &retired, None)?;
+        let stopped = fs::read(journal_root.join(STATE))?;
+        let archive: Binding = Sha256::digest(&stopped).into();
+        let settle = |j: &mut Journal, proof: &Retired| {
+            project.settle_retired_build(j, "saved", proof, &policy, archive, |_| Ok(archive))
+        };
+        // A normal retirement or even identical deserialized evidence does
+        // not convey this exact live recovery controller's approval.
+        let ordinary = Retired::fixture(leaf.clone(), elapsed);
+        assert!(settle(&mut journal, &ordinary).is_err());
+        let other = Retired::recovered_fixture(leaf.clone(), seal, elapsed);
+        assert!(settle(&mut journal, &other).is_err());
+        assert!(project
+            .settle_retired_build(&mut journal, "saved", &retired, &policy, archive, |_| Ok(
+                [9; 32]
+            ))
+            .is_err());
+        let artifact = make("products/receipt-saved")?;
+        assert!(settle(&mut journal, &retired).is_err());
+        fs::remove_dir(artifact)?;
+        fs::write(source.join("example.watt"), "(module (func))")?;
+        assert!(settle(&mut journal, &retired).is_err());
+        fs::write(source.join("example.watt"), "(module)")?;
+        for (index, dir) in [&work, &raw].into_iter().enumerate() {
+            let replaced = scratch.0.join("replaced");
+            fs::rename(dir, &replaced)?;
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+            assert!(settle(&mut journal, &retired).is_err());
+            fs::remove_dir(dir)?;
+            fs::rename(&replaced, dir)?;
+            fs::write(dir.join("provisional"), b"unpublished")?;
+            assert!(settle(&mut journal, &retired).is_err());
+            fs::rename(
+                dir.join("provisional"),
+                scratch.0.join(format!("evidence-{index}")),
+            )?;
+        }
+        assert_eq!(fs::read(&ledger)?, original);
+        assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
+        let mut approvals = 0;
+        let result = project.settle_retired_build(
+            &mut journal,
+            "saved",
+            &retired,
+            &policy,
+            archive,
+            |identity| {
+                assert_eq!(identity.job, "saved");
+                approvals += 1;
+                if approvals == 2 {
+                    if case == WorkerCase::Withdrawn {
+                        anyhow::bail!("settlement authority withdrawn");
+                    }
+                    if case == WorkerCase::Drift {
+                        fs::write(raw.join("late"), b"unexpected producer")?;
+                    }
+                }
+                Ok(archive)
+            },
+        );
+        assert_eq!(approvals, 2);
+        if case != WorkerCase::Lost {
+            assert!(result.is_err());
+            pool.confirm_active(ticket.ticket, &claim)?;
+            assert_eq!(fs::read(&ledger)?, original);
+            assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
+            assert!(journal_root.join(STAGED).is_file());
+            return Ok(());
+        }
+        let failed = result?;
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(failed.exit_code, None);
+        assert_eq!(failed.queued_for, None);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("worker retired without a verified command receipt")
+        );
+        assert!(settle(&mut journal, &retired).is_err());
+        pool.check_retired(&[ticket.ticket].into_iter().collect())?;
+        let released = fs::read(&ledger)?;
+        drop(journal);
+        drop(policy);
+        fs::remove_dir(work)?;
+        fs::remove_dir(raw)?;
+        let policy = make_policy()?
+            .enforce()?
+            .open_retained_products(products.clone())?;
+        let mut restored = new_project()?;
+        restored.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
+        restored.restore_durable_history(&policy)?;
+        assert_eq!(
+            serde_json::to_vec(restored.result("saved")?)?,
+            serde_json::to_vec(&failed)?
+        );
+        assert!(restored.list("saved")?.is_empty());
+        assert!(restored.get("saved", "module.wasm").is_err());
+        assert!(restored.pull("saved", "module.wasm", "wrong.wasm").is_err());
+        assert!(restored.current.is_none() && restored.pending.is_none());
+        assert_eq!(fs::read(&ledger)?, released);
+        let mut broker = Broker::new(1, 1)?;
+        broker.register(restored)?;
+        let session = broker.authorize(
+            "restore",
+            Grants {
+                build: true,
+                read: true,
+                cancel: true,
+                test: false,
+            },
+        )?;
+        fs::write(source.join("other.watt"), "(module)")?;
+        let fresh = broker.submit_checked(
+            &session,
+            Recipe::Build,
+            Path::new("other.watt"),
+            &policy,
+            None,
+            |_| Ok(()),
+        )?;
+        assert!(fresh.generation > ticket.generation);
+        assert!(matches!(
+            broker.dispatch(&session, Request::Cancel { job: fresh.job })?,
+            Response::Cancel {
+                status: Status::Cancelled,
+                ..
+            }
+        ));
+        return Ok(());
+    }
+    if case == WorkerCase::Cancelled {
         use std::sync::atomic::AtomicBool;
         let submitted = serde_json::to_vec(&receipt.identity)?;
         let plan = PreparedSeal::fixture(ticket, leaf.unit.clone(), [5; 32]);

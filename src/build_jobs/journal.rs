@@ -2,7 +2,7 @@
 //! A terminal record is not a process-tree proof: the trusted caller must
 //! establish retirement and seal all products before publishing it. Recovery
 //! returns unsettled records unchanged; it never reclaims a ledger lease.
-use super::admission::{checked_private_root, descriptor, pin_path};
+use super::admission::{checked_private_root, descriptor, pin_path, Claim, Pool, Retention};
 use super::generation_supervisor::{BuildCapture, Captured, LeafIdentity, PreparedSeal, Retired};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAGIC: &[u8] = b"WATT build journal v2\n";
 const STATE: &str = "journal";
@@ -160,6 +161,15 @@ pub enum State {
         evidence: Box<StopEvidence>,
         envelope: Vec<u8>,
     },
+    /// Replacement controller stopped the exact original gate. No command
+    /// status or products survived verification. The external archive is
+    /// attested separately and never appears as a successful build product.
+    WorkerLost {
+        leaf: Box<LeafIdentity>,
+        evidence: Box<StopEvidence>,
+        archive: Binding,
+        envelope: Vec<u8>,
+    },
     /// Only the generation supervisor can provide the retirement capability.
     WorkerTerminal {
         leaf: Box<LeafIdentity>,
@@ -186,11 +196,15 @@ pub(super) struct ProductSeal {
     pub(super) bytes: u64,
 }
 
+pub(super) const NO_CAPTURE: &str = "worker retired without a verified command receipt";
+pub(super) const LOSS_VERSION: &str = "supervised-loss-v1";
+
 impl State {
-    // Every live worker must have room for the largest possible stop
-    // record, even when another job writes to the journal first. Measure
-    // the actual codec so changes to the evidence stay within the grant.
-    fn stop_reserve(&self) -> Result<usize> {
+    // All sizes include the journal's outer JSON encoding of byte vectors.
+    // The operator probe uses an opaque, shorter envelope. Production embeds
+    // the canonical submission verbatim. Account for it without parsing or
+    // normalizing the project identity at this lower layer.
+    fn stop_reserve(&self, include_loss: bool) -> Result<usize> {
         let Self::Bound {
             leaf,
             worker: Some(worker),
@@ -198,17 +212,47 @@ impl State {
         else {
             return Ok(0);
         };
-        let maximum = Self::Stopped {
-            leaf: leaf.clone(),
-            evidence: Box::new(StopEvidence {
-                worker: worker.as_ref().clone(),
-                elapsed: std::time::Duration::MAX,
-                captured: Some((u32::MAX, i32::MIN)),
-                cancelled: false,
-            }),
+        let mut evidence = Box::new(StopEvidence {
+            worker: worker.as_ref().clone(),
+            elapsed: std::time::Duration::MAX,
+            captured: Some((u32::MAX, 255)),
+            cancelled: false,
+        });
+        let size = |state: &Self| {
+            serde_json::to_vec(state)
+                .map(|v| v.len())
+                .map_err(io::Error::other)
         };
-        let bytes = |state: &Self| serde_json::to_vec(state).map_err(io::Error::other);
-        Ok(bytes(&maximum)?.len().saturating_sub(bytes(self)?.len()))
+        let mut maximum = size(&Self::Stopped {
+            leaf: leaf.clone(),
+            evidence: evidence.clone(),
+        })?;
+        if include_loss {
+            evidence.captured = None;
+            let archive = [u8::MAX; 32];
+            // Ordering the keys differently cannot change the size of the
+            // encoded byte array. Replace the null identity with the original
+            // bytes. Duration and SHA digits use their maximum widths.
+            let failed = serde_json::json!({
+                "identity": null, "status": "Failed", "exit_code": null,
+                "elapsed": evidence.elapsed, "error": NO_CAPTURE,
+            });
+            let mut envelope = serde_json::to_vec(&(failed, LOSS_VERSION, leaf, archive))?;
+            let marker = br#""identity":null"#;
+            let position = envelope
+                .windows(marker.len())
+                .position(|s| s == marker)
+                .ok_or_else(|| invalid("missing loss receipt placeholder"))?;
+            let end = position + marker.len();
+            envelope.splice(end - 4..end, worker.identity.iter().copied());
+            maximum = maximum.max(size(&Self::WorkerLost {
+                leaf: leaf.clone(),
+                evidence,
+                archive,
+                envelope,
+            })?);
+        }
+        Ok(maximum.saturating_sub(size(self)?))
     }
 }
 
@@ -301,6 +345,22 @@ impl Contents {
                     )?;
                     evidence.validate(record.binding, leaf)?;
                 }
+                State::WorkerLost {
+                    leaf,
+                    evidence,
+                    archive,
+                    envelope,
+                } => {
+                    require(
+                        leaf.binding == record.binding
+                            && !evidence.cancelled
+                            && evidence.captured.is_none()
+                            && *archive != [0; 32]
+                            && !envelope.is_empty(),
+                        "invalid recovered generation",
+                    )?;
+                    evidence.validate(record.binding, leaf)?;
+                }
                 State::Stopped { leaf, evidence } => {
                     require(leaf.binding == record.binding, "stopped worker differs")?;
                     evidence.validate(record.binding, leaf)?;
@@ -351,7 +411,29 @@ pub struct Journal {
     budget: Budget,
     contents: Contents,
     state_seal: Option<(Identity, [u8; 32])>,
+    // Deliberately not serialized. Dropping this exclusive owner or its
+    // supervisor token leaves only evidence for manual reconciliation.
+    recovery: Option<(Arc<PreparedSeal>, Identity, Binding)>,
     poisoned: bool,
+}
+
+/// Independent, operator-controlled archive of the original journal
+/// snapshots, ledger, source and all unfinished work. Its digest is pinned
+/// before settlement and freshly checked by the owner at publication.
+pub(super) struct LossSettlement<'a> {
+    pub pool: &'a Pool,
+    pub claim: &'a Claim,
+    pub products: &'a Path,
+    pub archive: Binding,
+}
+
+// Only settle_recovered can mint this single-use proof, after durable
+// publication. No ticket digest alone grants release in the admission API.
+pub(super) struct LossProof(Binding);
+impl LossProof {
+    pub(super) fn ticket(self) -> Binding {
+        self.0
+    }
 }
 
 pub(super) struct Publication {
@@ -428,6 +510,7 @@ impl Journal {
                 records: Vec::new(),
             },
             state_seal: None,
+            recovery: None,
             poisoned: false,
         };
         journal.verify_root()?;
@@ -518,6 +601,20 @@ impl Journal {
     }
 
     fn encode(&self, next: &Contents) -> Result<Vec<u8>> {
+        // A reduced restart grant must not block an emergency stop just
+        // because a later, separately approved loss settlement may not fit.
+        let stopping = next
+            .records
+            .iter()
+            .zip(&self.contents.records)
+            .any(|(new, old)| {
+                matches!(new.state, State::Stopped { .. })
+                    && matches!(old.state, State::Bound { .. })
+            });
+        self.encode_with_reserve(next, !stopping)
+    }
+
+    fn encode_with_reserve(&self, next: &Contents, include_loss: bool) -> Result<Vec<u8>> {
         // A budget refusal is deterministic. Other inconsistencies (for
         // example a repeated ticket) must keep the original evidence.
         if next.records.len() > self.budget.jobs {
@@ -533,7 +630,7 @@ impl Journal {
         let mut charged = length;
         for record in &next.records {
             charged = charged
-                .checked_add(record.state.stop_reserve()?)
+                .checked_add(record.state.stop_reserve(include_loss)?)
                 .ok_or_else(|| invalid("journal stop evidence size overflow"))?;
         }
         if charged as u64 > self.budget.bytes {
@@ -549,7 +646,7 @@ impl Journal {
     // to persist its retirement.
     pub(super) fn check_stop_capacity(&self) -> Result<()> {
         self.usable()?;
-        self.encode(&self.contents).map(|_| ())
+        self.encode_with_reserve(&self.contents, false).map(|_| ())
     }
 
     fn commit(&mut self, next: Contents) -> Result<()> {
@@ -607,6 +704,19 @@ impl Journal {
         // Recheck the grant after all blocking staging and readback. A
         // refusal leaves the previous durable state and private evidence.
         authorize()?;
+        if self.recovery.is_some() {
+            // The archive check can block. A substituted journal or staged
+            // candidate must never overwrite the sole stopped witness.
+            self.verify_root()?;
+            let (inode, prior) = self.read_file(STATE)?;
+            let (replacement, bytes) = self.read_file(STAGED)?;
+            require(
+                self.state_seal == Some((inode, Sha256::digest(prior).into()))
+                    && replacement == staged
+                    && bytes == expected,
+                "recovery journal changed during authorization",
+            )?;
+        }
         fs::rename(directory.join(STAGED), directory.join(STATE))?;
         sync(&self.directory)?;
         self.verify_root()?;
@@ -759,7 +869,11 @@ impl Journal {
         retired: &Retired,
         capture: Option<&Captured>,
     ) -> Result<()> {
-        self.record_stop(job, retired, capture, false)
+        self.record_stop(job, retired, capture, false)?;
+        if let (Some(proof), Some((inode, hash))) = (retired.recovery(), self.state_seal) {
+            self.recovery = Some((proof.clone(), inode, hash));
+        }
+        Ok(())
     }
 
     pub(super) fn mark_after_capture(
@@ -889,6 +1003,78 @@ impl Journal {
             next,
             previous: self.state_seal,
         })
+    }
+
+    /// Only the same replacement controller may settle its verified stop.
+    /// The archive callback must independently authorize disposition, verify
+    /// all private evidence, and never reenter either gate. Work and profile
+    /// contents must already have been archived by the operator. This code
+    /// neither deletes them nor trusts a lost command's provisional output.
+    pub(super) fn settle_recovered(
+        &mut self,
+        job: &str,
+        retired: &Retired,
+        settlement: LossSettlement<'_>,
+        envelope: Vec<u8>,
+        mut authorize: impl FnMut() -> Result<Binding>,
+    ) -> Result<()> {
+        let evidence = self.stopped_worker(job, retired)?;
+        let proof = retired
+            .recovery()
+            .ok_or_else(|| invalid("no recovery stop proof"))?;
+        require(
+            self.recovery.as_ref().is_some_and(|(token, inode, hash)| {
+                Arc::ptr_eq(token, proof) && self.state_seal == Some((*inode, *hash))
+            }) && proof.as_ref() == &evidence.worker.seal
+                && !evidence.cancelled
+                && evidence.captured.is_none()
+                && settlement.archive != [0; 32],
+            "different or unresolved recovery stop",
+        )?;
+        let leaf = retired.identity();
+        let mut next = self.contents.clone();
+        let record = next
+            .records
+            .iter_mut()
+            .find(|r| r.job == job)
+            .ok_or_else(|| invalid("missing recovered worker"))?;
+        record.state = State::WorkerLost {
+            leaf: Box::new(leaf.clone()),
+            evidence: Box::new(evidence.clone()),
+            archive: settlement.archive,
+            envelope,
+        };
+        self.encode(&next)?;
+        let publication = Publication {
+            next,
+            previous: self.state_seal,
+        };
+        let retention = Retention {
+            root: settlement.products,
+            owner: self.binding,
+            previous: self.retained_bytes()?,
+            additional: 0,
+        };
+        let mut check = || {
+            require(
+                authorize()? == settlement.archive,
+                "recovery archive differs",
+            )?;
+            require(
+                matches!(fs::symlink_metadata(settlement.products.join(format!("receipt-{job}"))), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                "unexpected recovered products",
+            )
+        };
+        check()?;
+        settlement
+            .pool
+            .settle_loss(leaf.binding.ticket, settlement.claim, retention, |verify| {
+                self.publish_retired(publication, || {
+                    check()?;
+                    verify()
+                })?;
+                Ok(LossProof(leaf.binding.ticket))
+            })
     }
 
     pub(super) fn publish_retired(
