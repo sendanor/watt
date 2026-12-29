@@ -12,6 +12,8 @@ default-run = "watt"
 test-jit-cache = ["wasmtime/cache"]
 # Operator installs a separate local entrypoint; ordinary watt never grants this profile.
 native-operator-profiles = []
+# Explicit supervised native pair only; ordinary execution profiles still deny threads.
+native-threads = ["wasmtime/threads"]
 
 [[bin]]
 name = "watt-native-profile"
@@ -24,6 +26,16 @@ bench = false
 name = "native-operator-profile"
 path = "tests/native_operator_profile.rs"
 required-features = ["native-operator-profiles"]
+
+[[bin]]
+name = "watt-thread-pair"
+path = "src/thread_pair/main.rs"
+required-features = ["native-threads"]
+
+[[test]]
+name = "native-thread-pair"
+path = "tests/native-thread-pair/verify.rs"
+required-features = ["native-threads"]
 
 [lints.rust]
 unsafe_code = "forbid"
