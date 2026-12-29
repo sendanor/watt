@@ -168,7 +168,7 @@ cargo --config scripts/vendor.toml test --frozen --features native-operator-prof
 cargo --config scripts/vendor.toml test --frozen --features native-threads --test native-thread-pair
 ```
 
-Use a fresh Cargo home for an independent distribution proof. Run the [operator companion](../docs/relaxed-simd-profile.md) and [Linux thread pair](../docs/threads.md#explicit-native-pair-candidate) tests separately whenever the corresponding features appear in the manifest. The thread check requires all three process tests with no filters or ignored cases. The ordinary CLI keeps its default permissions. These commands leave the private development JIT cache disabled.
+Use a fresh Cargo home for an independent distribution proof. Run the [operator companion](../docs/relaxed-simd-profile.md) and [Linux thread pair](../docs/threads.md#explicit-native-pair) tests separately whenever the corresponding features appear in the manifest. Each of the four [named process tests](../tests/native-thread-pair/verify.rs) must pass exactly once with no filters or ignored cases. The ordinary CLI keeps its default permissions. These commands leave the private development JIT cache disabled.
 
 For the optional [host AI adapter](ai.md), run `cargo test --locked --test ai` and `scripts/agent.sh`. The latter also checks the provider bridge with synthetic credentials. Use `cargo test --locked --test ux` for help, diagnostics and disk previews.
 

@@ -30,6 +30,12 @@ CHECKOUT_FILES = {"PLAN.md", "BACKLOG.md", "CHANGELOG.md", "CONTRIBUTING.md"}
 CHECKOUT_DIRS = {"studio", ".github"}
 MANIFEST = "SEED-MANIFEST.json"
 SCOPE = "OFFLINE-SCOPE.md"
+THREAD_TESTS = {
+    b"explicit_fixed_shared_pair_preserves_default_denial_and_checks_real_atomic_operations",
+    b"after_actual_wake_deadline_or_cancellation_reaps_the_pair_without_publishing",
+    b"pin_rejects_nonregular_or_replaced_inode_and_hidden_ticket_wait_is_bounded",
+    b"fixed_pair_checks_memory_indices_zero_growth_and_busy_cancellation",
+}
 
 
 def require(ok, message):
@@ -318,11 +324,14 @@ def frozen_commands(features):
 
 
 def check_thread_tests(log):
-    # This entire integration target is Linux-only. Cargo can return success
-    # for zero tests on another target, which proves nothing about the pair.
-    counts = re.findall(rb"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; "
-                        rb"0 measured; 0 filtered out;", log, re.MULTILINE)
-    require(len(counts) == 1 and int(counts[0]) >= 3, "missing native thread process tests")
+    # Cargo can return success for an empty Linux-only target. Match each
+    # process control exactly once regardless of the order it completed in.
+    expected = {b"test " + name + b" ... ok" for name in THREAD_TESTS}
+    summary = (f"test result: ok. {len(expected)} passed; 0 failed; 0 ignored; "
+               "0 measured; 0 filtered out;").encode()
+    results = [line for line in log.splitlines() if line.startswith(b"test ")]
+    require(len(results) == len(expected) + 1 and results[-1].startswith(summary)
+            and set(results[:-1]) == expected, "missing native thread process tests")
 
 
 def package(repo, revision, selected, info, pins, registry, features, links, includes):

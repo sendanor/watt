@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -49,11 +50,21 @@ class ManifestTests(unittest.TestCase):
                          {**ordinary, "operator": operator, "threads": threads})
 
     def test_thread_pair_requires_unfiltered_linux_results(self):
-        result = (b"running 3 tests\ntest result: ok. 3 passed; 0 failed; 0 ignored; "
-                  b"0 measured; 0 filtered out; finished in 0.02s\n")
+        source = (here.parent / "tests/native-thread-pair/verify.rs").read_bytes()
+        names = re.findall(rb"^#\[test\]\r?\nfn (\w+)\(", source, re.MULTILINE)
+        self.assertEqual(len(names), 4)
+        rows = [b"test " + name + b" ... ok\n" for name in reversed(names)]
+        summary = (b"test result: ok. 4 passed; 0 failed; 0 ignored; "
+                   b"0 measured; 0 filtered out; finished in 0.02s\n")
+        result = b"running 4 tests\n" + b"".join(rows) + summary
         seed.check_thread_tests(result)
-        for bad in (b"", result.replace(b"3 passed", b"0 passed"),
-                    result.replace(b"3 passed", b"2 passed"),
+        for bad in (b"", summary, result + summary,
+                    result.replace(b"4 passed", b"0 passed"),
+                    result.replace(b"4 passed", b"3 passed"),
+                    result.replace(rows[0], b"").replace(b"4 passed", b"3 passed"),
+                    result.replace(rows[0], rows[1]),
+                    result.replace(names[-1], names[-1] + b"_other"),
+                    result.replace(b" ... ok", b" ... FAILED", 1),
                     result.replace(b"0 ignored", b"1 ignored"),
                     result.replace(b"0 filtered", b"1 filtered")):
             with self.assertRaisesRegex(ValueError, "missing native thread process tests"):
