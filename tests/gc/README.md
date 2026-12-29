@@ -32,6 +32,10 @@ suites, reset and type-only rollback. `guest-type-layout-probe.watt.txt`
 contains private test exports to append to an isolated compiler source copy.
 The probe emits a valid raw module with three group entries and four members,
 including a mutually recursive struct/array group and a following function.
+The private aggregate emitter validates complete member and field records
+before publication, including kind, count, internal relative references,
+mutability, storage tags, memory ranges and non-aliasing with output. It
+emits nullable/non-null references using the reserved raw member base.
 Invalid group sizes, arena-exceeding reservations or implicit multi-member groups trap. No probe export or
 GC source syntax is enabled in the shipping compiler; canonical recursive
 identity, source binding and instruction validation remain separate gates.
