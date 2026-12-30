@@ -831,3 +831,37 @@ pub extern "C" fn candidate(argc: usize, outputs: usize, names: usize, role: u32
 pub extern "C" fn artifact() -> *const u8 {
     INPUT.with_borrow(|bytes| bytes.as_ptr())
 }
+
+#[test]
+fn product_validation_consumes_each_independent_transfer() {
+    // Exercise the trusted writer without dereferencing a raw FFI pointer.
+    let transfer = |input: &[u8]| {
+        let ptr = prepare_product(input.len());
+        COMPILER_PRODUCT.with_borrow_mut(|bytes| {
+            assert_eq!(ptr, bytes.as_mut_ptr());
+            bytes.copy_from_slice(input);
+        });
+    };
+    for bytes in [
+        &b""[..],
+        b"bad",
+        b"\0asm",
+        b"\0asm\x01\0\0\0\x02\x01\x01",
+        b"\0asm\x01\0\0\0\x05\x01\x01",
+        b"\0asm\x01\0\0\0\x02",
+    ] {
+        transfer(bytes);
+        assert_eq!(valid_product(), 0);
+        COMPILER_PRODUCT.with_borrow(|bytes| assert!(bytes.is_empty()));
+    }
+    let module = wat::parse_str(
+        r#"(module (import "env" "f" (func)) (import "env" "n" (memory 1 1 shared))
+            (func $fail unreachable) (start $fail))"#,
+    )
+    .unwrap();
+    transfer(&module);
+    assert_eq!(valid_product(), 1);
+    assert_eq!(valid_product(), 0);
+    transfer(&module);
+    assert_eq!(valid_product(), 1);
+}
