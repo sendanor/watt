@@ -284,6 +284,14 @@ fn compiler_source_lines() -> Result<()> {
     };
     compiler_annotation_lines(&output, &mut run)?;
     let build = ["build", "input.watt", "-o", "output.wasm"];
+    // Check both low-byte collisions with vector immediates (0x10c and
+    // 0x10d) while recording sites. Never execute the compiled target.
+    run(
+        include_str!("relaxed-simd/operators.wat.txt"),
+        &["mapped", "input.watt", "-o", "output.wasm"],
+        0,
+        Host::Normal,
+    )?;
     // Compile only. Exercise the mapped atomic path and its folded operands
     // without linking shared memory or executing the rendezvous.
     for wat in [

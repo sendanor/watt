@@ -1,4 +1,36 @@
-# WATT-068 reference checks
+# Relaxed SIMD checks
+
+## WATT-162 compilation
+
+Run the following command with a matching CLI and guest compiler images,
+Node.js 24 and WABT 1.0.41. It compiles the targets without running them.
+
+```sh
+WATT="$PWD/target/debug/watt" node scripts/check-simd.mjs target/bootstrap/c1.wasm target/bootstrap/c3.wasm --relaxed-only
+```
+
+The [matrix](operators.wat.txt) covers all 20 standard operations in
+subopcode order. The check compares flat and folded bodies with WABT and
+validates each output with `wasm-validate --enable-relaxed-simd` and
+`WebAssembly.validate`. It builds [the typed entry](linked.watt.txt) with
+a scalar alias and a vector-valued local import. A bad dependency or
+[invalid operand](invalid.txt) must preserve the previous output.
+The ordinary CLI also tests cache hits and execution denial.
+
+The upstream controls use Core commit
+`7296ef2a49f97948933a429d754ef3beb4a132ac`.
+
+- [The raw module](core.wat.txt) comes from
+  [i8x16_relaxed_swizzle.wast lines 3–10](https://github.com/WebAssembly/spec/blob/7296ef2a49f97948933a429d754ef3beb4a132ac/test/core/relaxed-simd/i8x16_relaxed_swizzle.wast#L3-L10).
+  The check excludes the invocation directives.
+- The relaxed SIMD files at this revision contain no `assert_invalid`.
+  [simd_bitwise.wast line 408](https://github.com/WebAssembly/spec/blob/7296ef2a49f97948933a429d754ef3beb4a132ac/test/core/simd/simd_bitwise.wast#L408)
+  supplies a binary-vector type error. The first negative case preserves
+  its inner module verbatim. The second replaces only `v128.and` with
+  `i8x16.relaxed_swizzle`. Both require type rejection of the scalar
+  second operand after parsing.
+
+## WATT-068 reference checks
 
 Run from the repository root with Node.js 24 and WABT 1.0.41
 (`wat2wasm` and `wasm-validate`) on `PATH`.
@@ -39,9 +71,9 @@ V8 can independently reject the same binary.
 
 ## Private native execution pilot
 
-The initial typed native execution pilot was an internal test-only seam. The ordinary
-C0 build/runtime validator, production engine configurations, profiler,
-WATTLE, Studio, proof/replay and public interfaces keep their existing gates.
+The initial typed native execution pilot was an internal test-only seam.
+The ordinary runtime validator, production engine configurations, profiler,
+WATTLE, Studio and proof/replay keep their execution gates.
 The separate native test engine allows only the additional relaxed SIMD
 proposal, keeps fuel and existing pure execution limits, uses no WASI imports,
 and does not enter the ordinary module, disk-JIT or test-result caches.
@@ -98,4 +130,4 @@ including when built with the optional feature. `cargo test --locked
 actual CLI result sets, malformed requests, invalid lanes, other proposals,
 no imports, existing fuel budgets, stable controls and untouched cache paths.
 The private native unit fixtures remain the exhaustive lane controls. No
-Studio, MCP, WATTLE, compiler or measurement profile is enabled.
+Studio, MCP, WATTLE or measurement execution profile is enabled.

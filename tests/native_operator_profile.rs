@@ -63,18 +63,14 @@ fn operator_runs_allowed_sets_without_widening_ordinary_authority_or_caches() {
     p.put("cache/sentinel", "unchanged");
     for (source, allowed) in [(SWIZZLE, ["0\n", "1\n"]), (Q15, ["32767\n", "-32768\n"])] {
         let before = put(&p, source);
-        assert!(p
-            .cli(&["run", "raw.wasm"], 2)
-            .contains("unsupported C0 feature"));
+        assert!(p.cli(&["run", "raw.wasm"], 2).contains("relaxed SIMD"));
         assert!(p
             .cli(ARGS, 2)
             .contains("not authorized by the native host operator"));
         let result = operator(&p, ARGS, 0, &[]);
         assert!(allowed.contains(&result.as_str()), "{result}");
         assert_eq!(p.read("raw.wasm"), before);
-        assert!(p
-            .cli(&["run", "raw.wasm"], 2)
-            .contains("unsupported C0 feature"));
+        assert!(p.cli(&["run", "raw.wasm"], 2).contains("relaxed SIMD"));
     }
     for (source, expected) in [
         (SWIZZLE.replace("relaxed_swizzle", "swizzle"), "0\n"),
