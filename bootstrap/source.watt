@@ -72,6 +72,7 @@
   (data (i32.const 4970) "specialize\00")
 
   (data (i32.const 5000) " UNUSED_LOCAL Unused local \00")
+  (data (i32.const 5040) "rec\00sub\00")
   (data (i32.const 5090) "local\00")
   (data (i32.const 5100) "param\00")
   (data (i32.const 5110) "type\00")
@@ -676,7 +677,7 @@
   ;; For an alias lookup only distinct and alias declarations participate.
   (func $type_definition (param $name i32) (param $alias i32) (result i32)
     (local $p i32) (local $head i32) (local $index i32) (local $ordinal i32)
-    (local $matches i32) (local $decl i32)
+    (local $matches i32) (local $decl i32) (local $group_end i32)
     (local.set $index (i32.const -1))
     (if (i32.eqz (call $id_token (local.get $name)))
       (then (local.set $index (call $index (local.get $name)))))
@@ -694,11 +695,20 @@
                     (call $is (local.get $head) (i32.const 5130)))))
               (local.set $matches (call $same_identifier (call $next (local.get $head)) (local.get $name))))
             (else
-              (if (call $is (local.get $head) (i32.const 5210))
+              ;; Each direct type in a rec group owns a slot. Ignore nested
+              ;; groups or imports inside a broken group in an editor draft.
+              (if (i32.ge_u (local.get $p) (local.get $group_end))
                 (then
-                  (local.set $decl (call $child (local.get $p) (i32.const 5110)))
-                  (br_if $skip (i32.eqz (local.get $decl)))
-                  (local.set $head (call $next (local.get $decl)))))
+                  (if (call $is (local.get $head) (i32.const 5040))
+                    (then
+                      (local.set $group_end (call $after (local.get $p)))
+                      (local.set $p (call $next (local.get $head)))
+                      (br $more)))
+                  (if (call $is (local.get $head) (i32.const 5210))
+                    (then
+                      (local.set $decl (call $child (local.get $p) (i32.const 5110)))
+                      (br_if $skip (i32.eqz (local.get $decl)))
+                      (local.set $head (call $next (local.get $decl)))))))
               (br_if $skip (i32.eqz (call $is (local.get $head) (i32.const 5110))))
               (local.set $matches (call $same_identifier (call $next (local.get $head)) (local.get $name)))))
           (if (i32.or (i32.eq (local.get $ordinal) (local.get $index)) (local.get $matches))
@@ -781,7 +791,7 @@
     i32.const 0)
 
   ;; Only an omitted inline signature inherits parameter and result types.
-  (func $signature (param $f i32) (result i32) (local $p i32) (local $endp i32) (local $type i32)
+  (func $signature (param $f i32) (result i32) (local $p i32) (local $endp i32) (local $type i32) (local $sub i32)
     (local.set $endp (call $header_end (local.get $f)))
     (local.set $p (call $next (local.get $f)))
     (block $done
@@ -796,7 +806,8 @@
     (if (local.get $type)
       (then
         (local.set $type (call $type_definition (i32.add (local.get $type) (i32.const 32)) (i32.const 0)))
-        (return (call $child (local.get $type) (i32.const 4200)))))
+        (local.set $sub (call $child (local.get $type) (i32.const 5044)))
+        (return (call $child (select (local.get $sub) (local.get $type) (local.get $sub)) (i32.const 4200)))))
     local.get $f)
 
   ;; Numeric locals follow all parameters, including an inherited signature.
