@@ -47,7 +47,7 @@ export function verify(stage, observed, work, final) {
   equal(observed.liveCatalog, stage.files["public/library.json"]);
   const url = new URL(observed.url);
   equal(url.protocol, "https:");
-  equal(url.href, url.origin + "/");
+  equal(url.href, "https://studio.wattlang.site/", "Unexpected Studio deployment origin");
   return { ...receipt, status: "succeeded", url: url.href, liveCatalog: observed.liveCatalog };
 }
 
