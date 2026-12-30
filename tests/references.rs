@@ -362,7 +362,11 @@ fn gc_build_preserves_recursive_import_identity_and_effect_denials() {
     let denied = p.cli(&["run", "saved.wasm"], 2);
     assert!(denied.contains("GC is not supported"), "{denied}");
     p.put("main.wat", &entry.replace("(mut i32)", "i32"));
-    assert!(p.cli(&build, 2).contains("type"));
+    let error = p.cli(&build, 2);
+    assert!(
+        error.contains(r#"import-source "lib.wat" "new": incompatible signature for "new""#),
+        "{error}"
+    );
     assert_eq!(p.read("saved.wasm"), bytes);
 
     // Every declared effect bound must account for the whole linked graph.
