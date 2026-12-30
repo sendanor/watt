@@ -95,12 +95,21 @@ def evidence(path, work, tasks, answers):
                 if phase=='check' or edit=='type':
                     continue
                 q = row['quick']
+                elapsed=row['command_ns']+row['load_ns']+q['ns']
+                assert row['to_quick_ns']>=elapsed
                 if edit=='wrong':
                     assert q['count']==20 and q['case_id']=='limit-over-eof'
+                    assert int(q['expected'])==2**64-1 and int(q['got'])==2**32+row['limit']+1
+                    assert 'rest' not in row and 'to_full_ns' not in row
                     continue
                 rest = row['rest']
                 assert q['case_id'] is None and rest['case_id'] is None
-                assert q['count']+rest['count']==59092 and q['rejected']+rest['rejected']==46869
+                assert (q['count'],q['rejected'])==(26,12)
+                assert (rest['count'],rest['rejected'])==(59066,46857)
+                assert row['to_full_ns']>row['to_quick_ns']
+                assert row['to_full_ns']>=elapsed+rest['ns']
+                if edit in ('good','release'):
+                    assert row['loaded_suite_ns']>0
                 if edit=='good':
                     times[lang].append(row['to_full_ns']/1e6)
                 if edit=='release':
