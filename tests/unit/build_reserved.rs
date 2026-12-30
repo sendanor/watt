@@ -1635,6 +1635,21 @@ fn invalid_service_rejects_mismatched_budget_and_binding_before_affinity_change(
         error.to_string(),
         "cooperative disk grant differs from ledger"
     );
+    // Assignment only checks the aggregate for cooperative storage.
+    // The deliberately invalidated unit still cannot bind either grant.
+    let budget = f.pool.disk_budget();
+    for grant in [
+        StorageGrant::TrustedCooperative {
+            free_floor: 1,
+            aggregate: budget,
+        },
+        StorageGrant::Quota(budget + 1),
+    ] {
+        let mut unit = ServiceUnit::invalidated_for_test(&f.root.0, budget)?;
+        unit.storage = grant;
+        let policy = f.policy(0)?.service_unit(unit)?;
+        assert_eq!(policy.service_unit.as_ref().unwrap().storage, grant);
+    }
     let unit = ServiceUnit::invalidated_for_test(&f.root.0, f.pool.disk_budget())?;
     let placement = Placement {
         audit_dir: pin_path(&f.profiles)?,

@@ -4,7 +4,7 @@ use super::{broker::Request, frontend};
 use crate::output::{json_line, single_line};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::Value;
-use std::fmt::Write as _;
+use std::fmt::Write;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -323,7 +323,7 @@ fn status(value: &Value) -> Result<&'static str> {
     }
 }
 
-fn identity(out: &mut String, value: &Value, required: bool) -> Result<()> {
+fn identity(out: &mut dyn Write, value: &Value, required: bool) -> Result<()> {
     if required || value.get("project").is_some() {
         writeln!(out, "Project  {}", single_line(field(value, "project")?))?;
     }
@@ -349,7 +349,7 @@ fn artifact(value: &Value) -> Result<super::Artifact> {
     )
 }
 
-fn queue_time(out: &mut String, value: &Value) -> Result<()> {
+fn queue_time(out: &mut dyn Write, value: &Value) -> Result<()> {
     if let Some(raw) = value.get("queued_for") {
         let elapsed: std::time::Duration = serde_json::from_value(raw.clone())?;
         writeln!(out, "Queue    {:.3} s", elapsed.as_secs_f64())?;
@@ -357,7 +357,7 @@ fn queue_time(out: &mut String, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn result_text(out: &mut String, receipt: &Value, job: &str) -> Result<bool> {
+fn result_text(out: &mut dyn Write, receipt: &Value, job: &str) -> Result<bool> {
     let identity_value = &receipt["identity"];
     same(identity_value, "job", job)?;
     let observed = status(receipt)?;
@@ -398,6 +398,20 @@ fn result_text(out: &mut String, receipt: &Value, job: &str) -> Result<bool> {
 /// Transport and malformed responses remain errors for the caller's stderr.
 pub fn render(request: &Request, response: &Value, format: Format) -> Result<(String, bool)> {
     let mut out = String::new();
+    let (json, success) = render_into(&mut out, request, response)?;
+    if format == Format::Json {
+        out = json_line(json);
+        out.push('\n');
+    }
+    Ok((out, success))
+}
+
+// Keep the public response buffered until validation and formatting both finish.
+fn render_into<'a>(
+    out: &mut dyn Write,
+    request: &Request,
+    response: &'a Value,
+) -> Result<(&'a Value, bool)> {
     let mut json = response;
     let mut success = true;
     match request {
@@ -414,7 +428,7 @@ pub fn render(request: &Request, response: &Value, format: Format) -> Result<(St
                 },
             )?;
             writeln!(out, "{}  submitted", single_line(field(value, "job")?))?;
-            identity(&mut out, value, true)?;
+            identity(out, value, true)?;
         }
         Request::Status { job } | Request::Cancel { job } => {
             let cancel = matches!(request, Request::Cancel { .. });
@@ -426,13 +440,13 @@ pub fn render(request: &Request, response: &Value, format: Format) -> Result<(St
                 field(response, "project")?;
                 field(response, "worker")?;
             }
-            identity(&mut out, response, false)?;
-            queue_time(&mut out, response)?;
+            identity(out, response, false)?;
+            queue_time(out, response)?;
             success = !cancel || observed == "cancelled";
         }
         Request::Result { job } => {
             same(response, "op", "result")?;
-            success = result_text(&mut out, &response["receipt"], job)?;
+            success = result_text(out, &response["receipt"], job)?;
         }
         Request::List { job } => {
             same(response, "op", "list")?;
@@ -505,11 +519,7 @@ pub fn render(request: &Request, response: &Value, format: Format) -> Result<(St
             )?;
         }
     }
-    if format == Format::Json {
-        out = json_line(json);
-        out.push('\n');
-    }
-    Ok((out, success))
+    Ok((json, success))
 }
 
 /// Route only an explicit service form. A file named after a verb still

@@ -183,13 +183,16 @@ coverage_tests() {
             if [ "$four_gate" = 1 ]; then
                 export WATT_COVERAGE_RUST_LEAF="$work"
                 # Isolate the ordinary CLI recipe in this Cargo fingerprint.
+                # Use the same SHA-256 dependency profile as the measured
+                # controller. The gate deadline includes verifying both images.
+                set -- --config profile.dev.package.sha2.opt-level=3
                 wrapper=$work/ordinary-rustc
                 cp scripts/coverage-ordinary.py "$wrapper" || return 2
                 chmod 500 "$wrapper" || return 2
             fi
             env RUSTC_WORKSPACE_WRAPPER="$wrapper" "$runner=$PWD/scripts/coverage-shards.py --register" \
                 LLVM_PROFILE_FILE="$work/build-profiles/%m-%p.profraw" \
-                cargo test --locked -- --show-output ;;
+                cargo test --locked "$@" -- --show-output ;;
     esac
 }
 

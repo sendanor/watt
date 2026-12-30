@@ -196,6 +196,35 @@ impl Registry {
         &self.project
     }
 
+    // Field order and string encoding are part of the v1 snapshot digest.
+    fn write_rust_snapshot(
+        &self,
+        out: &mut dyn Write,
+        entry: &str,
+        artifact: &RustArtifact,
+        pins: [&str; 2],
+        profile: &Profile,
+    ) -> serde_json::Result<()> {
+        serde_json::to_writer(
+            out,
+            &(
+                entry,
+                &artifact.target,
+                &artifact.inventory,
+                &self.project,
+                pins[0],
+                pins[1],
+                self.candidate.toolchain,
+                self.candidate.adapter,
+                profile
+                    .cases
+                    .iter()
+                    .map(|case| &case.name)
+                    .collect::<Vec<_>>(),
+            ),
+        )
+    }
+
     /// Select against the actual independently verified runtime inventory.
     /// Unrelated available cases are allowed; zero/missing selected cases are not.
     pub fn select(
@@ -702,21 +731,11 @@ impl RustTarget {
         }
         let entry = format!("{prefix}:{}@{}", id.name, id.version);
         let mut h = Sha256::new_with_prefix(b"watt-rust-feature-snapshot-v1\0");
-        h.update(serde_json::to_vec(&(
-            &entry,
-            &self.artifact.target,
-            &self.artifact.inventory,
-            &self.registry.project,
-            &self.executable.pin,
-            &self.manifest.pin,
-            self.registry.candidate.toolchain,
-            self.registry.candidate.adapter,
-            profile
-                .cases
-                .iter()
-                .map(|case| &case.name)
-                .collect::<Vec<_>>(),
-        ))?);
+        let pins = [self.executable.pin.as_str(), self.manifest.pin.as_str()];
+        let mut bytes = Vec::new();
+        self.registry
+            .write_rust_snapshot(&mut bytes, &entry, &self.artifact, pins, profile)?;
+        h.update(bytes);
         Ok(super::snapshot::Snapshot {
             entry,
             files: BTreeMap::new(),
@@ -1354,6 +1373,49 @@ mod tests {
             Err(Error::IdentityMismatch)
         );
     }
+    #[test]
+    fn snapshot_preserves_v1_bytes_and_reports_short_output() -> io::Result<()> {
+        let profile = Profile {
+            id: ProfileId {
+                name: "review".into(),
+                version: 1,
+            },
+            cases: vec![case(Phase::Rust, "watt", "tests::selected")],
+            artifacts: vec![rust_stdout()],
+        };
+        let registry = registry(vec![profile.clone()]).unwrap();
+        let artifact = RustArtifact {
+            target: "watt".into(),
+            sha256: registry.candidate.build,
+            inventory: vec!["tests::selected".into(), "tests::other".into()],
+        };
+        let executable = "a".repeat(64);
+        let manifest = "b".repeat(64);
+        let pins = [executable.as_str(), manifest.as_str()];
+        let entry = "rust:review@1";
+        let expected = serde_json::to_vec(&(
+            entry,
+            "watt",
+            ["tests::selected", "tests::other"],
+            "compiler-project",
+            &executable,
+            &manifest,
+            identity().toolchain,
+            identity().adapter,
+            ["tests::selected"],
+        ))?;
+        let mut out = Vec::new();
+        registry.write_rust_snapshot(&mut out, entry, &artifact, pins, &profile)?;
+        assert_eq!(out, expected);
+        let mut short = vec![0; expected.len() - 1];
+        let error = registry
+            .write_rust_snapshot(&mut short.as_mut_slice(), entry, &artifact, pins, &profile)
+            .unwrap_err();
+        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::WriteZero));
+        assert_eq!(short, &expected[..expected.len() - 1]);
+        Ok(())
+    }
+
     #[test]
     fn fixed_rust_dispatch_rejects_mixed_stale_missing_and_duplicate_objects() {
         let mut p = fixture();

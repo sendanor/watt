@@ -1075,6 +1075,12 @@ fn recovery_observation_requires_the_original_active_claim_and_never_releases() 
     assert!(reopened.confirm_active(digest, &own).is_err());
     reopened.inject_sync_failure(false);
     reopened.confirm_active(digest, &own)?;
+    let sibling_digest = other_ticket.journal_digest();
+    reopened.confirm_active(sibling_digest, &sibling)?;
+    check_settled_ticket(digest, ticket.journal_digest())?;
+    let error = check_settled_ticket(digest, sibling_digest).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "different settled reservation");
     assert_eq!(pool.load()?.encode(), before);
     lease.release()?;
     assert!(reopened.confirm_active(digest, &own).is_err());

@@ -147,6 +147,26 @@ fn build_cli_rejects_malformed_selected_commands_with_local_help() {
     }
 }
 
+// Fill an actual byte slice to one byte short of the final newline.
+fn check_short_text(request: &Request, response: &Value) -> Result<()> {
+    struct Bounded<'a>(&'a mut [u8]);
+    impl std::fmt::Write for Bounded<'_> {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            use std::io::Write;
+            self.0
+                .write_all(text.as_bytes())
+                .map_err(|_| std::fmt::Error)
+        }
+    }
+    let complete = render(request, response, Format::Text)?.0;
+    let prefix = complete.strip_suffix('\n').unwrap().as_bytes();
+    let mut buf = vec![0; prefix.len()];
+    let err = render_into(&mut Bounded(&mut buf), request, response).unwrap_err();
+    assert!(err.is::<std::fmt::Error>());
+    assert_eq!(buf, prefix);
+    Ok(())
+}
+
 #[test]
 fn build_cli_renders_known_statuses_and_terminal_outcomes_without_guessing() -> Result<()> {
     let identity = json!({
@@ -166,6 +186,7 @@ fn build_cli_renders_known_statuses_and_terminal_outcomes_without_guessing() -> 
         )
     );
 
+    check_short_text(&submit, &accepted)?;
     let build = Request::Submit {
         recipe: super::super::Recipe::Build,
         entry: "app/main.watt".into(),
@@ -287,12 +308,14 @@ fn build_cli_lists_empty_and_nonempty_artifacts_and_preserves_chunk_bytes() -> R
         serde_json::from_str::<Value>(&render(&get, &chunk, Format::Json)?.0)?,
         chunk
     );
+    check_short_text(&get, &chunk)?;
     let pull = Request::Pull {
         job: "one".into(),
         artifact: "stdout".into(),
         destination: "output.txt".into(),
     };
     let installed = json!({"op":"pull","job":"one","artifact":row,"destination":"output.txt"});
+    check_short_text(&pull, &installed)?;
     assert_eq!(
         render(&pull, &installed, Format::Text)?.0,
         "Installed output.txt  3 bytes  Job one\n"

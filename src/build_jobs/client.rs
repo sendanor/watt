@@ -152,6 +152,16 @@ fn frame(input: &mut impl BufRead, bound: u64) -> Result<Vec<u8>> {
     Ok(line)
 }
 
+// Stage a whole request before the size check and the first transport write.
+fn write_request(out: &mut dyn Write, permit: &str, sequence: u32, request: Value) -> Result<()> {
+    serde_json::to_writer(
+        &mut *out,
+        &json!({"protocol":1,"permit":permit,"sequence":sequence,"request":request}),
+    )?;
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
 impl<'a, R: BufRead, W: Write> Client<'a, R, W> {
     pub fn connect(
         mut input: R,
@@ -221,10 +231,8 @@ impl<'a, R: BufRead, W: Write> Client<'a, R, W> {
         // the connection. A partial write or malformed reply ends it.
         let sequence = self.next.take().context("closed worker session")?;
         let permit = self.pins.permit_sha256;
-        let mut bytes = serde_json::to_vec(
-            &json!({"protocol":1,"permit":permit,"sequence":sequence,"request":request}),
-        )?;
-        bytes.push(b'\n');
+        let mut bytes = Vec::new();
+        write_request(&mut bytes, permit, sequence, request)?;
         ensure!(bytes.len() <= 4096, "worker request too large");
         // Up to three decimal digits and a comma per byte. Never read an
         // arbitrary length supplied in a get reply, or buffer bytes as Values.

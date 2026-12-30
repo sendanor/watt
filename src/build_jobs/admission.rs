@@ -591,6 +591,10 @@ pub struct Ticket {
     epoch: Epoch,
     number: u64,
 }
+fn check_settled_ticket(expected: [u8; 32], settled: [u8; 32]) -> Result<()> {
+    check(settled == expected, "different settled reservation")
+}
+
 impl Ticket {
     pub(super) fn journal_digest(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
@@ -1188,10 +1192,7 @@ impl Pool {
                 Ok(())
             };
             verify()?;
-            check(
-                publish(&verify)?.ticket() == ticket,
-                "different settled reservation",
-            )?;
+            check_settled_ticket(ticket, publish(&verify)?.ticket())?;
             ledger.entries.remove(&number);
             Ok(())
         })

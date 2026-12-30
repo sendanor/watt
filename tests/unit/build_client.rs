@@ -148,6 +148,40 @@ fn ok(data: Value) -> Value {
 }
 
 #[test]
+fn request_framing_distinguishes_short_json_from_missing_newline() -> Result<()> {
+    let permit = "a".repeat(64);
+    let request = json!({"op":"list","job":JOB});
+    let mut frame = Vec::new();
+    write_request(&mut frame, &permit, 1, request.clone())?;
+    let mut expected = serde_json::to_vec(&json!({
+        "protocol":1,"permit":permit,"sequence":1,"request":request
+    }))?;
+    expected.push(b'\n');
+    assert_eq!(frame, expected);
+    for length in [frame.len() - 2, frame.len() - 1] {
+        let mut buf = vec![0; length];
+        let error =
+            write_request(&mut buf.as_mut_slice(), &permit, 1, request.clone()).unwrap_err();
+        if length == frame.len() - 1 {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::WriteZero
+            );
+        } else {
+            assert_eq!(
+                error
+                    .downcast_ref::<serde_json::Error>()
+                    .unwrap()
+                    .io_error_kind(),
+                Some(std::io::ErrorKind::WriteZero)
+            );
+        }
+        assert_eq!(buf, &frame[..length]);
+    }
+    Ok(())
+}
+
+#[test]
 fn one_connection_and_one_exact_submission_authorize_the_explicit_pull() -> Result<()> {
     let mut f = Fixture::new()?;
     let mut submission = f.submit(Recipe::Build)?;
