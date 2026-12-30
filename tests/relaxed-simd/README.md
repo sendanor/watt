@@ -36,6 +36,39 @@ Changing the second operand to an i32 load must fail even with that flag.
 The runner uses `--no-check` only to encode this type error so WABT and
 V8 can independently reject the same binary.
 
+## WATT-162 lane results
+
+[The lane check](lanes.mjs) runs 40 fixed vectors across all 20 operations
+in V8. Use a little-endian host, Node.js 24 and WABT 1.0.41. The first
+command runs independently. The rest add a native artifact and two trusted
+guest compiler images from this checkout.
+
+```sh
+node tests/relaxed-simd/lanes.mjs
+dir=$(mktemp -d)
+node tests/relaxed-simd/lanes.mjs --wat > "$dir/lanes.wat"
+target/debug/watt build "$dir/lanes.wat" --root "$dir" --no-cache -o "$dir/lanes.wasm"
+node tests/relaxed-simd/lanes.mjs --artifact "$dir/lanes.wasm" \
+  --guest target/bootstrap/c1.wasm --guest target/bootstrap/c3.wasm
+```
+
+Each guest builds in its own temporary directory. Before instantiation,
+each product must exactly match one of two WABT encodings of the same
+source, with `--enable-relaxed-simd` and optionally
+`--no-canonicalize-leb128s` for the guests' padded lengths. The probe reads
+up to three vectors at byte offsets 0, 16 and 32. The check compares all
+16 output bytes at offset 48 with independently computed scalar results
+and verifies the input bytes. It grants no WATT runtime permissions.
+
+The fixtures follow the [pinned Core operation set](https://github.com/WebAssembly/spec/tree/7296ef2a49f97948933a429d754ef3beb4a132ac/test/core/relaxed-simd)
+and [relaxed numeric rules](https://webassembly.github.io/spec/core/exec/numerics.html#aux-relaxed).
+The check exercises both operand orders for canonical NaNs and opposite
+signed zeros, both rounded and fused result sets for multiply-add, partial
+selection masks, Q15 overflow and swizzle alternatives. Truncation inputs
+stay in range and dot products use nonnegative i7 inputs. These cases test
+allowed results for each vector separately. They do not establish which
+implementation choices an engine makes globally.
+
 
 ## Private native execution pilot
 
