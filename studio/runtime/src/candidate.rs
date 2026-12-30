@@ -2,6 +2,7 @@
 //! from the Worker. Only the trusted Worker frames the input and outputs.
 use super::{interpreted_module, interpreter, Linker, Store, StoreLimitsBuilder, INPUT, OUTPUT};
 use wasmi::{Caller, Error, StoreLimits};
+use wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
 
 #[path = "../../../src/compiler/hints/section.rs"]
 pub(super) mod section;
@@ -408,6 +409,97 @@ fn install(linker: &mut Linker<Workspace>, role: u32) -> Result<()> {
     Ok(())
 }
 
+// MEMORY64 switches offset decoding to u64 for the whole module. Keep u32
+// decoding for narrow-only products, including noncanonical LEB encodings.
+fn has_wide_memory(bytes: &[u8]) -> Result<bool> {
+    for section in Parser::new(0).parse_all(bytes) {
+        match section? {
+            Payload::ImportSection(imports) => {
+                for import in imports {
+                    if matches!(import?.ty, TypeRef::Memory(memory) if memory.memory64) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Payload::MemorySection(memories) => {
+                for memory in memories {
+                    if memory?.memory64 {
+                        return Ok(true);
+                    }
+                }
+            }
+            Payload::CodeSectionStart { .. } => break,
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+// The pinned Threads group consists of fence and 66 memarg operations.
+// Match the proposal itself so narrow loads and RMWs get the same check.
+fn atomic_memarg(op: wasmparser::Operator<'_>) -> Option<wasmparser::MemArg> {
+    macro_rules! operand {
+        (threads $arg:ident) => { Some($arg) };
+        ($other:ident $($arg:ident)*) => {{
+            $(let _ = $arg;)*
+            None
+        }};
+    }
+    macro_rules! match_proposal {
+        ($( @$proposal:ident $variant:ident $({ $($arg:ident: $ty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
+            match op {
+                $(wasmparser::Operator::$variant $({ $($arg),* })? => operand!($proposal $($($arg)*)?),)*
+                _ => None,
+            }
+        };
+    }
+    wasmparser::for_each_operator!(match_proposal)
+}
+
+// Check the compiler's product as data. The compiler itself, executable
+// suites and every subsequent run still pass through interpreted_module.
+fn validate_product(bytes: &[u8]) -> Result<()> {
+    if !Parser::is_core_wasm(bytes) {
+        return Err(Error::new("Expected a core WebAssembly module"));
+    }
+    let wide = has_wide_memory(bytes)?;
+    let mut features = WasmFeatures::WASM2
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::EXTENDED_CONST
+        | WasmFeatures::MULTI_MEMORY
+        | WasmFeatures::FUNCTION_REFERENCES
+        | WasmFeatures::EXCEPTIONS
+        | WasmFeatures::THREADS;
+    features.set(WasmFeatures::MEMORY64, wide);
+    let types = Validator::new_with_features(features).validate_all(bytes)?;
+    if !wide {
+        return Ok(());
+    }
+    let types = types.as_ref();
+    if (0..types.table_count()).any(|i| types.table_at(i).table64) {
+        return Err(Error::new("Unsupported table64 in compiler product"));
+    }
+    // wasmparser 0.228.0 checks atomic alignment and index but omits the
+    // selected memory's offset bound. Only index validated bodies here.
+    let mut parser = Parser::new(0);
+    parser.set_features(features);
+    for section in parser.parse_all(bytes) {
+        if let Payload::CodeSectionEntry(body) = section? {
+            for item in body.get_operators_reader()?.into_iter_with_offsets() {
+                let (op, at) = item?;
+                if let Some(arg) = atomic_memarg(op) {
+                    if arg.offset > u64::from(u32::MAX) && !types.memory_at(arg.memory).memory64 {
+                        return Err(Error::new(format!(
+                            "atomic offset out of range for memory32 at byte {at}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // The trusted adapter sends length-prefixed byte strings. Only the first
 // string is executable. Remaining strings are stdin, argv, outputs, names and file pairs.
 pub(super) fn execute(
@@ -647,9 +739,18 @@ pub(super) fn execute(
     }
     require(state.opened[..count].iter().all(|opened| *opened))?;
     if role == 0 {
+        let product = argc == 5
+            && count == 1
+            && (state.args[1] == b"build\0" || state.args[1] == b"check\0")
+            && state.args[3] == b"-o\0"
+            && state.args[4].strip_suffix(&[0]) == Some(state.outputs[0].0.as_slice());
         for (index, (name, data)) in state.outputs.iter().enumerate() {
             if index == 0 || !name.ends_with(b".json") {
-                interpreted_module(&engine, data)?;
+                if product {
+                    validate_product(data)?;
+                } else {
+                    interpreted_module(&engine, data)?;
+                }
                 if inspect {
                     section::inspect(data, |_| Ok(())).map_err(|e| Error::new(e.to_string()))?;
                 }

@@ -103,6 +103,58 @@ fn strip_custom_checks_hints_without_running_the_artifact() {
 }
 
 #[test]
+fn candidate_build_validates_atomic_products_without_preparing_them_for_execution() {
+    // Keep the existing WASI writer and substitute its one output. This
+    // bypasses the compiler's own rejection of malformed memory operands.
+    let writer = include_str!("../../../tests/strip-compiler.wat.txt");
+    let (prefix, rest) = writer.split_once("(data (i32.const 128)").unwrap();
+    let (_, body) = rest.split_once("(func (export \"_start\")").unwrap();
+    let emit = |target: &str, role, verb| {
+        let bytes = wat::parse_str(target).unwrap();
+        let payload = bytes
+            .iter()
+            .map(|b| format!("\\{b:02x}"))
+            .collect::<String>();
+        let code = format!(
+            "{prefix}(data (i32.const 128) \"{payload}\") (func (export \"_start\"){}",
+            body.replace("(i32.const 63)", &format!("(i32.const {})", bytes.len()))
+        );
+        tool(
+            &code,
+            role,
+            &["local.wasm", verb, "main.wat", "-o", "out.wasm"],
+            &["out.wasm"],
+            "",
+            &[("main.wat", "(module)")],
+        )
+    };
+    let target = r#"(module
+        (import "env" "wide" (memory i64 1 1 shared)) (memory 1)
+        (func $start unreachable) (start $start)
+        (func i64.const 0 i32.atomic.load offset=4294967296 drop
+              i32.const 0 i32.atomic.load 1 offset=4294967295 drop atomic.fence))"#;
+    let bytes = wat::parse_str(target).unwrap();
+    for (role, verb) in [(0, "build"), (0, "check"), (10, "build")] {
+        let frame = emit(target, role, verb).unwrap();
+        assert_eq!(&frame[4..4 + bytes.len()], bytes);
+        assert!(
+            emit(&target.replace("4294967295", "4294967296"), role, verb)
+                .unwrap_err()
+                .contains("atomic offset out of range for memory32")
+        );
+    }
+    assert!(emit(target, 0, "cover").is_err());
+    assert!(interpreted_module(&interpreter(), &bytes).is_err());
+    for bad in [
+        "(module (memory i64 1) (table i64 1 funcref))",
+        "(module (memory 1 1 shared) (func i32.const 0 i32.atomic.load align=2 drop))",
+        "(module (memory 1) (func i32.const 0 i32.atomic.load offset=4294967296 drop))",
+    ] {
+        assert!(emit(bad, 0, "build").is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn typed_calls_are_a_host_limitation_only_for_valid_input() {
     let typed = include_str!("../../../tests/typed-references/calls.wat.txt");
     let error =

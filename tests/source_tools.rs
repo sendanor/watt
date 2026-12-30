@@ -3802,7 +3802,7 @@ fn memory_and_table_operand_errors_use_the_original_spelling() {
             "anyref",
             "(table $t i32 1 5 externref)",
         ),
-        ("(memory 1 2 shared)", "(memory", "(memory 1 2)"),
+        ("(memory 1 shared)", "(memory", "(memory 1 2 shared)"),
         (
             "(memory i64 0x1_0000_0000_0001)",
             "0x1_0000_0000_0001",
@@ -4946,6 +4946,7 @@ fn byte_equality_advice_requires_exact_control_and_scalar_fallback() {
             "(i32.store8 (local.get $a) (i32.const 1)) (br $more)",
         ),
         source.replace("(memory 1)", "(memory 1) (memory 1)"),
+        source.replace("(memory 1)", "(memory 1 1 shared)"),
     ] {
         p.put(file, &changed);
         assert_eq!(parse(&p.cli(&args, 0))["hints"], json!([]));
@@ -4953,7 +4954,7 @@ fn byte_equality_advice_requires_exact_control_and_scalar_fallback() {
     }
     for invalid in [
         source.replace("(br $more)", "(br $missing)"),
-        source.replace("(memory 1)", "(memory 1 1 shared)"),
+        source.replace("(memory 1)", "(memory 1 shared)"),
     ] {
         p.put(file, &invalid);
         assert_eq!(parse(&p.cli(&args, 1))["hints"], json!([]));

@@ -756,3 +756,32 @@ for (const [field, overrides] of Object.entries({
         assert.ok(errors.every(error => error.includes(field)), JSON.stringify(errors));
     });
 }
+
+test('native and private compilers return shared targets without granting execution', async t => {
+    const {disk,cli,tmp}=project(t);
+    const compiler='local/compiler.watt';
+    cli('put',disk,compiler,'bootstrap/compiler.watt');
+    const path='shared.wat';
+    const source='(module (memory 1 1 shared) (func (export "main") (result i32) i32.const 0 i32.atomic.load))';
+    for (const [file,text] of [[path,source],['bad.wat',source.replace('1 1 shared','1 shared')]]) {
+        fs.writeFileSync(join(tmp,file),text);
+        cli('put',disk,file,join(tmp,file));
+    }
+    const before=fs.readFileSync(disk);
+    const {call}=await stdio(t,disk,'--execute','--timeout','30000');
+    for (const options of [{},{compiler}]) {
+        const {artifact,bytes}=await call('build',{path,...options});
+        const saved=await call('get_artifact',{artifact});
+        const binary=Buffer.from(saved.wasm,'base64');
+        assert.equal(binary.length,bytes);
+        assert.ok(WebAssembly.validate(binary));
+        const denied=await call('run',{path,...options},true);
+        assert.equal(denied.exitStatus,2);
+        assert.match(denied.stderr,/WebAssembly threads must be enabled by a separate runtime profile/);
+        const invalid=await call('build',{path:'bad.wat',...options},true);
+        assert.equal(invalid.exitStatus,2);
+        assert.match(invalid.stderr,/bad\.wat/);
+        assert.deepEqual(await call('get_artifact',{artifact}),saved);
+        assert.deepEqual(fs.readFileSync(disk),before);
+    }
+});

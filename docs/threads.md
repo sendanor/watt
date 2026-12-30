@@ -1,5 +1,12 @@
 # WATT-064 threads and atomics design review
 
+**Compiler work in progress.** WATT-157–160 separate Threads artifact
+validation from execution. The candidate encodes shared memory and the
+67 atomic instructions. This does not grant execution, create a worker
+or enable a spawn ABI. The published profile below remains the baseline
+until the [compiler checks](compiler-capability-audit.md#required-corpus) pass.
+
+
 **Fixed native pair approved, 29 December 2026.** The
 [shared profile](../bootstrap/compatibility.md) still excludes threads.
 Only an explicitly launched, separately supervised native process with
@@ -278,3 +285,18 @@ unshared memory traps.
 Studio execution of shared modules remains unauthorized. Any future service
 grant would need its own owner isolation, job lifetime and cancellation
 evidence. The local Linux pair provides no such service authorization.
+
+## Candidate compiler check
+
+With Node.js 24, WABT and fresh compiler images from the same checkout,
+run the following from the repository root, substituting the image paths.
+
+```sh
+WATT="$PWD/target/debug/watt" node scripts/check-atomic-targets.mjs c1.wasm c3.wasm
+```
+
+The check compares each code body and memory descriptor with WABT,
+requires byte-identical flat and folded output per compiler, and checks
+that invalid input preserves the prior artifact. Only the compilers run.
+The optional `--probe GUEST` mode checks a single development image.
+It cannot establish bootstrap compatibility or host execution authority.

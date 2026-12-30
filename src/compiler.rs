@@ -57,9 +57,6 @@ impl std::fmt::Display for ValidationError {
 impl std::error::Error for ValidationError {}
 
 // The runtime profile is deliberately narrower than the C0 build profile.
-// Keep ordinary modules on the single validation path. If validation fails,
-// retry with only standard exceptions added. This recognizes exception types
-// and instructions even without tags, and keeps malformed module diagnostics.
 // The opt-in is private to the dedicated native operator path. Ordinary
 // CLI, WATTLE and Studio do not carry that authority. No global setting.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +84,7 @@ fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
                 | WasmFeatures::FUNCTION_REFERENCES
         }
         #[cfg(any(test, feature = "native-operator-profiles"))]
+        // TODO WATT-162: assess ordinary relaxed SIMD emission separately from this grant.
         ExecutionProfile::RelaxedSimd => {
             (base - WasmFeatures::EXCEPTIONS) | WasmFeatures::RELAXED_SIMD
         }
@@ -141,11 +139,31 @@ pub(crate) fn validate_with_profile(bytes: &[u8], profile: ExecutionProfile) -> 
         .validate_all(bytes)
         .is_err()
     {
-        validate_build_with_profile(bytes, profile)?;
-        if memory_widths(bytes)?.0 {
-            bail!(crate::host::Rejection(
-                "WebAssembly memory64 is not supported by the Wasmtime runtime".into()
-            ));
+        // Classify only well-formed targets. Private operators must not
+        // inherit any further proposals from ordinary artifact validation.
+        if profile == ExecutionProfile::Deterministic {
+            validate_for_build(bytes)?;
+            if memory_widths(bytes)?.0 {
+                bail!(crate::host::Rejection(
+                    "WebAssembly memory64 is not supported by the Wasmtime runtime".into()
+                ));
+            }
+            // A fence needs no memory, and atomics can use unshared memory.
+            // Check the complete module without Threads before blaming EH.
+            let narrow = build_features() - WasmFeatures::MEMORY64 - WasmFeatures::THREADS;
+            if Validator::new_with_features(narrow)
+                .validate_all(bytes)
+                .is_err()
+            {
+                bail!(crate::host::Rejection(
+                    "WebAssembly threads must be enabled by a separate runtime profile".into()
+                ));
+            }
+        } else {
+            Validator::new_with_features(runtime_profile(profile) | WasmFeatures::EXCEPTIONS)
+                .validate_all(bytes)
+                .map_err(ValidationError::from)
+                .context("invalid WebAssembly or unsupported C0 feature")?;
         }
         bail!(crate::host::Rejection(
             "WebAssembly exception handling is not supported by the Wasmtime runtime".into()
@@ -154,6 +172,7 @@ pub(crate) fn validate_with_profile(bytes: &[u8], profile: ExecutionProfile) -> 
     Ok(())
 }
 
+// TODO WATT-163: assess table64 as a distinct target before widening the table policy.
 // The pinned wasmparser MEMORY64 flag also admits table64. Detect the
 // actual memory declaration and keep imported and defined table64 outside
 // this build-only experiment. Offsets are binary locations for diagnostics.
@@ -194,31 +213,78 @@ fn memory_widths(bytes: &[u8]) -> Result<(bool, Option<usize>)> {
 }
 
 // TODO WATT-157: validate Threads artifacts independently of execution authority.
+// This mask describes artifacts, never a grant to instantiate them. The
+// cache also binds these bits. MEMORY64 is conditional on a wide declaration
+// because it changes how the pinned decoder reads every memory offset.
+pub(crate) fn build_features() -> WasmFeatures {
+    WasmFeatures::WASM2
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::EXTENDED_CONST
+        | WasmFeatures::MULTI_MEMORY
+        | WasmFeatures::FUNCTION_REFERENCES
+        | WasmFeatures::EXCEPTIONS
+        | WasmFeatures::MEMORY64
+        | WasmFeatures::THREADS
+}
+
 pub(crate) fn validate_for_build(bytes: &[u8]) -> Result<()> {
-    validate_build_with_profile(bytes, ExecutionProfile::Deterministic)
+    validate_source(&mut build_validator(), bytes).map(drop)
 }
 
-fn build_validator(profile: ExecutionProfile) -> Validator {
-    Validator::new_with_features(runtime_profile(profile) | WasmFeatures::EXCEPTIONS)
+fn build_validator() -> Validator {
+    Validator::new_with_features(build_features() - WasmFeatures::MEMORY64)
 }
 
-fn validate_build_with_profile(bytes: &[u8], profile: ExecutionProfile) -> Result<()> {
-    validate_source(&mut build_validator(profile), bytes, profile).map(drop)
+// Derive every atomic memory operand from the pinned proposal list. Fence
+// has no operand. Other proposals already use wasmparser's check_memarg.
+fn atomic_memarg(op: wasmparser::Operator<'_>) -> Option<wasmparser::MemArg> {
+    macro_rules! operand {
+        (threads $arg:ident) => { Some($arg) };
+        ($other:ident $($arg:ident)*) => {{
+            $(let _ = $arg;)*
+            None
+        }};
+    }
+    macro_rules! match_proposal {
+        ($( @$proposal:ident $variant:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident)*) => {
+            match op {
+                $(wasmparser::Operator::$variant $({ $($arg),* })? => operand!($proposal $($($arg)*)?),)*
+            }
+        };
+    }
+    wasmparser::for_each_operator!(match_proposal)
 }
 
-fn validate_source(
-    validator: &mut Validator,
-    bytes: &[u8],
-    profile: ExecutionProfile,
-) -> Result<wasmparser::types::Types> {
+// wasmparser 0.217.1's check_shared_memarg checks alignment and index but
+// omits the offset bound for memory32 when MEMORY64 enables u64 decoding.
+// Only inspect validated bodies so memory_at includes imports and is in bounds.
+fn check_atomic_offsets(bytes: &[u8], types: &wasmparser::types::Types) -> Result<()> {
+    for payload in Parser::new(0).parse_all(bytes) {
+        if let Payload::CodeSectionEntry(body) = payload? {
+            for item in body.get_operators_reader()?.into_iter_with_offsets() {
+                let (op, offset) = item?;
+                if let Some(arg) = atomic_memarg(op) {
+                    if arg.offset > u64::from(u32::MAX) && !types.memory_at(arg.memory).memory64 {
+                        return Err(ValidationError {
+                            message: "atomic offset out of range for memory32".into(),
+                            offset,
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_source(validator: &mut Validator, bytes: &[u8]) -> Result<wasmparser::types::Types> {
     let original = match validator.validate_all(bytes) {
         Ok(checked) => return Ok(checked),
         Err(error) => error,
     };
     // Do not compose recursive GC source validation with memory64.
-    let error = if profile == ExecutionProfile::Deterministic && !validator.features().gc() {
-        // Only C0 build validation can add memory64 here. The selected
-        // exception and relaxed profiles never acquire this capability.
+    let error = if !validator.features().gc() {
         match memory_widths(bytes) {
             Ok((_, Some(offset))) => ValidationError {
                 message: "WebAssembly table64 remains unsupported by the C0 profile".into(),
@@ -230,7 +296,11 @@ fn validate_source(
                 *validator =
                     Validator::new_with_features(*validator.features() | WasmFeatures::MEMORY64);
                 match validator.validate_all(bytes) {
-                    Ok(checked) => return Ok(checked),
+                    Ok(checked) => {
+                        check_atomic_offsets(bytes, &checked)
+                            .context("invalid WebAssembly or unsupported C0 feature")?;
+                        return Ok(checked);
+                    }
                     Err(error) => error.into(),
                 }
             }
@@ -668,7 +738,7 @@ pub(crate) fn build_artifact(
             cache,
             sources,
             b"production",
-            |bytes| validate(bytes).is_ok(),
+            |bytes| validate_for_build(bytes).is_ok(),
             |build| Ok(build.wasm),
         ),
     }
@@ -1221,12 +1291,11 @@ impl Linker<'_> {
         };
         // Reuse the canonical type context for the entire graph, including
         // signature-only edges. Never compare two modules' local indices.
-        let profile = ExecutionProfile::Deterministic;
         let validator = self
             .validator
-            .get_or_insert_with(|| Box::new(build_validator(profile)));
+            .get_or_insert_with(|| Box::new(build_validator()));
         let checked = if entry {
-            validate_source(validator, &source.wasm, profile)
+            validate_source(validator, &source.wasm)
         } else {
             validate_library(validator, &source.wasm)
         }
@@ -1820,6 +1889,7 @@ impl RawTypeLayout {
 }
 
 #[cfg(any(test, feature = "native-operator-profiles"))]
+// TODO WATT-161: scope general GC artifact validation separately from this private profile.
 pub(crate) fn gc_operator_features() -> WasmFeatures {
     runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC
 }

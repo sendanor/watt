@@ -835,7 +835,13 @@ pub(crate) fn typed_with_compiler(
         Vec::new()
     };
     let wasm = disk.get(&output)?.to_vec();
-    validate(&wasm)?;
+    // TODO WATT-164: verify typed EH and memory64 products on cold and warm cache routes.
+    // Even when extracting inline cases, this output is the production
+    // module. The runner checks it again before any instantiation.
+    match command {
+        TypedCommand::Build { .. } => crate::compiler::validate_for_build(&wasm)?,
+        TypedCommand::Cover | TypedCommand::Mapped => validate(&wasm)?,
+    }
     Ok(crate::compiler::Build {
         benchmarks: vec![],
         code_sha256: format!("{:x}", Sha256::digest(&wasm)),

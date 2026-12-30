@@ -303,7 +303,7 @@ fn check_interface(bytes: &[u8], interface: &BTreeMap<String, FuncType>) -> Resu
 
     // The target was validated by the compiler. Resolve its export types
     // without reading bodies, compiling machine code or instantiating it.
-    let mut validator = Validator::new();
+    let mut validator = Validator::new_with_features(compiler::build_features());
     for payload in Parser::new(0).parse_all(bytes) {
         let payload = payload?;
         if matches!(payload, Payload::CodeSectionStart { .. } | Payload::End(_)) {

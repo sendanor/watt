@@ -44,6 +44,7 @@ try {
     assert.equal(new WebAssembly.Instance(new WebAssembly.Module(data)).exports.main(), 42);
     files[name + ".wat"] = input;
     files[name + ".wasm"] = data;
+    if (shared || atomic) files[name + "-bad.wat"] = input.replace(prefix + "store", prefix + "bad_store");
   }
   for (const [name, data] of Object.entries(files)) {
     writeFileSync(join(cwd, name), data);
@@ -52,8 +53,8 @@ try {
   command(cli, ["disk", "create", "work", ...Object.keys(files)], 0, { env });
   const disk = () => read(join(cwd, "work"));
   const before = disk();
-  const shell = (line, code) => {
-    const args = ["run", "--shell", "--disk", "work", "watt.wasm", "--"];
+  const shell = (line, code, volume = "work") => {
+    const args = ["run", "--shell", "--disk", volume, "watt.wasm", "--"];
     const { stdout, stderr } = command(cli, args, code, { env, input: line + "\n" });
     assert.ok(disk().equals(before), "work disk changed");
     console.log(JSON.stringify({ line, code, stdout: stdout.toString(), stderr: stderr.toString() }));
@@ -63,11 +64,25 @@ try {
   for (const name of ["shared", "atomic", "both"]) {
     const { stdout, stderr } = shell("cp plain.wat copy.wat\ncat copy.wat\nrun " + name + ".wasm\nrun plain.wasm", 2);
     assert.equal(stdout, files["plain.wat"]);
-    assert.match(stderr, name === "atomic"
-      ? /threads support is not enabled/ : /threads must be enabled for shared memories/);
-    const rejected = shell("build " + name + ".wat plain.wasm", 2);
+    const denial = /WebAssembly threads must be enabled by a separate runtime profile/;
+    assert.match(stderr, denial);
+    // Keep the independent WABT binaries and the original disk untouched.
+    // Validate the guest product separately before probing either refusal.
+    writeFileSync(join(cwd, "build"), before);
+    shell("build " + name + ".wat target.wasm", 0, "build");
+    const product = command(cli, ["disk", "cat", "build", "target.wasm"], 0, { env }).stdout;
+    writeFileSync(join(cwd, "target.wasm"), product);
+    command("wasm-validate", ["--enable-threads", "target.wasm"], 0);
+    command(cli, ["check", "target.wasm"], 0, { env });
+    console.log(name + " guest", digest(product));
+    const built = read(join(cwd, "build"));
+    assert.match(shell("run target.wasm", 2, "build").stderr, denial);
+    assert.deepEqual(read(join(cwd, "build")), built);
+    const bad = name + "-bad.wat";
+    const rejected = shell("build " + bad + " target.wasm", 2, "build");
+    assert.deepEqual(read(join(cwd, "build")), built);
     assert.equal(rejected.stdout, "");
-    const at = files[name + ".wat"].indexOf(name === "atomic" ? "i32.atomic.store" : "shared");
+    const at = files[bad].indexOf(name === "shared" ? "i32.bad_store" : "i32.atomic.bad_store");
     assert.ok(at >= 0);
     assert.match(rejected.stderr, new RegExp("near byte " + at + "\\b"));
   }

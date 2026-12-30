@@ -7106,7 +7106,7 @@ memory64Tests({ test, env, post, rpc, tool, commit, storedDisk, encode });
 // WATT-064. These modules return the same value independently of the host.
 // A shared memory needs an explicit maximum. Atomic instructions are valid on
 // private memory too, so checking only the shared memory flag is insufficient.
-test("ordinary Studio declines both shared pages and atomic instructions", async () => {
+test("Studio builds shared pages and atomic instructions but declines execution", async () => {
   const owner = "thread-boundary";
   const files = {}, artifacts = {};
   const head = "0061736d010000000105016000017f03020100050401";
@@ -7124,6 +7124,8 @@ test("ordinary Studio declines both shared pages and atomic instructions", async
     assert.equal(new WebAssembly.Instance(new WebAssembly.Module(data)).exports.main(), 42);
     artifacts[name + ".wasm"] = encode(data);
   }
+  files["invalid.wat"] = files["both.wat"].replace("i32.atomic.store", "i32.atomic.store align=2");
+  artifacts["local.wasm"] = encode(modules.compilerBytes);
   await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
   const snapshot = () => [
     db.prepare("SELECT * FROM disks WHERE owner=?").all(owner),
@@ -7146,19 +7148,20 @@ test("ordinary Studio declines both shared pages and atomic instructions", async
     const result = await shell(raw);
     assert.equal(result.passed, false);
     assert.equal(result.revision, 1);
-    assert.match(result.output, name === "atomic"
+    const reason = name === "atomic"
       ? /^Error: threads support is not enabled/
-      : /^Error: threads must be enabled for shared memories/);
+      : /^Error: threads must be enabled for shared memories/;
+    assert.match(result.output, reason);
     assert.deepEqual(await shell(raw, { wasmProfile: "threads" }), result);
-    const failed = await shell("build " + name + ".wat plain.wasm");
-    const source = files[name + ".wat"];
-    const at = source.indexOf(name === "atomic" ? "i32.atomic.store" : "shared");
-    assert.ok(at >= 0);
-    assert.ok(failed.error.endsWith(name + ".wat: compiler: invalid or unsupported source near byte " + at));
-    const declined = await mcp(name + ".wat");
+    const path = name + ".wat";
+    const built = (await tool("build", { path }, owner)).structuredContent;
+    assert.equal(built.revision, 1);
+    assert.equal(built.wasm, encode(compile(modules.compiler, files, path)));
+    assert.ok(WebAssembly.validate(Buffer.from(built.wasm, "base64")));
+    const declined = await mcp(path);
     assert.equal(declined.isError, true);
-    assert.equal(declined.content[0].text, "Wasm execution failed.");
-    assert.equal(declined.structuredContent, undefined);
+    assert.equal(declined.structuredContent.passed, false);
+    assert.match(declined.structuredContent.output, reason);
   }
   const rejected = await rpc("tools/call", {
     name: "run", arguments: { path: "plain.wat", wasmProfile: "threads" },
@@ -7169,6 +7172,23 @@ test("ordinary Studio declines both shared pages and atomic instructions", async
   assert.equal(control.structuredContent.revision, 1);
   assert.equal(control.structuredContent.output, "42");
   assert.equal((await shell("run plain.wasm")).output, "42");
+  const failed = await shell("build invalid.wat plain.wasm");
+  const at = files["invalid.wat"].indexOf("align=2");
+  assert.ok(failed.error.endsWith("invalid.wat: compiler: invalid or unsupported source near byte " + at));
+
+  // The trusted compiler and the interpreted candidate must return the
+  // same product. Neither path authorizes its execution.
+  let revision = 1;
+  for (const raw of ["build both.wat out.wasm", "--compiler local.wasm build both.wat out.wasm --strip-custom"]) {
+    const built = await post({ action: "shell", raw, revision }, owner);
+    assert.equal(built.revision, ++revision, built.error);
+    assert.equal(built.download.wasm, encode(compile(modules.compiler, files, "both.wat")));
+    const saved = snapshot();
+    const denied = await post({ action: "shell", raw: "run out.wasm", revision }, owner);
+    assert.equal(denied.passed, false);
+    assert.match(denied.output, /^Error: threads must be enabled for shared memories/);
+    assert.deepEqual(snapshot(), saved);
+  }
 });
 
 // WATT-067. Run the existing recursive-group reference in V8 first.

@@ -215,18 +215,34 @@ fn explicit_fixed_shared_pair_preserves_default_denial_and_checks_real_atomic_op
     let source = scratch.0.join("atomic.wat");
     fs::write(&source, SOURCE).unwrap();
     let saved = fs::read(&scalar.0).unwrap();
-    let mut build = Command::new(WATT);
-    build
-        .env_clear()
-        .current_dir(&scratch.0)
-        .arg("build")
-        .arg("--no-cache")
-        .arg(source)
-        .arg("-o")
-        .arg(&scalar.0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    failure_reason(run(build), "threads must be enabled");
+    let build = |out: &Path| {
+        let mut command = Command::new(WATT);
+        command
+            .env_clear()
+            .current_dir(&scratch.0)
+            .arg("build")
+            .arg("--no-cache")
+            .arg(&source)
+            .arg("-o")
+            .arg(out)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        run(command)
+    };
+    let product = scratch.0.join("compiled.wasm");
+    success(build(&product), b"");
+    let bytes = fs::read(&product).unwrap();
+    wasmparser::Validator::new_with_features(
+        wasmparser::WasmFeatures::WASM2 | wasmparser::WasmFeatures::THREADS,
+    )
+    .validate_all(&bytes)
+    .unwrap();
+    fs::write(
+        &source,
+        SOURCE.replace("memory 1 1 shared", "memory 1 shared"),
+    )
+    .unwrap();
+    failure(build(&scalar.0));
     assert_eq!(
         fs::read(&scalar.0).unwrap(),
         saved,

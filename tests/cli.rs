@@ -2389,3 +2389,9 @@ fn generation_gate_needs_its_own_manager_and_cannot_accept_a_command() {
 
 #[path = "interleave/cli.rs"]
 mod interleave;
+
+#[path = "threads/suite.rs"]
+mod threads_suite;
+
+#[path = "threads/targets.rs"]
+mod threads_targets;

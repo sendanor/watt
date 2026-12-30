@@ -137,6 +137,9 @@ pub(crate) fn key(
     for bytes in [
         DIRECTORY.as_bytes(),
         action,
+        // A production hit must belong to this exact target feature set.
+        // Runtime permissions are checked separately when loading the bytes.
+        &crate::compiler::build_features().bits().to_le_bytes(),
         env!("CARGO_PKG_VERSION").as_bytes(),
         std::env::consts::OS.as_bytes(),
         std::env::consts::ARCH.as_bytes(),

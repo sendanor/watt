@@ -54,9 +54,12 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
     // Existing controls hold GC, relaxed SIMD, memory64 and shared memory
     // outside the runtime. Neither a parse error nor a malformed
     // binary counts as a rejection. Only the independent decoder opts in.
-    let denied = include_str!("../references/disabled.txt")
-        .lines()
-        .chain(["(module (memory 1 1 shared))"]);
+    let denied = include_str!("../references/disabled.txt").lines();
+    let threads = [
+        "(module (memory 1 1 shared))",
+        "(module (func atomic.fence))",
+        "(module (memory 1) (func i32.const 0 i32.atomic.load drop))",
+    ];
     let exceptions = [
         include_str!("../exceptions.wat.txt"),
         "(module (type (func (param exnref))))",
@@ -64,6 +67,12 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
     ];
     for (source, build_only) in denied
         .map(|s| (s, None))
+        .chain(threads.map(|s| {
+            (
+                s,
+                Some("WebAssembly threads must be enabled by a separate runtime profile"),
+            )
+        }))
         .chain(exceptions.map(|s| {
             (
                 s,

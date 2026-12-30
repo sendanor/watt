@@ -7816,3 +7816,5 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
         }
     }
 }
+
+include!("threads/environment.rs");

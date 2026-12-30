@@ -393,10 +393,10 @@ fn candidate(
     let product = origin::Product::after(previous, &args, temporary, disk, &outputs);
     for path in binaries {
         let bytes = outputs.get(path)?;
-        // An unrooted built-in build can produce an exception-handling
-        // module for another runtime. Rooted and candidate compilers
-        // retain their ordinary, narrower output checks.
-        if strip && builtin && scoped.is_none() {
+        // The compiler ran under the checker grant. Its build and check
+        // products are data, even when the target needs another runtime.
+        // A later run still validates the module under its own grant.
+        if matches!(args[1].as_str(), "build" | "check") {
             crate::compiler::validate_for_build(bytes)?;
         } else {
             super::validate(bytes)?;

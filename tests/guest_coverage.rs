@@ -5319,6 +5319,130 @@ fn check_profile_hints(store: &mut Store<()>, driver: &wasmtime::Instance) -> Re
     Ok(())
 }
 
+// Exercise the private decoder without instantiating the target or its copies.
+// One unreachable instruction makes the stack polymorphic for every atomic.
+// The second discards any result after the following nop sentinel.
+fn check_atomic_profile(store: &mut Store<()>, driver: &wasmtime::Instance) -> Result<()> {
+    use wasmparser::{Parser, Payload, WasmFeatures};
+
+    fn module(memories: &[u8], atomic: &[u8]) -> Vec<u8> {
+        let mut bytes = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0".to_vec();
+        bytes.extend([5, memories.len() as u8]);
+        bytes.extend(memories);
+        let size = u8::try_from(atomic.len() + 5).unwrap();
+        bytes.extend([10, size + 2, 1, size, 0, 0]);
+        bytes.extend(atomic);
+        bytes.extend([1, 0, 11]);
+        bytes
+    }
+
+    fn instructions(bytes: &[u8]) -> Result<Vec<&[u8]>> {
+        for payload in Parser::new(0).parse_all(bytes) {
+            if let Payload::CodeSectionEntry(body) = payload? {
+                let mut reader = body.get_operators_reader()?;
+                let mut ops = Vec::new();
+                while !reader.eof() {
+                    let start = reader.original_position();
+                    reader.read()?;
+                    ops.push(&bytes[start..reader.original_position()]);
+                }
+                return Ok(ops);
+            }
+        }
+        anyhow::bail!("missing atomic function")
+    }
+
+    let memory = driver.get_memory(&mut *store, "memory").unwrap();
+    let features = WasmFeatures::WASM2
+        | WasmFeatures::MULTI_MEMORY
+        | WasmFeatures::MEMORY64
+        | WasmFeatures::THREADS;
+    let narrow = [1, 3, 0, 1];
+    let mixed = [2, 3, 1, 1, 7, 0, 1];
+    let mut cases = vec![
+        (vec![0], vec![0xfe, 3, 0]),
+        (vec![1, 0, 1], vec![0xfe, 0x10, 2, 0]),
+        (
+            narrow.to_vec(),
+            vec![0xfe, 0x90, 0, 2, 255, 255, 255, 255, 15],
+        ),
+    ];
+    // Both waits, notify and nine rows of seven access widths. Select the
+    // second memory with a padded index and an offset beyond memory32.
+    for op in (0u8..=2).chain(0x10..=0x4e) {
+        let align = match op {
+            0 | 1 => 2,
+            2 => 3,
+            _ => [2, 3, 0, 1, 0, 1, 2][usize::from((op - 16) % 7)],
+        };
+        cases.push((
+            mixed.to_vec(),
+            vec![0xfe, op, 64 | align, 129, 0, 128, 128, 128, 128, 16],
+        ));
+    }
+    for name in ["instrument", "trace"] {
+        let rewrite = driver.get_typed_func::<u32, u32>(&mut *store, name)?;
+        for (descriptor, atomic) in &cases {
+            let input = module(descriptor, atomic);
+            Validator::new_with_features(features).validate_all(&input)?;
+            memory.write(&mut *store, 0, &input)?;
+            let n = rewrite.call(&mut *store, input.len() as u32)? as usize;
+            let data = memory.data(&*store);
+            assert_eq!(&data[..input.len()], input);
+            let copy = &data[2097152..2097152 + n];
+            Validator::new_with_features(features).validate_all(copy)?;
+            let ops = instructions(copy)?;
+            let mut accesses = ops.iter().filter(|op| op[0] == 0xfe);
+            assert_eq!(accesses.next().copied(), Some(atomic.as_slice()));
+            assert!(accesses.next().is_none());
+            assert_eq!(ops.iter().filter(|op| op[0] == 1).count(), 1);
+            let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            assert_eq!((word(4001200), word(4001208)), (4, 4));
+            let first = input.len() - atomic.len() - 4;
+            let offsets = [first, first + 1, input.len() - 3, input.len() - 2];
+            for (index, offset) in offsets.into_iter().enumerate() {
+                let slot = 1048576 + 16 * index;
+                assert_eq!(
+                    [word(slot), word(slot + 4), word(slot + 8), word(slot + 12)],
+                    [0, offset as u32, index as u32, 0]
+                );
+            }
+        }
+
+        // An unterminated offset cannot borrow the body's final end byte.
+        let mut truncated = module(&mixed, &[0xfe, 16, 2]);
+        let end = truncated.len() - 1;
+        truncated[end - 2..end].fill(128);
+        memory.write(&mut *store, 0, &truncated)?;
+        assert!(rewrite.call(&mut *store, truncated.len() as u32).is_err());
+        for descriptors in [
+            &[1, 2, 0][..],
+            &[1, 6, 0],
+            &[1, 8, 0],
+            &[1, 3, 2, 1],
+            &[1, 3, 0, 129, 128, 4],
+        ] {
+            let bytes = module(descriptors, &[0xfe, 3, 0]);
+            memory.write(&mut *store, 0, &bytes)?;
+            assert!(rewrite.call(&mut *store, bytes.len() as u32).is_err());
+        }
+        for atomic in [
+            &[0xfe, 3, 1][..],
+            &[0xfe, 4],
+            &[0xfe, 15],
+            &[0xfe, 79],
+            &[0xfe, 131, 128, 128, 128, 16, 0],
+            &[0xfe, 16, 66, 2, 0],
+            &[0xfe, 16, 2, 128, 128, 128, 128, 16],
+        ] {
+            let bytes = module(&mixed, atomic);
+            memory.write(&mut *store, 0, &bytes)?;
+            assert!(rewrite.call(&mut *store, bytes.len() as u32).is_err());
+        }
+    }
+    Ok(())
+}
+
 fn check_typed_profile(store: &mut Store<()>, driver: &wasmtime::Instance) -> Result<()> {
     use wasmparser::{Operator, Parser, Payload};
 
@@ -5709,6 +5833,7 @@ fn measurement_driver_source_lines() -> Result<()> {
     assert_eq!(capture.call(&mut store, (3, 1))?, 1);
     check_profile_hints(&mut store, &driver)?;
     check_typed_profile(&mut store, &driver)?;
+    check_atomic_profile(&mut store, &driver)?;
     let trace = driver.get_typed_func::<u32, u32>(&mut store, "trace")?;
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
     let recursive = wat::parse_str(

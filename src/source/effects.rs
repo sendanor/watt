@@ -111,27 +111,30 @@ impl Body {
 // Do not infer heap effects from linear-memory labels or silently treat a
 // newly available GC instruction as pure. Derive the complete proposal set
 // from the pinned decoder, not a hand-maintained subset of mutating ops.
-// This boundary can be removed only once C0, C1 and C3 agree on GC effects.
+// Even an atomic load on unshared memory or a fence without memory needs
+// synchronization semantics beyond the current read/write vocabulary.
 fn require_reviewed_effects(op: &Operator<'_>) -> Result<()> {
-    macro_rules! proposal_is_gc {
+    macro_rules! review {
         (gc) => {
-            true
+            Some("GC_EFFECTS_UNSUPPORTED: declared effects require reviewed GC semantics")
+        };
+        (threads) => {
+            Some("THREADS_EFFECTS_UNSUPPORTED: declared effects require reviewed atomic semantics")
         };
         ($other:ident) => {
-            false
+            None
         };
     }
     macro_rules! match_proposal {
         ($( @$proposal:ident $variant:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident)*) => {
             match op {
-                $(Operator::$variant $({ $($arg: _),* })? => proposal_is_gc!($proposal),)*
+                $(Operator::$variant $({ $($arg: _),* })? => review!($proposal),)*
             }
         };
     }
-    ensure!(
-        !wasmparser::for_each_operator!(match_proposal),
-        "GC_EFFECTS_UNSUPPORTED: declared effects require reviewed GC semantics"
-    );
+    if let Some(message) = wasmparser::for_each_operator!(match_proposal) {
+        anyhow::bail!(message);
+    }
     Ok(())
 }
 

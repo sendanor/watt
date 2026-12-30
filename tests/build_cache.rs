@@ -618,3 +618,68 @@ fn interleave_auto_and_off_share_the_unscheduled_simd_cache_entry() {
     assert_eq!(record(&automatic), canonical);
     assert_eq!(record(&disabled), canonical);
 }
+
+fn typed_target_cache(field: &str, malformed: &str, denied: &str) {
+    let p = Project::new("typed-target-cache");
+    let store = Project::new("typed-target-store");
+    fixture(&p);
+    // Keep an inline case to exercise production output from test extraction.
+    let entry = |field: &str| ENTRY.replace("(func (export", &format!("{field} (func (export"));
+    p.put("main.watt", &entry(field));
+    let compile = |options: &[&str], status| {
+        expect(
+            build(&p, &store.0, "out.wasm")
+                .args(options)
+                .output()
+                .unwrap(),
+            0,
+            status,
+        );
+        p.read("out.wasm")
+    };
+    let bytes = compile(&[], "build cache: miss");
+    assert_eq!(compile(&[], "build cache: hit"), bytes);
+    assert_eq!(compile(&["--verify-cache"], "build cache: verified"), bytes);
+    assert_eq!(compile(&["--no-cache"], "build cache: bypass"), bytes);
+    assert_eq!(compile(&["--interleave=3"], "build cache: hit"), bytes);
+    p.cli(&["check", "main.watt"], 0);
+    p.cli(&["check", "out.wasm"], 0);
+    for file in ["main.watt", "out.wasm"] {
+        let error = p.cli(&["run", file, "--invoke", "probe"], 2);
+        assert!(error.contains(denied), "{error}");
+    }
+    let test = command(&p, &store.0)
+        .args(["test", "main.watt"])
+        .output()
+        .unwrap();
+    expect(test, 2, denied);
+    p.put("main.watt", &entry(malformed));
+    let failure = build(&p, &store.0, "out.wasm").output().unwrap();
+    let error = expect(failure, 2, "main.watt");
+    assert!(!error.contains("build cache: hit"));
+    assert_eq!(p.read("out.wasm"), bytes);
+    assert_eq!(entries(&store.0).len(), 1);
+}
+
+#[test]
+fn typed_cache_keeps_wide_and_exception_targets_out_of_execution() {
+    typed_target_cache(
+        "(memory i64 1 2)",
+        "(memory i64 2 1)",
+        "memory64 is not supported",
+    );
+    typed_target_cache(
+        "(tag $failure (param i32))",
+        "(tag $failure (result i32))",
+        "exception handling is not supported",
+    );
+}
+
+#[test]
+fn typed_cache_keeps_shared_memory_targets_out_of_execution() {
+    typed_target_cache(
+        "(memory 1 1 shared)",
+        "(memory 1 shared)",
+        "threads must be enabled",
+    );
+}

@@ -421,24 +421,42 @@
       (br_if $more (i32.ge_u (local.get $b) (i32.const 128))))
     local.get $v)
 
-  ;; Skip a complete validated unsigned immediate without truncating wide
-  ;; limits/offsets into the driver's u32 index decoder.
-  (func $skip-wide
+  ;; Read an unsigned 32- or 64-bit immediate without folding excess high
+  ;; bits into a different opcode, index or limit. Padded encodings are legal.
+  (func $unsigned (param $bits i32) (result i64)
+    (local $v i64) (local $shift i32) (local $b i32)
     (loop $more
-      (br_if $more (i32.ge_u (call $octet) (i32.const 128)))))
+      (local.set $b (call $octet))
+      (if (i32.le_u (local.get $bits) (i32.const 7))
+        (then (if (i32.shr_u (local.get $b) (local.get $bits)) (then unreachable))))
+      (local.set $v (i64.or (local.get $v)
+          (i64.shl (i64.extend_i32_u (i32.and (local.get $b) (i32.const 127))) (i64.extend_i32_u (local.get $shift)))))
+      (local.set $shift (i32.add (local.get $shift) (i32.const 7)))
+      (local.set $bits (i32.sub (local.get $bits) (i32.const 7)))
+      (br_if $more (i32.ge_u (local.get $b) (i32.const 128))))
+    local.get $v)
 
-  ;; Record memory widths from the closed module's validated memory section.
+  ;; Record only address widths at 4001700..4001799. Shared memories
+  ;; require a maximum but never change the address type or grant execution.
   (func $memory-widths (param $stop i32) (local $i i32) (local $flags i32)
-    (global.set $memory-count (call $leb))
+    (local $bits i32) (local $minimum i64) (local $maximum i64) (local $ceiling i64)
+    (global.set $memory-count (i32.wrap_i64 (call $unsigned (i32.const 32))))
     (if (i32.gt_u (global.get $memory-count) (i32.const 100)) (then unreachable))
     (block $done
       (loop $more
         (br_if $done (i32.eq (local.get $i) (global.get $memory-count)))
-        (local.set $flags (call $leb))
-        (if (i32.and (local.get $flags) (i32.const -6)) (then unreachable))
+        (local.set $flags (call $octet))
+        (if (i32.or (i32.gt_u (local.get $flags) (i32.const 7))
+            (i32.eq (i32.and (local.get $flags) (i32.const 3)) (i32.const 2))) (then unreachable))
         (i32.store8 offset=4001700 (local.get $i) (i32.and (local.get $flags) (i32.const 4)))
-        (call $skip-wide)
-        (if (i32.and (local.get $flags) (i32.const 1)) (then (call $skip-wide)))
+        (local.set $bits (select (i32.const 64) (i32.const 32) (i32.and (local.get $flags) (i32.const 4))))
+        (local.set $minimum (call $unsigned (local.get $bits)))
+        (local.set $ceiling (select (i64.const 281474976710656) (i64.const 65536) (i32.eq (local.get $bits) (i32.const 64))))
+        (local.set $maximum (local.get $ceiling))
+        (if (i32.and (local.get $flags) (i32.const 1))
+          (then (local.set $maximum (call $unsigned (local.get $bits)))))
+        (if (i32.or (i64.gt_u (local.get $minimum) (local.get $maximum))
+            (i64.gt_u (local.get $maximum) (local.get $ceiling))) (then unreachable))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $more)))
     (if (i32.ne (global.get $cursor) (local.get $stop)) (then unreachable)))
@@ -451,9 +469,27 @@
       (br_if $more (local.get $n))))
 
   ;; Bit 6 adds a memory index before the offset. SIMD lanes follow the offset.
-  (func $memarg
-    (if (i32.and (call $leb) (i32.const 64)) (then (drop (call $leb))))
-    (call $skip-wide))
+  ;; Decode the full offset before checking the selected memory's width.
+  (func $memarg (local $flags i32) (local $index i32) (local $offset i64)
+    (local.set $flags (i32.wrap_i64 (call $unsigned (i32.const 32))))
+    (if (i32.ge_u (local.get $flags) (i32.const 128)) (then unreachable))
+    (if (i32.and (local.get $flags) (i32.const 64))
+      (then (local.set $index (i32.wrap_i64 (call $unsigned (i32.const 32))))))
+    (if (i32.ge_u (local.get $index) (global.get $memory-count)) (then unreachable))
+    (local.set $offset (call $unsigned (i32.const 64)))
+    (if (i32.and (i32.eqz (i32.load8_u offset=4001700 (local.get $index)))
+          (i64.gt_u (local.get $offset) (i64.const 4294967295))) (then unreachable)))
+
+  ;; Threads uses a memarg for notify, both waits and all nine groups
+  ;; of seven accesses. Fence alone consumes a literal zero byte.
+  ;; The input validator owns natural alignment and operand stack checks.
+  (func $atomic (local $op i32)
+    (local.set $op (i32.wrap_i64 (call $unsigned (i32.const 32))))
+    (if (i32.eq (local.get $op) (i32.const 3))
+      (then (if (call $octet) (then unreachable)) (return)))
+    (if (i32.and (i32.gt_u (local.get $op) (i32.const 2))
+          (i32.ge_u (i32.sub (local.get $op) (i32.const 16)) (i32.const 63))) (then unreachable))
+    (call $memarg))
 
   ;; A validated block type is empty, a signed index or a value type.
   ;; Only the literal ref null / ref prefixes have a second heap-type LEB.
@@ -465,6 +501,7 @@
 
   ;; Classify operands before copying the original instruction verbatim.
   (func $operands (param $op i32)
+    (if (i32.eq (local.get $op) (i32.const 254)) (then (call $atomic) (return)))
     ;; The validator has checked the subopcode and lane range. The private
     ;; copy keeps every byte of the instruction, including padded LEBs.
     (if (i32.eq (local.get $op) (i32.const 253))
@@ -621,9 +658,12 @@
       (then (call $update (i32.add (local.get $index) (i32.const 1)) (i32.const 124) (local.get $memory)))))
 
   ;; Rewrite the body after the unchanged local declarations.
-  (func $body (param $function i32) (local $limit i32) (local $mark i32) (local $p i32) (local $n i32)
+  (func $body (param $function i32) (param $stop i32) (local $limit i32) (local $mark i32) (local $p i32) (local $n i32)
     (local $at i32) (local $row i32) (local $left i32) (local $offset i32) (local $first i32)
-    (local.set $limit (call $leb))
+    ;; An immediate may not consume the final end or span into a sibling body.
+    (local.set $limit (i32.wrap_i64 (call $unsigned (i32.const 32))))
+    (if (i32.or (i32.gt_u (global.get $cursor) (local.get $stop))
+          (i32.gt_u (local.get $limit) (i32.sub (local.get $stop) (global.get $cursor)))) (then unreachable))
     (local.set $limit (i32.add (local.get $limit) (global.get $cursor)))
     (local.set $mark (call $reserve (i32.const 5)))
     (local.set $p (global.get $cursor))
@@ -649,6 +689,8 @@
         (local.set $at (global.get $cursor))
         (br_if $end-body (i32.ge_u (local.get $at) (local.get $limit)))
         (call $instruction (local.get $function))
+        (if (i32.ge_u (global.get $cursor) (local.get $limit))
+          (then (if (i32.ne (i32.load8_u (local.get $at)) (i32.const 11)) (then unreachable))))
         (if (local.get $left)
           (then
             (if (i32.eq (i32.sub (local.get $at) (local.get $p)) (local.get $offset))
@@ -1037,7 +1079,7 @@
                 (block $end-code
                   (loop $bodies
                     (br_if $end-code (i32.eq (local.get $i) (local.get $n)))
-                    (call $body (local.get $i))
+                    (call $body (local.get $i) (local.get $stop))
                     (local.set $i (i32.add (local.get $i) (i32.const 1)))
                     (br $bodies)))))))
         (global.set $cursor (local.get $stop))

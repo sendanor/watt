@@ -60,7 +60,7 @@ execution. Split those two observations in its successor.
 | Source tools | `src/source/tools.rs:656–664,768–800,884–890,1039–1052,1066–1118` separates checked lint/doc, source-only views, format preview, write and JSON query. Inspect compile_error and spans as well as status. Mirror the distinction at `bootstrap/shell.watt:1202–1204,1336–1395`. Shared input can be valid while SIMD advice is inapplicable (`bootstrap/source.watt:1441–1479`). Review old negative oracles in `tests/source_tools.rs:3805,4954–4959` and `tests/guest_coverage.rs:2739`. |
 | Suite generation | `src/suite/command.rs:105–127,301–319` inspects exports with a default validator on external emission. Exercise memory64 and EH there separately. Test production artifact, emitted suite, binding and actual execution as four results. Preserve runtime and cache acceptance checks in `src/host.rs:430–449` and `src/suite/artifact.rs:49–50`. No test code or runner bindings in production. |
 | Measurement and coverage | `bootstrap/measure.watt:425–444,454–459,467–523,1014–1028` assumes a validated closed module. The width mask excludes shared flags, the operand walker lacks FE and FB, excludes relaxed FD subcodes and lacks full EH immediates. Trace tag sections and imports separately. Review 814–825 before admitting recursive groups, since a type entry can introduce multiple members. `src/compiler.rs:453–478,488–531`, `src/measure/profile.rs:67,434,517–518` guard executable paths. Require safe decoding or an explicit unsupported-analysis error before rewriting. Preserve fuel, sampling, count and execution gates. |
-| Flags and proof | `Cargo.toml:10–38,50–64` selects companions and pinned frontends. `src/main.rs:308–312,335–337,401–453,539–548` distinguishes optimization, run profiles and proof. Repeating the run selector assigns a new value at the parse site. Probe the end-to-end duplicate behavior before deciding policy. No runtime flag should be needed to produce valid target bytes. Preserve existing certificate rules. |
+| Flags and proof | `Cargo.toml:10–38,50–64` selects companions and pinned frontends. `src/main.rs:308–312,335–337,401–453,539–548` distinguishes optimization, run profiles and proof. The earlier duplicate argument guard at `src/main.rs:282–287` rejects a repeated selector before assignment. Keep the CLI regression. No runtime flag should be needed to produce valid target bytes. Preserve existing certificate rules. |
 
 ## Delivery order
 
@@ -79,11 +79,54 @@ before implementation.
 | E · WATT-160 after B/C | WATTLE, Studio, local MCP, Studio MCP and build service product checks. Prove routing, preserved outputs and denied execution. No new grants. | 1–2 |
 | F · WATT-160 after B–E | Independent validation, compatibility guide, seed and thread docs, scalar regression, self-hosting and review of changed branches on one candidate. Only then schedule the applicable full gates. | 1–2 |
 
-Total **6.5–13 engineering days**, approximately **4.5–9 working days**
-along the longest dependency chain with three independent implementers.
-Independent QA estimated 13–26 hours for initial controls, encoding, focused tool checks and review. The broader estimate also budgets for linked, cached and hosted integration. Re-estimate after the first native and guest probes. The largest uncertainty
-is the guest's fixed memory layout and the ability to reuse a bounded target
-validator on Studio's candidate path.
+### Parallel implementation checkpoint
+
+The six initial work areas share one corpus. Their effort estimates above
+are not elapsed time. The native validator and effects checks feed typed,
+cache and link checks. Guest descriptors feed the encoder and stack checker.
+The measurement decoder and source and suite adapters can proceed alongside
+both. Use one matching native build for the CLI and bootstrap chain. Rebuild
+C1, then C2 and C3, compare bytes and check the independent WASI rebuild.
+Confirm runtime denials separately on each host. Keep each evidence set
+bound to its own sources, binary, entry point and inputs.
+
+The local WABT-assembled guest passed both spellings of all 67 instructions
+and preserved the previous output on ten malformed modules. This is early
+compiler evidence only. Two memory64 page-limit artifacts accepted by
+WABT failed V8 validation. Record engine limits separately. The C0 and
+bootstrap matrix, mixed-width raw binaries, effects, denial and hosted
+integration still need checks against matching builds.
+
+### Separate findings and dependencies
+
+- **WATT-161–163.** Ordinary GC, relaxed SIMD and table64 are standard
+  target questions beyond the approved Threads change. Keep scope decisions
+  separate from execution grants. Budget an initial 4–8 hours for GC and
+  2–4 hours each for SIMD and table width after the target policy is agreed.
+  Also check the narrow spelling independently. WABT 1.0.41 accepted
+  `(module (table i32 1 funcref))` while the draft guest rejected it at
+  byte 15. Explicit i32 memory succeeded. Correcting a narrow spelling
+  does not require table64 execution.
+- **WATT-164.** Use the same build validator for typed EH and memory64.
+  Check cold and warm cache results and the link boundary after WATT-157.
+  Allow 1–2 hours for focused verification.
+- **WATT-165.** Both earlier C1 and C3 images emitted invalid modules for
+  six reference cases each. Pass the enclosing control token as the
+  producer of block parameters to `$scope` at all four callers. The first
+  body instruction must not refine a parameter after a dropped `ref.func`.
+  Preserve the folded, nop, tail and valid narrowing controls.
+- **WATT-166.** Both images refused two valid widening catches each.
+  After exact arity checks, use elementwise `$value-matches` with the
+  destination as expected type and the tag payload as actual type.
+  Check the exception reference suffix independently. Preserve exact
+  prefix comparisons elsewhere. Six independent binary controls include
+  invalid reverse conversions.
+
+Allow 1–2 hours per guest fix before review. Their design and fixtures
+can proceed independently of WATT-157. Sequence edits to the same guest
+source and run `scripts/check-guest-reference-boundaries.mjs` with
+matching C0, C1 and C3. The earlier guest reproductions establish defects,
+not completion of these tasks.
 
 ### Required corpus
 

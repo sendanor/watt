@@ -1,5 +1,12 @@
 # MVP 3 compiler compatibility
 
+**Compiler work in progress.** WATT-157–160 separate Threads artifact
+validation from execution. The candidate encodes shared memory and the
+67 atomic instructions. This does not grant execution, create a worker
+or enable a spawn ABI. The published profile below remains the baseline
+until the [compiler checks](../docs/compiler-capability-audit.md#required-corpus) pass.
+
+
 The Rust seed compiler (C0) and the self-hosted compiler (C3) pass the [MVP 3 roadmap checks](https://wattlang.site/docs/mvp) for the fixtures below. They agree on accepted and rejected inputs, imports, results, traps and test outcomes. The checks cover a specific WAT profile. They do not prove full WAT conformance.
 
 The [numeric REPL](source-tools.md#evaluate-a-line) accepts flat and folded instructions in the shared profile. The native CLI, virtual shell and Studio distinguish `value`, `type`, `diagnostic`, `trap` and `budget` records. Message wording and the instruction cost of a loop can differ between Wasmtime and Wasmi. Tests check the result category, numeric type and value. The [shared REPL cases](../tests/repl.json) cover line and nested block comments, quoted locals, escapes, malformed tokens and recovery. The separate `:doc MODULE` command accepts a one-line module with comments and quoted exports.
