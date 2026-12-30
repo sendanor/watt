@@ -502,6 +502,7 @@ fn compiler_source_lines() -> Result<()> {
     }
 
     compiler_canonical_lines(&dir, &mut run)?;
+    compiler_gc_lines(&dir, &mut run)?;
     compiler_benchmark_lines(&dir, &mut run)?;
     run(square, &bench, 0, Host::Normal)?;
     let external = [
@@ -1574,6 +1575,8 @@ fn compiler_hint_invariants(
         .all(|&b| b == 0));
     Ok(())
 }
+
+include!("gc/guest-lines.rs");
 
 fn compiler_canonical_lines(
     dir: &Scratch,

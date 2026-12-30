@@ -1,0 +1,29 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (rec
+    (type $A (sub (struct (field $f (ref null $B)) (field (mut i8)))))
+    (type $B (array (ref null $A)))
+    (type $T (func (param (ref null $A)) (result (ref null $B)))))
+  (rec
+    (type $X (sub (struct (field $other (ref null $Y)) (field (mut i8)))))
+    (type $Y (array (ref null $X)))
+    (type $V (func (param (ref null $X)) (result (ref null $Y)))))
+  (type $C (sub final $A (struct (field (ref $B)) (field (mut i8)))))
+  (type $S (func (param (ref null $S))))
+  (type $U (func (result (ref null $C))))
+  (type $Base (sub (func (param (ref $C)) (result eqref))))
+  (type $Child (sub $Base (func (param structref) (result (ref $X)))))
+  (type $Arr (sub (array anyref)))
+  (type $Derived (sub $Arr (array i31ref)))
+  (type $Loop (func (param (ref null 13))))
+  (import "foo" "bar" (func $t (type $T)))
+  (global $x i32 (i32.const 12)) (global i32 global.get $x)
+  (table 1 (ref null $A))
+  (func (result anyref) ref.null $C call $t)
+  (func (param (ref null $V)) (result eqref) ref.null $C local.get 0 call_ref $T)
+  (func (result (ref null $U)) ref.null $U)
+  (func (result (ref null $S)) ref.null $S)
+  (func (param (ref $A)) (result arrayref) local.get 0 struct.get $X $other)
+  (func (param (ref $Child)) (result (ref $Base)) local.get 0)
+  (func (param (ref $Derived)) (result (ref $Arr)) local.get 0))
