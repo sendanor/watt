@@ -1,0 +1,381 @@
+(module
+  ;; JSON object stream and checksum for Blood's Rec schema (../../watt-benchmarks/blood/LICENSE).
+  ;; Whitespace is optional between objects. Each record requires unique id, ts, lat
+  ;; (u64) and level, msg (strings) in any order. Additional members are parsed and
+  ;; ignored. Container depth including the record may not exceed 128.
+  ;; Reject malformed UTF-8 and malformed escapes. As in Blood 0.0.25, decode
+  ;; isolated UTF-16 surrogate escapes as the replacement character U+FFFD.
+  ;; No input bytes are modified. A 1 MiB base leaves 9 MiB of space.
+  (memory (export "memory") 160 160)
+  (global $p (mut i32) (i32.const 0))
+  (global $end (mut i32) (i32.const 0))
+  (global $value (mut i64) (i64.const 0))
+  (global $h (mut i64) (i64.const 0))
+
+  (func $mix (param $a i64) (param $b i64) (result i64)
+    (i64.mul (i64.xor (local.get $a) (local.get $b)) (i64.const 1099511628211)))
+
+  (func $peek (result i32)
+    (if (i32.ge_u (global.get $p) (global.get $end)) (then (return (i32.const -1))))
+    (i32.load8_u (global.get $p)))
+  (func $step
+    (global.set $p (i32.add (global.get $p) (i32.const 1))))
+  (func $take (result i32)
+    (local $c i32)
+    (local.set $c (call $peek))
+    (if (i32.ge_s (local.get $c) (i32.const 0)) (then (call $step)))
+    (local.get $c))
+  (func $eat (param $ch i32) (result i32)
+    (if (i32.ne (call $peek) (local.get $ch)) (then (return (i32.const 0))))
+    (call $step)
+    (i32.const 1))
+  (func $space
+    (local $c i32)
+    (loop $again
+      (local.set $c (call $peek))
+      (if (i32.or
+            (i32.or (i32.eq (local.get $c) (i32.const 32)) (i32.eq (local.get $c) (i32.const 13)))
+            (i32.le_u (i32.sub (local.get $c) (i32.const 9)) (i32.const 1)))
+        (then (call $step) (br $again)))))
+
+  ;; A raw UTF-8 scalar after its leading byte. Validate continuation bytes,
+  ;; the shortest possible encoding, surrogate exclusion and the Unicode limit.
+  (func $utf8 (param $first i32) (result i32)
+    (local $cp i32) (local $n i32) (local $min i32) (local $d i32)
+    (if (i32.gt_u (i32.sub (local.get $first) (i32.const 194)) (i32.const 50))
+      (then (return (i32.const -1))))
+    (local.set $cp (i32.and (local.get $first) (i32.const 31)))
+    (local.set $n (i32.const 1))
+    (local.set $min (i32.const 128))
+    (if (i32.ge_u (local.get $first) (i32.const 224)) (then
+      (local.set $cp (i32.and (local.get $first) (i32.const 15)))
+      (local.set $n (i32.const 2))
+      (local.set $min (i32.const 2048))))
+    (if (i32.ge_u (local.get $first) (i32.const 240)) (then
+      (local.set $cp (i32.and (local.get $first) (i32.const 7)))
+      (local.set $n (i32.const 3))
+      (local.set $min (i32.const 65536))))
+    (loop $again
+      (local.set $d (i32.sub (call $take) (i32.const 128)))
+      (if (i32.gt_u (local.get $d) (i32.const 63)) (then (return (i32.const -1))))
+      (local.set $cp (i32.or (i32.shl (local.get $cp) (i32.const 6)) (local.get $d)))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br_if $again (local.get $n)))
+    (if (i32.or (i32.lt_u (local.get $cp) (local.get $min))
+                (i32.gt_u (local.get $cp) (i32.const 0x10ffff))) (then (return (i32.const -1))))
+    (if (i32.lt_u (i32.sub (local.get $cp) (i32.const 0xd800)) (i32.const 2048))
+      (then (return (i32.const -1))))
+    (local.get $cp))
+
+  (func $hex4 (result i32)
+    (local $i i32) (local $c i32) (local $d i32) (local $v i32)
+    (loop $read
+      (local.set $c (call $take))
+      (local.set $d (i32.sub (local.get $c) (i32.const 48)))
+      (if (i32.gt_u (local.get $d) (i32.const 9)) (then
+        (local.set $d (i32.sub (i32.or (local.get $c) (i32.const 32)) (i32.const 97)))
+        (if (i32.gt_u (local.get $d) (i32.const 5)) (then (return (i32.const -1))))
+        (local.set $d (i32.add (local.get $d) (i32.const 10)))))
+      (local.set $v (i32.or (i32.shl (local.get $v) (i32.const 4)) (local.get $d)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $read (i32.lt_u (local.get $i) (i32.const 4))))
+    (local.get $v))
+
+  (func $escape (result i32)
+    (local $c i32) (local $a i32) (local $b i32) (local $resume i32)
+    (local.set $c (call $take))
+    (if (i32.eq (local.get $c) (i32.const 34)) (then (return (i32.const 34))))
+    (if (i32.eq (local.get $c) (i32.const 47)) (then (return (i32.const 47))))
+    (if (i32.eq (local.get $c) (i32.const 92)) (then (return (i32.const 92))))
+    (if (i32.eq (local.get $c) (i32.const 98)) (then (return (i32.const 8))))
+    (if (i32.eq (local.get $c) (i32.const 102)) (then (return (i32.const 12))))
+    (if (i32.eq (local.get $c) (i32.const 110)) (then (return (i32.const 10))))
+    (if (i32.eq (local.get $c) (i32.const 114)) (then (return (i32.const 13))))
+    (if (i32.eq (local.get $c) (i32.const 116)) (then (return (i32.const 9))))
+    (if (i32.ne (local.get $c) (i32.const 117)) (then (return (i32.const -1))))
+    (local.set $a (call $hex4))
+    (if (i32.ge_u (i32.sub (local.get $a) (i32.const 0xd800)) (i32.const 2048))
+      (then (return (local.get $a))))
+    ;; A low surrogate at the start of an escape has no preceding high one.
+    (if (i32.ge_u (local.get $a) (i32.const 0xdc00)) (then (return (i32.const 0xfffd))))
+    ;; Consume a second escape only if it completes the pair. Otherwise
+    ;; restore the cursor and process the next character on its own merits.
+    ;; That character can start a valid pair, another escape, or an error.
+    (local.set $resume (global.get $p))
+    (block $isolated
+      (br_if $isolated (i32.eqz (call $eat (i32.const 92))))
+      (br_if $isolated (i32.eqz (call $eat (i32.const 117))))
+      (local.set $b (i32.sub (call $hex4) (i32.const 0xdc00)))
+      (br_if $isolated (i32.ge_u (local.get $b) (i32.const 1024)))
+      (return (i32.add (i32.const 65536) (i32.or (local.get $b)
+        (i32.shl (i32.sub (local.get $a) (i32.const 0xd800)) (i32.const 10))))))
+    (global.set $p (local.get $resume))
+    (i32.const 0xfffd))
+
+  ;; Fold the UTF-8 representation of a decoded non-ASCII scalar.
+  (func $cont (param $cp i32)
+    (global.set $h (call $mix (global.get $h)
+      (i64.extend_i32_u (i32.or (i32.const 128) (i32.and (local.get $cp) (i32.const 63)))))))
+  (func $unicode (param $cp i32)
+    (if (i32.lt_u (local.get $cp) (i32.const 2048))
+      (then
+        (global.set $h (call $mix (global.get $h)
+          (i64.extend_i32_u (i32.or (i32.const 192) (i32.shr_u (local.get $cp) (i32.const 6)))))))
+      (else
+        (if (i32.lt_u (local.get $cp) (i32.const 65536))
+          (then
+            (global.set $h (call $mix (global.get $h)
+              (i64.extend_i32_u (i32.or (i32.const 224) (i32.shr_u (local.get $cp) (i32.const 12)))))))
+          (else
+            (global.set $h (call $mix (global.get $h)
+              (i64.extend_i32_u (i32.or (i32.const 240) (i32.shr_u (local.get $cp) (i32.const 18))))))
+            (call $cont (i32.shr_u (local.get $cp) (i32.const 12)))))
+        (call $cont (i32.shr_u (local.get $cp) (i32.const 6)))))
+    (call $cont (local.get $cp)))
+
+  ;; Advance across ordinary ASCII in a message or an ignored string. Never
+  ;; inspect a partial block. A signed byte below 32 is either an ASCII
+  ;; control or a UTF-8 byte with the high bit set. Quotes and backslashes
+  ;; need the scalar parser too. The first such byte stays unconsumed.
+  (func $ordinary (param $mode i32)
+    (local $at i32) (local $limit i32) (local $v v128) (local $special i32)
+    (local $stop i32) (local $hash i64)
+    (local.set $at (global.get $p))
+    (local.set $limit (global.get $end))
+    (local.set $hash (global.get $h))
+    (block $tail (loop $blocks
+      (br_if $tail (i32.lt_u (i32.sub (local.get $limit) (local.get $at)) (i32.const 16)))
+      (local.set $v (v128.load align=1 (local.get $at)))
+      (local.set $special (i8x16.bitmask
+        (v128.or (i8x16.lt_s (local.get $v) (i8x16.splat (i32.const 32)))
+          (v128.or (i8x16.eq (local.get $v) (i8x16.splat (i32.const 34)))
+                   (i8x16.eq (local.get $v) (i8x16.splat (i32.const 92)))))))
+      ;; A sentinel at bit 16 caps the run at the bytes just classified.
+      (local.set $stop (i32.add (local.get $at)
+        (i32.ctz (i32.or (local.get $special) (i32.const 65536)))))
+      ;; The checksum depends on the preceding byte. Fold the ASCII prefix
+      ;; in order for mode 2. Mode 0 only needs to advance the input cursor.
+      (if (i32.eq (local.get $mode) (i32.const 2)) (then
+        (block $endrun (loop $bytes
+          (br_if $endrun (i32.eq (local.get $at) (local.get $stop)))
+          (local.set $hash (call $mix (local.get $hash) (i64.load8_u (local.get $at))))
+          (local.set $at (i32.add (local.get $at) (i32.const 1)))
+          (br $bytes)))))
+      (local.set $at (local.get $stop))
+      (br_if $blocks (i32.eqz (local.get $special)))))
+    (global.set $p (local.get $at))
+    (global.set $h (local.get $hash)))
+
+  ;; Mode 0 validates only. Mode 1 collects up to five ASCII key or level
+  ;; bytes with a leading 1 to distinguish leading NULs. Mode 2 hashes a message.
+  (func $string (param $mode i32) (result i32)
+    (local $token i64) (local $c i32)
+    (if (i32.eqz (call $eat (i32.const 34))) (then (return (i32.const 0))))
+    (local.set $token (i64.const 1))
+    (block $done (loop $chars
+      ;; Keys and level names still use the original token collector.
+      (if (i32.ne (local.get $mode) (i32.const 1)) (then (call $ordinary (local.get $mode))))
+      (if (i32.ge_u (global.get $p) (global.get $end)) (then (return (i32.const 0))))
+      (local.set $c (i32.load8_u (global.get $p)))
+      (call $step)
+      (br_if $done (i32.eq (local.get $c) (i32.const 34)))
+      (if (i32.lt_u (local.get $c) (i32.const 32)) (then (return (i32.const 0))))
+      (if (i32.eq (local.get $c) (i32.const 92))
+        (then (local.set $c (call $escape)))
+        (else (if (i32.gt_u (local.get $c) (i32.const 127))
+          (then (local.set $c (call $utf8 (local.get $c)))))))
+      (if (i32.lt_s (local.get $c) (i32.const 0)) (then (return (i32.const 0))))
+      (if (i32.eq (local.get $mode) (i32.const 1)) (then
+        (if (i32.or (i32.gt_u (local.get $c) (i32.const 127))
+                     (i64.ge_u (local.get $token) (i64.const 0x10000000000)))
+          (then (local.set $token (i64.const -1)))
+          (else (local.set $token (i64.or (i64.shl (local.get $token) (i64.const 8))
+                                           (i64.extend_i32_u (local.get $c))))))))
+      (if (i32.eq (local.get $mode) (i32.const 2)) (then
+        (if (i32.lt_u (local.get $c) (i32.const 128))
+          (then (global.set $h (call $mix (global.get $h) (i64.extend_i32_u (local.get $c)))))
+          (else (call $unicode (local.get $c))))))
+      (br $chars)))
+    (global.set $value (local.get $token))
+    (i32.const 1))
+
+  ;; Required numeric fields contain unsigned decimal integers only.
+  (func $unsigned (result i32)
+    (local $start i32) (local $v i64) (local $d i32)
+    (global.set $value (i64.const 0))
+    (if (call $eat (i32.const 48)) (then (return (i32.const 1))))
+    (local.set $start (global.get $p))
+    (block $done (loop $digits
+      (local.set $d (i32.sub (call $peek) (i32.const 48)))
+      (br_if $done (i32.gt_u (local.get $d) (i32.const 9)))
+      (if (i64.gt_u (local.get $v) (i64.const 1844674407370955161)) (then (return (i32.const 0))))
+      (if (i32.and (i64.eq (local.get $v) (i64.const 1844674407370955161))
+                   (i32.gt_u (local.get $d) (i32.const 5))) (then (return (i32.const 0))))
+      (local.set $v (i64.add (i64.mul (local.get $v) (i64.const 10)) (i64.extend_i32_u (local.get $d))))
+      (call $step)
+      (br $digits)))
+    (global.set $value (local.get $v))
+    (i32.ne (global.get $p) (local.get $start)))
+
+  (func $digits (result i32)
+    (local $start i32)
+    (local.set $start (global.get $p))
+    (block $done (loop $read
+      (br_if $done (i32.gt_u (i32.sub (call $peek) (i32.const 48)) (i32.const 9)))
+      (call $step)
+      (br $read)))
+    (i32.ne (global.get $p) (local.get $start)))
+
+  ;; Extra fields may contain any JSON number. Validate its grammar without
+  ;; converting an unused value to a narrower numeric representation.
+  (func $number (result i32)
+    (drop (call $eat (i32.const 45)))
+    (if (i32.eqz (call $eat (i32.const 48))) (then
+      (if (i32.eqz (call $digits)) (then (return (i32.const 0))))))
+    (if (call $eat (i32.const 46)) (then
+      (if (i32.eqz (call $digits)) (then (return (i32.const 0))))))
+    (if (i32.eq (i32.or (call $peek) (i32.const 32)) (i32.const 101)) (then
+      (call $step)
+      (if (i32.eqz (call $eat (i32.const 43))) (then (drop (call $eat (i32.const 45)))))
+      (if (i32.eqz (call $digits)) (then (return (i32.const 0))))))
+    (i32.const 1))
+
+  (func $extra (param $depth i32) (result i32)
+    (local $c i32) (local $close i32)
+    (local.set $c (call $peek))
+    (if (i32.eq (local.get $c) (i32.const 34)) (then (return (call $string (i32.const 0)))))
+    (if (i32.eq (local.get $c) (i32.const 110)) (then
+      (call $step)
+      (if (i32.eqz (call $eat (i32.const 117))) (then (return (i32.const 0))))
+      (if (i32.eqz (call $eat (i32.const 108))) (then (return (i32.const 0))))
+      (return (call $eat (i32.const 108)))))
+    (if (i32.eq (local.get $c) (i32.const 116)) (then
+      (call $step)
+      (if (i32.eqz (call $eat (i32.const 114))) (then (return (i32.const 0))))
+      (if (i32.eqz (call $eat (i32.const 117))) (then (return (i32.const 0))))
+      (return (call $eat (i32.const 101)))))
+    (if (i32.eq (local.get $c) (i32.const 102)) (then
+      (call $step)
+      (if (i32.eqz (call $eat (i32.const 97))) (then (return (i32.const 0))))
+      (if (i32.eqz (call $eat (i32.const 108))) (then (return (i32.const 0))))
+      (if (i32.eqz (call $eat (i32.const 115))) (then (return (i32.const 0))))
+      (return (call $eat (i32.const 101)))))
+    (if (i32.and (i32.ne (local.get $c) (i32.const 91)) (i32.ne (local.get $c) (i32.const 123)))
+      (then (return (call $number))))
+    (if (i32.ge_u (local.get $depth) (i32.const 128)) (then (return (i32.const 0))))
+    (local.set $close (i32.add (local.get $c) (i32.const 2)))
+    (call $step)
+    (call $space)
+    (if (call $eat (local.get $close)) (then (return (i32.const 1))))
+    (loop $items
+      (if (i32.eq (local.get $c) (i32.const 123)) (then
+        (if (i32.eqz (call $string (i32.const 0))) (then (return (i32.const 0))))
+        (call $space)
+        (if (i32.eqz (call $eat (i32.const 58))) (then (return (i32.const 0))))
+        (call $space)))
+      (if (i32.eqz (call $extra (i32.add (local.get $depth) (i32.const 1)))) (then (return (i32.const 0))))
+      (call $space)
+      (if (call $eat (local.get $close)) (then (return (i32.const 1))))
+      (if (i32.eqz (call $eat (i32.const 44))) (then (return (i32.const 0))))
+      (call $space)
+      (br $items))
+    (i32.const 0))
+
+  ;; Bit 0 id, 1 ts, 2 lat, 3 level, 4 msg. Zero means an additional key.
+  (func $key (result i32)
+    (if (i64.eq (global.get $value) (i64.const 0x16964)) (then (return (i32.const 1))))
+    (if (i64.eq (global.get $value) (i64.const 0x17473)) (then (return (i32.const 2))))
+    (if (i64.eq (global.get $value) (i64.const 0x16c6174)) (then (return (i32.const 4))))
+    (if (i64.eq (global.get $value) (i64.const 0x16c6576656c)) (then (return (i32.const 8))))
+    (if (i64.eq (global.get $value) (i64.const 0x16d7367)) (then (return (i32.const 16))))
+    (i32.const 0))
+  (func $level (result i64)
+    (if (i64.eq (global.get $value) (i64.const 0x1696e666f)) (then (return (i64.const 1))))
+    (if (i64.eq (global.get $value) (i64.const 0x17761726e)) (then (return (i64.const 2))))
+    (if (i64.eq (global.get $value) (i64.const 0x16572726f72)) (then (return (i64.const 3))))
+    (if (i64.eq (global.get $value) (i64.const 0x16465627567)) (then (return (i64.const 4))))
+    (i64.const 5))
+
+  (func $run (export "run") (param $base i32) (param $n i32) (result i64)
+    (test (args 0 0) (expect 0x4d25767f9dce13f5))
+    (test (args 0 1) (expect 0xdeadbeefdeadbeef))
+    (local $k i32) (local $seen i32) (local $saved i32) (local $msg i32)
+    (local $id i64) (local $ts i64) (local $lat i64) (local $lvl i64)
+    (local $levels i64) (local $ids i64) (local $lats i64) (local $count i64)
+    (block $bad
+      (br_if $bad (i32.gt_u (local.get $base) (i32.const 10485760)))
+      (br_if $bad (i32.gt_u (local.get $n) (i32.sub (i32.const 10485760) (local.get $base))))
+      (global.set $p (local.get $base))
+      (global.set $end (i32.add (local.get $base) (local.get $n)))
+      (global.set $h (i64.const 0xcbf29ce484222325))
+      (block $finish (loop $record
+        (call $space)
+        (br_if $finish (i32.eq (global.get $p) (global.get $end)))
+        (br_if $bad (i32.eqz (call $eat (i32.const 123))))
+        (local.set $seen (i32.const 0))
+        (local.set $msg (i32.const 0))
+        (block $complete (loop $field
+          (call $space)
+          (br_if $bad (i32.eqz (call $string (i32.const 1))))
+          (local.set $k (call $key))
+          (br_if $bad (i32.and (local.get $seen) (local.get $k)))
+          (local.set $seen (i32.or (local.get $seen) (local.get $k)))
+          (call $space)
+          (br_if $bad (i32.eqz (call $eat (i32.const 58))))
+          (call $space)
+          (block $parsed
+            (if (i32.eqz (local.get $k)) (then
+              (br_if $bad (i32.eqz (call $extra (i32.const 1))))
+              (br $parsed)))
+            (if (i32.eq (local.get $k) (i32.const 8)) (then
+              (br_if $bad (i32.eqz (call $string (i32.const 1))))
+              (local.set $lvl (call $level))
+              (br $parsed)))
+            (if (i32.eq (local.get $k) (i32.const 16)) (then
+              ;; Hash directly when id is known. Otherwise save the position,
+              ;; validate now and revisit the string after the object is read.
+              (if (i32.and (local.get $seen) (i32.const 1))
+                (then (br_if $bad (i32.eqz (call $string (i32.const 2)))))
+                (else (local.set $msg (global.get $p))
+                      (br_if $bad (i32.eqz (call $string (i32.const 0))))))
+              (br $parsed)))
+            (br_if $bad (i32.eqz (call $unsigned)))
+            (if (i32.eq (local.get $k) (i32.const 1)) (then
+              (local.set $id (global.get $value))
+              (global.set $h (call $mix (global.get $h) (local.get $id)))
+              (br $parsed)))
+            (if (i32.eq (local.get $k) (i32.const 2))
+              (then (local.set $ts (global.get $value)))
+              (else (local.set $lat (global.get $value)))))
+          (call $space)
+          (br_if $complete (call $eat (i32.const 125)))
+          (br_if $bad (i32.eqz (call $eat (i32.const 44))))
+          (br $field)))
+        (br_if $bad (i32.ne (local.get $seen) (i32.const 31)))
+        (if (local.get $msg) (then
+          (local.set $saved (global.get $p))
+          (global.set $p (local.get $msg))
+          (br_if $bad (i32.eqz (call $string (i32.const 2))))
+          (global.set $p (local.get $saved))))
+        (global.set $h (call $mix (global.get $h) (call $mix (local.get $ts) (local.get $lat))))
+        (local.set $levels (i64.add (local.get $levels) (local.get $lvl)))
+        (local.set $ids (i64.add (local.get $ids) (local.get $id)))
+        (local.set $lats (i64.add (local.get $lats) (local.get $lat)))
+        (local.set $count (i64.add (local.get $count) (i64.const 1)))
+        (br $record)))
+      (return (call $mix (call $mix (call $mix (call $mix (global.get $h) (local.get $count))
+        (local.get $ids)) (local.get $lats)) (local.get $levels))))
+    (i64.const 0xdeadbeefdeadbeef))
+  ;; Fold every result in WebAssembly, including the seed and repetition index.
+  (func $bench_drive (export "bench") (param $p i32) (param $n i32)
+    (param $seed i32) (param $iters i32) (result i64)
+    (local $i i32) (local $h i64)
+    (block $done (loop $again
+      (br_if $done (i32.ge_u (local.get $i) (local.get $iters)))
+      (local.set $h (i64.xor (i64.mul (local.get $h) (i64.const 1099511628211))
+        (i64.xor (call $run (local.get $p) (local.get $n))
+          (i64.extend_i32_u (i32.xor (local.get $seed) (local.get $i))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $again)))
+    (local.get $h))
+)

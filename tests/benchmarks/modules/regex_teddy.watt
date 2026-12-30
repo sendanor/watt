@@ -1,0 +1,98 @@
+(module
+  ;; Leftmost-longest nonoverlapping search for Blood's 16 literals.
+  ;; Wu-Manber two-byte skip table, rebuilt on each call. 0..511 holds
+  ;; length-prefixed literals in 32-byte slots. 65536..131071 is scratch.
+  (memory (export "memory") 160)
+  (data (i32.const 0) "\11GET /api/v1/users")
+  (data (i32.const 32) "\13POST /api/v1/orders")
+  (data (i32.const 64) "\10401 Unauthorized")
+  (data (i32.const 96) "\19500 Internal Server Error")
+  (data (i32.const 128) "\0dtimeout after")
+  (data (i32.const 160) "\10connection reset")
+  (data (i32.const 192) "\0acache miss")
+  (data (i32.const 224) "\0dTLS handshake")
+  (data (i32.const 256) "\0arate limit")
+  (data (i32.const 288) "\11permission denied")
+  (data (i32.const 320) "\09not found")
+  (data (i32.const 352) "\0dinvalid token")
+  (data (i32.const 384) "\0acold start")
+  (data (i32.const 416) "\0bqueue depth")
+  (data (i32.const 448) "\09heap grow")
+  (data (i32.const 480) "\11checksum mismatch")
+  (func $mix (param $h i64) (param $v i32) (result i64)
+    (i64.mul (i64.xor (local.get $h) (i64.extend_i32_u (local.get $v))) (i64.const 1099511628211)))
+  ;; The shortest literal has nine bytes. Each nonzero shift skips only
+  ;; offsets whose last two bytes cannot align with any nine-byte prefix.
+  (func $prepare
+    (local $p i32) (local $i i32) (local $s i32) (local $idx i32)
+    (loop $clear
+      (i64.store offset=65536 (local.get $p) (i64.const 0x0808080808080808))
+      (local.set $p (i32.add (local.get $p) (i32.const 8)))
+      (br_if $clear (i32.lt_u (local.get $p) (i32.const 65536))))
+    (local.set $p (i32.const 0))
+    (loop $term
+      (local.set $i (i32.const 1))
+      (loop $prefix
+        (local.set $idx (i32.load16_u (i32.add (local.get $p) (local.get $i))))
+        (local.set $s (i32.sub (i32.const 8) (local.get $i)))
+        (if (i32.lt_u (local.get $s) (i32.load8_u offset=65536 (local.get $idx)))
+          (then (i32.store8 offset=65536 (local.get $idx) (local.get $s))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br_if $prefix (i32.le_u (local.get $i) (i32.const 8))))
+      (local.set $p (i32.add (local.get $p) (i32.const 32)))
+      (br_if $term (i32.lt_u (local.get $p) (i32.const 512)))))
+  (func $match (param $p i32) (param $lit i32) (param $size i32) (result i32)
+    (local $j i32)
+    (if (i64.ne (i64.load (local.get $p)) (i64.load offset=1 (local.get $lit))) (then (return (i32.const 0))))
+    (local.set $j (i32.const 8))
+    (loop $suffix
+      (if (i32.ne (i32.load8_u (i32.add (local.get $p) (local.get $j)))
+          (i32.load8_u offset=1 (i32.add (local.get $lit) (local.get $j)))) (then (return (i32.const 0))))
+      (local.set $j (i32.add (local.get $j) (i32.const 1)))
+      (br_if $suffix (i32.lt_u (local.get $j) (local.get $size))))
+    (i32.const 1))
+  (func $run (export "run") (param $base i32) (param $n i32) (result i64)
+    (local $end i32) (local $p i32) (local $skip i32) (local $lit i32)
+    (local $best i32) (local $id i32) (local $size i32) (local $count i32) (local $h i64)
+    (local.set $end (i32.add (local.get $base) (local.get $n)))
+    (local.set $p (local.get $base))
+    (local.set $h (i64.const 0xcbf29ce484222325))
+    (call $prepare)
+    (block $done (loop $search
+      (br_if $done (i32.gt_u (i32.add (local.get $p) (i32.const 9)) (local.get $end)))
+      (local.set $skip (i32.load8_u offset=65536 (i32.load16_u offset=7 (local.get $p))))
+      (if (local.get $skip) (then
+        (local.set $p (i32.add (local.get $p) (local.get $skip))) (br $search)))
+      (local.set $lit (i32.const 0))
+      (local.set $best (i32.const 0))
+      (loop $candidates
+        (local.set $size (i32.load8_u (local.get $lit)))
+        (if (i32.and (i32.gt_u (local.get $size) (local.get $best))
+                    (i32.le_u (i32.add (local.get $p) (local.get $size)) (local.get $end)))
+          (then (if (call $match (local.get $p) (local.get $lit) (local.get $size)) (then
+            (local.set $best (local.get $size))
+            (local.set $id (i32.shr_u (local.get $lit) (i32.const 5)))))))
+        (local.set $lit (i32.add (local.get $lit) (i32.const 32)))
+        (br_if $candidates (i32.lt_u (local.get $lit) (i32.const 512))))
+      (if (local.get $best)
+        (then
+          (local.set $h (call $mix (call $mix (call $mix (local.get $h)
+            (i32.sub (local.get $p) (local.get $base))) (local.get $best)) (local.get $id)))
+          (local.set $count (i32.add (local.get $count) (i32.const 1)))
+          (local.set $p (i32.add (local.get $p) (local.get $best))))
+        (else (local.set $p (i32.add (local.get $p) (i32.const 1)))))
+      (br $search)))
+    (call $mix (call $mix (local.get $h) (local.get $count)) (local.get $n)))
+  ;; Fold every result in WebAssembly, including the seed and repetition index.
+  (func $bench_drive (export "bench") (param $p i32) (param $n i32)
+    (param $seed i32) (param $iters i32) (result i64)
+    (local $i i32) (local $h i64)
+    (block $done (loop $again
+      (br_if $done (i32.ge_u (local.get $i) (local.get $iters)))
+      (local.set $h (i64.xor (i64.mul (local.get $h) (i64.const 1099511628211))
+        (i64.xor (call $run (local.get $p) (local.get $n))
+          (i64.extend_i32_u (i32.xor (local.get $seed) (local.get $i))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $again)))
+    (local.get $h))
+)

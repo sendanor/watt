@@ -1,0 +1,193 @@
+(module
+  ;; CSV count for the published Blood benchmark's permissive RFC 4180 options.
+  ;; Adapted from the early WATT scanner. Quote-mask technique from
+  ;; Blood v0.0.25, pkg/csv/simd.blood, distributed under the MIT license.
+  ;; Each bit of a u64 mask stands for one byte, in increasing address order.
+  ;; The result holds rows in the high word and fields in the low word.
+  (memory (export "memory") 160 160)
+
+  ;; LF, CR and CRLF each end a row. An empty row has no fields.
+  ;; A quoted field starts at a field boundary. Quotes in plain data are
+  ;; literal. Treat non-delimiter text after a closing quote as plain data.
+  ;; Unclosed quotes or more than 65,536 fields in a row return all ones.
+  ;; Input fits in host memory. No field can reach the 16 MiB field limit.
+  (func $scan (export "scan") (param $ptr i32) (param $n i32) (result i64)
+    (local $end i32) (local $c i32) (local $state i32)
+    (local $a v128) (local $b v128) (local $d v128) (local $e v128)
+    (local $q i64) (local $lf i64) (local $comma i64)
+    (local $in i64) (local $out i64) (local $carry i64)
+    (local $rows i64) (local $commas i64) (local $inRow i64) (local $count i64)
+    (local $cr i64) (local $sep i64) (local $open i64) (local $close i64)
+    (local $atField i64) (local $afterClose i64) (local $afterCR i64)
+    (local $following i64) (local $badQuote i64) (local $afterBreak i64)
+    (local $breaks i64) (local $nonempty i64) (local $paired i64)
+    (local.set $afterBreak (i64.const 1))
+    (local.set $atField (i64.const 1))
+    (local.set $end (i32.add (local.get $ptr) (local.get $n)))
+    (block $tail (loop $blocks
+      (br_if $tail (i32.lt_u (i32.sub (local.get $end) (local.get $ptr)) (i32.const 64)))
+      (local.set $a (v128.load offset=0 align=1 (local.get $ptr)))
+      (local.set $b (v128.load offset=16 align=1 (local.get $ptr)))
+      (local.set $d (v128.load offset=32 align=1 (local.get $ptr)))
+      (local.set $e (v128.load offset=48 align=1 (local.get $ptr)))
+      ;; Join four 16-bit SIMD masks into one 64-bit scalar mask per symbol.
+      (local.set $q (i64.or
+        (i64.extend_i32_u (i32.or
+          (i8x16.bitmask (i8x16.eq (local.get $a) (i8x16.splat (i32.const 34))))
+          (i32.shl (i8x16.bitmask (i8x16.eq (local.get $b) (i8x16.splat (i32.const 34)))) (i32.const 16))))
+        (i64.shl (i64.extend_i32_u (i32.or
+          (i8x16.bitmask (i8x16.eq (local.get $d) (i8x16.splat (i32.const 34))))
+          (i32.shl (i8x16.bitmask (i8x16.eq (local.get $e) (i8x16.splat (i32.const 34)))) (i32.const 16)))) (i64.const 32))))
+      ;; Inclusive prefix XOR. Doubled quotes contribute two flips.
+      (local.set $in (i64.xor (local.get $q) (i64.shl (local.get $q) (i64.const 1))))
+      (local.set $in (i64.xor (local.get $in) (i64.shl (local.get $in) (i64.const 2))))
+      (local.set $in (i64.xor (local.get $in) (i64.shl (local.get $in) (i64.const 4))))
+      (local.set $in (i64.xor (local.get $in) (i64.shl (local.get $in) (i64.const 8))))
+      (local.set $in (i64.xor (local.get $in) (i64.shl (local.get $in) (i64.const 16))))
+      (local.set $in (i64.xor (local.get $in) (i64.shl (local.get $in) (i64.const 32))))
+      (local.set $in (i64.xor (local.get $in) (local.get $carry)))
+      (local.set $out (i64.xor (local.get $in) (i64.const -1)))
+      (local.set $lf (i64.or
+        (i64.extend_i32_u (i32.or
+          (i8x16.bitmask (i8x16.eq (local.get $a) (i8x16.splat (i32.const 10))))
+          (i32.shl (i8x16.bitmask (i8x16.eq (local.get $b) (i8x16.splat (i32.const 10)))) (i32.const 16))))
+        (i64.shl (i64.extend_i32_u (i32.or
+          (i8x16.bitmask (i8x16.eq (local.get $d) (i8x16.splat (i32.const 10))))
+          (i32.shl (i8x16.bitmask (i8x16.eq (local.get $e) (i8x16.splat (i32.const 10)))) (i32.const 16)))) (i64.const 32))))
+      (local.set $comma (i64.or
+        (i64.extend_i32_u (i32.or
+          (i8x16.bitmask (i8x16.eq (local.get $a) (i8x16.splat (i32.const 44))))
+          (i32.shl (i8x16.bitmask (i8x16.eq (local.get $b) (i8x16.splat (i32.const 44)))) (i32.const 16))))
+        (i64.shl (i64.extend_i32_u (i32.or
+          (i8x16.bitmask (i8x16.eq (local.get $d) (i8x16.splat (i32.const 44))))
+          (i32.shl (i8x16.bitmask (i8x16.eq (local.get $e) (i8x16.splat (i32.const 44)))) (i32.const 16)))) (i64.const 32))))
+      (local.set $cr (i64.or
+        (i64.extend_i32_u (i32.or
+          (i8x16.bitmask (i8x16.eq (local.get $a) (i8x16.splat (i32.const 13))))
+          (i32.shl (i8x16.bitmask (i8x16.eq (local.get $b) (i8x16.splat (i32.const 13)))) (i32.const 16))))
+        (i64.shl (i64.extend_i32_u (i32.or
+          (i8x16.bitmask (i8x16.eq (local.get $d) (i8x16.splat (i32.const 13))))
+          (i32.shl (i8x16.bitmask (i8x16.eq (local.get $e) (i8x16.splat (i32.const 13)))) (i32.const 16)))) (i64.const 32))))
+      (local.set $lf (i64.and (local.get $lf) (local.get $out)))
+      (local.set $comma (i64.and (local.get $comma) (local.get $out)))
+      (local.set $cr (i64.and (local.get $cr) (local.get $out)))
+      (local.set $open (i64.and (local.get $q) (local.get $in)))
+      (local.set $close (i64.and (local.get $q) (local.get $out)))
+
+      (local.set $breaks (i64.or (local.get $lf) (local.get $cr)))
+      (local.set $sep (i64.or (local.get $comma) (local.get $breaks)))
+      (local.set $following (i64.or (local.get $afterClose) (i64.shl (local.get $close) (i64.const 1))))
+      ;; Prefix XOR gives the right quote state for ordinary quoted fields,
+      ;; including doubled quotes. A literal quote in plain data or junk
+      ;; after a close needs the field-aware loop, starting at this block.
+      (local.set $badQuote (i64.and
+        (i64.xor (local.get $open) (local.get $following))
+        (i64.xor (i64.const -1) (i64.or
+          (local.get $sep)
+          (i64.or (local.get $atField) (i64.shl (local.get $sep) (i64.const 1)))))))
+      (br_if $tail (i64.ne (local.get $badQuote) (i64.const 0)))
+      (local.set $carry (i64.shr_s (local.get $in) (i64.const 63)))
+      ;; Count both terminators, subtracting LF after CR even across blocks.
+      ;; Only breaks after row content add a field. Each comma adds one more.
+      (local.set $paired (i64.and (local.get $lf)
+        (i64.or (local.get $afterCR) (i64.shl (local.get $cr) (i64.const 1)))))
+      (local.set $rows (i64.add (local.get $rows)
+        (i64.popcnt (i64.xor (local.get $paired) (local.get $breaks)))))
+      (local.set $nonempty (i64.add (local.get $nonempty)
+        (i64.popcnt (i64.and (local.get $breaks)
+          (i64.xor (i64.const -1) (i64.or (local.get $afterBreak)
+            (i64.shl (local.get $breaks) (i64.const 1))))))))
+      (local.set $afterBreak (i64.shr_u (local.get $breaks) (i64.const 63)))
+      (local.set $atField (i64.shr_u (local.get $sep) (i64.const 63)))
+      (local.set $afterClose (i64.shr_u (local.get $close) (i64.const 63)))
+      (local.set $afterCR (i64.shr_u (local.get $cr) (i64.const 63)))
+      (local.set $count (i64.popcnt (local.get $comma)))
+      (local.set $commas (i64.add (local.get $commas) (local.get $count)))
+      ;; At most 65535 unquoted commas in a row. Only the first row
+      ;; in this block can exceed that. breaks xor (breaks - 1) masks the prefix
+      ;; through the first unquoted break, or all bytes when breaks is zero.
+      (if (i64.ge_u (i64.add (local.get $inRow) (local.get $count)) (i64.const 65536)) (then
+        (if (i64.ge_u (i64.add (local.get $inRow)
+          (i64.popcnt (i64.and (local.get $comma)
+            (i64.xor (local.get $breaks) (i64.sub (local.get $breaks) (i64.const 1))))))
+          (i64.const 65536)) (then (return (i64.const -1))))))
+      ;; Carry only the suffix after the final unquoted break.
+      (if (i64.eqz (local.get $breaks))
+        (then (local.set $inRow (i64.add (local.get $inRow) (local.get $count))))
+        (else (local.set $inRow (i64.popcnt (i64.and (local.get $comma)
+          (i64.xor (i64.const -1) (i64.shr_u (i64.const -1) (i64.clz (local.get $breaks)))))))))
+      (local.set $ptr (i32.add (local.get $ptr) (i32.const 64)))
+      (br $blocks)))
+
+    ;; Finish a potential CRLF pair from the vector loop.
+    (if (i32.and (i32.wrap_i64 (local.get $afterCR))
+                 (i32.lt_u (local.get $ptr) (local.get $end))) (then
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 10))
+        (then (local.set $ptr (i32.add (local.get $ptr) (i32.const 1)))))))
+    ;; Byte states 0 start, 1 plain, 2 quoted, 3 after a closing quote.
+    (local.set $state (select (i32.const 2)
+      (select (i32.const 3) (i64.eqz (local.get $atField)) (i32.wrap_i64 (local.get $afterClose)))
+      (i32.wrap_i64 (local.get $carry))))
+    (block $done (loop $next
+      (br_if $done (i32.eq (local.get $ptr) (local.get $end)))
+      (local.set $c (i32.load8_u (local.get $ptr)))
+      (local.set $ptr (i32.add (local.get $ptr) (i32.const 1)))
+
+      (if (i32.eq (local.get $state) (i32.const 2)) (then
+        (if (i32.eq (local.get $c) (i32.const 34)) (then (local.set $state (i32.const 3))))
+        (br $next)))
+      (if (i32.or (i32.eq (local.get $c) (i32.const 10)) (i32.eq (local.get $c) (i32.const 13))) (then
+        (if (i32.and (i32.eq (local.get $c) (i32.const 13)) (i32.lt_u (local.get $ptr) (local.get $end))) (then
+          (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 10))
+            (then (local.set $ptr (i32.add (local.get $ptr) (i32.const 1)))))))
+        (local.set $rows (i64.add (local.get $rows) (i64.const 1)))
+        (local.set $nonempty (i64.add (local.get $nonempty) (i64.xor (local.get $afterBreak) (i64.const 1))))
+        (local.set $afterBreak (i64.const 1))
+        (local.set $inRow (i64.const 0))
+        (local.set $state (i32.const 0))
+        (br $next)))
+      (local.set $afterBreak (i64.const 0))
+      (if (i32.eq (local.get $c) (i32.const 34)) (then
+        (if (i32.ne (local.get $state) (i32.const 1)) (then (local.set $state (i32.const 2))))
+        (br $next)))
+      (if (i32.eq (local.get $c) (i32.const 44)) (then
+        (local.set $inRow (i64.add (local.get $inRow) (i64.const 1)))
+        (if (i64.ge_u (local.get $inRow) (i64.const 65536)) (then (return (i64.const -1))))
+        (local.set $commas (i64.add (local.get $commas) (i64.const 1)))
+        (local.set $state (i32.const 0))
+        (br $next)))
+
+      (local.set $state (i32.const 1))
+      (br $next)))
+    (if (i32.eq (local.get $state) (i32.const 2)) (then (return (i64.const -1))))
+    (if (i64.eqz (local.get $afterBreak)) (then
+      (local.set $rows (i64.add (local.get $rows) (i64.const 1)))
+      (local.set $nonempty (i64.add (local.get $nonempty) (i64.const 1)))))
+    (i64.or (i64.shl (local.get $rows) (i64.const 32))
+      (i64.add (local.get $nonempty) (local.get $commas))))
+
+  ;; Translate scan's row/field pair to the result used in bench.blood.
+  (func $run (param $ptr i32) (param $len i32) (result i64)
+    (local $v i64) (local $rows i64)
+    (local.set $v (call $scan (local.get $ptr) (local.get $len)))
+    (if (i64.eq (local.get $v) (i64.const -1))
+      (then (return (i64.const 0xdeadbeefdeadbeef))))
+    (local.set $rows (i64.shr_u (local.get $v) (i64.const 32)))
+    (i64.mul (i64.xor (local.get $rows)
+      (i64.add (i64.mul (local.get $rows) (i64.const 1000003))
+               (i64.and (local.get $v) (i64.const 0xffffffff))))
+      (i64.const 1099511628211)))
+
+  ;; Fold every result in WebAssembly, including the seed and repetition index.
+  (func $bench_drive (export "bench") (param $p i32) (param $n i32)
+    (param $seed i32) (param $iters i32) (result i64)
+    (local $i i32) (local $h i64)
+    (block $done (loop $again
+      (br_if $done (i32.ge_u (local.get $i) (local.get $iters)))
+      (local.set $h (i64.xor (i64.mul (local.get $h) (i64.const 1099511628211))
+        (i64.xor (call $run (local.get $p) (local.get $n))
+          (i64.extend_i32_u (i32.xor (local.get $seed) (local.get $i))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $again)))
+    (local.get $h))
+)

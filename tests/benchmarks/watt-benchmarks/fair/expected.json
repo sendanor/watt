@@ -1,0 +1,51 @@
+{
+  "blood18k": {
+    "bytes": 881124,
+    "sha256": "e4eb5f0837737c2e8a1e1ceac551c94cfc59e18b9e5967b2f47a0b072357c7a0",
+    "answer": "77313706385301",
+    "rows": 18001,
+    "fields": 90005
+  },
+  "measurements": {
+    "bytes": 52114,
+    "sha256": "c46cef2653d85de9afb95b41c83a1ea57ae7e9789ed0bcc73c721bf78af64d64",
+    "answer": "4333622010745",
+    "rows": 1009,
+    "fields": 9081
+  },
+  "plain": {
+    "bytes": 811789,
+    "sha256": "c5434ddfc96e13cdcaca3df178739c31049cdaa5d6e0e4a9cc57cc4206286e0d",
+    "answer": "133143986393000",
+    "rows": 31000,
+    "fields": 217000
+  },
+  "multiline": {
+    "bytes": 817235,
+    "sha256": "3432a3233b76b8f2dc7f5225088914ad2e2b4d5ff1961ffad100914d2f5755ce",
+    "answer": "77309411436000",
+    "rows": 18000,
+    "fields": 108000
+  },
+  "wide": {
+    "bytes": 832652,
+    "sha256": "b79534e0039e778c605665a7c09845a212bb023ad56f5cdc2a131107550a3527",
+    "answer": "6012954220000",
+    "rows": 1400,
+    "fields": 5600
+  },
+  "no_final_lf": {
+    "bytes": 881122,
+    "sha256": "91a678b4d51a56ca2026e2655df58c4af1e8a93fbce5d6c1afebd73183a9e6a9",
+    "answer": "77313706385301",
+    "rows": 18001,
+    "fields": 90005
+  },
+  "bad_last": {
+    "bytes": 881134,
+    "sha256": "882d772643ce58c890ad59dea780fbd2293c56eaa3857bbb7e84166e866e9df4",
+    "answer": "18446744073709551615",
+    "rows": null,
+    "fields": null
+  }
+}

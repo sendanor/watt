@@ -1,0 +1,252 @@
+(module
+  ;; Blood v0.0.25 CSV span dialect and bench/wasm checksum (../../watt-benchmarks/blood/LICENSE).
+  ;; Each bit of a 32-bit mask describes one byte. Quote parity follows the
+  ;; block technique used in Blood's pkg/csv/simd.blood and our CSV counter.
+  ;; The result folds field spans, including doubled quotes but excluding
+  ;; enclosing quotes. Quoted newlines and commas remain part of the spans.
+  ;; The host owns the input range. This module never writes into it.
+  (memory (export "memory") 160)
+  (data (i32.const 0) "a,b\0d\0a")
+  (func $mix (param $h i64) (param $v i32) (result i64)
+    (i64.mul (i64.xor (local.get $h) (i64.extend_i32_u (local.get $v))) (i64.const 1099511628211)))
+  ;; Blood's default CSV reader permits quotes in plain text and CR without LF.
+  ;; If these change the block interpretation, rescan from the start using
+  ;; field boundaries directly. No memory writes or prior partial sums survive.
+  (func $general (param $p i32) (param $end i32) (result i64)
+    (local $start i32) (local $size i32) (local $kind i32)
+    (local $n i32) (local $bad i32) (local $c i32)
+    (local $fields i32) (local $rows i32) (local $h i64)
+    (local.set $h (i64.const 0xcbf29ce484222325))
+    (block $done (loop $record
+      (br_if $done (i32.eq (local.get $p) (local.get $end)))
+      (local.set $n (i32.const 0))
+      (local.set $c (i32.load8_u (local.get $p)))
+      ;; A record with no bytes before its terminator has no fields.
+      (block $rowEnd
+        (br_if $rowEnd (i32.eq (local.get $c) (i32.const 10)))
+        (br_if $rowEnd (i32.eq (local.get $c) (i32.const 13)))
+        (loop $field
+          (local.set $start (local.get $p))
+          (local.set $kind (i32.const 0))
+          (block $span
+            (if (i32.eq (local.get $p) (local.get $end)) (then
+              (local.set $size (i32.const 0))
+              (br $span)))
+            (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 34)) (then
+              (local.set $kind (i32.const 1))
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (block $closed (loop $quoted
+                (if (i32.eq (local.get $p) (local.get $end))
+                  (then (return (i64.const 0xdeadbeefdeadbeef))))
+                (local.set $c (i32.load8_u (local.get $p)))
+                (local.set $p (i32.add (local.get $p) (i32.const 1)))
+                (br_if $quoted (i32.ne (local.get $c) (i32.const 34)))
+                (br_if $closed (i32.eq (local.get $p) (local.get $end)))
+                (br_if $closed (i32.ne (i32.load8_u (local.get $p)) (i32.const 34)))
+                (local.set $kind (i32.const 2))
+                (local.set $p (i32.add (local.get $p) (i32.const 1)))
+                (br $quoted)))
+              (local.set $size (i32.sub (i32.sub (local.get $p) (local.get $start)) (i32.const 2)))
+              (br_if $span (i32.eq (local.get $p) (local.get $end)))
+              (local.set $c (i32.load8_u (local.get $p)))
+              (br_if $span (i32.eq (local.get $c) (i32.const 44)))
+              (br_if $span (i32.eq (local.get $c) (i32.const 10)))
+              (br_if $span (i32.eq (local.get $c) (i32.const 13)))
+              ;; A suffix after closing quotes makes the entire span plain.
+              ;; Separators already consumed inside the quotes remain data.
+              (local.set $kind (i32.const 0))))
+            (block $plainEnd (loop $plain
+              (br_if $plainEnd (i32.eq (local.get $p) (local.get $end)))
+              (local.set $c (i32.load8_u (local.get $p)))
+              (br_if $plainEnd (i32.eq (local.get $c) (i32.const 44)))
+              (br_if $plainEnd (i32.eq (local.get $c) (i32.const 10)))
+              (br_if $plainEnd (i32.eq (local.get $c) (i32.const 13)))
+              (local.set $p (i32.add (local.get $p) (i32.const 1)))
+              (br $plain)))
+            (local.set $size (i32.sub (local.get $p) (local.get $start))))
+          (if (i32.gt_u (local.get $size) (i32.const 16777216)) (then (return (i64.const 0xdeadbeefdeadbeef))))
+          (local.set $n (i32.add (local.get $n) (i32.const 1)))
+          (local.set $h (call $mix (call $mix (local.get $h) (local.get $size)) (local.get $kind)))
+          (br_if $rowEnd (i32.eq (local.get $p) (local.get $end)))
+          (br_if $rowEnd (i32.ne (i32.load8_u (local.get $p)) (i32.const 44)))
+          (if (i32.ge_u (local.get $n) (i32.const 65536)) (then (return (i64.const 0xdeadbeefdeadbeef))))
+          (local.set $p (i32.add (local.get $p) (i32.const 1)))
+          (br $field)))
+      (local.set $rows (i32.add (local.get $rows) (i32.const 1)))
+      (local.set $fields (i32.add (local.get $fields) (local.get $n)))
+      (local.set $bad (i32.add (local.get $bad) (i32.ne (local.get $n) (i32.const 5))))
+      (local.set $h (call $mix (local.get $h) (local.get $n)))
+      (br_if $done (i32.eq (local.get $p) (local.get $end)))
+      (local.set $c (i32.load8_u (local.get $p)))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (if (i32.eq (local.get $c) (i32.const 13)) (then
+        (br_if $done (i32.eq (local.get $p) (local.get $end)))
+        (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 10))
+          (then (local.set $p (i32.add (local.get $p) (i32.const 1)))))))
+      (br $record)))
+    (call $mix (call $mix (call $mix (local.get $h) (local.get $rows)) (local.get $fields)) (local.get $bad)))
+
+  (func $run (export "run") (param $p i32) (param $length i32) (result i64)
+    (test (args 0 0) (expect 0xd94d12186c0f2fb7))
+    (test (args 0 2) (expect 0xd272cf39ce842c10))
+    (test (args 0 3) (expect 0x9db63f6cb2a5f859))
+    (test (args 0 4) (expect 0x9db63f6cb2a5f859))
+    (test (args 0 5) (expect 0x9db63f6cb2a5f859))
+    (local $base i32) (local $atRow i32)
+    (local $end i32) (local $start i32) (local $remaining i32)
+    (local $a v128) (local $b v128) (local $i i32) (local $c i32)
+    (local $q i32) (local $comma i32) (local $lf i32) (local $cr i32)
+    (local $inside i32) (local $outside i32) (local $carry i32)
+    (local $opens i32) (local $closes i32) (local $following i32)
+    (local $atField i32) (local $afterClose i32) (local $afterCR i32)
+    (local $badQuote i32) (local $crlf i32) (local $eof i32)
+    (local $hadQuote i32) (local $hadEscape i32) (local $escapes i32)
+    (local $sep i32) (local $through i32) (local $previous i32)
+    (local $segment i32) (local $quoted i32) (local $kind i32)
+    (local $pos i32) (local $size i32) (local $n i32) (local $bad i32)
+    (local $fields i32) (local $rows i32) (local $h i64)
+
+    (local.set $end (i32.add (local.get $p) (local.get $length)))
+    (local.set $start (local.get $p))
+    (local.set $base (local.get $p))
+    (local.set $atRow (i32.const 1))
+    (local.set $atField (i32.const 1))
+    (local.set $h (i64.const 0xcbf29ce484222325))
+    (block $done (loop $blocks
+      (local.set $remaining (i32.sub (local.get $end) (local.get $p)))
+      (if (i32.ge_u (local.get $remaining) (i32.const 32))
+        (then
+          (local.set $a (v128.load align=1 (local.get $p)))
+          (local.set $b (v128.load offset=16 align=1 (local.get $p)))
+          (local.set $q (i32.or
+            (i8x16.bitmask (i8x16.eq (local.get $a) (i8x16.splat (i32.const 34))))
+            (i32.shl (i8x16.bitmask (i8x16.eq (local.get $b) (i8x16.splat (i32.const 34)))) (i32.const 16))))
+          (local.set $comma (i32.or
+            (i8x16.bitmask (i8x16.eq (local.get $a) (i8x16.splat (i32.const 44))))
+            (i32.shl (i8x16.bitmask (i8x16.eq (local.get $b) (i8x16.splat (i32.const 44)))) (i32.const 16))))
+          (local.set $lf (i32.or
+            (i8x16.bitmask (i8x16.eq (local.get $a) (i8x16.splat (i32.const 10))))
+            (i32.shl (i8x16.bitmask (i8x16.eq (local.get $b) (i8x16.splat (i32.const 10)))) (i32.const 16))))
+          (local.set $cr (i32.or
+            (i8x16.bitmask (i8x16.eq (local.get $a) (i8x16.splat (i32.const 13))))
+            (i32.shl (i8x16.bitmask (i8x16.eq (local.get $b) (i8x16.splat (i32.const 13)))) (i32.const 16))))
+        )
+        (else
+          ;; A final partial block, possibly empty. Never load beyond the input.
+          (local.set $q (i32.const 0))
+          (local.set $comma (i32.const 0))
+          (local.set $lf (i32.const 0))
+          (local.set $cr (i32.const 0))
+          (block $tailDone (loop $tail
+            (br_if $tailDone (i32.eq (local.get $i) (local.get $remaining)))
+            (local.set $c (i32.load8_u (i32.add (local.get $p) (local.get $i))))
+            (local.set $q (i32.or (local.get $q)
+              (i32.shl (i32.eq (local.get $c) (i32.const 34)) (local.get $i))))
+            (local.set $comma (i32.or (local.get $comma)
+              (i32.shl (i32.eq (local.get $c) (i32.const 44)) (local.get $i))))
+            (local.set $lf (i32.or (local.get $lf)
+              (i32.shl (i32.eq (local.get $c) (i32.const 10)) (local.get $i))))
+            (local.set $cr (i32.or (local.get $cr)
+              (i32.shl (i32.eq (local.get $c) (i32.const 13)) (local.get $i))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $tail)))
+          ;; Finish an unterminated record like a newline. A final comma
+          ;; introduces an empty field. An empty stream has no records.
+          (if (local.get $length) (then
+            (if (i32.ne (i32.load8_u (i32.sub (local.get $end) (i32.const 1))) (i32.const 10))
+              (then (local.set $eof (i32.shl (i32.const 1) (local.get $remaining)))))))))
+
+      ;; Inclusive prefix XOR. Doubled quotes flip twice. Propagate the
+      ;; previous block's state through the current block, including its tail.
+      (local.set $inside (i32.xor (local.get $q) (i32.shl (local.get $q) (i32.const 1))))
+      (local.set $inside (i32.xor (local.get $inside) (i32.shl (local.get $inside) (i32.const 2))))
+      (local.set $inside (i32.xor (local.get $inside) (i32.shl (local.get $inside) (i32.const 4))))
+      (local.set $inside (i32.xor (local.get $inside) (i32.shl (local.get $inside) (i32.const 8))))
+      (local.set $inside (i32.xor (local.get $inside) (i32.shl (local.get $inside) (i32.const 16))))
+      (local.set $inside (i32.xor (local.get $inside) (local.get $carry)))
+      (local.set $outside (i32.xor (local.get $inside) (i32.const -1)))
+      (local.set $carry (i32.shr_s (local.get $inside) (i32.const 31)))
+      (local.set $opens (i32.and (local.get $q) (local.get $inside)))
+      (local.set $closes (i32.and (local.get $q) (local.get $outside)))
+      (local.set $lf (i32.and (local.get $lf) (local.get $outside)))
+      (local.set $cr (i32.and (local.get $cr) (local.get $outside)))
+      (local.set $comma (i32.and (local.get $comma) (local.get $outside)))
+      ;; Bare CRs are record boundaries. Detect them and zero-field records
+      ;; before adding the logical end marker. Both need the general reader.
+      (local.set $crlf (i32.or (local.get $afterCR) (i32.shl (local.get $cr) (i32.const 1))))
+      (if (i32.or
+        (i32.and (local.get $crlf) (i32.xor (local.get $lf) (i32.const -1)))
+        (i32.and (i32.or (local.get $lf) (local.get $cr))
+          (i32.or (local.get $atRow) (i32.shl (local.get $lf) (i32.const 1)))))
+        (then (return (call $general (local.get $base) (local.get $end)))))
+      (local.set $atRow (i32.shr_u (local.get $lf) (i32.const 31)))
+      (local.set $lf (i32.or (local.get $lf) (local.get $eof)))
+      (local.set $sep (i32.or (local.get $comma) (local.get $lf)))
+      ;; The second quote of an escape opens immediately after a close.
+      ;; Bare quotes or text following a close need the general reader.
+      (local.set $following (i32.or (local.get $afterClose) (i32.shl (local.get $closes) (i32.const 1))))
+      (local.set $escapes (i32.and (local.get $following) (local.get $opens)))
+      (local.set $badQuote (i32.and
+        (i32.xor (local.get $opens) (local.get $following))
+        (i32.xor (i32.const -1) (i32.or
+          (i32.or (local.get $sep) (local.get $cr))
+          (i32.or (local.get $atField) (i32.shl (local.get $sep) (i32.const 1)))))))
+      (if (local.get $badQuote) (then (return (call $general (local.get $base) (local.get $end)))))
+      (local.set $atField (i32.shr_u (local.get $sep) (i32.const 31)))
+      (local.set $afterClose (i32.shr_u (local.get $closes) (i32.const 31)))
+      (local.set $afterCR (i32.shr_u (local.get $cr) (i32.const 31)))
+
+      ;; A continuation inherits the preceding part of its field at bit 0.
+      ;; Visit one set bit per separator. The segment up to and including
+      ;; this separator contains all the current field's status bits.
+      (local.set $q (i32.or (local.get $q) (local.get $hadQuote)))
+      (local.set $escapes (i32.or (local.get $escapes) (local.get $hadEscape)))
+      (local.set $previous (i32.const 0))
+      (block $finished (loop $field
+        (br_if $finished (i32.eqz (local.get $sep)))
+        (local.set $pos (i32.add (local.get $p) (i32.ctz (local.get $sep))))
+        (local.set $through (i32.xor (local.get $sep) (i32.sub (local.get $sep) (i32.const 1))))
+        (local.set $segment (i32.xor (local.get $through) (local.get $previous)))
+        (local.set $quoted (i32.ne (i32.and (local.get $q) (local.get $segment)) (i32.const 0)))
+        (local.set $kind (i32.add (local.get $quoted)
+          (i32.ne (i32.and (local.get $escapes) (local.get $segment)) (i32.const 0))))
+        (local.set $size (i32.sub (i32.sub (local.get $pos) (local.get $start))
+          (i32.add (i32.shl (local.get $quoted) (i32.const 1))
+            (i32.ne (i32.and (local.get $crlf) (local.get $segment)) (i32.const 0)))))
+        (if (i32.gt_u (local.get $size) (i32.const 16777216)) (then (return (i64.const 0xdeadbeefdeadbeef))))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        (local.set $h (call $mix (call $mix (local.get $h) (local.get $size)) (local.get $kind)))
+        (if (i32.and (local.get $lf) (local.get $segment))
+          (then
+            (local.set $rows (i32.add (local.get $rows) (i32.const 1)))
+            (local.set $fields (i32.add (local.get $fields) (local.get $n)))
+            (local.set $bad (i32.add (local.get $bad) (i32.ne (local.get $n) (i32.const 5))))
+            (local.set $h (call $mix (local.get $h) (local.get $n)))
+            (local.set $n (i32.const 0)))
+          (else
+            (if (i32.ge_u (local.get $n) (i32.const 65536)) (then (return (i64.const 0xdeadbeefdeadbeef))))))
+        (local.set $start (i32.add (local.get $pos) (i32.const 1)))
+        (local.set $previous (local.get $through))
+        (local.set $sep (i32.and (local.get $sep) (i32.sub (local.get $sep) (i32.const 1))))
+        (br $field)))
+      (br_if $done (i32.lt_u (local.get $remaining) (i32.const 32)))
+      (local.set $segment (i32.xor (local.get $previous) (i32.const -1)))
+      (local.set $hadQuote (i32.ne (i32.and (local.get $q) (local.get $segment)) (i32.const 0)))
+      (local.set $hadEscape (i32.ne (i32.and (local.get $escapes) (local.get $segment)) (i32.const 0)))
+      (local.set $p (i32.add (local.get $p) (i32.const 32)))
+      (br $blocks)))
+    (if (local.get $carry) (then (return (i64.const 0xdeadbeefdeadbeef))))
+    (call $mix (call $mix (call $mix (local.get $h) (local.get $rows)) (local.get $fields)) (local.get $bad)))
+  ;; Fold every result in WebAssembly, including the seed and repetition index.
+  (func $bench_drive (export "bench") (param $p i32) (param $n i32)
+    (param $seed i32) (param $iters i32) (result i64)
+    (local $i i32) (local $h i64)
+    (block $done (loop $again
+      (br_if $done (i32.ge_u (local.get $i) (local.get $iters)))
+      (local.set $h (i64.xor (i64.mul (local.get $h) (i64.const 1099511628211))
+        (i64.xor (call $run (local.get $p) (local.get $n))
+          (i64.extend_i32_u (i32.xor (local.get $seed) (local.get $i))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $again)))
+    (local.get $h))
+)

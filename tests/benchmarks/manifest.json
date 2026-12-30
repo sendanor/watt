@@ -1,0 +1,954 @@
+{
+  "schema": 1,
+  "watt": "dd29455ed647ffde5f42304fa10c3af605f4c20901fc7b1be726e4ab32df15cd",
+  "history": {
+    "suite": "c750b24c54d8d0a6451a99976b6a1ef5904f506cfa055b871ee2071d30b3d2bb",
+    "measurements": "70ae9f5ed6c9a882004147376e546e636551ddab13bff13982ef7d498f2614f8",
+    "map": "e23c734301e9ac584c39ca6e4ed4a55ec3e3b6167cc65a31880610eaaf52bf75",
+    "feedback": "b9ab3304ec5abca61342d8af197ea4c39d0fcbd31499c0e755ad7bd8335c5971"
+  },
+  "cli": "52452bd18afe96f1bdad832e9ee3cc2cf9b30f4264fa828dcff69a8f26e6c193",
+  "engines": {
+    "node26": {
+      "version": "26.14.0",
+      "sha256": "60d8c15fd5297c82b93afb606a1031a05abff9d2b7d00dc7db1a280198a774bb"
+    },
+    "bun": {
+      "version": "1.4.4",
+      "sha256": "10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235"
+    },
+    "node": {
+      "version": "v24.24.0",
+      "sha256": "afc961597eb6e85c25c1fadfa244970ded6add2a4c07e2f36afefb66ce33b41a"
+    }
+  },
+  "workloads": {
+    "upstream.csv_parse": {
+      "profile": "published24",
+      "source": [
+        "combined-off",
+        "blood"
+      ],
+      "input": "csv_18k.csv",
+      "oracle": "fixtures/expected.tsv#csv_parse",
+      "rationale": "Keep the same fixed input, return ABI and implementation across both engines.",
+      "passes": 96
+    },
+    "call.csv_parse": {
+      "profile": "paired21",
+      "source": [
+        "fair/spans/watt/scan.watt",
+        "fair/spans/blood/scan.wasm"
+      ],
+      "input": "csv_18k.csv",
+      "oracle": "fixtures/expected.tsv#csv_parse",
+      "rationale": "Dedicated span or record ABI."
+    },
+    "upstream.csv_count": {
+      "profile": "published24",
+      "source": [
+        "combined-off",
+        "blood"
+      ],
+      "input": "csv_18k.csv",
+      "oracle": "fixtures/expected.tsv#csv_count",
+      "rationale": "Preserve the upstream mixed count.",
+      "passes": 320
+    },
+    "upstream.regex_teddy": {
+      "profile": "published24",
+      "source": [
+        "combined-off",
+        "blood",
+        "regex_teddy-off"
+      ],
+      "input": "regex_corpus.txt",
+      "oracle": "fixtures/expected.tsv#regex_teddy",
+      "rationale": "Keep the same fixed input, return ABI and implementation across both engines.",
+      "passes": 64
+    },
+    "call.regex_teddy": {
+      "profile": "paired21",
+      "source": [
+        "watt/regex_teddy.watt",
+        "blood/official.wasm"
+      ],
+      "input": "regex_corpus.txt",
+      "oracle": "fixtures/expected.tsv#regex_teddy",
+      "rationale": "Independent single-pass call with a different WATT target."
+    },
+    "upstream.json_ndjson": {
+      "profile": "published24",
+      "source": [
+        "combined-off",
+        "blood"
+      ],
+      "input": "ndjson_64k.ndjson",
+      "oracle": "fixtures/expected.tsv#json_ndjson",
+      "rationale": "Keep the same fixed input, return ABI and implementation across both engines.",
+      "passes": 4
+    },
+    "call.json_ndjson": {
+      "profile": "paired21",
+      "source": [
+        "fair/json/watt/records.watt",
+        "fair/json/blood/scan.wasm"
+      ],
+      "input": "ndjson_64k.ndjson",
+      "oracle": "fixtures/expected.tsv#json_ndjson",
+      "rationale": "Dedicated span or record ABI."
+    },
+    "upstream.blake3_4mb": {
+      "profile": "published24",
+      "source": [
+        "four-off",
+        "blood",
+        "combined-off",
+        "linear-off",
+        "compactfour-off",
+        "blake3_4mb-off"
+      ],
+      "input": "rand_4mb.bin",
+      "oracle": "fixtures/expected.tsv#blake3_4mb",
+      "rationale": "Keep the same fixed input, return ABI and implementation across both engines.",
+      "passes": 16
+    },
+    "call.blake3_4mb": {
+      "profile": "paired21",
+      "source": [
+        "watt/blake3_4mb.watt",
+        "blood/official.wasm"
+      ],
+      "input": "rand_4mb.bin",
+      "oracle": "fixtures/expected.tsv#blake3_4mb",
+      "rationale": "Independent single-pass call with a different WATT target."
+    },
+    "upstream.sha256_4mb": {
+      "profile": "published24",
+      "source": [
+        "combined-off",
+        "blood",
+        "sha256_4mb-off"
+      ],
+      "input": "rand_4mb.bin",
+      "oracle": "fixtures/expected.tsv#sha256_4mb",
+      "rationale": "Keep the same fixed input, return ABI and implementation across both engines.",
+      "passes": 5
+    },
+    "call.sha256_4mb": {
+      "profile": "paired21",
+      "source": [
+        "watt/sha256_4mb.watt",
+        "blood/official.wasm"
+      ],
+      "input": "rand_4mb.bin",
+      "oracle": "fixtures/expected.tsv#sha256_4mb",
+      "rationale": "Independent single-pass call with a different WATT target."
+    },
+    "strict.blood18k": {
+      "profile": "portable11",
+      "source": "portable_arms",
+      "input": "blood18k",
+      "oracle": "fair/expected.json#blood18k",
+      "rationale": "Packed count or rejection for this distribution."
+    },
+    "strict.measurements": {
+      "profile": "portable11",
+      "source": "portable_arms",
+      "input": "measurements",
+      "oracle": "fair/expected.json#measurements",
+      "rationale": "Packed count or rejection for this distribution."
+    },
+    "strict.plain": {
+      "profile": "portable11",
+      "source": "portable_arms",
+      "input": "plain",
+      "oracle": "fair/expected.json#plain",
+      "rationale": "Packed count or rejection for this distribution."
+    },
+    "strict.multiline": {
+      "profile": "portable11",
+      "source": "portable_arms",
+      "input": "multiline",
+      "oracle": "fair/expected.json#multiline",
+      "rationale": "Packed count or rejection for this distribution."
+    },
+    "strict.wide": {
+      "profile": "portable11",
+      "source": "portable_arms",
+      "input": "wide",
+      "oracle": "fair/expected.json#wide",
+      "rationale": "Packed count or rejection for this distribution."
+    },
+    "strict.no_final_lf": {
+      "profile": "portable11",
+      "source": "portable_arms",
+      "input": "no_final_lf",
+      "oracle": "fair/expected.json#no_final_lf",
+      "rationale": "Packed count or rejection for this distribution."
+    },
+    "strict.bad_last": {
+      "profile": "portable11",
+      "source": "portable_arms",
+      "input": "bad_last",
+      "oracle": "fair/expected.json#bad_last",
+      "rationale": "Packed count or rejection for this distribution."
+    },
+    "csv.limit": {
+      "profile": "edit",
+      "source": "05-feedback/src",
+      "input": "strict vectors with eight boundary cases updated",
+      "oracle": "26 quick + 59066 remaining, stale fails at 20",
+      "rationale": "Changing the field limit exercises behavior and diagnostics."
+    },
+    "csv.strict": {
+      "profile": "strict",
+      "source": "02-csv/source",
+      "input": "csv",
+      "oracle": "fair/expected.json and csv.jsonl",
+      "rationale": "Six variants times three backends plus Blood strict_fast."
+    },
+    "csv.roundtrip": {
+      "profile": "parity",
+      "source": "csv.strict",
+      "input": "roundtrip",
+      "oracle": "19 normalized functions",
+      "rationale": "Reuse the parity outputs from the strict matrix."
+    },
+    "feature.atomic_rmw": {
+      "profile": "features",
+      "source": "01-probes/watt/atomic_rmw.wat",
+      "input": "01-probes/reference/atomic_rmw.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.branch_hint": {
+      "profile": "features",
+      "source": "01-probes/watt/branch_hint.wat",
+      "input": "01-probes/reference/branch_hint.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.bulk_memory": {
+      "profile": "features",
+      "source": "01-probes/watt/bulk_memory.wat",
+      "input": "01-probes/reference/bulk_memory.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.bulk_table": {
+      "profile": "features",
+      "source": "01-probes/watt/bulk_table.wat",
+      "input": "01-probes/reference/bulk_table.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.call_indirect": {
+      "profile": "features",
+      "source": "01-probes/watt/call_indirect.wat",
+      "input": "01-probes/reference/call_indirect.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.call_ref": {
+      "profile": "features",
+      "source": "01-probes/watt/call_ref.wat",
+      "input": "01-probes/reference/call_ref.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.custom_section": {
+      "profile": "features",
+      "source": "01-probes/watt/custom_section.wat",
+      "input": "01-probes/reference/custom_section.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.exceptions": {
+      "profile": "features",
+      "source": "01-probes/watt/exceptions.wat",
+      "input": "01-probes/reference/exceptions.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.extended_const": {
+      "profile": "features",
+      "source": "01-probes/watt/extended_const.wat",
+      "input": "01-probes/reference/extended_const.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.externref": {
+      "profile": "features",
+      "source": "01-probes/watt/externref.wat",
+      "input": "01-probes/reference/externref.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.gc_array": {
+      "profile": "features",
+      "source": "01-probes/watt/gc_array.wat",
+      "input": "01-probes/reference/gc_array.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.gc_struct": {
+      "profile": "features",
+      "source": "01-probes/watt/gc_struct.wat",
+      "input": "01-probes/reference/gc_struct.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.i31ref": {
+      "profile": "features",
+      "source": "01-probes/watt/i31ref.wat",
+      "input": "01-probes/reference/i31ref.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.integer_bits": {
+      "profile": "features",
+      "source": "01-probes/watt/integer_bits.wat",
+      "input": "01-probes/reference/integer_bits.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.memory64": {
+      "profile": "features",
+      "source": "01-probes/watt/memory64.wat",
+      "input": "01-probes/reference/memory64.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.memory_growth": {
+      "profile": "features",
+      "source": "01-probes/watt/memory_growth.wat",
+      "input": "01-probes/reference/memory_growth.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.multi_memory": {
+      "profile": "features",
+      "source": "01-probes/watt/multi_memory.wat",
+      "input": "01-probes/reference/multi_memory.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.multi_table": {
+      "profile": "features",
+      "source": "01-probes/watt/multi_table.wat",
+      "input": "01-probes/reference/multi_table.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.multivalue": {
+      "profile": "features",
+      "source": "01-probes/watt/multivalue.wat",
+      "input": "01-probes/reference/multivalue.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.mutable_global": {
+      "profile": "features",
+      "source": "01-probes/watt/mutable_global.wat",
+      "input": "01-probes/reference/mutable_global.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.passive_data": {
+      "profile": "features",
+      "source": "01-probes/watt/passive_data.wat",
+      "input": "01-probes/reference/passive_data.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.relaxed_simd": {
+      "profile": "features",
+      "source": "01-probes/watt/relaxed_simd.wat",
+      "input": "01-probes/reference/relaxed_simd.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.return_call": {
+      "profile": "features",
+      "source": "01-probes/watt/return_call.wat",
+      "input": "01-probes/reference/return_call.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.return_call_indirect": {
+      "profile": "features",
+      "source": "01-probes/watt/return_call_indirect.wat",
+      "input": "01-probes/reference/return_call_indirect.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.saturating": {
+      "profile": "features",
+      "source": "01-probes/watt/saturating.wat",
+      "input": "01-probes/reference/saturating.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.scalar_float": {
+      "profile": "features",
+      "source": "01-probes/watt/scalar_float.wat",
+      "input": "01-probes/reference/scalar_float.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.select": {
+      "profile": "features",
+      "source": "01-probes/watt/select.wat",
+      "input": "01-probes/reference/select.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.shared_memory": {
+      "profile": "features",
+      "source": "01-probes/watt/shared_memory.wat",
+      "input": "01-probes/reference/shared_memory.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.sign_extension": {
+      "profile": "features",
+      "source": "01-probes/watt/sign_extension.wat",
+      "input": "01-probes/reference/sign_extension.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.simd": {
+      "profile": "features",
+      "source": "01-probes/watt/simd.wat",
+      "input": "01-probes/reference/simd.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.simd_csv": {
+      "profile": "features",
+      "source": "01-probes/watt/simd_csv.wat",
+      "input": "01-probes/reference/simd_csv.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.table_fill": {
+      "profile": "features",
+      "source": "01-probes/watt/table_fill.wat",
+      "input": "01-probes/reference/table_fill.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.table_get": {
+      "profile": "features",
+      "source": "01-probes/watt/table_get.wat",
+      "input": "01-probes/reference/table_get.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.table_grow": {
+      "profile": "features",
+      "source": "01-probes/watt/table_grow.wat",
+      "input": "01-probes/reference/table_grow.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.table_set": {
+      "profile": "features",
+      "source": "01-probes/watt/table_set.wat",
+      "input": "01-probes/reference/table_set.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "feature.typed_select": {
+      "profile": "features",
+      "source": "01-probes/watt/typed_select.wat",
+      "input": "01-probes/reference/typed_select.wasm",
+      "oracle": "main() = 42 plus required metadata",
+      "rationale": "Keep the reference separate from the compiler under test."
+    },
+    "schedule.xorshift": {
+      "profile": "schedule",
+      "source": "tests/interleave/auto-workloads.mjs",
+      "input": "676653b4c66c1a76b82515e316f40dd1f4be34b23821f1c6e667126385aac56a",
+      "oracle": "tests/interleave/auto-pairs.mjs",
+      "rationale": "Positive policy case.",
+      "selected": true
+    },
+    "schedule.rotate": {
+      "profile": "schedule",
+      "source": "tests/interleave/auto-workloads.mjs",
+      "input": "d88e28d448ec356fb4937b651c16719e01c488d5117e318d931c588b61fdc075",
+      "oracle": "tests/interleave/auto-pairs.mjs",
+      "rationale": "Positive policy case.",
+      "selected": true
+    },
+    "schedule.horner": {
+      "profile": "schedule",
+      "source": "tests/interleave/auto-workloads.mjs",
+      "input": "16afff61321cbaa16f20e73968135d3aee27e756c82aa53e7744b1d2dcb154d5",
+      "oracle": "tests/interleave/auto-pairs.mjs",
+      "rationale": "Positive policy case.",
+      "selected": true
+    },
+    "schedule.shallow": {
+      "profile": "schedule",
+      "source": "tests/interleave/auto-workloads.mjs",
+      "input": "f96e2eb2d0ae78af236a9bc1baef3ddfa90a2c13775ece76c2c4e77907631805",
+      "oracle": "tests/interleave/auto-pairs.mjs",
+      "rationale": "Unchanged byte control.",
+      "selected": false
+    },
+    "schedule.scalar": {
+      "profile": "schedule",
+      "source": "tests/interleave/auto-workloads.mjs",
+      "input": "1aaf86f3ac4881844fcd3589847b19a4a1b5371b3d328b70f7ff8d7e86875f79",
+      "oracle": "tests/interleave/auto-pairs.mjs",
+      "rationale": "Unchanged byte control.",
+      "selected": false
+    },
+    "schedule.blake3": {
+      "profile": "schedule",
+      "source": "tests/interleave/blake3.mjs",
+      "input": "11828ee0361fede47e3b127d6b633ea2efff00d7e7c79bb1e667d7ad23568705",
+      "oracle": "tests/interleave/auto-pairs.mjs",
+      "rationale": "Positive policy case.",
+      "selected": true
+    }
+  },
+  "profiles": {
+    "published24": {
+      "kind": "ready-runtime",
+      "backend": "C0",
+      "engines": [
+        "node26",
+        "bun"
+      ],
+      "source": "c750b24c + nix release driver",
+      "rationale": "Compare the upstream four-argument ABI, one call per batch, including checksum work.",
+      "sessions": 3,
+      "warmup": 6,
+      "measure": 24,
+      "scale": [
+        1,
+        10
+      ],
+      "blood": "0.0.25",
+      "flags": [
+        "--no-cache",
+        "--interleave=off"
+      ],
+      "engine_order": "alternate by session + task index",
+      "status": "publication"
+    },
+    "portable11": {
+      "kind": "ready-runtime",
+      "backend": "C1",
+      "engines": [
+        "node"
+      ],
+      "source": "03-six",
+      "rationale": "Strict CSV across seven distributions including a duplicate control.",
+      "sessions": 7,
+      "warmup": 6,
+      "measure": 11,
+      "scale": [
+        1,
+        4
+      ],
+      "blood": "0.0.25",
+      "status": "inventory only"
+    },
+    "paired21": {
+      "kind": "ready-runtime",
+      "backend": "C1",
+      "engines": [
+        "node"
+      ],
+      "source": "03-six",
+      "rationale": "One host call per pass. Pair acceptance and calibration differ from published24.",
+      "sessions": 3,
+      "warmup": 5,
+      "measure": 21,
+      "scale": [
+        1,
+        10
+      ],
+      "blood": "0.0.25",
+      "status": "inventory only"
+    },
+    "edit": {
+      "kind": "edit-to-verdict",
+      "backend": "C0",
+      "engines": [
+        "node"
+      ],
+      "source": "05-feedback",
+      "rationale": "A full edit cycle includes building and loading, unlike a resident call.",
+      "sessions": 10,
+      "storage": [
+        "zfs",
+        "tmpfs"
+      ],
+      "blood": "0.0.26",
+      "phases": [
+        "initial",
+        "good",
+        "noop",
+        "type",
+        "wrong",
+        "repair",
+        "release"
+      ],
+      "status": "publication"
+    },
+    "features": {
+      "kind": "semantic",
+      "backend": "matrix",
+      "engines": [
+        "node"
+      ],
+      "source": "01-probes",
+      "rationale": "Feature support depends on compiler and runtime. Keep rejects and diagnostics separate.",
+      "status": "inventory only"
+    },
+    "strict": {
+      "kind": "semantic",
+      "backend": "matrix",
+      "engines": [
+        "node"
+      ],
+      "source": "02-csv",
+      "rationale": "Check the 19 implementations against identical byte inputs, including malformed records.",
+      "status": "inventory only"
+    },
+    "parity": {
+      "kind": "backend-parity",
+      "backend": "matrix",
+      "engines": [
+        "node"
+      ],
+      "source": "02-csv",
+      "rationale": "Compare raw output, WAT and resolved signatures independently.",
+      "wabt": "1.0.41",
+      "status": "inventory only"
+    },
+    "schedule": {
+      "kind": "interleave",
+      "backend": "C0",
+      "engines": [
+        "node"
+      ],
+      "source": "tests/interleave/auto-pairs.mjs",
+      "rationale": "Isolate compiler policy with identical input, including two unchanged controls.",
+      "sessions": 2,
+      "warmup": 4,
+      "measure": 20,
+      "flags": [
+        "--no-cache",
+        "--interleave=off",
+        "--interleave=auto"
+      ],
+      "status": "supporting"
+    }
+  },
+  "csv": {
+    "small": "6bdbb25a68522177ab7806413a71273ff0b0e972ea89e4ce5dae58f19a5d7b06",
+    "cases": 59092,
+    "rejected": 46869,
+    "expected": "watt-benchmarks/fair/expected.json",
+    "spans": {
+      "blood18k": "13248063396657084256",
+      "measurements": "16467780155513406992",
+      "plain": "14414398601741423806",
+      "multiline": "6264990960024577092",
+      "wide": "12337770411083956095",
+      "no_final_lf": "13248063396657084256",
+      "bad_last": "16045690984833335023"
+    }
+  },
+  "files": {
+    "csv_18k.csv": "e4eb5f0837737c2e8a1e1ceac551c94cfc59e18b9e5967b2f47a0b072357c7a0",
+    "rand_4mb.bin": "aec939e1948e860ea9ef40c85e67cbd926945a5425d08f41dea8072b1c581d61",
+    "regex_corpus.txt": "3f073a2fb8cfc9200feb4cd3dc8bd9c286ed16825bc9a8a6c012606ad4394927",
+    "ndjson_64k.ndjson": "213f0767f6388366c04fc3a34e01aae9d3163042a8a93006f2605754ae10000d"
+  },
+  "generated": {
+    "four.watt": "57c935f10527b42570f2866fa93cfea732769a1c271e159eced0794f15f167cb",
+    "compactfour.watt": "68d358c329df9d9bc502e7d9cd410195551a99a6ed57c0986013090180ab53a0",
+    "linear.watt": "bf7648253160c078c0f252264089832e161a7f29b5dff1eafa237a06d1381f1d",
+    "combined.watt": "20f54f62793e6e4baa84736f9981f7f53f63b58e7b8eefd58462c1c8db9317ac"
+  },
+  "published_modules": {
+    "four-auto": "c8647e7c0156c279dec32f87a07c14fc36b156792e65819bd25979c9c31c2166",
+    "compactfour-off": "09398019001abf43dcdf9d186b6181b81b92d127d7d8cfd5b4b028df616b4420",
+    "linear-off": "8e9bd00285f19f14b023cd94031c07de5f3a4eabb019452c4a5d782e33c0f6d7",
+    "combined-auto": "896120b2f79158141a6f31ce4e9b42d51d77269c5c16778d2bf9c182ec2e1a96",
+    "combined-off": "896120b2f79158141a6f31ce4e9b42d51d77269c5c16778d2bf9c182ec2e1a96",
+    "blood": "4e16646ce53285b799c4104851319725f03a0b0efb85165efa80fa4e453e61f0",
+    "compactfour-auto": "09398019001abf43dcdf9d186b6181b81b92d127d7d8cfd5b4b028df616b4420",
+    "sha256_4mb-off": "dee1374590c6e651ee7193f09e28caa20a837d5ffb712d21e6fc06e141ef44eb",
+    "four-off": "c8647e7c0156c279dec32f87a07c14fc36b156792e65819bd25979c9c31c2166",
+    "regex_teddy-off": "9bcecdc0db631f630ebe55ee96632262b76dcf78539a1feb3285b5b501bebd5d",
+    "linear-auto": "8e9bd00285f19f14b023cd94031c07de5f3a4eabb019452c4a5d782e33c0f6d7",
+    "blake3_4mb-off": "465d3e9b1f9489c829df0f67d76fae4bce2ee820e9298a505c0c8eb182498994"
+  },
+  "portable_arms": [
+    [
+      "WATT",
+      "fair/watt/scan.watt"
+    ],
+    [
+      "Blood",
+      "fair/blood/scan.wasm"
+    ],
+    [
+      "Rust",
+      "fair/ports/rust.wasm"
+    ],
+    [
+      "C",
+      "fair/ports/c.wasm"
+    ],
+    [
+      "Go",
+      "fair/ports/go.wasm"
+    ],
+    [
+      "LLVM IR",
+      "fair/llvm/strict.wasm"
+    ],
+    [
+      "JavaScript",
+      "fair/js.mjs"
+    ],
+    [
+      "Blood SIMD",
+      "fair/blood/scan.wasm",
+      "strict_fast"
+    ],
+    [
+      "WATT duplicate",
+      "fair/watt/scan.watt"
+    ],
+    [
+      "WATT SWAR",
+      "fair/watt/scan.watt",
+      "strict_fast"
+    ],
+    [
+      "WAT SIMD",
+      "fair/wat/scan.wasm",
+      "strict_fast"
+    ]
+  ],
+  "edit_tools": {
+    "clang": {
+      "version": "Debian clang version 23.1.9 (++20261228023718+f0b172f3201d-1~exp1~20261228023834.110)",
+      "sha256": "83b0efcc866326b93e6ea96abe4716838ec53f0c1d4e5d379d5f79bd35cc9863"
+    },
+    "wasm-ld": {
+      "version": "Debian LLD 23.1.9",
+      "sha256": "c7548a6579dba6bc366fefa0c8f75056b4feaf93faa0a81e24e28047f513235a"
+    },
+    "rustc": {
+      "version": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+      "sha256": "6a940428e259e4cb8dcd61723c0c161531ad0084d5646f1629d9194c18dda8c8"
+    },
+    "cargo": {
+      "version": "cargo 1.101.0 (6b5fa4792 2026-12-16)",
+      "sha256": "99333d5393b6aa2002f08e1975117298e8e01f25959a306f7e188318afbb395f"
+    },
+    "go": {
+      "version": "go version go1.27.5 linux/amd64",
+      "sha256": "309fc42328fbde1e2e57f9f464c0114f7c2a87cd9096c054ea7fb258894168c9"
+    },
+    "blood": {
+      "version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
+      "sha256": "e4909302478441444ad695888f39f4eb966450600547b4eae1b5cbf6f485fcce"
+    }
+  },
+  "edit_commands": {
+    "WATT": {
+      "check": [
+        "watt",
+        "check",
+        "scan.watt"
+      ],
+      "build": [
+        "watt",
+        "build",
+        "scan.watt",
+        "-o",
+        "scan.wasm"
+      ],
+      "release": [
+        "watt",
+        "build",
+        "scan.watt",
+        "-o",
+        "scan.wasm"
+      ]
+    },
+    "Blood": {
+      "check": [
+        "blood",
+        "check",
+        "--offline",
+        "--json"
+      ],
+      "build": [
+        "blood",
+        "build",
+        "csvfair.root",
+        "--dev",
+        "--emit",
+        "cdylib",
+        "--target",
+        "wasm32-unknown-unknown",
+        "-o",
+        "scan.wasm",
+        "--offline"
+      ],
+      "release": [
+        "blood",
+        "build",
+        "csvfair.root",
+        "--release",
+        "--emit",
+        "cdylib",
+        "--target",
+        "wasm32-unknown-unknown",
+        "-o",
+        "scan.wasm",
+        "--offline"
+      ]
+    },
+    "Rust": {
+      "check": [
+        "cargo",
+        "check",
+        "--locked",
+        "--offline",
+        "--target",
+        "wasm32-unknown-unknown"
+      ],
+      "build": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--target",
+        "wasm32-unknown-unknown"
+      ],
+      "release": [
+        "cargo",
+        "build",
+        "--locked",
+        "--offline",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--release"
+      ]
+    },
+    "C": {
+      "check": [
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O0",
+        "-msimd128",
+        "-nostdlib",
+        "-fsyntax-only",
+        "scan.c"
+      ],
+      "build": [
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O0",
+        "-msimd128",
+        "-nostdlib",
+        "-Wl,--no-entry,--export=reserve,--export=strict,--export-memory",
+        "scan.c",
+        "-o",
+        "scan.wasm"
+      ],
+      "release": [
+        "clang",
+        "--target=wasm32-unknown-unknown",
+        "-O3",
+        "-msimd128",
+        "-nostdlib",
+        "-Wl,--no-entry,--export=reserve,--export=strict,--export-memory",
+        "scan.c",
+        "-o",
+        "scan.wasm"
+      ]
+    },
+    "Go": {
+      "check": [
+        "<work>/checkgo",
+        "scan.go",
+        "reactor.go"
+      ],
+      "build": [
+        "go",
+        "build",
+        "-buildvcs=false",
+        "-buildmode=c-shared",
+        "-o",
+        "scan.wasm",
+        "."
+      ],
+      "release": [
+        "go",
+        "build",
+        "-buildvcs=false",
+        "-buildmode=c-shared",
+        "-o",
+        "scan.wasm",
+        "."
+      ]
+    }
+  },
+  "edit_environment": {
+    "LC_ALL": "C",
+    "BLOOD_JOBS": "2",
+    "GOMAXPROCS": "2",
+    "CGO_ENABLED": "0",
+    "GOPROXY": "off",
+    "GOTOOLCHAIN": "local",
+    "GOWORK": "off",
+    "CARGO_BUILD_JOBS": "2",
+    "RAYON_NUM_THREADS": "2",
+    "CARGO_NET_OFFLINE": "true"
+  },
+  "python_sha256": "501291a5bad2e855c96aa1b795b1dfd7ba751fa125f14dd07980978a849e5da8",
+  "open_reports": {
+    "production": [
+      "per-module peak memory"
+    ],
+    "compiler": [
+      "C0/C1/C3 compile time and output identity on compiler.watt"
+    ],
+    "tools": {
+      "native": [
+        "lint",
+        "docs",
+        "test",
+        "build"
+      ],
+      "WATTLE": [
+        "lint",
+        "docs",
+        "test",
+        "build"
+      ],
+      "Studio": [
+        "lint",
+        "docs",
+        "test",
+        "build"
+      ]
+    }
+  }
+}
