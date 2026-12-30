@@ -1,0 +1,8 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (rec (type $Other (struct (field $link (ref null $L)) (field $number (mut i32))))
+       (type $L (array (ref null $Other))))
+  (func (export "box") (result (ref $Other))
+    (struct.new $Other (ref.null $L) (i32.const 42)))
+  (func (export "read") (param (ref $Other)) (result i32) local.get 0 struct.get $Other $number))

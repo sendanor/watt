@@ -7,6 +7,27 @@ const CALLS: &str = include_str!("typed-references/calls.wat.txt");
 const BUILD: &[&str] = &["build", "calls.wat", "--no-cache", "-o", "calls.wasm"];
 
 #[test]
+fn linked_guest_gc_preserves_recursive_identity_and_denies_execution() {
+    let p = Project::new("gc-recursive-guest");
+    p.put(
+        "gc-library.watt",
+        include_str!("gc/linked-library.watt.txt"),
+    );
+    let entry = include_str!("gc/linked-entry.watt.txt");
+    p.put("entry.watt", entry);
+    let build = ["build", "entry.watt", "--no-cache", "-o", "entry.wasm"];
+    p.cli(&build, 0);
+    let saved = p.read("entry.wasm");
+    wasmparser::Validator::new().validate_all(&saved).unwrap();
+    p.cli(&["check", "entry.wasm"], 0);
+    let error = p.cli(&["run", "entry.wasm", "--invoke", "main"], 2);
+    assert!(error.contains("GC"), "{error}");
+    p.put("entry.watt", &entry.replace("(mut $Num)", "$Num"));
+    p.cli(&build, 2);
+    assert_eq!(p.read("entry.wasm"), saved);
+}
+
+#[test]
 fn typed_dispatch_matches_direct_and_indirect_calls_and_traps_on_null() {
     let p = Project::new("typed-dispatch");
     p.put("calls.wat", CALLS);
@@ -281,25 +302,32 @@ fn typed_profiles_match_source_offsets_and_preserve_reports_on_failure() {
 }
 
 #[test]
-fn gc_source_entries_and_libraries_stay_outside_the_ordinary_build() {
-    let p = Project::new("gc-source-denials");
-    let scalar = r#"(module (func (export "main") (result i32) i32.const 42))"#;
+fn gc_source_entries_and_libraries_build_without_granting_execution() {
+    let p = Project::new("gc-source-build");
     let recursive = include_str!("gc/tree.wat.txt");
-    p.put("calls.wat", scalar);
-    p.cli(BUILD, 0);
-    let previous = p.read("calls.wasm");
     p.put("lib.watt", recursive);
     for source in [
         recursive,
-        r#"(module (import-source "lib.watt" "nullable" (func (result i32))))"#,
-        r#"(module (import-source "lib.watt" "nullable" (type $F (func (result i32)))))"#,
+        r#"(module (import-source "lib.watt" "nullable" (func $f (result i32)))
+          (func (export "nullable") (result i32) call $f))"#,
     ] {
         p.put("calls.wat", source);
-        let error = p.cli(BUILD, 2);
-        let at = recursive.find("(rec").unwrap();
-        assert!(error.contains("rec group usage requires `gc`"), "{error}");
-        assert!(error.contains(&format!("near byte {at}:")), "{error}");
-        assert_eq!(p.read("calls.wasm"), previous);
+        p.cli(BUILD, 0);
+        p.cli(&["check", "calls.wasm"], 0);
+        let error = p.cli(&["run", "calls.wasm", "--invoke", "nullable"], 2);
+        assert!(error.contains("GC"), "{error}");
     }
+
+    // A type-only dependency is checked in isolation. Its GC definitions
+    // must not leak into a target that needs only the scalar signature.
+    let entry = r#"(module
+        (import-source "lib.watt" "nullable" (type $F (func (result i32))))
+        (func (export "main") (type $F) i32.const 42))"#;
+    p.put("calls.wat", entry);
+    p.cli(BUILD, 0);
+    let previous = p.read("calls.wasm");
     assert_eq!(p.cli(&["run", "calls.wasm"], 0), "42\n");
+    p.put("lib.watt", &recursive.replace("(mut i32)", "i32"));
+    p.cli(BUILD, 2);
+    assert_eq!(p.read("calls.wasm"), previous);
 }

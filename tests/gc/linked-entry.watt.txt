@@ -1,0 +1,10 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (alias $Num i32)
+  (type $Pad (struct (field i64)))
+  (rec (type $X (struct (field $next (ref null $Y)) (field $val (mut $Num))))
+       (type $Y (array (ref null $X))))
+  (import-source "gc-library.watt" "box" (func $box (result (ref $X))))
+  (import-source "gc-library.watt" "read" (func $read (param (ref $X)) (result i32)))
+  (func (export "main") (result $Num) call $box call $read))

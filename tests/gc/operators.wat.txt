@@ -1,0 +1,52 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (type $Pair (struct (field $low (mut i8)) (field i16)))
+  (type $A (array (mut i16)))
+  (type $B (array (mut eqref)))
+  (type $C (array (ref $Pair)))
+  (type $Cell (struct (field (ref $Pair) (ref $A) (ref $B) funcref i31ref i64 f32 f64 v128)))
+  (type $F (func (result i32)))
+  (global $n i32 (i32.const 5))
+  (global $a (ref $A) i32.const 10 i32.const 1 array.new $A)
+  (global $b (ref $B) (array.new_default $B (i32.const 4)))
+  (global (ref null $Cell)
+    (struct.new $Cell
+      (struct.new $Pair (i32.add (global.get $n) (i32.const 1)) (i32.const 9))
+      (array.new_fixed $A 2 (i32.const 12) (i32.const 13))
+      (array.new_fixed $B 2 (ref.null none) (struct.new_default $Pair))
+      (ref.func $f) (ref.i31 (i32.const -1)) (i64.mul (i64.const 2) (i64.const 3))
+      (f32.const 1) (f64.const 2) (v128.const i32x4 1 2 3 4)))
+  (data $d "\01\02\03\04")
+  (elem $e (ref $Pair) (item (struct.new_default $Pair)))
+  (func $f (type $F) i32.const 42)
+  (func (param $s (ref $Pair)) (param externref)
+    local.get $s i32.const 3 struct.set $Pair $low
+    local.get $s struct.get_s $Pair 0 drop
+    local.get $s struct.get_u $Pair 1 drop
+    global.get $a i32.const 0 i32.const 9 array.set $A
+    global.get $a i32.const 0 array.get_s $A drop
+    global.get $a i32.const 0 array.get_u $A drop
+    global.get $a array.len drop
+    global.get $a i32.const 0 i32.const 1 i32.const 1 array.fill $A
+    i32.const 0 i32.const 1 array.new_data $A $d drop
+    i32.const 0 i32.const 1 array.new_elem $B $e drop
+    global.get $a i32.const 0 i32.const 0 i32.const 1 array.init_data $A $d
+    global.get $b i32.const 0 i32.const 0 i32.const 1 array.init_elem $B $e
+    global.get $b i32.const 0 local.get $s array.new_fixed $C 1 i32.const 0 i32.const 1 array.copy $B $C
+    global.get $b i32.const 0 array.get $B ref.null eq ref.eq drop
+    local.get 1 any.convert_extern extern.convert_any drop
+    local.get $s extern.convert_any any.convert_extern ref.test (ref null i31) drop
+    ref.null func ref.test (ref $F) drop
+    ref.null nofunc ref.cast (ref null $F) drop
+    ref.null noextern ref.cast (ref null extern) drop
+    i32.const 42 ref.i31 i31.get_s drop
+    i32.const 42 ref.i31 i31.get_u drop)
+  (func (param anyref) (result (ref $Pair))
+    (block $success (result (ref $Pair))
+      local.get 0 br_on_cast $success (ref null any) (ref $Pair) drop
+      struct.new_default $Pair))
+  (func (param eqref) (result anyref)
+    (block $miss (result (ref eq))
+      (drop (br_on_cast_fail $miss (ref null eq) (ref null i31) (local.get 0)))
+      struct.new_default $Pair)))
