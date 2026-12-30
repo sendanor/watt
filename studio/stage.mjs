@@ -14,13 +14,13 @@ const watt = process.env.WATT ? resolve(process.env.WATT) : join(root, "target/d
 // WATT-050 Compare the approved staged toolset, catalog and access boundaries with the deployed installation.
 const cleanRevision = () => {
   const status = execFileSync("git", ["-C", root, "status", "--porcelain", "--untracked-files=all"], { encoding: "utf8" });
-  if (status) throw Error("Stage a local host from a clean Git checkout");
+  if (status) throw Error("Stage Studio from a clean Git checkout");
   const flags = execFileSync("git", ["-C", root, "ls-files", "-v"], { encoding: "utf8" });
   if (flags.trimEnd().split("\n").some(line => !line.startsWith("H ")))
-    throw Error("Stage a local host from ordinary tracked files");
+    throw Error("Stage Studio from ordinary tracked files");
   return execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 };
-const localRevision = local ? cleanRevision() : null;
+const revision = cleanRevision();
 if (local) {
   // Never overwrite an existing local stage or copy Sites metadata.
   secureAncestors(resolve(site, ".."));
@@ -31,9 +31,8 @@ if (local) {
   const manifest = join(site, ".openai/hosting.json");
   const settings = JSON.parse(readFileSync(manifest));
   if (!settings.project_id || settings.static) throw Error("Select a registered Worker checkout");
-  settings.d1 = "DB";
-  settings.capabilities = [...new Set([...(settings.capabilities ?? []), "mcp"])];
-  writeFileSync(manifest, JSON.stringify(settings, null, 2) + "\n");
+  if (settings.d1 !== "DB" || !settings.capabilities?.includes("mcp"))
+    throw Error("Verify the existing Studio DB and MCP bindings before staging");
 }
 const siteSource = join(root, "studio/site");
 const hostingOnly = new Set(["app/page.tsx", "app/layout.tsx", "worker/index.ts", "cloudflare-env.d.ts", "db", "public/sitemap.xml", "public/robots.txt"]);
@@ -97,8 +96,12 @@ if (local) {
   const names = ["compiler", "runtime", "ask", "watt", "tools", "source", "library", "measure", "editor"];
   const files = Object.fromEntries([...names.map(name => "worker/" + name + ".wasm"), "public/library.json"]
     .map(name => [name, sha(readFileSync(join(site, name)))]));
-  if (localRevision !== cleanRevision()) throw Error("Local source revision changed during staging");
+  if (revision !== cleanRevision()) throw Error("Local source revision changed during staging");
   writeFileSync(join(site, "local-stage.json"),
-    JSON.stringify({ version: 2, revision: localRevision, watt_sha256: sha(readFileSync(watt)), files,
+    JSON.stringify({ version: 2, revision, watt_sha256: sha(readFileSync(watt)), files,
       inputs: inventory(site, stageIgnored) }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+} else {
+  const { stageReceipt } = await import("./sites-receipt.mjs");
+  if (revision !== cleanRevision()) throw Error("Source revision changed during staging");
+  console.log(JSON.stringify(stageReceipt(root, site, revision), null, 2));
 }

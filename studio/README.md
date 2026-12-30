@@ -297,3 +297,41 @@ For each independently approved develop commit, the release owner records a Stud
 1. Stage the exact clean commit with its matching CLI and locked runtime as described above. Compare all staged sources, generated tools, embedded copies, catalog and public files with the existing Studio Work checkout and its deployed version. Include library comments in this check. If every deployed input and required provenance matches, record the comparison and live version without rebuilding identical artifacts.
 2. Apply the reviewed files through the supported Sites Work sync for the existing installation. Preserve hosting configuration, audience, identity, D1 data and bindings, secrets, domains and callbacks. Stop on concurrent changes, missing secure access or unexpected schema changes. Run Studio checks, TypeScript checks and the Sites build. Require independent review before publishing the archive for the verified Work commit.
 3. Verify the deployed version and URL at https://studio.wattlang.site/, the browser shell and privacy page, catalog digest and tool hashes. Distinguish archive evidence from public downloads. Check access boundaries without reading private workspaces. Record the approved revision, Work commit, version, hashes and any gaps. Report a blocked update with its last verified live version. Never substitute another project or export credentials.
+
+#### Sites receipt and promotion check
+
+Keep private evidence outside both checkouts. Redirect the Sites invocation of
+`stage.mjs` to a new `stage.json` before Work sync. It records the clean commit,
+tree, registered project and SHA-256 of every Wasm tool and the public catalog.
+Confirm the overlay, embedded copies and build outputs against that record.
+An updated source or changed artifact requires review again.
+
+Use a single release owner. Immediately before promotion refresh the latest
+independently accepted develop commit from QA and read the current project
+and saved version from Sites. Record only the following public fields in
+`observed.json`. Never save a raw project response or a credential.
+
+- `approved` is the latest accepted commit. A newer broken development head
+  has no approval. Stop if a newer accepted revision supersedes the candidate.
+- `project`, `source`, `version` identify the existing project, the saved
+  version's Work commit and its numeric version. `latest` is the project's
+  current latest version number. Stop if this is no longer the selected version.
+
+Run the first command from the approved clean checkout. Use the reviewed Work
+checkout for `$work`. Promote only the exact saved version via Sites on success.
+The check is an observation, not an atomic deploy lock. If anything changes
+between review and promotion, stop and compare again. Never choose an older
+version to resolve a conflict.
+
+```sh
+node studio/sites-receipt.mjs preflight "$records/stage.json" "$records/observed.json" "$work" > "$records/preflight.json"
+node studio/sites-receipt.mjs published "$records/stage.json" "$records/live.json" "$work" > "$records/published.json"
+```
+
+For the second command refresh those fields, verify the saved version's
+deployment ID against the successful Sites result, then add its `status`,
+the canonical live `url` and the SHA-256 of the HTTPS catalog as `liveCatalog`
+in `live.json`. Keep the actual deployment and smoke-test evidence with this
+receipt. If a future deployment crosses [migration 0003](site/drizzle/0003_disk_parts.sql),
+restoring a pre-conversion Worker requires its compatible backup. This workflow
+neither applies migrations nor authorizes restoration.
