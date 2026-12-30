@@ -423,7 +423,9 @@
       (if (i32.or (i32.eqz (local.get $c)) (call $space (local.get $c))) (then (return (i32.const 1))))
       (if (i32.and (i32.ne (local.get $c) (i32.const 59))
           (i32.gt_u (i32.sub (local.get $c) (i32.const 40)) (i32.const 1)))
-        (then (drop (call $take)) (br $atom))))
+        ;; Lookahead already excluded NUL, CR and LF. Consume this byte
+        ;; once and let the next iteration handle any opening quote.
+        (then (global.set $cursor (i32.add (global.get $cursor) (i32.const 1))) (br $atom))))
     i32.const 1)
 
   ;; Outside a token discard horizontal whitespace. Keep blank lines and
@@ -5467,6 +5469,11 @@
     (block $done
       (loop $more
         (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
+        ;; A full word with all high bits clear contains eight complete ASCII characters.
+        (if (i32.ge_u (i32.sub (local.get $end) (local.get $p)) (i32.const 8))
+          (then
+            (if (i64.eqz (i64.and (i64.load align=1 (local.get $p)) (i64.const 0x8080808080808080)))
+              (then (local.set $p (i32.add (local.get $p) (i32.const 8))) (br $more)))))
         (local.set $c (i32.load8_u (local.get $p)))
         (local.set $p (i32.add (local.get $p) (i32.const 1)))
         (br_if $more (i32.lt_u (local.get $c) (i32.const 128)))
