@@ -148,3 +148,18 @@ fn shell_indexes_and_diagnoses_shared_targets_without_execution() {
     assert!(error.contains("threads must be enabled"), "{error}");
     assert_eq!(p.read("dev"), before);
 }
+
+#[test]
+fn shell_builds_gc_relaxed_and_table64_targets_without_native_execution() {
+    shell_build_target("", "i32.const 42 ref.i31 i31.get_s", "GC is not supported");
+    shell_build_target(
+        "",
+        "v128.const i32x4 42 0 0 0 v128.const i32x4 0x03020100 0 0 0 i8x16.relaxed_swizzle i32x4.extract_lane 0",
+        "relaxed SIMD is not supported",
+    );
+    shell_build_target(
+        "(table i64 1 2 funcref)",
+        "i64.const 0 table.get 0 ref.is_null",
+        "table64 is not supported",
+    );
+}

@@ -8,7 +8,7 @@
 (module (global f32 (f32.add (f32.const 1) (f32.const 2))))
 (module (func $f (result i32) i32.const 1) (global i32 (i32.add (call $f) (i32.const 3))))
 (module (import "state" "v" (global $v (mut i64))) (global i64 global.get $v i64.const 1 i64.add))
-(module (global $v i32 (i32.const 3)) (global i32 (i32.mul (global.get $v) (i32.const 2))))
+(module (global $v (mut i32) (i32.const 3)) (global i32 (i32.mul (global.get $v) (i32.const 2))))
 (module (import "state" "v" (global i32)) (global i32 global.get 1 i32.const 1 i32.add))
 (module (import "state" "v" (global (mut i32))) (memory 1) (data (offset global.get 0 i32.const 1 i32.add) "*"))
 (module (memory 1) (data (i64.add (i64.const 0) (i64.const 1)) "*"))

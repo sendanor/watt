@@ -683,3 +683,22 @@ fn typed_cache_keeps_shared_memory_targets_out_of_execution() {
         "threads must be enabled",
     );
 }
+
+#[test]
+fn typed_cache_keeps_gc_relaxed_and_table64_targets_out_of_execution() {
+    typed_target_cache(
+        "(type $S (struct (field i32))) (func i32.const 1 struct.new $S drop)",
+        "(type $S (struct (field i32))) (func i64.const 1 struct.new $S drop)",
+        "GC is not supported",
+    );
+    typed_target_cache(
+        "(func (param v128 v128) local.get 0 local.get 1 i8x16.relaxed_swizzle drop)",
+        "(func (param v128 i32) local.get 0 local.get 1 i8x16.relaxed_swizzle drop)",
+        "relaxed SIMD is not supported",
+    );
+    typed_target_cache(
+        "(table i64 1 2 funcref)",
+        "(table i64 2 1 funcref)",
+        "table64 is not supported",
+    );
+}

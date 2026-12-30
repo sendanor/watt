@@ -1552,14 +1552,17 @@ fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
         assert_eq!(actual.as_slice(), widths, "{name}");
         assert_eq!(far, name == "access");
         if name == "linked" {
-            // The wide entry cannot extend the library's table profile.
+            // A valid wide table still belongs only in the entry module.
             p.put(
                 "value.watt",
                 r#"(module (table i64 1 funcref)
                 (func (export "value") (result i32) i32.const 42))"#,
             );
             let error = p.cli(&["build", "input.wat", "-o", "out.wasm"], 2);
-            assert!(error.contains("table64 remains unsupported"), "{error}");
+            assert!(
+                error.contains("source libraries support functions only"),
+                "{error}"
+            );
             assert_eq!(p.read("out.wasm"), bytes);
         }
         if name != "ceiling" {
@@ -1570,7 +1573,7 @@ fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
 }
 
 #[test]
-fn memory64_c0_rejects_width_mismatches_and_table64_without_overwriting_output() {
+fn memory64_c0_rejects_width_mismatches_and_builds_wide_tables() {
     let p = Project::new("memory64-c0-rejections");
     p.put("keep.wasm", "original");
     let invalid = include_str!("memory64/invalid.txt");
@@ -1591,12 +1594,13 @@ fn memory64_c0_rejects_width_mismatches_and_table64_without_overwriting_output()
         "(module (memory i64 1) (table i64 1 funcref))",
     ] {
         p.put("input.wat", source);
-        let error = p.cli(&["build", "input.wat", "-o", "keep.wasm"], 2);
+        p.cli(&["build", "input.wat", "-o", "wide.wasm"], 0);
+        p.cli(&["check", "wide.wasm"], 0);
+        let error = p.cli(&["run", "wide.wasm"], 2);
         assert!(
-            error.contains("table64 remains unsupported"),
+            error.contains("table64 is not supported"),
             "{source}: {error}"
         );
-        assert_eq!(p.read("keep.wasm"), b"original", "{source}");
     }
 }
 
