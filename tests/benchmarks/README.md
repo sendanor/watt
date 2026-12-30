@@ -65,7 +65,9 @@ The auto/off builds match byte for byte for all four full variants. The separate
 schedule profile delegates to the existing tests/interleave driver. Lint suggests
 interleaving by default. Compiler reordering requires explicit opt-in.
 
-Check initialization and first call separately from the six warmups and 24
+initMs covers synchronous module construction, import checks and instantiation.
+firstMs includes the first call and conversion to an unsigned result. Neither
+includes reading the file or starting the process. Report both separately from the six warmups and 24
 measured batches. Divide by the pass count, then take the median of three session
 medians. Keep the paired observations. Withhold a session for any measured batch
 below 25 ms or a median tenfold scaling ratio outside 8.5–11.5. Inputs are
