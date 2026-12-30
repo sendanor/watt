@@ -39,15 +39,11 @@ const plain = {
 const denied = {
   i31: {
     source: '(module (; λ ;) (func (export "main") (result i32) i32.const 42 ref.i31 i31.get_s))\n',
-    token: "ref.i31",
-    reason: /gc support is not enabled/,
     ops: [0x41, 42, 0xfb, 0x1c, 0xfb, 0x1d],
   },
   struct: {
     source: '(module (type $S (struct (field i32))) (func (export "main") (result i32) ' +
       'i32.const 42 struct.new $S struct.get $S 0))\n',
-    token: "(type $S",
-    reason: /struct indexed types not supported without the gc feature/,
     heap: [0x5f, 1, 0x7f, 0],
     ops: [0x41, 42, 0xfb, 0, 0, 0xfb, 2, 0, 0],
   },
@@ -55,8 +51,6 @@ const denied = {
     source: '(module (type $A (array (mut i32))) (func (export "main") (result i32) ' +
       '(local (ref null $A)) i32.const 1 array.new_default $A local.tee 0 ' +
       'i32.const 0 i32.const 42 array.set $A local.get 0 i32.const 0 array.get $A))\n',
-    token: "(type $A",
-    reason: /array indexed types not supported without the gc feature/,
     heap: [0x5e, 0x7f, 1],
     locals: [1, 1, 0x63, 0],
     ops: [0x41, 1, 0xfb, 7, 0, 0x22, 0,
@@ -100,16 +94,14 @@ try {
     return stderr.toString();
   };
   shell("run plain.wasm", 0, "42\n");
-  for (const [name, { source, token, reason }] of Object.entries(denied)) {
+  for (const name of Object.keys(denied)) {
     // First observe a staged write. The failed child must stop the session
     // before the final scalar command and roll back the temporary copy.
     const raw = shell("cp plain.wat pending.wat\ncat pending.wat\nrun " +
       name + ".wasm\nrun plain.wasm", 2, plain.source);
-    assert.match(raw, reason);
-    const refusal = shell("build " + name + ".wat plain.wasm", 2, "");
-    const offset = Buffer.from(source).indexOf(token);
-    assert.ok(offset >= 0);
-    assert.match(refusal, new RegExp("near byte " + offset + "\\b"));
+    assert.match(raw, /GC is not supported/i);
+    const refusal = shell("build " + name + ".wat plain.wasm\nrun plain.wasm", 2, "");
+    assert.match(refusal, /GC is not supported/i);
     const saved = command(["disk", "cat", "work", "plain.wasm"], 0).stdout;
     assert.deepEqual(saved, files["plain.wasm"]);
   }

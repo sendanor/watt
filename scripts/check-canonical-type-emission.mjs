@@ -145,11 +145,16 @@ try {
     assert.match(invoke(old, source, 2, "old-output.wasm"), /near byte [0-9]+/)
     assert.deepEqual(read("old-output.wasm"), previous)
   }
-  for (const denied of readFileSync(new URL("../tests/references/disabled.txt", import.meta.url), "utf8").trim().split("\n")) {
-    assert.equal(invoke(old, denied, 2, "old-output.wasm"), invoke(ordinary, denied, 2, "new-output.wasm"))
-    assert.deepEqual(read("new-output.wasm"), previous)
+  const shared = "(module (func (param (ref null (shared any)))))"
+  assert.match(invoke(ordinary, shared, 2, "new-output.wasm"), /near byte [0-9]+/)
+  assert.deepEqual(read("new-output.wasm"), previous)
+  for (const source of readFileSync(new URL("../tests/references/disabled.txt", import.meta.url), "utf8").trim().split("\n")) {
+    assert.match(invoke(old, source, 2, "old-output.wasm"), /near byte [0-9]+/)
+    assert.deepEqual(read("old-output.wasm"), previous)
+    invoke(ordinary, source, 0, "new-output.wasm")
+    assert.ok(WebAssembly.validate(read("new-output.wasm")))
   }
-  console.log("PASS canonical dependency-only emission, stable index reuse/reset/rollback, signed heap LEBs, validated 130-deep typed chain, ordinary C1 parity and unchanged GC/relaxed SIMD denials")
+  console.log("PASS canonical dependency-only emission, stable index reuse/reset/rollback, signed heap LEBs, validated 130-deep typed chain, ordinary C1 parity and GC/relaxed SIMD products")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

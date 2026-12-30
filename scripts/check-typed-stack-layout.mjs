@@ -88,8 +88,11 @@ try {
   assert.ok(diagnostic.includes("$f argument 1 expected i64, got i32 near byte " + mismatch.indexOf("i32.const")), diagnostic)
   assert.deepEqual(read("out.wasm"), previous)
   for (const source of readFileSync(new URL("../tests/references/disabled.txt", import.meta.url), "utf8").trim().split("\n")) {
-    assert.ok(invoke(ordinary, source, 2).includes("near byte"))
-    assert.deepEqual(read("out.wasm"), previous)
+    invoke(ordinary, source, 0)
+    assert.ok(WebAssembly.validate(read("out.wasm")))
+    const product = read("out.wasm")
+    assert.ok(invoke(ordinary, "(module (func (param (ref (shared any)))))", 2).includes("near byte"))
+    assert.deepEqual(read("out.wasm"), product)
   }
   const typed = readFileSync(new URL("../tests/typed-references/ordinary.txt", import.meta.url), "utf8").trim().split("\n")
   assert.equal(typed.length, 3)
@@ -99,7 +102,7 @@ try {
     const api = new WebAssembly.Instance(new WebAssembly.Module(read("out.wasm"))).exports
     assert.equal(api.main(), [42, 42, 1][i])
   }
-  console.log("PASS 90 stack type/token pairs, 65536 operand slots, C1 scalar output, producer diagnostic, 3 typed calls/locals and GC/relaxed SIMD denials")
+  console.log("PASS 90 stack type/token pairs, 65536 operand slots, C1 scalar output, producer diagnostic, 3 typed calls/locals and GC/relaxed SIMD products")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
