@@ -372,7 +372,12 @@ mod tests {
         };
         let file = "src/main.watt";
         let bytes = compile(file, entry).unwrap();
-        assert!(crate::compiler::validate_for_build(&bytes).is_err());
+        crate::compiler::validate_for_build(&bytes).unwrap();
+        let denied = crate::compiler::validate(&bytes).unwrap_err();
+        assert_eq!(
+            denied.downcast_ref::<crate::host::Rejection>().unwrap().0,
+            "WebAssembly GC is not supported by the Wasmtime runtime"
+        );
         assert_eq!(gc(&bytes, "main").unwrap(), 42);
 
         // A failed source check cannot mint a raw operator request. Even
