@@ -80,7 +80,7 @@ the production profile. Under [WATT-061](wasm-features.md#typed-function-referen
 the [native validator](../src/compiler.rs) adds `FUNCTION_REFERENCES` to
 `WASM2 | TAIL_CALL | EXTENDED_CONST | MULTI_MEMORY` for deterministic execution.
 Ordinary WAT builds and checks also admit standard exceptions and
-memory64 while rejecting table64. The [guest](../bootstrap/README.md#supported-input)
+memory64, table64, GC, relaxed SIMD and Threads. The [guest](../bootstrap/README.md#supported-input)
 checks its own source subset. Validate emitted bytes independently.
 
 | Area | Independent check | Host and tooling boundary |
@@ -93,7 +93,7 @@ checks its own source subset. Validate emitted bytes independently.
 | Hints and annotations · WATT-059, WATT-069 | [Compare original sections](../tests/branch-hints.mjs) and [instrumented offsets](../tests/profile-branch-hints.mjs) independently of execution. | The compilers preserve explicit user sections. Tests check the origin of internal policy data and reject ambiguous saved targets. Explicit removal remains open. |
 | Multiple memories and memory64 · WATT-063, WATT-065 | [Select distinct memories](../scripts/check-multi-memory.mjs) and check aliasing, growth and traps. | Studio charges distinct program memories against one [program budget](resource-boundaries.md). [C0 and the guest compiler](../tests/memory64/README.md) can now emit memory64. Ordinary native execution rejects it. The local companion can run saved pure modules. Studio explicitly enables raw memory64 execution in Wasmi. The local stage also runs wide sources through the bundled compiler. |
 | Typed function references · WATT-061 | [WABT and V8](../scripts/check-typed-references.mjs) compare direct, table, typed and tail calls, two null traps and four invalid modules. | [C0 and C1/C3](../bootstrap/compatibility.md#typed-function-references) support a shared subset. Native deterministic execution accepts typed calls. The selected operator profiles exclude them. [Wasmi](../studio/runtime/src/tests.rs) reports unsupported execution for valid typed input. |
-| GC and relaxed SIMD · WATT-067, WATT-068 | [Disabled controls](../tests/references/disabled.txt) include i31, struct and relaxed instructions. | Keep the ordinary source, execution and profiling refusals. The private companion can select [GC](gc-native-operator.md) for a pure run or relaxed SIMD for a saved pure module. Verify [allowed lane results](../tests/unit/relaxed_simd.rs). |
+| GC and relaxed SIMD · WATT-067, WATT-068 | [Execution denial controls](../tests/references/disabled.txt) include i31, struct and relaxed instructions. | Compile as data. Keep ordinary execution and profiling refusals. The private companion can select [GC](gc-native-operator.md) for a pure run or relaxed SIMD for a saved pure module. Verify [allowed lane results](../tests/unit/relaxed_simd.rs). |
 | Threads and exceptions · WATT-064, WATT-066 | The [supervised Linux pair](threads.md) checks atomic communication, wake, timeout and cancellation on fixed shared memory. Exception tests must distinguish a catch, a trap and an unavailable runtime. | The compilers reject shared-memory input and [assemble standard exception handlers](../bootstrap/compatibility.md#exception-handling). Ordinary native execution and Studio reject both. The local companion can run exceptions in pure modules and saved WASI commands. |
 
 The [Studio shell tests](../studio/test.mjs) check source builds and saved
@@ -107,7 +107,7 @@ the saved output and disk revision after a width error and verify growth
 with three and four pages. MCP still rejects direct binary paths.
 Wasmi couples table64 to its memory64 flag. Separate controls cover
 small raw tables and rejection of an unrepresentable maximum on wasm32.
-C0, the guest compiler and the native companion still reject table64.
+C0 and the guest emit wide tables. The native memory64 companion still rejects table64.
 The [runtime tests](../studio/runtime/src/tests.rs)
 reject even an unused relaxed instruction in a target or suite.
 A [source query](../bootstrap/source-tools.md)

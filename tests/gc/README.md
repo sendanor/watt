@@ -114,15 +114,20 @@ public GC route remain denied.
 
 ## Private guest command dispatch
 
+This historical comparison uses the compiler blob from `80870414` in a
+Git checkout containing that object. The harness reads it with
+`git cat-file` and disables lazy fetching. The ordinary denials in this
+experiment describe that revision. Current source compilation has its
+own acceptance and rejection tests.
+
 The ordinary [compiler](../../bootstrap/compiler.watt) contains no part
 of the private trial. The [test harness](guest-source.mjs) applies 13
 [WATT substitutions](guest-compiler.watt.txt) in memory. Each anchor must
 occur exactly once in the original input, in order and without overlap.
 The harness checks SHA-256 for the ordinary compiler, substitutions and
-probe, then for all three derived sources. The current source pins include
+probe, then for all three derived sources. The historical source pins include
 the Threads encoder and reference checks. The original `443923d` binary
-identities remain specific to that earlier comparison. A change to any input requires a new review. No external patch
-command, Git checkout or write to the source files is needed.
+identities remain specific to that earlier comparison. A change to any input requires a new review. The harness never switches revisions or rewrites source files.
 
 Verify source reconstruction and rejection of changed inputs with Node.js 24.
 Run the [dispatch check](guest-dispatch.mjs) separately with a reviewed

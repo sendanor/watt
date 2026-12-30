@@ -1,5 +1,6 @@
-// Reconstruct only the reviewed test compiler. No checkout writes, subprocess
-// or source-controlled switch is available to the ordinary guest.
+// This historical comparison predates ordinary GC support. Read only the
+// reviewed Git blob, without fetching or replacing the current compiler.
+import { execFileSync } from "node:child_process"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -37,7 +38,11 @@ function extend(source, fixture) {
 }
 
 const read = file => readFileSync(new URL(file, import.meta.url))
-const inputs = [read("../../bootstrap/compiler.watt"), read("guest-compiler.watt.txt"), read("guest-type-layout-probe.watt.txt")]
+const original = execFileSync("git", [
+  "--no-replace-objects", "--no-lazy-fetch", "cat-file", "blob",
+  "24e92568a7e1962dd9feff500bca3b6ddf638feaf32f95e10938368d5861205e",
+], { cwd: new URL(".", import.meta.url) })
+const inputs = [original, read("guest-compiler.watt.txt"), read("guest-type-layout-probe.watt.txt")]
 
 export function guestSources() {
   return reconstruct(...inputs)
