@@ -100,6 +100,8 @@ integration still need checks against matching builds.
 
 ### Separate findings and dependencies
 
+**Decision update, 30 December 2026.** WATT-161, WATT-162 and WATT-163 are approved compilation targets. The estimates and exclusions below describe the audit baseline. See the [acceptance queue](../PLAN.md#acceptance-queue) for implementation status. Execution grants remain unchanged.
+
 - **WATT-161–163.** Ordinary GC, relaxed SIMD and table64 are standard
   target questions beyond the approved Threads change. Keep scope decisions
   separate from execution grants. Budget an initial 4–8 hours for GC and

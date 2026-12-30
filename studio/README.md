@@ -289,3 +289,11 @@ Use the Worker environment settings [WATT_LSP_HEADER_BYTES and WATT_LSP_BODY_BYT
 ## Lint output
 
 The Worker reads `WATT_LINT_DIAGNOSTICS` once per request. The default is 100. Bundled tools and compatible private source tools receive this positive unsigned 32-bit limit in a fresh instance. Try `lint main.watt --style --json` for [structured diagnostics](../bootstrap/source-tools.md#limit-lint-output) and a count of omitted warnings.
+
+### Accepted develop revisions
+
+For each independently approved develop commit, the release owner records a Studio update under WATT-050. A temporary broken revision stays unpublished.
+
+1. Stage the exact clean commit with its matching CLI and locked runtime as described above. Compare all staged sources, generated tools, embedded copies, catalog and public files with the existing Studio Work checkout and its deployed version. Include library comments in this check. If every deployed input and required provenance matches, record the comparison and live version without rebuilding identical artifacts.
+2. Apply the reviewed files through the supported Sites Work sync for the existing installation. Preserve hosting configuration, audience, identity, D1 data and bindings, secrets, domains and callbacks. Stop on concurrent changes, missing secure access or unexpected schema changes. Run Studio checks, TypeScript checks and the Sites build. Require independent review before publishing the archive for the verified Work commit.
+3. Verify the deployed version and URL at https://studio.wattlang.site/, the browser shell and privacy page, catalog digest and tool hashes. Distinguish archive evidence from public downloads. Check access boundaries without reading private workspaces. Record the approved revision, Work commit, version, hashes and any gaps. Report a blocked update with its last verified live version. Never substitute another project or export credentials.

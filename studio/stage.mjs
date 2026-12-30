@@ -11,7 +11,7 @@ if (process.argv.length !== (local ? 4 : 3))
   throw Error("Usage: node studio/stage.mjs SITES_CHECKOUT | --local NEW_STAGE");
 const site = resolve(process.argv[local ? 3 : 2]);
 const watt = process.env.WATT ? resolve(process.env.WATT) : join(root, "target/debug/watt");
-// TODO WATT-050 Compare the approved staged toolset, catalog and access boundaries with the deployed installation.
+// WATT-050 Compare the approved staged toolset, catalog and access boundaries with the deployed installation.
 const cleanRevision = () => {
   const status = execFileSync("git", ["-C", root, "status", "--porcelain", "--untracked-files=all"], { encoding: "utf8" });
   if (status) throw Error("Stage a local host from a clean Git checkout");

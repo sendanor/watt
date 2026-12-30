@@ -1,6 +1,6 @@
 # WATT implementation plan
 
-**29 December 2026.** Fixed-width SIMD, reference types, extended constant expressions and the independent WAT conformance checks are integrated locally through `e313383`. Branch hints and multiple memories passed their joint review at `0d1ab7e`. The remaining work proceeds in dependency order. Integrate each independently verified candidate against the current development branch when ready. An active item can include research or a test fixture without implementing the feature. Packaging and release keep their independent gates. The [changelog](CHANGELOG.md) records verified results. The [backlog](BACKLOG.md) holds proposals awaiting a decision.
+**30 December 2026.** Fixed-width SIMD, reference types, extended constant expressions and the independent WAT conformance checks are integrated locally through `e313383`. Branch hints and multiple memories passed their joint review at `0d1ab7e`. The remaining work proceeds in dependency order. Integrate each independently verified candidate against the current development branch when ready. An active item can include research or a test fixture without implementing the feature. Packaging and release keep their independent gates. The [changelog](CHANGELOG.md) records verified results. The [backlog](BACKLOG.md) holds proposals awaiting a decision.
 
 Keep accepted work in priority order with one stable ID per item and a matching TODO at its source. After local integration and independent QA, move the entry to the changelog with its revision and evidence and close the TODO.
 
@@ -24,10 +24,16 @@ Keep shared validator, compiler, host, measurement and Studio changes in separat
 
 Each checkbox covers one decision or testable outcome. A verified delivery has a revision in the [changelog](CHANGELOG.md). The original scopes below retain every acceptance condition and do not add more tasks. The [WATT-096 receipt](CHANGELOG.md) covers the original integrated production revision. Changed implementations need their own proof. Package verification and release authorization stay separate.
 
-- [ ] **WATT-161 · Assess ordinary GC compilation** (Deferred) · [TODO](src/compiler.rs#L1892) · **DoD** Standard GC. The private operator grant covers a narrower scope. After WATT-157 and an explicit target decision, emit standalone recursive structs, arrays, i31 and casts across C0/C1/C3. Verify imported signatures, recursion identity, mutability, malformed neighbors and execution denial.
-- [ ] **WATT-162 · Assess relaxed SIMD source compilation** (Deferred) · [TODO](src/compiler.rs#L87) · **DoD** Standard relaxed SIMD. After WATT-157 and WATT-159 and an explicit target decision, check the selected family, operand types, lane results, encodings, metadata and malformed neighbors. The saved-module operator keeps its own grant.
-- [ ] **WATT-163 · Assess table64 as a build target** (Deferred) · [TODO](src/compiler.rs#L175) · **DoD** Standard memory64 includes wide tables. After WATT-157 and a separate scope decision, compare table imports, exports, initialization, indirect calls, copy, growth, limits and mixed widths. Preserve the current exclusion until approved.
-- [ ] **WATT-050 · Verify an authorized release** (Deferred) · [TODO](studio/stage.mjs#L14) · **DoD** For the selected scope, require [WATT-001 through WATT-007 and WATT-048](CHANGELOG.md#freeze-integration-and-regression-checks), [platform results](.github/workflows/validate-platforms.yml), WATT-049 and independent release approval. Only with separate authorization may the release owner deploy to the existing installation. Verify the live version, module and catalog digests, audience, private data isolation and browser smoke tests. Record any discrepancy.
+- [ ] **WATT-161 · Compile standard GC** (Active) · [TODO](src/compiler.rs#L1892) · **DoD** Standard GC. The private operator grant covers a narrower scope. Emit standalone recursive structs, arrays, i31 and casts across C0/C1/C3. Verify imported signatures, recursion identity, mutability, malformed neighbors and execution denial.
+- [ ] **WATT-162 · Compile relaxed SIMD sources** (Active) · [TODO](src/compiler.rs#L87) · **DoD** Standard relaxed SIMD. Check all 20 instructions, operand types, lane results, encodings, metadata and malformed neighbors. The saved-module operator keeps its own grant.
+- [ ] **WATT-163 · Compile table64** (Active) · [TODO](src/compiler.rs#L175) · **DoD** Standard memory64 includes wide tables. Compare table imports, exports, initialization, indirect calls, copy, growth, limits and mixed widths. Keep execution permissions unchanged for each host.
+
+## Recurring acceptance
+
+**WATT-050 · Maintain the existing Studio deployment.** For every accepted develop revision, [stage the approved source](studio/stage.mjs#L14) and follow the [publication procedure](studio/README.md#accepted-develop-revisions). Record the deployed version or a verified identical product. Keep failures visible until resolved.
+
+For a separate distribution release, require [WATT-001 through WATT-007 and WATT-048](CHANGELOG.md#freeze-integration-and-regression-checks), [platform results](.github/workflows/validate-platforms.yml), WATT-049, independent release approval and explicit release authorization. Studio publication does not grant distribution authority.
+
 
 ## Original acceptance scopes
 
