@@ -13,6 +13,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 SHARDS = runpy.run_path(str(HERE / "coverage-shards.py"))
 PROOF = runpy.run_path(str(HERE.parent / "tests/build-service/containment/broker-run.py"))
+SERVICE_CASES = "withdraw-loss-recover-dispatch-saved"
 CASE = PROOF["COVERAGE_CASE"]
 require, digest = SHARDS["require"], SHARDS["digest"]
 
@@ -23,7 +24,7 @@ def decode(data):
 
 def validate(plan, tree):
     require(set(plan) == {"tree", "cpu", "storage", "free_floor_bytes", "trust", "tools", "service_cases"}
-            and plan["service_cases"] == "withdraw-loss-recover-dispatch"
+            and plan["service_cases"] == SERVICE_CASES
             and plan["tree"] == tree and plan["storage"] == "trusted-cooperative"
             and plan["trust"] == "cooperative-user-manager"
             and type(plan["cpu"]) is int and plan["cpu"] >= 0
@@ -234,7 +235,7 @@ def verified_gate(receipt, work, tree):
 def verified_service(receipt, work, tree):
     service = runpy.run_path(str(HERE / "coverage-service.py"))
     paths = service["verify"](receipt, work, tree)
-    require(len(paths) == len(set(paths)) == 5 and all(
+    require(len(paths) == len(set(paths)) == 7 and all(
         path.resolve(strict=True) == path and path.is_file() and path.suffix == ".profraw"
         and path.is_relative_to(receipt / "service") for path in paths),
         "unexpected service merge inputs")

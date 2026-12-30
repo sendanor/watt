@@ -556,7 +556,11 @@ impl Broker {
         owner: &mut super::SupervisedBuild<'_>,
     ) -> Result<bool> {
         let auth = self.authorization(session)?;
-        ensure!(auth.grants.build, "recipe denied");
+        let project = self
+            .projects
+            .get(&auth.project)
+            .context("project unavailable")?;
+        ensure!(auth.grants.supervised(project), "recipe denied");
         let project_id = auth.project.clone();
         self.check_mounts(std::iter::empty())?;
         ensure!(
@@ -608,6 +612,16 @@ impl Broker {
             "recipe denied"
         );
         let project_id = auth.project.clone();
+        if self
+            .projects
+            .get(&project_id)
+            .is_some_and(|p| p.durable.is_some() && p.saved.is_some())
+        {
+            ensure!(
+                !auth.grants.build && auth.grants.test,
+                "dedicated saved test grant required"
+            );
+        }
         self.check_mounts(std::iter::empty())?;
         // An unrelated unreaped/orphaned reservation remains durable and is
         // checked by the actual ledger below. A maintenance error does not
@@ -939,6 +953,18 @@ impl Flight {
     }
 }
 
+impl Grants {
+    // A dedicated saved project can only run the pinned pair. The worker
+    // checks the exact recipe and entry again before activating its ticket.
+    fn supervised(&self, project: &Project) -> bool {
+        if project.saved.is_some() {
+            self.test && !self.build
+        } else {
+            self.build
+        }
+    }
+}
+
 impl Broker {
     pub(super) fn begin_flight(
         &mut self,
@@ -947,13 +973,12 @@ impl Broker {
     ) -> Result<Option<(Flight, Project)>> {
         let auth = self.authorization(session)?;
         let id = auth.project.clone();
-        let build = auth.grants.build;
         let p = self.projects.get(&id).context("project unavailable")?;
         let Some(pending) = &p.pending else {
             return Ok(None);
         };
         ensure!(
-            build
+            auth.grants.supervised(p)
                 && pending.session == session.id
                 && pending.rust.is_none()
                 && self
@@ -968,16 +993,16 @@ impl Broker {
         let key = pending.id.clone();
         let job = p.jobs.get(&key).context("missing queued job")?;
         let durable = p.durable.as_ref().context("missing journal")?;
+        let identity = &job.receipt.identity;
+        p.check_supervised_recipe(identity.recipe, Path::new(&identity.entry))?;
         ensure!(
             p.reservations.len() == 1
                 && p.reservations.contains_key(&key)
                 && p.editor.is_none()
-                && p.saved.is_none()
                 && job.receipt.status == Status::Queued
                 && job.worker.is_none()
                 && job.receipt.identity.project == id
-                && job.receipt.identity.job == key
-                && job.receipt.identity.recipe == Recipe::Build,
+                && job.receipt.identity.job == key,
             "unexpected supervised build selection"
         );
         let flight = Flight {
@@ -998,7 +1023,7 @@ impl Broker {
             compiler: p.compiler.clone(),
             pin: p.pin.clone(),
             reserved_compiler: p.reserved_compiler,
-            saved: None,
+            saved: p.saved.clone(),
             limits: p.limits,
             host_limits: p.host_limits.clone(),
             editor: None,

@@ -211,6 +211,11 @@ fn broker_coverage_needs_separate_operator_approval() -> Result<()> {
             assert!(provision().is_err());
             assert!(produce().is_err());
             assert!(run().is_err());
+            for saved in [false, true] {
+                assert_eq!(dispatch_granted("operator-sealed-cli", saved), !saved);
+                assert_eq!(dispatch_granted("operator-sealed-cli-saved", saved), saved);
+                assert!(!dispatch_granted("", saved));
+            }
             Ok(())
         }
         Ok(role) => {
@@ -236,11 +241,18 @@ fn broker_coverage_needs_separate_operator_approval() -> Result<()> {
     }
 }
 
+fn dispatch_granted(grant: &str, saved: bool) -> bool {
+    matches!(
+        (grant, saved),
+        ("operator-sealed-cli", false) | ("operator-sealed-cli-saved", true)
+    )
+}
+
 fn dispatch_controller() -> Result<()> {
     let parent = env::var("WATT_BROKER_PARENT")?;
+    let grant = env::var("WATT_BROKER_DISPATCH")?;
     ensure!(
-        env::var("WATT_BROKER_DISPATCH")? == "operator-sealed-cli"
-            && parent.parse::<u32>()? > 1
+        parent.parse::<u32>()? > 1
             && fs::read_to_string("/proc/self/status")?
                 .lines()
                 .any(|row| row
@@ -250,13 +262,18 @@ fn dispatch_controller() -> Result<()> {
     );
     let path = PathBuf::from(env::var("WATT_BROKER_CONFIG")?);
     ensure!(path.is_absolute(), "expected absolute dispatch config");
+    let policy = config(&path)?;
+    ensure!(
+        dispatch_granted(&grant, policy.saved_test.is_some()),
+        "dispatch grant does not match the project recipe"
+    );
     let worker = tool("WATT_BUILD_CLI")?;
     let gate = tool("WATT_GATE")?;
     ensure!(
         worker.path() == gate.path()
             && worker.digest() == gate.digest()
             && env::var("WATT_BUILD_CLI_SHA256")? == env::var("WATT_GATE_SHA256")?
-            && config(&path)?.compiler_sha256 == env::var("WATT_BUILD_CLI_SHA256")?,
+            && policy.compiler_sha256 == env::var("WATT_BUILD_CLI_SHA256")?,
         "dispatch requires the same reviewed gate and compiler"
     );
     std::println!("\nWATT_DISPATCH_START {}", std::process::id());

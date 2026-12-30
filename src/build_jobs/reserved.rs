@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Only an explicit operator grant for a cooperative sealed build may
+/// Only an explicit operator grant for a cooperative sealed job may
 /// replace the physical cap. Leave the entire ledger budget free over the
 /// floor, even if another worker has already spent some of its share.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -334,6 +334,10 @@ impl Policy {
         Ok(())
     }
 
+    pub(super) fn supervised(&self) -> bool {
+        self.retained.is_some()
+    }
+
     pub(super) fn retained_root(&self) -> Result<&Path> {
         let (root, pin, _) = self
             .retained
@@ -599,15 +603,16 @@ impl Policy {
         self.require_enforced()?;
         self.retained_root()?;
         self.check(project)?;
-        Ok(admission::Claim::isolated(
-            self.cpus.clone(),
-            self.memory,
-            self.disk,
-            &[(&project.compiler, &project.pin)],
+        self.dispatch_compiler(project)?;
+        // The journal binds the dedicated project's pair, including both
+        // digests. Never infer the read set from an untrusted ledger entry.
+        self.claim(
+            project,
+            project.saved.is_some(),
+            None,
             &project.storage.join(job),
             &self.recovery_profiles(job),
-        )?
-        .with_tasks(self.tasks)?)
+        )
     }
 
     pub(super) fn disk_bytes(&self) -> u64 {
@@ -638,6 +643,48 @@ impl Policy {
         Ok(())
     }
 
+    fn claim(
+        &self,
+        project: &Project,
+        saved: bool,
+        rust: Option<&super::compiler_features::BoundRust>,
+        work: &Path,
+        profiles: &Path,
+    ) -> Result<admission::Claim> {
+        let suite = project.root.join(super::snapshot::SUITE);
+        let target = project.root.join(super::snapshot::TARGET);
+        let mut sealed = vec![(project.compiler.as_path(), project.pin.as_str())];
+        if saved {
+            let pair = project.saved.as_ref().context("missing saved test grant")?;
+            if self.retained.is_some() {
+                // Require recovery-compatible permissions before submission.
+                // The direct quota adapter retains its read-only contract.
+                admission::sealed_input(&suite, &pair.pins[0], false)?;
+                admission::sealed_input(&target, &pair.pins[1], false)?;
+            }
+            sealed.push((&suite, &pair.pins[0]));
+            sealed.push((&target, &pair.pins[1]));
+        }
+        if let Some(program) = rust {
+            // Reserve the launcher, two pipe readers, libtest and its single
+            // test thread. Tasks are accounted alongside the WATT workers.
+            ensure!(
+                self.enforce && self.tasks >= 5 && !saved,
+                "insufficient compiler worker reservation"
+            );
+            sealed.extend(program.claims());
+        }
+        Ok(admission::Claim::isolated(
+            self.cpus.clone(),
+            self.memory,
+            self.disk,
+            &sealed,
+            work,
+            profiles,
+        )?
+        .with_tasks(self.tasks)?)
+    }
+
     pub(super) fn prepare(
         &self,
         project: &Project,
@@ -656,40 +703,19 @@ impl Policy {
             Some(StorageGrant::TrustedCooperative { .. })
         ) {
             ensure!(
-                project.durable.is_some() && self.retained.is_some() && !saved && rust.is_none(),
-                "cooperative storage requires a durable supervised source build"
+                project.durable.is_some()
+                    && self.retained.is_some()
+                    && rust.is_none()
+                    && saved == project.saved.is_some()
+                    && (!saved || self.enforce && project.editor.is_none()),
+                "cooperative storage requires a durable supervised build or sealed saved test"
             );
         }
         let profiles = self.profile_root.join(name);
         DirBuilder::new().mode(0o700).create(&profiles)?;
         let mut profile_guard = Scratch(profiles.clone());
         let audit_dir = admission::pin_path(&profiles)?;
-        let suite = project.root.join(super::snapshot::SUITE);
-        let target = project.root.join(super::snapshot::TARGET);
-        let mut sealed = vec![(project.compiler.as_path(), project.pin.as_str())];
-        if saved {
-            let pair = project.saved.as_ref().context("missing saved test grant")?;
-            sealed.push((&suite, &pair.pins[0]));
-            sealed.push((&target, &pair.pins[1]));
-        }
-        if let Some(program) = rust {
-            // Reserve the launcher, two pipe readers, libtest and its single
-            // test thread. Tasks are accounted alongside the WATT workers.
-            ensure!(
-                self.enforce && self.tasks >= 5 && !saved,
-                "insufficient compiler worker reservation"
-            );
-            sealed.extend(program.claims());
-        }
-        let claim = admission::Claim::isolated(
-            self.cpus.clone(),
-            self.memory,
-            self.disk,
-            &sealed,
-            &scratch.0,
-            &profiles,
-        )?
-        .with_tasks(self.tasks)?;
+        let claim = self.claim(project, saved, rust, &scratch.0, &profiles)?;
         // Metadata/seal checks precede the digest read; the reviewed exact
         // immutable toolchain is also rechecked before and after execution.
         ensure!(

@@ -1264,6 +1264,169 @@ fn journal_binding_tracks_both_sealed_saved_modules() -> Result<()> {
 }
 
 #[test]
+fn saved_recovery_requires_the_original_ordered_pair_through_settlement() -> Result<()> {
+    use crate::build_jobs::snapshot::{SavedPair, SUITE, TARGET};
+
+    let f = Fixture::new()?;
+    let mut p = f.project("saved")?;
+    let suite = p.root.join(SUITE);
+    let target = p.root.join(TARGET);
+    for (path, code) in [(&suite, "(module)"), (&target, "(module (func))")] {
+        fs::write(path, wat::parse_str(code)?)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+    }
+    let pins = [digest(&suite)?, digest(&target)?];
+    p.saved = Some(Arc::new(SavedPair::open(
+        &p.root,
+        pins.clone(),
+        p.limits.input_bytes,
+    )?));
+    let allowed = rustix::thread::sched_getaffinity(None)?;
+    let cpu = (0..rustix::thread::CpuSet::MAX_CPU)
+        .find(|&n| allowed.is_set(n))
+        .context("test CPU")? as u32;
+    let mut capacity = available();
+    capacity.cpus = cpus(&[cpu]);
+    let ledger = f.root.0.join("saved-pool");
+    let pool = admission::Pool::initialize_new(
+        &ledger,
+        admission::Budget {
+            cpus: capacity.cpus.clone(),
+            memory: capacity.memory,
+            disk: capacity.disk,
+            tasks: capacity.tasks,
+            jobs: 1,
+        },
+    )?;
+    let store = f.root.0.join("products");
+    DirBuilder::new().mode(0o700).create(&store)?;
+    let policy = Policy::new(
+        pool.clone(),
+        capacity.cpus.clone(),
+        40,
+        40,
+        f.profiles.clone(),
+    )?
+    .tasks(4)
+    .enforce()?
+    .retained_products(store.clone())?;
+    let owner = policy.journal_binding(&p)?;
+    pool.bind_store(&store, owner, 0)?;
+    let retention = || admission::Retention {
+        root: &store,
+        owner,
+        previous: 0,
+        additional: 0,
+    };
+    let work = p.storage.join("saved-job");
+    let profiles = policy.recovery_profiles("saved-job");
+    let prepare = |project: &Project| -> Result<_> {
+        DirBuilder::new().mode(0o700).create(&work)?;
+        policy.prepare(project, "saved-job", Scratch(work.clone()), true, None)
+    };
+    // Read-only alone is not enough for a supervised pair.
+    let before = fs::read(ledger.join("ledger"))?;
+    for module in [&suite, &target] {
+        fs::set_permissions(module, fs::Permissions::from_mode(0o500))?;
+        assert_eq!(
+            prepare(&p).err().unwrap().to_string(),
+            "expected private, single-link sealed input"
+        );
+        assert_eq!(fs::read(ledger.join("ledger"))?, before);
+        assert!(!work.try_exists()? && !profiles.try_exists()?);
+        fs::set_permissions(module, fs::Permissions::from_mode(0o400))?;
+    }
+    // Reopen after chmod instead of depending on filesystem time granularity.
+    p.saved = Some(Arc::new(SavedPair::open(
+        &p.root,
+        pins.clone(),
+        p.limits.input_bytes,
+    )?));
+    let mut reservation = prepare(&p)?;
+    let ticket = reservation.journal_ticket()?;
+    assert!(reservation.start(&capacity)?);
+    let claim = policy.recovery_claim(&p, "saved-job")?;
+    let make = |inputs: &[(&Path, &str)]| {
+        admission::Claim::isolated(capacity.cpus.clone(), 40, 40, inputs, &work, &profiles)?
+            .with_tasks(4)
+    };
+    let compiler = (p.compiler.as_path(), p.pin.as_str());
+    let first = (suite.as_path(), pins[0].as_str());
+    let second = (target.as_path(), pins[1].as_str());
+    assert_eq!(claim, make(&[compiler, first, second])?);
+    pool.confirm_active(ticket, &claim)?;
+    assert!(pool.confirm_active(ticket, &make(&[compiler])?).is_err());
+    let before = fs::read(ledger.join("ledger"))?;
+    for module in [&suite, &target] {
+        let original = module.with_extension("original");
+        fs::rename(module, &original)?;
+        fs::copy(&original, module)?;
+        assert!(policy.confirm_build_claim(&p, "saved-job", ticket).is_err());
+        fs::rename(original, module)?;
+
+        // Change only a permission bit after the hashes are verified.
+        // The active lease and both private directories must survive.
+        let error = pool
+            .settle_loss(ticket, &claim, retention(), |verify| {
+                verify()?;
+                fs::set_permissions(module, fs::Permissions::from_mode(0o500))?;
+                verify()?;
+                Err(std::io::Error::other("accepted changed module"))
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "recovery module changed during verification"
+        );
+        fs::set_permissions(module, fs::Permissions::from_mode(0o400))?;
+        assert_eq!(fs::read(ledger.join("ledger"))?, before);
+        pool.confirm_active(ticket, &claim)?;
+    }
+    reservation.settle()?;
+    // Even a matching active ledger entry cannot authorize a different
+    // read set. The other target has the same basename and identical bytes.
+    DirBuilder::new().mode(0o700).create(&profiles)?;
+    let outside = f.root.0.join(TARGET);
+    fs::copy(&target, &outside)?;
+    let other_target = (outside.as_path(), pins[1].as_str());
+    for (inputs, reason) in [
+        (
+            vec![compiler, second, first],
+            "expected one recovered build compiler",
+        ),
+        (
+            vec![compiler, first, other_target],
+            "expected one recovered build compiler",
+        ),
+        (
+            vec![compiler, first, second, other_target],
+            "expected one recovered build compiler",
+        ),
+        (
+            vec![compiler, first, (target.as_path(), pins[0].as_str())],
+            "different recovery module",
+        ),
+    ] {
+        let other = make(&inputs)?;
+        let token = pool.submit(other.clone())?;
+        let mut lease = pool
+            .try_start(token, &capacity)?
+            .context("missing active job")?;
+        let before = fs::read(ledger.join("ledger"))?;
+        let error = pool
+            .settle_loss(token.journal_digest(), &other, retention(), |_| {
+                Err(std::io::Error::other("accepted mismatched claim"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), reason);
+        assert_eq!(fs::read(ledger.join("ledger"))?, before);
+        pool.confirm_active(token.journal_digest(), &other)?;
+        lease.release()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn queued_rust_job_cannot_claim_profiles_before_the_worker_runs() -> Result<()> {
     use crate::build_jobs::{
         compiler_features as feature, profile_manifest::Completion, AdmissionMode, Input,
@@ -1336,6 +1499,61 @@ fn queued_rust_job_cannot_claim_profiles_before_the_worker_runs() -> Result<()> 
         tasks: 5,
         jobs: 1,
     };
+    // A registered compiler target is valid in a queued local reservation,
+    // but the supervised gate accepts only its sealed service recipes.
+    {
+        use crate::build_jobs::journal;
+        let mut blocked = Project::open_reserved(
+            p.id.clone(),
+            p.root.clone(),
+            p.storage.clone(),
+            p.output.clone(),
+            p.limits,
+            f.compiler.clone(),
+            &digest(&f.compiler)?,
+        )?;
+        let ledger = f.root.0.join("denied-pool");
+        let products = f.root.0.join("denied-products");
+        let history = f.root.0.join("denied-journal");
+        for dir in [&products, &history] {
+            DirBuilder::new().mode(0o700).create(dir)?;
+        }
+        let denied = Policy::new(
+            admission::Pool::initialize_new(&ledger, budget.clone())?,
+            cpus(&[cpu]),
+            1 << 20,
+            1 << 20,
+            f.profiles.clone(),
+        )?
+        .tasks(5)
+        .enforce()?
+        .retained_products(products)?;
+        let store = journal::Journal::initialize(
+            &history,
+            denied.journal_binding(&blocked)?,
+            journal::Budget {
+                bytes: 16384,
+                jobs: 8,
+            },
+        )?;
+        blocked.attach_durable_queue(&denied, store)?;
+        let before = fs::read(ledger.join("ledger"))?;
+        let records = fs::read(history.join("journal"))?;
+        let error = blocked
+            .submit_inner(
+                Recipe::Test,
+                Input::Rust(target.clone(), &id),
+                None,
+                Some((&denied, AdmissionMode::Queue(1))),
+                crate::build_jobs::tests::check_submission_reply,
+            )
+            .err()
+            .context("unexpected supervised compiler admission")?;
+        assert_eq!(error.to_string(), "compiler tests require queued admission");
+        assert!(blocked.jobs.is_empty() && blocked.reservations.is_empty());
+        assert_eq!(fs::read(ledger.join("ledger"))?, before);
+        assert_eq!(fs::read(history.join("journal"))?, records);
+    }
     let pool = admission::Pool::initialize_new(&f.root.0.join("rust-pool"), budget)?;
     let policy = Policy::new(pool, cpus(&[cpu]), 1 << 20, 1 << 20, f.profiles.clone())?
         .tasks(5)

@@ -1,10 +1,11 @@
-//! Operator-selected durable local source builds. No client can create or
+//! Operator-selected durable source builds or sealed saved tests. No client can create or
 //! reopen a journal, choose a tool or authorize a different generation.
 use super::*;
 use crate::build_jobs::{
-    broker::Flight, generation_supervisor as manager, journal, local::Connection, Identity,
+    broker::Flight, generation_supervisor as manager, journal, local::Connection, Identity, Recipe,
     SupervisedBuild,
 };
+use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -54,6 +55,9 @@ pub(super) struct Settings {
     control_ms: u64,
     stop_ms: u64,
     trust: String,
+    // Omit the old default from the binding so existing journals reopen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shared_host_affinity: bool,
 }
 
 pub(super) fn settings<'de, D: Deserializer<'de>>(
@@ -63,19 +67,30 @@ pub(super) fn settings<'de, D: Deserializer<'de>>(
 }
 
 impl Settings {
+    // Reopening a saved journal needs the original pair for its binding,
+    // even when the new session cannot dispatch work.
+    pub(super) fn read_only_open(&self, grants: &Permissions) -> bool {
+        self.action == "open"
+            && grants.read
+            && !grants.pull
+            && !grants.build
+            && !grants.test
+            && !grants.cancel
+    }
+
     fn limits(&self, config: &Config) -> Result<manager::Limits> {
         let grants = &config.grants;
         ensure!(
             self.trust == "cooperative-user-manager"
                 && matches!(self.action.as_str(), "initialize" | "open")
                 && config.immutable_source
-                && config.saved_test.is_none()
-                && !grants.test
                 && !grants.pull
                 && grants.read
-                && grants.build == grants.cancel
-                && (grants.build || self.action == "open"),
-            "expected explicit supervised source-build or read-only restart authority"
+                && (self.read_only_open(grants)
+                    || (grants.cancel
+                        && grants.build != grants.test
+                        && grants.test == config.saved_test.is_some())),
+            "expected explicit supervised source-build, saved-test or read-only restart authority"
         );
         let time = config.limits.time_ms;
         // The single GO frame carries the remaining runtime in nanoseconds.
@@ -86,6 +101,12 @@ impl Settings {
         );
         let worker = &config.admission.worker;
         let cpus = cpus(&worker.cpus)?;
+        if self.shared_host_affinity {
+            ensure!(
+                cpus.is_subset(&super::cpus(&config.admission.budget.cpus)?),
+                "supervised worker outside shared host CPU budget"
+            );
+        }
         ensure!(
             self.stop_ms > 0
                 && self.stop_ms <= time
@@ -257,6 +278,8 @@ impl<'a> Authority<'a> {
 
 struct Controller<'a> {
     config: &'a Config,
+    // Share the original inode pins with the broker for every authorization.
+    saved: Option<std::sync::Arc<snapshot::SavedPair>>,
     authority: Authority<'a>,
     policy: Policy,
     budget: Budget,
@@ -266,14 +289,84 @@ struct Controller<'a> {
     socket: Connection,
 }
 
+fn check_affinity(expected: &BTreeSet<u32>) -> Result<()> {
+    let affinity = sched_getaffinity(None)?;
+    let actual = (0..CpuSet::MAX_CPU)
+        .filter(|&cpu| affinity.is_set(cpu))
+        .map(u32::try_from)
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+    ensure!(
+        actual == *expected,
+        "service affinity differs from the supervised reservation"
+    );
+    Ok(())
+}
+
+// Keep the full set only for admission, where the ledger also accounts
+// for active claims from other services. Never enlarge an inherited mask.
+fn bind_attempt(worker: &[u32], budget: &Budget) -> Result<()> {
+    check_affinity(&budget.cpus)?;
+    let expected = cpus(worker)?;
+    ensure!(expected.is_subset(&budget.cpus), "worker CPU grant changed");
+    let mut mask = CpuSet::new();
+    for &cpu in &expected {
+        mask.set(cpu as usize);
+    }
+    sched_setaffinity(None, &mask)?;
+    check_affinity(&expected)
+}
+
+fn shared(config: &Config) -> bool {
+    config
+        .durable
+        .as_ref()
+        .is_some_and(|s| s.shared_host_affinity)
+}
+
+fn observe_checked(
+    config: &Config,
+    budget: &Budget,
+    expected: &BTreeSet<u32>,
+) -> Result<Available> {
+    check_affinity(expected)?;
+    let available = config.admission.host.available(budget, &config.scratch)?;
+    check_affinity(expected)?;
+    Ok(available)
+}
+
 // A read-only restart has no job to dispatch. It may inspect retained
 // evidence even when a fresh execution would consume protected headroom.
 fn dispatch_capacity(config: &Config, budget: &Budget) -> Result<Option<Available>> {
-    config
-        .grants
-        .build
-        .then(|| config.admission.host.available(budget, &config.scratch))
+    (config.grants.build || config.grants.test)
+        .then(|| {
+            if shared(config) {
+                observe_checked(config, budget, &budget.cpus)
+            } else {
+                config.admission.host.available(budget, &config.scratch)
+            }
+        })
         .transpose()
+}
+
+fn authorized_input(
+    config: &Config,
+    saved: Option<&snapshot::SavedPair>,
+    recipe: Recipe,
+    entry: &str,
+    limits: Limits,
+) -> Result<snapshot::Snapshot> {
+    match (recipe, saved) {
+        (Recipe::Build, None) if config.grants.build => snapshot::capture(
+            &config.source,
+            Path::new(entry),
+            limits.files,
+            limits.input_bytes,
+        ),
+        (Recipe::Test, Some(pair)) if config.grants.test && entry == snapshot::SUITE => {
+            pair.capture()
+        }
+        _ => anyhow::bail!("supervised build identity changed"),
+    }
 }
 
 impl Controller<'_> {
@@ -285,15 +378,15 @@ impl Controller<'_> {
         self.authority.check()?;
         self.socket.check()?;
         ensure!(
-            self.config.grants.build
-                && serde_json::to_vec(identity)? == serde_json::to_vec(&flight.identity)?,
+            serde_json::to_vec(identity)? == serde_json::to_vec(&flight.identity)?,
             "supervised build identity changed"
         );
-        let input = snapshot::capture(
-            &self.config.source,
-            Path::new(&identity.entry),
-            identity.limits.files,
-            identity.limits.input_bytes,
+        let input = authorized_input(
+            self.config,
+            self.saved.as_deref(),
+            identity.recipe,
+            &identity.entry,
+            identity.limits,
         )?;
         ensure!(
             input.entry == identity.entry && input.digest == identity.snapshot,
@@ -301,7 +394,17 @@ impl Controller<'_> {
         );
         // Policy checks the service limits and quota. Recheck free space
         // for cooperative storage without touching the locked journal.
-        self.observe()?;
+        if shared(self.config) {
+            // This thread is already pinned for the gate. Its local sample
+            // must never replace the full admission sample in the ledger.
+            observe_checked(
+                self.config,
+                &self.budget,
+                &cpus(&self.config.admission.worker.cpus)?,
+            )?;
+        } else {
+            self.observe()?;
+        }
         self.confirm_supervisor(flight, pipe)
     }
 
@@ -319,6 +422,11 @@ impl Controller<'_> {
 
     fn attempt(&self, worker: &mut Project, flight: &Flight, mut pipe: File) -> Result<bool> {
         let available = self.observe()?;
+        if shared(self.config) {
+            // poll owns the listening thread. Only this disposable scoped
+            // thread and its generation inherit the worker's narrower mask.
+            bind_attempt(&self.config.admission.worker.cpus, &self.budget)?;
+        }
         let mut grant = |identity: &Identity| self.authorize(flight, identity, &mut pipe);
         let mut run = SupervisedBuild {
             policy: &self.policy,
@@ -516,18 +624,15 @@ fn open_worker(
 ) -> Result<manager::Tool> {
     config.paths(path, compiler)?;
     settings.separate(config, path, compiler)?;
-    // A generation inherits this exact affinity. Decline an impossible
-    // service before a client can leave a ticket in its journal.
-    let affinity = rustix::thread::sched_getaffinity(None)?;
-    let actual = (0..rustix::thread::CpuSet::MAX_CPU)
-        .filter(|&cpu| affinity.is_set(cpu))
-        .map(u32::try_from)
-        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-    ensure!(
-        actual == cpus(&config.admission.worker.cpus)?,
-        "service affinity differs from the supervised reservation"
-    );
-    if config.grants.build {
+    // Shared controllers must inherit the complete authorized host view.
+    // The default still requires the worker's exact affinity at startup.
+    let expected = if settings.shared_host_affinity {
+        &config.admission.budget.cpus
+    } else {
+        &config.admission.worker.cpus
+    };
+    check_affinity(&cpus(expected)?)?;
+    if config.grants.build || config.grants.test {
         crate::build_jobs::admission::sealed_input(compiler, &config.compiler_sha256, true)?;
     }
     Ok(manager::Tool::open(
@@ -568,7 +673,7 @@ fn run_controller(
     let profiles = claim_scratch(&config.profiles)?;
     let ctl = settings.systemctl.open()?;
     let launcher = settings.systemd_run.open()?;
-    let manager = if config.grants.build {
+    let manager = if config.grants.build || config.grants.test {
         Some(authority.connect_manager(settings, ctl, launcher)?)
     } else {
         None
@@ -581,10 +686,12 @@ fn run_controller(
     let policy = settings.products_policy(policy)?;
     settings.attach(&mut project, &policy)?;
     let mut broker = Broker::new(1, 1)?;
+    let saved = project.saved.clone();
     let session = session(&mut broker, config, project)?;
     let mut endpoint = Endpoint::bind(&config.socket, config.settings())?;
     let controller = Controller {
         config,
+        saved,
         authority,
         policy,
         budget,

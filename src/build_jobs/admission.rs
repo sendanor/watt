@@ -393,6 +393,41 @@ impl Resource {
         Ok((fd, metadata))
     }
 
+    fn pin_recovery_read(&self, compiler: bool) -> Result<(File, fs::Metadata)> {
+        use sha2::{Digest, Sha256};
+
+        let Mode::Read(pin) = &self.mode else {
+            return Err(invalid("missing sealed recovery compiler"));
+        };
+        let (fd, metadata) = if compiler {
+            self.recovery_input(pin)?
+        } else {
+            let fd = sealed_input(&self.path, pin, false)?;
+            let metadata = fd.metadata()?;
+            check(id(&metadata) == self.identity, "recovery module changed")?;
+            (fd, metadata)
+        };
+        let mut hash = Sha256::new();
+        let mut input = File::open(descriptor(&fd))?;
+        let mut buffer = [0; 65536];
+        loop {
+            let size = input.read(&mut buffer)?;
+            if size == 0 {
+                break;
+            }
+            hash.update(&buffer[..size]);
+        }
+        check(
+            format!("{:x}", hash.finalize()) == *pin,
+            if compiler {
+                "different recovery compiler"
+            } else {
+                "different recovery module"
+            },
+        )?;
+        Ok((fd, metadata))
+    }
+
     fn check_mode(meta: &fs::Metadata, mode: &Mode) -> Result<()> {
         let owner = uid()?;
         match mode {
@@ -523,6 +558,21 @@ impl Claim {
         };
         claim.validate()?;
         Ok(claim)
+    }
+    fn recovery_resources(&self) -> Result<(&[Resource], &Resource, &Resource)> {
+        // The standalone supervisor also uses this module without the
+        // snapshot adapter. Only accept its two fixed sibling basenames,
+        // in ledger order, never an arbitrary set of additional reads.
+        match self.resources.as_slice() {
+            [compiler, work, profiles] => Ok((std::slice::from_ref(compiler), work, profiles)),
+            [_, suite, target, work, profiles]
+                if suite.path.ends_with("suite.wasm")
+                    && suite.path.with_file_name("target.wasm") == target.path =>
+            {
+                Ok((&self.resources[..3], work, profiles))
+            }
+            _ => Err(invalid("expected one recovered build compiler")),
+        }
     }
     fn validate(&self) -> Result<()> {
         check(
@@ -1163,31 +1213,12 @@ impl Pool {
         publish: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<super::journal::LossProof>,
     ) -> Result<()> {
         self.confirm_active(ticket, claim)?;
-        // Read the sealed compiler outside the ledger gate. Keep this inode
-        // pinned until settlement and reject even metadata drift while held.
-        let [compiler, work, profiles] = claim.resources.as_slice() else {
-            return Err(invalid("expected one recovered build compiler"));
-        };
-        let Mode::Read(pin) = &compiler.mode else {
-            return Err(invalid("missing sealed recovery compiler"));
-        };
-        let (fd, metadata) = compiler.recovery_input(pin)?;
-        {
-            use sha2::{Digest, Sha256};
-            let mut hash = Sha256::new();
-            let mut input = File::open(descriptor(&fd))?;
-            let mut buffer = [0; 65536];
-            loop {
-                let size = input.read(&mut buffer)?;
-                if size == 0 {
-                    break;
-                }
-                hash.update(&buffer[..size]);
-            }
-            check(
-                format!("{:x}", hash.finalize()) == *pin,
-                "different recovery compiler",
-            )?;
+        // Hash outside the ledger gate. Hold every input inode until
+        // settlement, including both members of a sealed saved Test.
+        let (reads, work, profiles) = claim.recovery_resources()?;
+        let mut inputs = Vec::with_capacity(reads.len());
+        for (index, resource) in reads.iter().enumerate() {
+            inputs.push(resource.pin_recovery_read(index == 0)?);
         }
         self.transaction(|ledger| {
             let number = self.recovery_ticket(ledger, ticket, claim)?;
@@ -1206,17 +1237,23 @@ impl Pool {
                     "ledger changed during recovery",
                 )?;
                 claim.verify(self, &self.mount_view()?)?;
-                let current = fd.metadata()?;
-                check(
-                    same_meta(&current, &metadata)
-                        && current.len() == metadata.len()
-                        && current.nlink() == 1
-                        && current.ctime() == metadata.ctime()
-                        && current.ctime_nsec() == metadata.ctime_nsec()
-                        && current.mtime() == metadata.mtime()
-                        && current.mtime_nsec() == metadata.mtime_nsec(),
-                    "recovery compiler changed during verification",
-                )?;
+                for (index, (fd, metadata)) in inputs.iter().enumerate() {
+                    let current = fd.metadata()?;
+                    check(
+                        same_meta(&current, metadata)
+                            && current.len() == metadata.len()
+                            && current.nlink() == 1
+                            && current.ctime() == metadata.ctime()
+                            && current.ctime_nsec() == metadata.ctime_nsec()
+                            && current.mtime() == metadata.mtime()
+                            && current.mtime_nsec() == metadata.mtime_nsec(),
+                        if index == 0 {
+                            "recovery compiler changed during verification"
+                        } else {
+                            "recovery module changed during verification"
+                        },
+                    )?;
+                }
                 for resource in [work, profiles] {
                     let dir = File::open(descriptor(&pin_path(&resource.path)?))?;
                     check(

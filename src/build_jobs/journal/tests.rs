@@ -649,6 +649,23 @@ fn restored_build_requires_sealed_bytes_and_new_reader_grant() -> anyhow::Result
 }
 
 #[test]
+fn saved_test_reopens_only_exact_retained_reports() {
+    for case in [
+        WorkerCase::SavedComplete,
+        WorkerCase::SavedIncomplete,
+        WorkerCase::SavedWrongAbi,
+        WorkerCase::SavedWrongAdapter,
+    ] {
+        restore_worker_case(case).expect("check a sealed saved-test report on restart");
+    }
+}
+
+#[test]
+fn archived_saved_test_loss_releases_the_five_resource_claim_once() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::SavedLost)
+}
+
+#[test]
 fn active_cancellation_reopens_without_products_only_after_verified_retirement(
 ) -> anyhow::Result<()> {
     restore_worker_case(WorkerCase::Cancelled)
@@ -698,6 +715,11 @@ fn supervised_dispatch_requires_the_recoverable_private_compiler() -> anyhow::Re
 
 #[derive(Clone, Copy, PartialEq)]
 enum WorkerCase {
+    SavedComplete,
+    SavedIncomplete,
+    SavedWrongAbi,
+    SavedWrongAdapter,
+    SavedLost,
     PendingCancel,
     PublishCancellation,
     LateProfile,
@@ -731,9 +753,18 @@ fn terminal_bytes_mut(state: &mut State) -> Option<&mut [u8]> {
 }
 
 fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
+    let saved_test = matches!(
+        case,
+        WorkerCase::SavedComplete
+            | WorkerCase::SavedIncomplete
+            | WorkerCase::SavedWrongAbi
+            | WorkerCase::SavedWrongAdapter
+            | WorkerCase::SavedLost
+    );
     let loss = matches!(
         case,
         WorkerCase::Lost
+            | WorkerCase::SavedLost
             | WorkerCase::Withdrawn
             | WorkerCase::Drift
             | WorkerCase::JournalDrift
@@ -746,8 +777,8 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     use crate::build_jobs::{
         admission,
         broker::{Broker, Grants, Request, Response},
-        reserved, retained_products, Identity as JobIdentity, Limits, Product, Project, Receipt,
-        Recipe, Status,
+        reserved, retained_products, snapshot, Identity as JobIdentity, Limits, Product, Project,
+        Receipt, Recipe, Status,
     };
     use std::time::Duration;
     let scratch = Scratch::new()?;
@@ -764,14 +795,33 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     let storage = make("storage")?;
     let output = make("output")?;
     let journal_root = make("journal")?;
-    let new_project = || {
-        Project::open_reserved(
+    let suite = source.join(snapshot::SUITE);
+    let target = source.join(snapshot::TARGET);
+    let pins = saved_test.then(|| {
+        let suite_wat = if case == WorkerCase::SavedWrongAbi {
+            r#"(module (func (export "test_z") (result i64) i64.const 1))"#
+        } else {
+            r#"(module
+                (import "target" "probe" (func $probe (result i32)))
+                (func (export "test_z") (result i32) call $probe)
+                (func (export "test_a") (result i32) call $probe))"#
+        };
+        let target_wat = r#"(module (func (export "probe") (result i32) i32.const 1))"#;
+        [(&suite, suite_wat), (&target, target_wat)].map(|(path, wat)| {
+            let bytes = wat::parse_str(wat).expect("valid Wasm fixture");
+            fs::write(path, &bytes).expect("write the original saved input");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400)).expect("seal saved input");
+            format!("{:x}", Sha256::digest(bytes))
+        })
+    });
+    let new_project = || -> Project {
+        let mut project = Project::open_reserved(
             "restore".into(),
             source.clone(),
             storage.clone(),
             output.clone(),
             Limits {
-                files: 1,
+                files: if saved_test { 2 } else { 1 },
                 input_bytes: 4096,
                 output_bytes: 4096,
                 jobs: if loss { 2 } else { 1 },
@@ -780,6 +830,14 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             compiler.clone(),
             &pin,
         )
+        .expect("open the sealed project fixture");
+        if let Some(pins) = &pins {
+            // Reopen both sealed files independently of the original project.
+            let pair = snapshot::SavedPair::open(&source, pins.clone(), project.limits.input_bytes)
+                .expect("reopen the two reviewed modules");
+            project.saved = Some(Arc::new(pair));
+        }
+        project
     };
     let allowed = rustix::thread::sched_getaffinity(None)?;
     let cpu = (0..rustix::thread::CpuSet::MAX_CPU)
@@ -814,12 +872,12 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     assert!(make_policy()?.retained_products(products.clone()).is_err());
     assert!(make_policy()?.retained_products(profiles.clone()).is_err());
     assert!(policy.journal_separate(&products).is_err());
-    let project = new_project()?;
+    let project = new_project();
     if case == WorkerCase::CompilerMode {
         let ledger = scratch.0.join("ledger/ledger");
         let before = fs::read(&ledger)?;
         fs::set_permissions(&compiler, fs::Permissions::from_mode(0o555))?;
-        let shared = new_project()?;
+        let shared = new_project();
         let error = policy
             .prepare(
                 &shared,
@@ -884,7 +942,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         assert!(pending.reservations.is_empty());
         assert_ne!(fs::read(&ledger)?, before);
         drop(pending);
-        let mut reader = new_project()?;
+        let mut reader = new_project();
         reader.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
         reader.restore_durable_history(&policy)?;
         assert_eq!(reader.result(id)?.status, Status::Cancelled);
@@ -895,10 +953,24 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         version: 1,
         project: project.id.clone(),
         job: "saved".into(),
-        recipe: Recipe::Build,
+        recipe: if saved_test {
+            Recipe::Test
+        } else {
+            Recipe::Build
+        },
         generation: journal.allocate_generation()?,
-        entry: "example.watt".into(),
-        snapshot: if loss {
+        entry: if saved_test {
+            snapshot::SUITE
+        } else {
+            "example.watt"
+        }
+        .into(),
+        snapshot: if saved_test {
+            project
+                .capture(Path::new(snapshot::SUITE))
+                .expect("capture the sealed pair")
+                .digest
+        } else if loss {
             fs::write(source.join("example.watt"), "(module)")?;
             project.capture(Path::new("example.watt"))?.digest
         } else {
@@ -1041,7 +1113,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         assert!(!reservation.profiles.try_exists()?);
         drop(reservation);
         drop(journal);
-        let mut reader = new_project()?;
+        let mut reader = new_project();
         reader.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
         reader.restore_durable_history(&policy)?;
         assert_eq!(
@@ -1051,11 +1123,18 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         assert!(reader.list("saved")?.is_empty());
         return Ok(());
     }
+    let mut reads = vec![(compiler.as_path(), pin.as_str())];
+    if let Some([suite_pin, target_pin]) = &pins {
+        reads.extend([
+            (suite.as_path(), suite_pin.as_str()),
+            (target.as_path(), target_pin.as_str()),
+        ]);
+    }
     let claim = admission::Claim::isolated(
         [cpu].into_iter().collect(),
         50,
         1 << 20,
-        &[(&compiler, &pin)],
+        &reads,
         &make(if loss { "storage/saved" } else { "work" })?,
         &make(if loss { "profiles/saved" } else { "raw" })?,
     )
@@ -1257,9 +1336,33 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         let artifact = make("products/receipt-saved")?;
         assert!(settle(&mut journal, &retired).is_err());
         fs::remove_dir(artifact)?;
-        fs::write(source.join("example.watt"), "(module (func))")?;
-        assert!(settle(&mut journal, &retired).is_err());
-        fs::write(source.join("example.watt"), "(module)")?;
+        if saved_test {
+            assert_eq!(reads.len(), 3);
+            assert_eq!(
+                policy
+                    .recovery_claim(&project, "saved")
+                    .expect("recover the exact pair claim"),
+                claim
+            );
+            let compiler_only = admission::Claim::isolated(
+                [cpu].into_iter().collect(),
+                50,
+                1 << 20,
+                &reads[..1],
+                &work,
+                &raw,
+            )
+            .expect("construct a claim missing both saved inputs")
+            .with_tasks(4)
+            .expect("same task budget");
+            assert!(pool.confirm_active(ticket.ticket, &compiler_only).is_err());
+            pool.confirm_active(ticket.ticket, &claim)
+                .expect("the original ticket is still held");
+        } else {
+            fs::write(source.join("example.watt"), "(module (func))")?;
+            assert!(settle(&mut journal, &retired).is_err());
+            fs::write(source.join("example.watt"), "(module)")?;
+        }
         for (index, dir) in [&work, &raw].into_iter().enumerate() {
             let replaced = scratch.0.join("replaced");
             fs::rename(dir, &replaced)?;
@@ -1315,7 +1418,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             },
         );
         assert_eq!(approvals, 2);
-        if case != WorkerCase::Lost {
+        if !matches!(case, WorkerCase::Lost | WorkerCase::SavedLost) {
             assert!(result.is_err());
             let diagnostic = format!("{:#}", result.unwrap_err());
             if case == WorkerCase::LedgerDrift {
@@ -1344,6 +1447,15 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             return Ok(());
         }
         let failed = result?;
+        if saved_test {
+            assert_eq!(failed.identity.recipe, Recipe::Test);
+            assert_eq!(failed.identity.entry, snapshot::SUITE);
+            assert!(
+                matches!(&journal.records().expect("read recovered journal")[0].state,
+                State::WorkerLost { archive: recorded, evidence, .. }
+                    if recorded == &archive && evidence.captured.is_none())
+            );
+        }
         assert_eq!(failed.status, Status::Failed);
         assert_eq!(failed.exit_code, None);
         assert_eq!(failed.queued_for, None);
@@ -1361,7 +1473,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         let policy = make_policy()?
             .enforce()?
             .open_retained_products(products.clone())?;
-        let mut restored = new_project()?;
+        let mut restored = new_project();
         restored.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
         restored.restore_durable_history(&policy)?;
         assert_eq!(
@@ -1375,6 +1487,39 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         assert_eq!(fs::read(&ledger)?, released);
         let mut broker = Broker::new(1, 1)?;
         broker.register(restored)?;
+        if saved_test {
+            let session = broker
+                .authorize(
+                    "restore",
+                    Grants {
+                        build: false,
+                        test: false,
+                        read: true,
+                        cancel: false,
+                    },
+                )
+                .expect("read the recovered loss without an execution grant");
+            assert!(
+                matches!(broker.dispatch(&session, Request::List { job: "saved".into() })
+                .expect("list the loss"), Response::List { artifacts, .. } if artifacts.is_empty())
+            );
+            assert!(broker
+                .dispatch(
+                    &session,
+                    Request::Get {
+                        job: "saved".into(),
+                        artifact: "stdout".into(),
+                        offset: 0,
+                        length: 1,
+                    }
+                )
+                .is_err());
+            assert_eq!(
+                fs::read(&ledger).expect("read the released ledger"),
+                released
+            );
+            return Ok(());
+        }
         let session = broker
             .authorize(
                 "restore",
@@ -1449,7 +1594,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         let envelope = serde_json::to_vec(&(&cancelled, "supervised-cancel-v1", &leaf))?;
         let publication = journal.prepare_cancelled_stop("saved", &retired, envelope)?;
         journal.publish_retired(publication, || Ok(()))?;
-        let mut project = new_project()?;
+        let mut project = new_project();
         assert!(project
             .attach_durable_queue(&policy, journal)
             .unwrap_err()
@@ -1513,14 +1658,36 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         assert!(journal.commit(changed).is_err());
         return Ok(());
     }
-    let bytes = b"\0asm\x01\0\0\0";
-    let module = Product::new("module.wasm", "application/wasm", bytes.to_vec());
+    // The rejection fixtures are themselves sealed and fully checksummed.
+    // A plausible PASS line cannot replace the complete ordered inventory.
+    let (name, media, bytes, adapter): (_, _, &[u8], _) = if saved_test {
+        let report: &[u8] = if case == WorkerCase::SavedIncomplete {
+            b"PASS test_z (1)\n"
+        } else {
+            b"PASS test_z (1)\nPASS test_a (1)\n"
+        };
+        let adapter = if case == WorkerCase::SavedWrongAdapter {
+            "supervised-build-v1"
+        } else {
+            "supervised-saved-test-v1"
+        };
+        ("stdout", "application/octet-stream", report, adapter)
+    } else {
+        (
+            "module.wasm",
+            "application/wasm",
+            b"\0asm\x01\0\0\0",
+            "supervised-build-v1",
+        )
+    };
+    let product = Product::new(name, media, bytes.to_vec());
     let root = make("products/receipt-saved")?;
-    let manifest = [module.info().clone()];
-    let sealed = retained_products::seal(&root, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
+    let manifest = [product.info().clone()];
+    let data = [(manifest[0].clone(), bytes)];
+    let sealed = retained_products::seal(&root, &receipt, &data, bytes.len() as u64)?;
     let (dev, ino) = admission::checked_private_root(&root)?;
     let mount = admission::fd_mount_id(&admission::pin_path(&root)?)?;
-    let envelope = serde_json::to_vec(&(&receipt, &manifest, "supervised-build-v1", &leaf, 5u32))?;
+    let envelope = serde_json::to_vec(&(&receipt, &manifest, adapter, &leaf, 5u32))?;
     let mut next = journal.contents.clone();
     next.records.push(Record {
         job: "saved".into(),
@@ -1544,6 +1711,118 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             envelope,
         },
     });
+    if saved_test {
+        journal
+            .commit(next)
+            .expect("store the synthetic terminal evidence");
+        let charge = sealed
+            .retained_bytes(&root)
+            .expect("measure the saved report");
+        assert_eq!(
+            journal.retained_bytes().expect("read journal charge"),
+            charge
+        );
+        assert!(charge > bytes.len() as u64);
+        let update = admission::Retention {
+            root: &products,
+            owner: epoch,
+            previous: 0,
+            additional: charge,
+        };
+        lease
+            .with_retention(ticket.ticket, &claim, Some(update), || Ok(true))
+            .expect("transfer the active lease to the retained report");
+        drop(journal);
+        drop(policy);
+        let ledger = scratch.0.join("ledger/ledger");
+        let released = fs::read(&ledger).expect("capture settled ledger");
+        let policy = make_policy()
+            .expect("create reader policy")
+            .enforce()
+            .expect("enforce reader policy")
+            .open_retained_products(products.clone())
+            .expect("open the retained store");
+        let mut reader = new_project();
+        reader
+            .attach_durable_queue(
+                &policy,
+                Journal::open(&journal_root, epoch, LIMIT).expect("reopen journal"),
+            )
+            .expect("attach the retired saved-test ticket");
+        let restored = reader.restore_durable_history(&policy);
+        let refusal = match case {
+            WorkerCase::SavedIncomplete => Some("saved suite result mismatch"),
+            WorkerCase::SavedWrongAbi => Some("invalid saved suite test export"),
+            WorkerCase::SavedWrongAdapter => Some("supervised terminal envelope differs"),
+            _ => None,
+        };
+        if let Some(reason) = refusal {
+            assert_eq!(restored.unwrap_err().to_string(), reason);
+            assert!(reader.jobs.is_empty());
+        } else {
+            restored.expect("restore the ordered report");
+            assert!(reader.current.is_none() && reader.pending.is_none());
+            let mut broker = Broker::new(1, 1).expect("create reader broker");
+            broker
+                .register(reader)
+                .expect("register the restored reader");
+            let read = broker
+                .authorize(
+                    "restore",
+                    Grants {
+                        build: false,
+                        test: false,
+                        read: true,
+                        cancel: false,
+                    },
+                )
+                .expect("issue read-only grant");
+            let result = broker
+                .dispatch(
+                    &read,
+                    Request::Result {
+                        job: "saved".into(),
+                    },
+                )
+                .expect("read test receipt");
+            let expected = serde_json::to_vec(&receipt).expect("encode original receipt");
+            assert!(matches!(result, Response::Result { receipt: restored }
+                if restored.status == Status::Succeeded && restored.identity.recipe == Recipe::Test
+                && restored.identity.entry == snapshot::SUITE && restored.exit_code == Some(0)
+                && serde_json::to_vec(&restored).expect("encode restored receipt") == expected));
+            assert!(
+                matches!(broker.dispatch(&read, Request::List { job: "saved".into() })
+                .expect("list the sealed report"), Response::List { artifacts, .. } if artifacts == manifest)
+            );
+            let get = |artifact: &str| Request::Get {
+                job: "saved".into(),
+                artifact: artifact.into(),
+                offset: 0,
+                length: bytes.len() as u32,
+            };
+            assert!(
+                matches!(broker.dispatch(&read, get("stdout")).expect("read the sealed report"),
+                Response::Get { bytes: actual, .. } if actual == bytes)
+            );
+            assert!(broker.dispatch(&read, get("module.wasm")).is_err());
+            assert!(broker
+                .dispatch(
+                    &read,
+                    Request::Submit {
+                        recipe: Recipe::Test,
+                        entry: snapshot::SUITE.into(),
+                    }
+                )
+                .is_err());
+            broker.revoke(&read).expect("revoke read access");
+            assert!(broker.dispatch(&read, get("stdout")).is_err());
+        }
+        assert_eq!(
+            fs::read(&ledger).expect("read ledger after restore"),
+            released
+        );
+        return Ok(());
+    }
     for captured in [(6, 0), (5, 1)] {
         let mut changed = next.clone();
         if let State::WorkerTerminal {
@@ -1600,7 +1879,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     // A valid envelope cannot transfer an active worker receipt to a
     // policy which never enforced its placements.
     let weak = make_policy()?;
-    let mut unprotected = new_project()?;
+    let mut unprotected = new_project();
     let weak_binding = weak.journal_binding(&unprotected)?;
     let mut weak_journal = Journal::initialize(&make("weak")?, weak_binding, LIMIT)?;
     let mut saved = next.clone();
@@ -1616,7 +1895,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     // Both stages of a failed settlement prevent activation. Even after
     // a successful rename, an unsynced absence is not retirement proof.
     journal.commit(next.clone())?;
-    let mut blocked = new_project()?;
+    let mut blocked = new_project();
     assert!(blocked
         .attach_durable_queue(&policy, journal)
         .unwrap_err()
@@ -1670,7 +1949,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     let slot = envelope.windows(64).position(|w| w == [b'b'; 64]).unwrap();
     envelope[slot] = b'c';
     journal.commit(altered)?;
-    let mut wrong = new_project()?;
+    let mut wrong = new_project();
     wrong.attach_durable_queue(&policy, journal)?;
     assert!(wrong.restore_durable_history(&policy).is_err());
     assert!(wrong.jobs.is_empty());
@@ -1686,7 +1965,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         let original = scratch.0.join("original");
         fs::rename(dir, &original)?;
         fs::DirBuilder::new().mode(0o700).create(dir)?;
-        let mut changed = new_project()?;
+        let mut changed = new_project();
         assert!(changed
             .attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)
             .is_err());
@@ -1699,7 +1978,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     fs::rename(&root, &saved_root)?;
     let replacement = make("products/receipt-saved")?;
     retained_products::seal(&replacement, &receipt, &[(manifest[0].clone(), bytes)], 8)?;
-    let mut swapped = new_project()?;
+    let mut swapped = new_project();
     swapped.attach_durable_queue(&policy, reopen()?)?;
     assert!(swapped
         .restore_durable_history(&policy)
@@ -1721,7 +2000,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     assert_eq!(fs::read(&path)?, bytes);
     assert_ne!(fs::metadata(&path)?.ino(), fs::metadata(&original)?.ino());
     assert!(sealed.recheck_files(&root).is_err());
-    let mut swapped = new_project()?;
+    let mut swapped = new_project();
     swapped.attach_durable_queue(&policy, reopen()?)?;
     assert!(swapped
         .restore_durable_history(&policy)
@@ -1734,7 +2013,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     fs::rename(original, &path)?;
     sealed.recheck_files(&root)?;
 
-    let mut recovered = new_project()?;
+    let mut recovered = new_project();
     recovered.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
     recovered.restore_durable_history(&policy)?;
     assert!(recovered
@@ -1781,7 +2060,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     broker.revoke(&fresh)?;
     assert!(broker.dispatch(&fresh, get()).is_err());
     drop(broker);
-    let mut corrupt = new_project()?;
+    let mut corrupt = new_project();
     corrupt.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
     assert!(corrupt.restore_durable_history(&policy).is_err());
     assert!(corrupt.jobs.is_empty());

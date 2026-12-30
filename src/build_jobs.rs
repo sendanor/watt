@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -362,6 +362,11 @@ fn materialize(
         for chunk in bytes.chunks(8192) {
             check()?;
             f.write_all(chunk)?;
+        }
+        // Seal both private copies on their original descriptors. The gate
+        // checks the mode as well as the bytes before launching a saved test.
+        if snapshot.entry == snapshot::SUITE {
+            f.set_permissions(fs::Permissions::from_mode(0o400))?;
         }
     }
     check()
@@ -798,6 +803,13 @@ impl Project {
                 anyhow::bail!("durable jobs require queued reserved admission");
             };
             durable.check_policy(self, policy)?;
+            // A queue-only journal can still record never-started source
+            // tests. A supervised project must be dispatchable as submitted.
+            if self.saved.is_some() || policy.supervised() {
+                if let Input::Source(path) = &entry {
+                    self.check_supervised_recipe(recipe, path)?;
+                }
+            }
             durable.ready()?;
         }
         ensure!(
@@ -827,7 +839,8 @@ impl Project {
                 ensure!(
                     recipe == Recipe::Test
                         && self.reserved_compiler
-                        && matches!(admit, Some((_, AdmissionMode::Queue(_)))),
+                        && matches!(admit, Some((policy, AdmissionMode::Queue(_)))
+                            if self.durable.is_none() || (self.saved.is_none() && !policy.supervised())),
                     "compiler tests require queued admission"
                 );
                 let snapshot = target.snapshot(profile)?;
@@ -868,6 +881,11 @@ impl Project {
             Input::Source(_) => None,
             Input::Rust(target, profile) => Some(Box::new(target.bind(profile, &identity)?)),
         };
+        if saved && self.durable.is_some() {
+            // Validate the sealed inventory before issuing a durable ticket.
+            // The reaped worker must independently satisfy it at publication.
+            compiler_features::SavedFeature::prepare(&identity, &snapshot)?;
+        }
         check_reply(&identity)?;
         self.admit_submission(identity, local, snapshot, rust, saved, admit)
     }

@@ -1,12 +1,13 @@
 //! Opt-in host-only durable jobs. Regular maintenance never launches or
 //! reclaims a journaled worker. Only the authenticated host can choose the
-//! supervised build adapter, which requires a separate generation proof.
+//! supervised build or saved-test adapter for a generation.
 mod worker;
 use super::{journal, reserved, Artifact, Identity, Job, Project, Receipt, Recipe, Status};
 use anyhow::{ensure, Context, Result};
 use serde::{de::IgnoredAny, Deserialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
@@ -64,6 +65,17 @@ impl SavedInput {
             DurableQueue::binding(&identity, record.binding.ticket)? == record.binding,
             "historical submission identity differs"
         );
+        // A never-started record can also belong to a queue-only journal.
+        // Its caller checks the project kind against the restored policy.
+        if !matches!(record.state, journal::State::Terminal { .. }) {
+            project.check_supervised_recipe(identity.recipe, Path::new(&identity.entry))?;
+        }
+        if let Some(pair) = &project.saved {
+            ensure!(
+                pair.capture()?.digest == identity.snapshot,
+                "historical saved test differs from the authorized pair"
+            );
+        }
         Ok(identity)
     }
 }
@@ -292,6 +304,20 @@ impl DurableQueue {
 }
 
 impl Project {
+    // The operator binds one project kind to its journal. In particular,
+    // granting the saved pair never enables arbitrary source or Rust tests.
+    pub(in crate::build_jobs) fn check_supervised_recipe(
+        &self,
+        recipe: Recipe,
+        entry: &Path,
+    ) -> Result<()> {
+        ensure!(
+            self.saved.is_some() == (recipe == Recipe::Test) && worker::valid_entry(recipe, entry),
+            "unexpected supervised recipe or entry"
+        );
+        Ok(())
+    }
+
     /// Operator-only opt-in for the durable queue prerequisite. The journal
     /// must already have been explicitly provisioned/opened under this exact
     /// policy. A historical unresolved record prevents activation; it never
@@ -384,6 +410,34 @@ impl Project {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn check_wrong_history_recipe(&self, policy: &reserved::Policy, receipt: &Receipt) {
+        // Keep the original ticket and pair digest. Rebind the entire
+        // never-started record so only the project recipe is wrong.
+        let queue = self.durable.as_ref().expect("attached saved project");
+        let mut record = queue
+            .journal()
+            .expect("read the private journal")
+            .records()
+            .expect("read the cancelled ticket")[0]
+            .clone();
+        assert_eq!(record.job, receipt.identity.job);
+        assert!(self.history_item(policy, &record).is_ok());
+        let mut wrong = receipt.clone();
+        wrong.identity.recipe = Recipe::Build;
+        wrong.identity.entry = "short.watt".into();
+        record.binding = DurableQueue::binding(&wrong.identity, record.binding.ticket)
+            .expect("bind the replacement identity");
+        let (status, envelope) = DurableQueue::envelope(&wrong, record.binding)
+            .expect("serialize a valid never-started build");
+        record.state = journal::State::Terminal { status, envelope };
+        let error = self
+            .history_item(policy, &record)
+            .err()
+            .expect("reject a substituted recipe");
+        assert_eq!(error.to_string(), "unexpected supervised recipe or entry");
+    }
+
     fn history_item(&self, policy: &reserved::Policy, record: &journal::Record) -> Result<Job> {
         if matches!(
             record.state,
@@ -400,6 +454,12 @@ impl Project {
         let (saved, _, _, _): (SavedReceipt, IgnoredAny, IgnoredAny, IgnoredAny) =
             serde_json::from_slice(envelope).context("invalid historical receipt")?;
         let receipt = saved.restore(self, record)?;
+        if self.saved.is_some() || policy.supervised() {
+            self.check_supervised_recipe(
+                receipt.identity.recipe,
+                Path::new(&receipt.identity.entry),
+            )?;
+        }
         let (expected, bytes) = DurableQueue::envelope(&receipt, record.binding)?;
         ensure!(
             *status == expected && bytes == *envelope,

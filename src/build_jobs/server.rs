@@ -341,7 +341,12 @@ impl Config {
             return Ok(None);
         };
         ensure!(
-            self.immutable_source && self.grants.test,
+            self.immutable_source
+                && (self.grants.test
+                    || self
+                        .durable
+                        .as_ref()
+                        .is_some_and(|settings| settings.read_only_open(&self.grants))),
             "saved tests require immutable inputs and test access"
         );
         ensure!(self.limits.files >= 2, "saved test exceeds file limit");
@@ -349,6 +354,17 @@ impl Config {
             pair.suite == snapshot::SUITE && pair.target == snapshot::TARGET,
             "expected suite.wasm and target.wasm"
         );
+        if self.durable.is_some() {
+            // Both initialization and read-only reopen must be able to
+            // reconstruct the exact 0400 inputs required by lease recovery.
+            // Direct tests keep their existing read-only module contract.
+            for (name, pin) in [
+                (snapshot::SUITE, &pair.suite_sha256),
+                (snapshot::TARGET, &pair.target_sha256),
+            ] {
+                super::admission::sealed_input(&self.source.join(name), pin, false)?;
+            }
+        }
         snapshot::SavedPair::open(
             &self.source,
             [pair.suite_sha256.clone(), pair.target_sha256.clone()],

@@ -3065,7 +3065,7 @@ fn check_recorded_start(cancel_before_write: bool) -> Result<()> {
     let ticket = fs::read(&ledger)?;
     let before = fs::read(root.join("journal"))?;
     let message = serde_json::to_vec(&identity)?;
-    let submission = || (identity.job.as_str(), message.clone());
+    let submission = || (&identity, message.clone());
     let pending = &mut project.pending;
     let mut busy = fixture.available();
     busy.tasks = 0;
@@ -3140,5 +3140,146 @@ fn check_recorded_start(cancel_before_write: bool) -> Result<()> {
     assert_eq!(fs::read(root.join("journal"))?, before);
     assert_eq!(fs::read(staged)?, b"unfinished");
     assert!(scratch.is_dir());
+    Ok(())
+}
+
+#[test]
+fn saved_flight_owns_the_pinned_pair_and_only_the_authorized_ticket() -> Result<()> {
+    use crate::build_jobs::{
+        digest,
+        journal::{Budget, Journal},
+        snapshot::{SavedPair, SUITE, TARGET},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    for valid in [false, true] {
+        let fixture = MaintenanceFixture::new()?;
+        let mut project = fixture.project("saved")?;
+        let suite = if valid {
+            r#"(module (func (export "test_saved") (result i32) i32.const 1))"#
+        } else {
+            r#"(module (func (export "test_saved") (result i64) i64.const 1))"#
+        };
+        for (name, source) in [(SUITE, suite), (TARGET, "(module)")] {
+            let path = project.root.join(name);
+            fs::write(&path, wat::parse_str(source)?)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+        }
+        let pins = [
+            digest(&project.root.join(SUITE))?,
+            digest(&project.root.join(TARGET))?,
+        ];
+        let pair = Arc::new(SavedPair::open(
+            &project.root,
+            pins,
+            project.limits.input_bytes,
+        )?);
+        project.saved = Some(pair.clone());
+        let policy = fixture.policy(0)?;
+        let root = fixture.root.0.join("journal");
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let journal = Journal::initialize(
+            &root,
+            policy.journal_binding(&project)?,
+            Budget {
+                bytes: 16384,
+                jobs: 8,
+            },
+        )?;
+        project.attach_durable_queue(&policy, journal)?;
+        let mut broker = Broker::new(1, 3)?;
+        let grants = Grants {
+            build: false,
+            test: true,
+            read: true,
+            cancel: true,
+        };
+        let build = Grants {
+            build: true,
+            test: false,
+            ..grants
+        };
+        assert!(!build.supervised(&project));
+        assert!(!Grants {
+            build: true,
+            ..grants
+        }
+        .supervised(&project));
+        broker.register(project)?;
+        let owner = broker.authorize("saved", grants)?;
+        let foreign = broker.authorize("saved", build)?;
+        let mixed = broker.authorize(
+            "saved",
+            Grants {
+                build: true,
+                ..grants
+            },
+        )?;
+        let submit = |b: &mut Broker, s: &Session, r, path: &str| {
+            b.submit_checked(s, r, Path::new(path), &policy, None, check_submission_reply)
+        };
+        let ledger = fixture.root.0.join("ledger/ledger");
+        let before = fs::read(&ledger)?;
+        assert!(submit(&mut broker, &mixed, Recipe::Test, SUITE).is_err());
+        assert!(submit(&mut broker, &foreign, Recipe::Build, "short.watt").is_err());
+        assert!(submit(&mut broker, &foreign, Recipe::Test, SUITE).is_err());
+        assert!(submit(&mut broker, &owner, Recipe::Test, "short.watt").is_err());
+        assert_eq!(fs::read(&ledger)?, before);
+        let submitted = submit(&mut broker, &owner, Recipe::Test, SUITE);
+        if !valid {
+            assert_eq!(
+                submitted.unwrap_err().to_string(),
+                "invalid saved suite test export"
+            );
+            assert_eq!(fs::read(&ledger)?, before);
+            assert!(broker.projects["saved"].reservations.is_empty());
+            continue;
+        }
+        let job = submitted?.job;
+        assert!(broker.begin_flight(&foreign, &policy).is_err());
+        let (flight, worker) = broker.begin_flight(&owner, &policy)?.unwrap();
+        assert!(Arc::ptr_eq(worker.saved.as_ref().unwrap(), &pair));
+        assert_eq!(flight.identity.snapshot, pair.capture()?.digest);
+        assert!(worker.reservations.contains_key(&job));
+        flight.interrupt();
+        broker.finish_flight(&flight, worker)?;
+        assert!(broker.projects["saved"].reservations.is_empty());
+        assert_eq!(fs::read_to_string(&ledger)?.lines().count(), 1);
+        assert!(
+            matches!(broker.dispatch(&owner,Request::Result{job: job.clone()})?,Response::Result{receipt} if receipt.status==Status::Cancelled)
+        );
+        let prior = &broker.projects["saved"];
+        let mut reader = Project::open_reserved(
+            prior.id.clone(),
+            prior.root.clone(),
+            prior.storage.clone(),
+            prior.output.clone(),
+            prior.limits,
+            prior.compiler.clone(),
+            &prior.pin,
+        )?;
+        reader.saved = Some(Arc::new(SavedPair::open(
+            &reader.root,
+            pair.pins.clone(),
+            reader.limits.input_bytes,
+        )?));
+        drop(broker);
+        let reopened = Journal::open(
+            &root,
+            policy.journal_binding(&reader)?,
+            Budget {
+                bytes: 16384,
+                jobs: 8,
+            },
+        )?;
+        reader.attach_durable_queue(&policy, reopened)?;
+        reader.restore_durable_history(&policy)?;
+        let receipt = reader.result(&job)?;
+        assert_eq!(receipt.status, Status::Cancelled);
+        assert_eq!(receipt.identity.recipe, Recipe::Test);
+        assert_eq!(receipt.identity.snapshot, pair.capture()?.digest);
+        let cancelled = receipt.clone();
+        reader.check_wrong_history_recipe(&policy, &cancelled);
+        assert_eq!(fs::read_to_string(&ledger)?.lines().count(), 1);
+    }
     Ok(())
 }

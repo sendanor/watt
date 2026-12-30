@@ -170,8 +170,8 @@ its original bytes in `WATT_COVERAGE_BROKER_PLAN_SHA256`.
 
 - `tree` is the full Git tree ID for the ordinary inventory.
 - `cpu` is CPU 4 in the current physical reservation.
-- `service_cases` must be `withdraw-loss-recover-dispatch`. This authorizes
-  the two additional supervised trials on that CPU under the same leases.
+- `service_cases` must be `withdraw-loss-recover-dispatch-saved`. This authorizes
+  the three additional supervised trials on that CPU under the same leases.
 - `trust` is `cooperative-user-manager`. `storage` is `trusted-cooperative`.
 - `free_floor_bytes` is the required 1 GiB floor (1073741824 bytes) above
   the 64 MiB reservation.
@@ -204,8 +204,11 @@ The ordinary runner also executes withdrawal, loss recovery and dispatch.
 Standalone trials previously ran outside this runner, so their counters
 could not attest to the current object. The service supplement now uses
 the ordinary unit executable and the same sealed normal worker. Only the
-successful provision, withdrawal, recovery, writer and reader processes
-supply profiles. The deliberately interrupted controller must exit 76 and
+successful provision, withdrawal, recovery, source writer, source reader,
+saved-test writer and saved-test reader supply profiles. The two saved-test
+roles use their own ledger and journal. Require a sealed pair, an exact
+case report, no module and byte-identical products after read-only restart.
+Exclude both dispatch trials' listing and provisioning profiles. The deliberately interrupted controller must exit 76 and
 never supplies coverage. Keep the service manifest and raw files alongside
 the broker receipts. Each role is verified before merging, on replay and
 before publication. An earlier diagnostic run cannot substitute for them.

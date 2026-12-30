@@ -1,10 +1,11 @@
 //! Synchronous operator adapter for a single authorized, non-instrumented
-//! source build. No client chooses a unit, command, profile or output path.
+//! source build or saved test. No client chooses a unit, command, profile
+//! or output path.
 use super::{DurableQueue, SavedReceipt};
 use crate::build_jobs::{
-    admission, check_manifest, client, generation_supervisor as manager, journal, materialize,
-    reserved, retained_products, snapshot, Artifact, Identity, Job, Product, Project, Receipt,
-    Recipe, Status,
+    admission, check_manifest, client, compiler_features::SavedFeature,
+    generation_supervisor as manager, journal, materialize, reserved, retained_products, snapshot,
+    Artifact, Identity, Job, Product, Project, Receipt, Recipe, Status,
 };
 use anyhow::{ensure, Context, Result};
 use journal::{JobBinding, TerminalStatus, NO_CAPTURE};
@@ -19,6 +20,38 @@ use std::sync::Arc;
 use std::time::Instant;
 
 type Directory = (u64, u64, u64);
+
+// The gate dispatches on the canonical entry. Its two possible inputs
+// must remain disjoint, including on replay of an old terminal envelope.
+pub(super) fn valid_entry(recipe: Recipe, entry: &Path) -> bool {
+    match recipe {
+        Recipe::Build => entry.to_str().is_some_and(|name| {
+            (name.ends_with(".watt") || name.ends_with(".wat"))
+                && !name.chars().any(char::is_control)
+        }),
+        Recipe::Test => entry.as_os_str() == snapshot::SUITE,
+    }
+}
+
+fn check_saved_copy(pair: &snapshot::SavedPair, input: &Path) -> Result<()> {
+    // Both required names are opened below. Reject a third entry even if
+    // it has no effect on the suite's imports or the reported test cases.
+    let mut entries = fs::read_dir(input)?;
+    for _ in 0..2 {
+        entries.next().context("missing saved test input")??;
+    }
+    ensure!(
+        entries.next().is_none(),
+        "unexpected saved test input inventory"
+    );
+    for (name, pin) in [snapshot::SUITE, snapshot::TARGET]
+        .into_iter()
+        .zip(&pair.pins)
+    {
+        admission::sealed_input(&input.join(name), pin, false)?;
+    }
+    pair.check_copy(input)
+}
 
 fn product_root(policy: &reserved::Policy, job: &str) -> Result<PathBuf> {
     // Only journal-validated or locally generated identifiers reach here.
@@ -60,7 +93,7 @@ pub(super) fn cancelled_envelope(
             && receipt.status == Status::Cancelled
             && receipt.exit_code.is_none()
             && receipt.error.is_none()
-            && receipt.identity.recipe == Recipe::Build
+            && valid_entry(receipt.identity.recipe, Path::new(&receipt.identity.entry))
             && receipt
                 .queued_for
                 .is_some_and(|wait| wait < receipt.identity.limits.time)
@@ -110,7 +143,7 @@ pub(super) fn lost_envelope(
             && receipt.queued_for.is_none()
             && receipt.elapsed == stopped.elapsed
             && archive != [0; 32]
-            && receipt.identity.recipe == Recipe::Build
+            && valid_entry(receipt.identity.recipe, Path::new(&receipt.identity.entry))
             && serde_json::to_vec(&receipt.identity)? == stopped.worker.identity
             && DurableQueue::binding(&receipt.identity, leaf.binding.ticket)? == leaf.binding,
         "invalid recovered worker loss"
@@ -134,7 +167,7 @@ pub(super) fn envelope(
         valid_leaf(leaf)
             && child_pid > 0
             && child_pid != leaf.main_pid
-            && input.recipe == Recipe::Build
+            && valid_entry(input.recipe, Path::new(&input.entry))
             && receipt
                 .exit_code
                 .is_some_and(|code| (0..=255).contains(&code))
@@ -148,9 +181,13 @@ pub(super) fn envelope(
     );
     check_manifest(receipt, manifest, input.limits.output_bytes)?;
     let status = completed_status(receipt.status)?;
+    let adapter = match input.recipe {
+        Recipe::Build => "supervised-build-v1",
+        Recipe::Test => "supervised-saved-test-v1",
+    };
     Ok((
         status,
-        serde_json::to_vec(&(receipt, manifest, "supervised-build-v1", leaf, child_pid))?,
+        serde_json::to_vec(&(receipt, manifest, adapter, leaf, child_pid))?,
     ))
 }
 
@@ -262,6 +299,13 @@ pub(super) fn restore(
             && *charge <= policy.disk_bytes(),
         "retained product directory or charge changed"
     );
+    if receipt.identity.recipe == Recipe::Test && receipt.status == Status::Succeeded {
+        // A digest proves byte identity, not that every registered case
+        // passed in export order. Rebind the report without running a job.
+        let source = project.capture(Path::new(snapshot::SUITE))?;
+        SavedFeature::prepare(&receipt.identity, &source)?
+            .verify(&receipt.identity, verified.get("stdout")?)?;
+    }
     Ok(Job {
         receipt,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -333,15 +377,21 @@ impl Approval<'_, '_> {
             fs::read_dir(&reserved.profiles)?.next().is_none(),
             "unexpected coverage producer"
         );
-        ensure!(
-            snapshot::capture(
-                &self.work.join("input"),
-                Path::new(&self.identity.entry),
-                self.identity.limits.files,
-                self.identity.limits.input_bytes,
-            )? == *self.source,
-            "supervised build input changed"
-        );
+        let input = self.work.join("input");
+        if let Some(pair) = &self.project.saved {
+            ensure!(pair.capture()? == *self.source, "stale saved test");
+            check_saved_copy(pair, &input)?;
+        } else {
+            ensure!(
+                snapshot::capture(
+                    &input,
+                    Path::new(&self.identity.entry),
+                    self.identity.limits.files,
+                    self.identity.limits.input_bytes,
+                )? == *self.source,
+                "supervised build input changed"
+            );
+        }
         (self.owner.check_grant_and_quota)(self.identity)?;
         self.owner.policy.dispatch_compiler(self.project)?;
         self.watch.observe()?;
@@ -517,26 +567,62 @@ impl DurableQueue {
     // either durable handoff may have become visible before an error.
     pub(in crate::build_jobs) fn start_recorded_build(
         &self,
-        submission: (&str, Vec<u8>),
+        submission: (&Identity, Vec<u8>),
         binding: JobBinding,
         reservation: &mut reserved::Reservation,
         pending: &mut Option<crate::build_jobs::PendingAdmission>,
         available: &admission::Available,
         watch: &manager::VolumeWatch,
     ) -> Result<bool> {
-        let (id, submitted) = submission;
+        if pending
+            .as_ref()
+            .is_some_and(|job| job.since.elapsed() >= submission.0.limits.time)
+        {
+            return Ok(false);
+        }
+        self.commit_admission(submission, binding, reservation, pending, available, watch)
+    }
+
+    fn commit_admission(
+        &self,
+        submission: (&Identity, Vec<u8>),
+        binding: JobBinding,
+        reservation: &mut reserved::Reservation,
+        pending: &mut Option<crate::build_jobs::PendingAdmission>,
+        available: &admission::Available,
+        watch: &manager::VolumeWatch,
+    ) -> Result<bool> {
+        let (identity, submitted) = submission;
+        let since = pending.as_ref().context("missing queued submission")?.since;
         let mut recording = false;
+        let mut expired = false;
         let result = reservation.start_recorded(available, || {
             // Refresh free space under the same ledger gate that verified
             // this job against the aggregate reservation and current peers.
             watch.observe()?;
             let mut journal = self.journal().map_err(io::Error::other)?;
-            record_admission(&mut recording, &mut journal, id, binding, submitted)
+            // Acquiring both gates and checking the volume can consume the
+            // last part of the queue budget. Abort before either write.
+            if since.elapsed() >= identity.limits.time {
+                expired = true;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            record_admission(
+                &mut recording,
+                &mut journal,
+                &identity.job,
+                binding,
+                submitted,
+            )
         });
         if let Err(error) = &result {
             if admission_requires_hold(recording, error) {
                 reservation.before_spawn();
                 *pending = None;
+            } else if expired {
+                // Only our own pre-write timeout is a normal deferral.
+                // Never reinterpret a filesystem timeout as a clean refusal.
+                return Ok(false);
             }
         }
         Ok(result?)
@@ -582,7 +668,6 @@ impl Project {
         let seal = &worker.seal;
         ensure!(
             serde_json::to_vec(&identity)? == worker.identity
-                && identity.recipe == Recipe::Build
                 && owner.worker.path() == self.compiler
                 && owner.limits == seal.limits,
             "original build identity, compiler or limits differ"
@@ -782,20 +867,24 @@ impl Project {
         let job = self.jobs.get(id).context("unknown durable job")?;
         let identity = job.receipt.identity.clone();
         let entry = &identity.entry;
+        self.check_supervised_recipe(identity.recipe, Path::new(entry))?;
         ensure!(
-            identity.recipe == Recipe::Build
-                && job.receipt.status == Status::Queued
+            job.receipt.status == Status::Queued
                 && identity.snapshot == pending.snapshot.digest
                 && *entry == pending.snapshot.entry
-                && (entry.ends_with(".watt") || entry.ends_with(".wat"))
-                && !entry.chars().any(char::is_control)
                 && owner.worker.path() == self.compiler
                 && format!(
                     "{:x}",
                     sha2::digest::Output::<sha2::Sha256>::from(owner.worker.digest())
                 ) == self.pin,
-            "expected a sealed source build"
+            "expected a sealed supervised job"
         );
+        let feature = if let Some(pair) = &self.saved {
+            ensure!(pair.capture()? == pending.snapshot, "stale saved test");
+            Some(SavedFeature::prepare(&identity, &pending.snapshot)?)
+        } else {
+            None
+        };
         let reservation = self.reservations.get(id).context("missing pending lease")?;
         queue.check_queued(&identity, reservation)?;
         let binding = DurableQueue::binding(&identity, reservation.journal_ticket()?)?;
@@ -805,8 +894,8 @@ impl Project {
             .check_worker_limits(&prepared, self.limits.time)?;
         (owner.check_grant_and_quota)(&identity)?;
         ensure!(
-            !owner.cancelled.load(Ordering::Acquire) && pending.since.elapsed() < self.limits.time,
-            "expired or cancelled pending build"
+            !owner.cancelled.load(Ordering::Acquire),
+            "cancelled pending build"
         );
         let work = self.storage.join(id);
         let watch = owner.policy.storage_watch(&work, &reservation.profiles)?;
@@ -814,8 +903,10 @@ impl Project {
             .reservations
             .get_mut(id)
             .context("missing pending lease")?;
+        // Return the intact pending ticket to finish_flight. Maintenance
+        // records expiry after ownership returns to the broker.
         if !queue.start_recorded_build(
-            (id, serde_json::to_vec(&identity)?),
+            (&identity, serde_json::to_vec(&identity)?),
             binding,
             reservation,
             &mut self.pending,
@@ -895,6 +986,9 @@ impl Project {
         );
         queue.journal()?.stopped_worker(id, &retired)?;
         approval.check()?;
+        if let (Some(feature), 0) = (feature, captured.exit_code) {
+            feature.verify(&identity, &captured.stdout)?;
+        }
         let receipt = Receipt {
             identity: identity.clone(),
             status: if captured.exit_code == 0 {
@@ -1003,6 +1097,256 @@ impl Project {
         job.products = products;
         Ok(true)
     }
+}
+
+#[test]
+fn queue_expiry_before_admitting_preserves_the_original_ticket() -> Result<()> {
+    use crate::build_jobs::{digest, AdmissionMode, Input, Limits, Scratch};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let home = PathBuf::from(std::env::var_os("HOME").context("private HOME")?);
+    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let root = home.join(format!(".watt-expiry-{}", uuid.trim()));
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let _scratch = Scratch(root.clone());
+    let make = |name: &str| {
+        let path = root.join(name);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("private fixture directory");
+        path
+    };
+    let compiler = root.join("compiler");
+    fs::write(&compiler, b"never launched")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let source = make("source");
+    fs::write(source.join("entry.watt"), "(module)")?;
+    let limits = Limits {
+        files: 1,
+        input_bytes: 4096,
+        output_bytes: 4096,
+        time: Duration::from_secs(1),
+        jobs: 1,
+    };
+    let mut project = Project::open_reserved(
+        "expiry".into(),
+        source,
+        make("work"),
+        make("output"),
+        limits,
+        compiler.clone(),
+        &digest(&compiler)?,
+    )
+    .expect("open the queued project");
+    let ledger = root.join("ledger");
+    let available = admission::Available {
+        cpus: [0].into(),
+        tasks: 4,
+        disk: 2 << 20,
+        memory: 100,
+    };
+    let pool = admission::Pool::initialize_new(
+        &ledger,
+        admission::Budget {
+            cpus: available.cpus.clone(),
+            tasks: 4,
+            disk: available.disk,
+            memory: 100,
+            jobs: 1,
+        },
+    )
+    .expect("create the admission ledger");
+    let policy =
+        reserved::Policy::new(pool, available.cpus.clone(), 50, 1 << 20, make("profiles"))?;
+    let journal = make("journal");
+    let store = journal::Journal::initialize(
+        &journal,
+        policy.journal_binding(&project)?,
+        journal::Budget {
+            bytes: 16384,
+            jobs: 1,
+        },
+    )
+    .expect("initialize the private journal");
+    project.attach_durable_queue(&policy, store)?;
+    let identity = project
+        .submit_inner(
+            Recipe::Build,
+            Input::Source(Path::new("entry.watt")),
+            None,
+            Some((&policy, AdmissionMode::Queue(1))),
+            |_| Ok(()),
+        )
+        .expect("queue a job without a worker");
+    let queue = project.durable.as_ref().unwrap().worker_handle();
+    let reservation = project.reservations.get_mut(&identity.job).unwrap();
+    let binding = DurableQueue::binding(&identity, reservation.journal_ticket()?)?;
+    let work = project.storage.join(&identity.job);
+    let watch = manager::VolumeWatch::open(&work, &reservation.profiles, 1 << 20, 1, 1 << 20)?;
+    let ledger = ledger.join("ledger");
+    let journal = journal.join("journal");
+    let ticket = fs::read(&ledger)?;
+    let queued = fs::read(&journal)?;
+    // Model expiry during the last volume/journal check, without sleeping.
+    project.pending.as_mut().unwrap().since = Instant::now() - limits.time;
+    assert!(!queue
+        .start_recorded_build(
+            (&identity, serde_json::to_vec(&identity)?),
+            binding,
+            reservation,
+            &mut project.pending,
+            &available,
+            &watch,
+        )
+        .expect("defer to normal expiry before changing either store"));
+    assert!(reservation.never_started());
+    queue.check_queued(&identity, reservation)?;
+    assert_eq!(fs::read(&ledger)?, ticket);
+    assert_eq!(fs::read(&journal)?, queued);
+    // Exercise the final deadline check under both locks independently.
+    assert!(!queue
+        .commit_admission(
+            (&identity, serde_json::to_vec(&identity)?),
+            binding,
+            reservation,
+            &mut project.pending,
+            &available,
+            &watch,
+        )
+        .expect("defer to normal expiry before changing either store"));
+    assert!(reservation.never_started());
+    queue.check_queued(&identity, reservation)?;
+    assert_eq!(fs::read(&ledger)?, ticket);
+    assert_eq!(fs::read(&journal)?, queued);
+    assert!(!work.join("input").exists());
+    assert!(project.expire_pending()?);
+    assert!(project.pending.is_none() && project.reservations.is_empty());
+    let receipt = project.result(&identity.job)?;
+    assert_eq!(receipt.status, Status::Failed);
+    assert_eq!(
+        receipt.error.as_deref(),
+        Some("host admission wait deadline exceeded")
+    );
+    assert_eq!(receipt.exit_code, None);
+    assert_eq!(receipt.elapsed, Duration::ZERO);
+    Ok(())
+}
+
+#[test]
+fn supervised_saved_test_binds_the_exact_pair_and_report() -> Result<()> {
+    use crate::build_jobs::{digest, Limits, Scratch};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let home = PathBuf::from(std::env::var_os("HOME").context("private HOME")?);
+    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let root = home.join(format!(".watt-saved-worker-{}", uuid.trim()));
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let _scratch = Scratch(root.clone());
+    let source = root.join("source");
+    let input = root.join("input");
+    let storage = root.join("work");
+    let output = root.join("out");
+    for path in [&source, &input, &storage, &output] {
+        DirBuilder::new().mode(0o700).create(path)?;
+    }
+    let suite = wat::parse_str(
+        r#"(module
+        (import "target" "probe" (func $probe (result i32)))
+        (func (export "test_saved") (result i32) call $probe))"#,
+    )
+    .expect("parse the saved suite importing the target probe");
+    let target = wat::parse_str(
+        r#"(module
+        (func (export "probe") (result i32) i32.const 1))"#,
+    )
+    .expect("parse the saved target exporting the probe");
+    for (name, bytes) in [(snapshot::SUITE, suite), (snapshot::TARGET, target)] {
+        for root in [&source, &input] {
+            let path = root.join(name);
+            fs::write(&path, &bytes)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+        }
+    }
+    let limits = Limits {
+        files: 2,
+        input_bytes: 4096,
+        output_bytes: 4096,
+        time: Duration::from_secs(2),
+        jobs: 1,
+    };
+    // This test checks binding only. No compiler is launched.
+    let compiler = root.join("compiler");
+    fs::write(&compiler, b"fixture")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    let mut project = Project::open_reserved(
+        "demo".into(),
+        source.clone(),
+        storage,
+        output,
+        limits,
+        compiler.clone(),
+        &digest(&compiler)?,
+    )
+    .expect("open the reserved project with the reviewed fixture");
+    let valid = |project: &Project, recipe, entry: &str| {
+        project
+            .check_supervised_recipe(recipe, Path::new(entry))
+            .is_ok()
+    };
+    assert!(valid(&project, Recipe::Build, "entry.watt"));
+    assert!(!valid(&project, Recipe::Build, snapshot::SUITE));
+    assert!(!valid(&project, Recipe::Test, snapshot::SUITE));
+    let pins = [
+        digest(&source.join(snapshot::SUITE))?,
+        digest(&source.join(snapshot::TARGET))?,
+    ];
+    let pair = Arc::new(
+        snapshot::SavedPair::open(&source, pins, limits.input_bytes)
+            .expect("open both pinned modules within the saved input budget"),
+    );
+    project.saved = Some(pair.clone());
+    assert!(valid(&project, Recipe::Test, snapshot::SUITE));
+    assert!(!valid(&project, Recipe::Build, "entry.watt"));
+    for name in ["entry.wat", "./suite.wasm", "suite.wasm/", snapshot::TARGET] {
+        assert!(!valid(&project, Recipe::Test, name));
+    }
+    check_saved_copy(&pair, &input)?;
+    let captured = pair.capture()?;
+    let identity = Identity {
+        version: 1,
+        project: project.id.clone(),
+        job: "first".into(),
+        generation: 1,
+        recipe: Recipe::Test,
+        entry: snapshot::SUITE.into(),
+        snapshot: captured.digest.clone(),
+        compiler_sha256: project.pin.clone(),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        limits,
+        host_limits: project.host_limits.clone(),
+    };
+    let bound = SavedFeature::prepare(&identity, &captured)?;
+    let report = b"PASS test_saved (1)\n";
+    bound.verify(&identity, report)?;
+    assert!(bound
+        .verify(&identity, &report[..report.len() - 1])
+        .is_err());
+    fs::write(input.join("extra"), b"")?;
+    assert!(check_saved_copy(&pair, &input).is_err());
+    fs::remove_file(input.join("extra"))?;
+    let copy = input.join(snapshot::TARGET);
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o600))?;
+    assert!(check_saved_copy(&pair, &input).is_err());
+    fs::write(&copy, b"changed")?;
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o400))?;
+    assert!(check_saved_copy(&pair, &input).is_err());
+    fs::remove_file(copy)?;
+    assert!(check_saved_copy(&pair, &input).is_err());
+    Ok(())
 }
 
 #[test]

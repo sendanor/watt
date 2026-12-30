@@ -171,7 +171,7 @@ The service never creates a volume or changes its quota. In cooperative mode,
 check filesystem availability on the pinned mount before launch, during
 capture and before publication. Charge allocated blocks across the private
 work, profile and retained product trees, including simultaneous staging
-copies. The build runs with caching disabled. Any enabled writer, including
+copies. Both recipes disable caching. Any enabled writer, including
 a future cache, must have a reserved, monitored root. A retained product
 continues to consume its ledger charge across restart, even before a reader
 imports history. Do not assign intersecting writable roots to other jobs.
@@ -243,7 +243,7 @@ Submit `watt build submit --source suite.wasm --recipe test` or call
 this exact binary name works. A prefix such as `./`, a different Wasm
 file or the `build` recipe fails. Clients cannot supply a target,
 digests or a case filter. Ordinary `.wat` and `.watt` entries still
-select source jobs.
+select source jobs outside a [dedicated durable test project](#supervise-a-saved-test).
 
 At startup the service checks the file identities, limits and pins
 and validates both modules. Submission captures a two-file snapshot.
@@ -1064,7 +1064,7 @@ ticket. An admission timeout requires a recorded wait at least as long
 as the original deadline. Immediate, legacy and remote launches remain
 closed for this queue.
 
-The [supervised source build](../src/build_jobs/durable_queue/worker.rs)
+The [supervised worker](../src/build_jobs/durable_queue/worker.rs)
 is synchronous within the service worker thread. Only the operator's
 [durable configuration](#restart-an-authorized-source-build-service)
 enables it. The operator owns the cooperative user manager, the enclosing
@@ -1073,10 +1073,10 @@ thread must use the exact reserved CPU affinity. The owner provides the
 pinned gate and compiler, explicit unit limits, a live cancellation flag
 and a mandatory grant and storage check. These checks complement the live
 ledger and configured service unit checks. The host must refuse activation
-without these prerequisites. Tests, saved pairs and instrumented workloads
-require separate producer evidence and cannot use this adapter.
+without these prerequisites. Only a source build or a [sealed saved test](#supervise-a-saved-test)
+can run here. Source tests and instrumented workloads remain ineligible.
 
-For a captured source build, the broker checks the submitting session and
+For either recipe, the broker checks the submitting session and
 the exact pending ticket. Before the gate starts, the journal stores the
 canonical submitted identity and the supervisor's prepared seal. The seal
 covers the generated unit, command plan digest, affinity and limits, boot,
@@ -1248,3 +1248,35 @@ the ordinary route. The client checks both original test cases and the
 module bytes, installs `short.wasm` once and verifies that the same name
 cannot be replaced. The operator checks that the installed module returns
 42. Never enable installation on a mutable project or durable reader.
+
+### Supervise a saved test
+
+Use a separate durable project for one [saved Wasm pair](#test-a-saved-wasm-pair).
+Follow the [supervised service setup](#restart-an-authorized-source-build-service)
+with these changes.
+
+1. Give the service an immutable source directory and the two pinned files,
+   each owned by the operator with mode `0400` and one link. Use a separate
+   journal, product store, scratch directory and profile root for each project.
+2. Set `grants.test`, `grants.read` and `grants.cancel` to true. Disable
+   `grants.build` and `grants.pull`. Submit only `suite.wasm` with recipe
+   `test`. The client cannot substitute another target or run a source build.
+3. For read-only restart, keep both original files and pins, select `open`
+   and enable only `read`. The reader verifies the retained report against
+   the original case inventory. A test never publishes a compiled module.
+
+For workers sharing one ledger across disjoint CPU sets, set
+`durable.shared_host_affinity` to true on each participating controller.
+Start each controller with exactly the aggregate CPU set. Admission needs
+that complete view to account for existing jobs. Each dispatch thread
+narrows its own mask to the configured worker CPUs before preparing the
+generation. The listening thread retains its original mask. Keep this
+setting unchanged on restart. Omission preserves the single-worker setting.
+
+The supervisor reserves the compiler and both input files for reading
+and the two private worker trees for writing. The same ledger accounts
+for retained output after restart. A missing or changed input cannot be
+used to settle an uncertain execution. Cooperative monitoring requires
+trusted workloads and a verified service unit. Direct capped workers
+still require quota-backed storage. This procedure grants no authority
+to execute untrusted code.

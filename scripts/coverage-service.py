@@ -1,4 +1,4 @@
-"""Fresh service proofs on the registered ordinary unit, with five credited producers."""
+"""Fresh service proofs on the registered ordinary unit, with seven credited producers."""
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
@@ -24,12 +24,16 @@ CASE = BROKER["CASE"]
 LOSS = "withdraw-loss-recover"
 DISPATCH_GRANT = "operator-sealed-cli"
 FLOOR = 1 << 30
-CREDIT = ("provision", "withdraw", "recover", "writer", "reader")
+BUILD = ("writer", "reader")
+SAVED = ("saved-writer", "saved-reader")
+CREDIT = ("provision", "withdraw", "recover", *BUILD, *SAVED)
+AUXILIARY = {"list": ("d", "list"), "aux": ("d", "provision"),
+             "saved-list": ("s", "list"), "saved-aux": ("s", "provision")}
 
 
 def approval(work):
     raw, plan, pins = GATE["approval"](work)
-    require(plan["service_cases"] == LOSS + "-dispatch" and plan["free_floor_bytes"] == FLOOR
+    require(plan["service_cases"] == BROKER["SERVICE_CASES"] and plan["free_floor_bytes"] == FLOOR
             and not any(k in os.environ for k in ("WATT_BROKER_SERVICE_CASES", "WATT_BROKER_DISPATCH"))
             and "%" not in str(work) and len(os.fsencode(work / "service/d/socket")) <= 107,
             "wrong service approval, storage floor or socket path")
@@ -42,7 +46,7 @@ def inputs(work, receipt, tree):
     pins = BROKER["validate"](plan, tree)
     unit = read(receipt / "shard-receipts.json")["watt"]
     image = Path(unit["binary"])
-    require(plan["service_cases"] == LOSS + "-dispatch" and base["floor"] == FLOOR
+    require(plan["service_cases"] == BROKER["SERVICE_CASES"] and base["floor"] == FLOOR
             and unit["names"].count(CASE) == 1 and image.is_absolute()
             and unit["binary_sha256"] not in (base["instrumented_sha256"], base["normal_sha256"])
             and (work / "unit-object").read_text() == str(image) + "\n", "wrong service unit or grant")
@@ -68,7 +72,7 @@ def passed(root, role, unit):
     return output
 
 
-def controller(root, pins, module, dispatch):
+def controller(root, pins, module, dispatch, saved):
     request = read(root / "request.json")
     name = request["unit"]
     helper = TOOLS / "broker-run.py"
@@ -77,6 +81,9 @@ def controller(root, pins, module, dispatch):
                   script=digest(TOOLS / "service-run.py"), helper=digest(helper), controller=digest(script))
              if dispatch else dict(coverage=True, service_cases=LOSS))
     prefix = "watt-service-" if dispatch else "watt-broker-"
+    if saved:
+        extra.update(saved=True, dispatch=DISPATCH_GRANT + "-saved")
+        require(request["saved"] is True, "missing explicit saved test grant")
     require(re.fullmatch(prefix + r"[0-9a-f]{32}\.service", name)
             and request == dict(root=PROOF["identity"](root), unit=name, pins=pins,
                                 cpu=4, floor=FLOOR, **extra), "different service request")
@@ -109,30 +116,36 @@ def controller(root, pins, module, dispatch):
                                       "memory.swap.max": "0", "pids.max": str(tasks)}
             and positive(controls["free"]) and controls["free"] >= FLOOR + PROOF["DISK"], "service launch or limits differ")
     config = PROOF["configuration"](root, pins, 4, cgroup, FLOOR, coverage=True)
-    require(read(root / "plan.json") == config
-            and digest(root / "reference/reference.wasm") == module
-            and (root / "reference/accept.watt").read_bytes() == (root / "source/accept.watt").read_bytes()
-            == PROOF["ACCEPT"] and (root / "source/reject.watt").read_bytes() == PROOF["REJECT"]
-            and not os.path.lexists(root / "socket")
+    require(read(root / "plan.json") == config and not os.path.lexists(root / "socket")
             and all(not any((root / key).iterdir()) for key in ("output", "scratch", "profiles")),
             "service inputs or cleanup differ")
+    if saved:
+        config["saved_test"] = DISPATCH["saved_pair"](root)
+        config["grants"].update(build=False, test=True)
+    else:
+        require(digest(root / "reference/reference.wasm") == module
+                and (root / "reference/accept.watt").read_bytes() == (root / "source/accept.watt").read_bytes()
+                == PROOF["ACCEPT"] and (root / "source/reject.watt").read_bytes() == PROOF["REJECT"],
+                "service build inputs differ")
     return config, controls
 
 
-def journal_state(root, config, controls, dispatch, module):
+def journal_state(root, config, controls, dispatch, module, saved):
     magic, payload = (root / "journal/journal").read_bytes().split(b"\n", 1)
     require(magic == b"WATT build journal v2" and payload[:32] == hashlib.sha256(payload[32:]).digest(),
             "invalid service journal")
     journal = decode(payload[32:])
     records = journal["records"]
     binding = bytes(journal["binding"])
-    require(len(binding) == 32 and len(records) == journal["generation"] == 2
-            and [r["binding"]["generation"] for r in records] == [1, 2]
-            and len({r["job"] for r in records}) == 2, "wrong service generations")
+    count = 1 if saved else 2
+    require(len(binding) == 32 and len(records) == journal["generation"] == count
+            and [r["binding"]["generation"] for r in records] == list(range(1, count + 1))
+            and len({r["job"] for r in records}) == count, "wrong service generations")
     store = root / "products"
     if dispatch:
-        require([(r["state"]["state"], r["state"]["status"]) for r in records] ==
-                [("WorkerTerminal", "Succeeded"), ("WorkerTerminal", "Failed")], "wrong dispatch outcomes")
+        outcomes = [("WorkerTerminal", "Succeeded"), ("WorkerTerminal", "Failed")]
+        require([(r["state"]["state"], r["state"]["status"]) for r in records] == outcomes[:count],
+                "wrong dispatch outcomes")
     else:
         require([r["state"]["state"] for r in records] == ["WorkerCancelled", "WorkerLost"],
                 "wrong withdrawal or recovery outcome")
@@ -142,20 +155,35 @@ def journal_state(root, config, controls, dispatch, module):
         name = "receipt-" + record["job"]
         state = record["state"]
         envelope = decode(bytes(state["envelope"]))
-        require(len(envelope) == 5 and envelope[2] == "supervised-build-v1" and Path(name).name == name,
+        adapter = "supervised-saved-test-v1" if saved else "supervised-build-v1"
+        require(len(envelope) == 5 and envelope[2] == adapter and Path(name).name == name,
                 "unexpected service manifest")
         names.add(name)
         directory = store / name
         items = envelope[1]
         expected = {"stderr"} if index else {"module.wasm", "stderr"}
+        if saved:
+            expected = {"stdout", "stderr"}
         require({item["name"] for item in items} == {p.name for p in directory.iterdir()} == expected
                 and len(items) == len(expected), "wrong retained product set")
         for item in items:
             path = directory / item["name"]
-            require(path.stat().st_size == item["length"] and digest(path) == item["sha256"]
-                    and (digest(path) == module if item["name"] == "module.wasm" else
-                         b"type mismatch" in path.read_bytes() if index else path.read_bytes() == PROOF["DIAGNOSTIC"]),
+            if saved:
+                matches = path.read_bytes() == DISPATCH["SAVED_" + item["name"].upper()]
+            elif item["name"] == "module.wasm":
+                matches = digest(path) == module
+            else:
+                matches = b"type mismatch" in path.read_bytes() if index else path.read_bytes() == PROOF["DIAGNOSTIC"]
+            require(matches and path.stat().st_size == item["length"] and digest(path) == item["sha256"],
                     "service product changed")
+        if saved:
+            # The journal records mount IDs in the controller's namespace.
+            # Compare original inodes here, never those of the retained copy.
+            paths = [directory, *[directory / item["name"] for item in items]]
+            require([state["products"], *state["files"]] ==
+                    [[*PROOF["identity"](p), controls["mount"]] for p in paths]
+                    and all(stat.S_IMODE(p.stat().st_mode) == 0o400 for p in paths[1:]),
+                    "saved product identity or permissions changed")
         amount = PROOF["retention_reserve"]([item["length"] for item in items])
         require(amount == state["retained_bytes"] and 0 < amount <= config["admission"]["worker"]["disk_bytes"],
                 "wrong service retention charge")
@@ -167,6 +195,13 @@ def journal_state(root, config, controls, dispatch, module):
     budget = config["admission"]["budget"]
     same = [*PROOF["identity"](root / "ledger/gate"), epoch, *controls["namespace"], controls["mount"],
             *budget["cpus"], budget["memory_bytes"], budget["disk_bytes"], budget["tasks"], budget["jobs"]]
+    if saved:
+        # Ticket 1 was spent. A next-ticket counter of 2 alone does not
+        # connect the retired generation to this particular pool and epoch.
+        ids = PROOF["identity"](root / "ledger") + PROOF["identity"](root / "ledger/gate")
+        ticket = b"".join(n.to_bytes(8, "little") for n in ids) + bytes.fromhex(epoch) + (1).to_bytes(8, "little")
+        require(hashlib.sha256(b"watt-admission-ticket-v1\0" + ticket).digest()
+                == bytes(records[0]["binding"]["ticket"]), "wrong saved service ticket")
 
     def row(*fields):
         return ("\t".join(map(str, fields)) + "\n").encode()
@@ -174,8 +209,8 @@ def journal_state(root, config, controls, dispatch, module):
     tail = row("store", os.fsencode(store).hex(), *PROOF["identity"](store), binding.hex(), total)
     require((root / "ledger-1.tsv").read_bytes() == row("watt-admission-v3", *same, 1)
             and (dispatch or (root / "ledger-2.tsv").read_bytes() == row("watt-admission-v4", *same, 2) + tail)
-            and (root / "ledger/ledger").read_bytes() == (root / "ledger-3.tsv").read_bytes()
-            == row("watt-admission-v5" if dispatch else "watt-admission-v4", *same, 3) + tail,
+            and (root / "ledger/ledger").read_bytes() == (root / f"ledger-{count + 1}.tsv").read_bytes()
+            == row("watt-admission-v5" if dispatch else "watt-admission-v4", *same, count + 1) + tail,
             "changed service ledger, charge or outstanding ticket")
     config["admission"]["epoch"] = epoch
     return records
@@ -246,7 +281,7 @@ def loss_evidence(root, unit, module, records, config):
     return pids
 
 
-def policy(config, root, pins):
+def policy(config, root, pins, saved):
     config["transport"]["timeout_ms"] = config["limits"]["time_ms"]
     config["durable"] = dict(
         action="initialize", journal=str(root / "journal"), journal_bytes=131072,
@@ -254,20 +289,97 @@ def policy(config, root, pins):
         trust="cooperative-user-manager",
         systemctl=dict(path=pins["WATT_SYSTEMCTL"], sha256=pins["WATT_SYSTEMCTL_SHA256"]),
         systemd_run=dict(path=pins["WATT_SYSTEMD_RUN"], sha256=pins["WATT_SYSTEMD_RUN_SHA256"]))
+    writer_role, reader_role = SAVED if saved else BUILD
+    if saved:
+        config["durable"]["shared_host_affinity"] = True
     reader = deepcopy(config)
     reader["durable"]["action"] = "open"
-    reader["grants"].update(build=False, cancel=False)
-    require(read(root / "writer.json") == config and read(root / "reader.json") == reader,
+    reader["grants"].update(build=False, test=False, cancel=False)
+    require(read(root / f"{writer_role}.json") == config and read(root / f"{reader_role}.json") == reader,
             "wrong dispatch or read-only authority")
 
 
-def dispatch_evidence(root, unit, pins, records, module):
+class SavedReplies:
+    """Replay the same CLI and MCP checks entirely from the sealed transcripts."""
+    call = DISPATCH["service"].Proof.call
+    status = DISPATCH["service"].Proof.status
+    mcp = DISPATCH["service"].Proof.mcp
+
+    def __init__(self, root, cli, replies, events):
+        self.root, self.cli, self.socket = root, cli, root / "socket"
+        self.remaining = [row for row in replies if events[1]["ns"] <= row["start"]
+                          and row["ns"] <= events[2]["ns"]]
+        self.count = len(self.remaining)
+
+    def run(self, argv, *, code=0, frames=None, **extra):
+        require(self.remaining, "missing saved client response")
+        row = self.remaining.pop(0)
+        prefix = self.root / row["key"]
+        require(row["argv"] == argv and row["status"] == code, "unexpected saved client invocation")
+        if frames is not None:
+            require(prefix.with_suffix(".stdin").read_bytes() == frames, "different saved MCP request")
+        return prefix.with_suffix(".stdout").read_bytes(), prefix.with_suffix(".stderr").read_bytes()
+
+
+def saved_evidence(root, pins, record, identity, replies, events):
+    cli = pins["WATT_BUILD_CLI"]
+    require(replies[2]["argv"] == [cli, "build", "main.watt", "--no-cache", "-o", "target.wasm"]
+            and replies[3]["argv"] == [cli, "test", "--emit-wasm", "main.watt", "--no-cache", "-o",
+                                       "suite.wasm", "--report", "cases.json"]
+            and replies[3]["ns"] <= events[0]["ns"]
+            and (root / "call-0003.stdout").read_bytes() == (root / "call-0004.stdout").read_bytes() == b""
+            and (root / "call-0004.stderr").read_bytes() == DISPATCH["EMIT_STDERR"],
+            "different saved test preparation")
+    state, binding = record["state"], record["binding"]
+    receipt, items, _, leaf, pid = decode(bytes(state["envelope"]))
+    stop = state["evidence"]
+    worker = stop["worker"]
+    seal = worker["seal"]
+    encoded = bytes(worker["identity"])
+    require(identity["recipe"] == "Test" and identity["project"] == "restart"
+            and identity["snapshot"] == DISPATCH["saved_snapshot"](root)
+            and identity == decode(encoded) == receipt["identity"]
+            and hashlib.sha256(b"watt-build-submission-v1\0" + encoded).digest() == bytes(binding["submission"])
+            and binding == leaf["binding"] == seal["binding"] and leaf == state["leaf"]
+            and seal["unit"] == leaf["unit"] and seal["plan"] == leaf["plan"]
+            and seal["affinity"] == "4" and seal["limits"]["cpu_percent"] == 50
+            and receipt["exit_code"] == 0 and receipt["status"] == "Succeeded"
+            and positive(pid) and pid == state["child_pid"] and pid != leaf["main_pid"]
+            and stop["captured"] == [pid, 0] and stop["cancelled"] is False,
+            "wrong saved worker binding, limits or capture")
+
+    # The successful submission belongs to the writer. Replay both artifact
+    # histories and require an independent denial from the read-only server.
+    writer = SavedReplies(root, cli, replies, events[:4])
+    reader = SavedReplies(root, cli, replies, events[4:])
+    require(writer.count + reader.count == len(replies) - 4, "saved client outside controller lifetime")
+    DISPATCH["saved_denials"](writer)
+    submit = ("submit", "--source", "suite.wasm", "--recipe", "test")
+    require(writer.call(*submit)["identity"] == identity, "different saved submission")
+    job = identity["job"]
+    status = writer.status(job)
+    while status["status"] in ("Queued", "Running"):
+        status = writer.status(job)
+    history = DISPATCH["saved_history"](writer, identity, status)
+    reader.call(*submit, denied=True)
+    reader.call("cancel", "--job", job, denied=True)
+    require(history[0][2]["receipt"] == receipt and history[1][2]["artifacts"] == items
+            and reader.status(job) == status and DISPATCH["saved_history"](reader, identity, status) == history
+            and not writer.remaining and not reader.remaining, "saved history differs from journal or reopen")
+
+
+def dispatch_evidence(root, unit, pins, records, module, saved):
+    roles = SAVED if saved else BUILD
+    trial = "saved" if saved else "dispatch"
+    prefix = "saved-" if saved else ""
     rows = [decode(line) for line in (root / "events.jsonl").read_bytes().splitlines()]
     require(all(a["ns"] <= b["ns"] for a, b in zip(rows, rows[1:])), "unordered dispatch events")
     jobs = [r["job"] for r in records]
     submitted = [r["identity"] for r in rows if r["event"] == "submitted"]
-    require([i["job"] for i in submitted] == jobs and [i["generation"] for i in submitted] == [1, 2]
-            and [i["entry"] for i in submitted] == ["accept.watt", "reject.watt"]
+    entries = ["suite.wasm"] if saved else ["accept.watt", "reject.watt"]
+    require([i["job"] for i in submitted] == jobs
+            and [i["generation"] for i in submitted] == [r["binding"]["generation"] for r in records]
+            and [i["entry"] for i in submitted] == entries
             and all(i["compiler_sha256"] == pins["WATT_BUILD_CLI_SHA256"] for i in submitted),
             "different submitted jobs")
     replies = [r for r in rows if r["event"] == "reply"]
@@ -282,18 +394,24 @@ def dispatch_evidence(root, unit, pins, records, module):
             and replies[1]["argv"] == selector(unit) and all(r["status"] == 0 for r in replies[:4])
             and not (root / "call-0001.stderr").read_bytes()
             and SHARDS["EXACT"]["exact_names"]((root / "call-0001.stdout").read_text(), unit["names"])
-            and (root / "call-0003.stderr").read_bytes() == PROOF["DIAGNOSTIC"]
-            and (root / "call-0004.stdout").read_bytes() == b"42\n", "dispatch discovery or reference differs")
+            and (root / "call-0003.stderr").read_bytes() == PROOF["DIAGNOSTIC"],
+            "dispatch discovery or reference differs")
     passed(root, "call-0002", unit)
-    pids = {"list": replies[0]["pid"], "aux": replies[1]["pid"]}
+    pids = {prefix + "list": replies[0]["pid"], prefix + "aux": replies[1]["pid"]}
     sequence = ["spawn", "listening", "supervisor-eof", "reaped"]
     events = [r for r in rows if r["event"] in sequence]
     require([r["event"] for r in events] == sequence * 2, "wrong dispatch lifecycle")
-    overlap, = [r for r in rows if r["event"] == "history-during-build"]
-    require(overlap["job"] == jobs[1] and overlap["previous"] == jobs[0]
-            and events[1]["ns"] < overlap["ns"] < events[2]["ns"], "missing running history read")
+    overlaps = [r for r in rows if r["event"] == "history-during-build"]
+    if saved:
+        require(not overlaps, "unexpected second job in saved trial")
+        saved_evidence(root, pins, records[0], submitted[0], replies, events)
+    else:
+        overlap, = overlaps
+        require((root / "call-0004.stdout").read_bytes() == b"42\n"
+                and overlap["job"] == jobs[1] and overlap["previous"] == jobs[0]
+                and events[1]["ns"] < overlap["ns"] < events[2]["ns"], "missing reference or running history read")
     profiles = []
-    for role, group in (("writer", events[:4]), ("reader", events[4:])):
+    for role, group in zip(roles, (events[:4], events[4:]), strict=True):
         spawn = group[0]
         pid = spawn["pid"]
         require(positive(pid) and all(r["pid"] == pid for r in group) and group[-1]["status"] == 0
@@ -305,34 +423,34 @@ def dispatch_evidence(root, unit, pins, records, module):
                 "dispatch process did not complete")
         pids[role] = pid
         profiles.append(DISPATCH["raw"](root, role, pid))
-    result = dict(event="verified", trial="dispatch", writer=pids["writer"], reader=pids["reader"],
-                  jobs=jobs, module=module)
+    result = dict(event="verified", trial=trial, jobs=jobs, module=module, **{k: pids[k] for k in roles})
     proof = read(root / "verified.json")
     require(rows[-1] == dict(result, ns=rows[-1]["ns"]) and positive(proof["free"]) and proof["free"] >= FLOOR + PROOF["DISK"]
-            and proof == dict(result, free=proof["free"], raw=profiles, **DISPATCH["history_seals"](root)),
+            and proof == dict(result, free=proof["free"], raw=profiles, **DISPATCH["history_seals"](root, saved)),
             "invalid dispatch verdict")
     return pids
 
 
 def profiles(root, discovery, pids):
     module = discovery["profile"]["module"]
-    require(set(pids) == {*CREDIT, "abandon", "list", "aux"}
+    require(set(pids) == {*CREDIT, "abandon", *AUXILIARY}
             and all(map(positive, pids.values())) and len(set(pids.values())) == len(pids),
             "missing or reused service producer")
     # The interrupted owner never earns credit, even when LLVM flushed its
     # counters on exit. Auxiliary discovery and provisioning are separate.
-    excluded = {root / "d/aux-raw" / f"{label}-{pids[key]}.profraw"
-                for label, key in (("list", "list"), ("provision", "aux"))}
+    excluded = {root / folder / "aux-raw" / f"{label}-{pids[key]}.profraw"
+                for key, (folder, label) in AUXILIARY.items()}
     interrupted = root / "loss/interrupted-raw" / f"{module}-{pids['abandon']}.profraw"
     if interrupted.exists():
         excluded.add(interrupted)
     result, credited = {}, {}
     for role in CREDIT:
         pid = pids[role]
-        dispatch = role in ("writer", "reader")
+        dispatch = role in BUILD or role in SAVED
         prefix = role if dispatch else ""
         name = (prefix + "-" if prefix else "") + f"{module}-{pid}.profraw"
-        path = root / ("d/controller-raw" if dispatch else "loss/raw") / name
+        folder = "s" if role in SAVED else "d"
+        path = root / (folder + "/controller-raw" if dispatch else "loss/raw") / name
         raw = SHARDS["profile_record"](path, prefix)
         require(stat.S_IMODE(path.stat().st_mode) == 0o600 and raw["module"] == module and raw["pid"] == pid
                 and SHARDS["profile_schema"](path) == discovery["schema_sha256"]
@@ -343,20 +461,23 @@ def profiles(root, discovery, pids):
     expected = excluded | {root / row["path"] for row in result.values()}
     require(set(root.rglob("*.profraw")) == expected
             and all({p for p in expected if p.parent == root / folder} == set((root / folder).iterdir())
-                    for folder in ("loss/raw", "loss/interrupted-raw", "d/controller-raw", "d/aux-raw"))
+                    for folder in ("loss/raw", "loss/interrupted-raw", "d/controller-raw", "d/aux-raw",
+                                   "s/controller-raw", "s/aux-raw"))
             and read(root / "loss/case-producers.json") == credited, "wrong service profile inventory")
     return result
 
 
 def producers(root, unit, pins, base):
-    module = base["reference_sha256"]
     pids = {}
-    for dispatch, folder in ((False, root / "loss"), (True, root / "d")):
-        config, controls = controller(folder, pins, module, dispatch)
-        records = journal_state(folder, config, controls, dispatch, module)
+    for label in ("loss", "d", "s"):
+        folder = root / label
+        dispatch, saved = label != "loss", label == "s"
+        module = DISPATCH["TARGET_SHA"] if saved else base["reference_sha256"]
+        config, controls = controller(folder, pins, module, dispatch, saved)
+        records = journal_state(folder, config, controls, dispatch, module, saved)
         if dispatch:
-            policy(config, folder, pins)
-            pids.update(dispatch_evidence(folder, unit, pins, records, module))
+            policy(config, folder, pins, saved)
+            pids.update(dispatch_evidence(folder, unit, pins, records, module, saved))
         else:
             pids.update(loss_evidence(folder, unit, module, records, config))
     return dict(approval_sha256=base["approval_sha256"], binary_sha256=unit["binary_sha256"],
@@ -376,7 +497,7 @@ def verify(receipt, work, tree):
     for role in CREDIT:
         row = record["roles"][role]
         path = kept / row["path"]
-        prefix = role if role in ("writer", "reader") else ""
+        prefix = role if role in BUILD or role in SAVED else ""
         require(SHARDS["profile_record"](path, prefix) == row["profile"], "different service profile copy")
         selected.append(path)
     return selected
@@ -472,6 +593,10 @@ def run(work, receipt):
         SHARDS["phase"]("service-dispatch")
         with drain(root, "d"), authority(pins, dict(WATT_BROKER_DISPATCH=DISPATCH_GRANT)):
             DISPATCH["launch"](root / "d", coverage=True)
+        require(approval(work)[0] == raw, "changed saved dispatch authorization")
+        SHARDS["phase"]("service-saved")
+        with drain(root, "s"), authority(pins, dict(WATT_BROKER_DISPATCH=DISPATCH_GRANT + "-saved")):
+            DISPATCH["launch"](root / "s", coverage=True, saved=True)
         SHARDS["phase"]("service-verify")
         PROOF["verify_tools"](pins, work)
         save(root / "producers.json", producers(root, unit, pins, base))
@@ -480,7 +605,7 @@ def run(work, receipt):
         shutil.copytree(root, receipt / "service", symlinks=True)
     finally:
         os.sched_setaffinity(0, cpus)
-    print("Verified withdrawal, loss, recovery and dispatch on five ordinary unit producers.")
+    print("Verified withdrawal, loss, recovery, build and saved dispatch on seven ordinary unit producers.")
 
 
 if __name__ == "__main__":

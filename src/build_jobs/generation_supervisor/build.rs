@@ -1,4 +1,4 @@
-//! Single-use, controller-to-gate protocol for a sealed source build.
+//! Single-use, controller-to-gate protocol for a sealed build or saved test.
 //! Neither endpoint accepts a client, executable, argv or free-form environment.
 //! The operator independently pins the compiler at each end. Captured bytes
 //! are provisional until the exact generation retires and the product store
@@ -242,7 +242,8 @@ impl VolumeWatch {
     }
 }
 
-/// Host-only capture of an already authorized immutable source snapshot.
+/// Host-only capture of an already authorized immutable snapshot. Only the
+/// controller holding the operator's sealed pair may supply the suite entry.
 pub struct BuildCapture<'a> {
     pub worker: &'a Tool,
     pub entry: &'a Path,
@@ -309,14 +310,27 @@ fn validate_entry(entry: &str) -> Result<()> {
 }
 
 impl Plan {
+    // The operator's snapshot binds both fixed names, lengths and digests.
+    // The gate receives no client recipe, target path or test selector.
+    fn saved_test(&self) -> bool {
+        self.entry == "suite.wasm"
+    }
+
     fn digest(&self) -> Result<[u8; 32]> {
-        Ok(Sha256::new_with_prefix(b"watt-gated-build-plan-v1\0")
+        let domain: &[u8] = if self.saved_test() {
+            b"watt-gated-saved-test-plan-v1\0"
+        } else {
+            b"watt-gated-build-plan-v1\0"
+        };
+        Ok(Sha256::new_with_prefix(domain)
             .chain_update(serde_json::to_vec(self)?)
             .finalize()
             .into())
     }
     fn check(&self) -> Result<()> {
-        validate_entry(&self.entry)?;
+        if !self.saved_test() {
+            validate_entry(&self.entry)?;
+        }
         require(
             self.host_limits.iter().all(|(key, value)| {
                 *value > 0
@@ -515,7 +529,11 @@ fn receive(
             && header.child_pid > 0
             && header.child_pid != expected.leaf.main_pid
             && (0..=255).contains(&header.exit_code)
-            && (header.exit_code == 0) == (header.streams[2] > 0),
+            && if expected.plan.saved_test() {
+                header.streams[2] == 0 && (header.exit_code != 0 || header.streams[0] > 0)
+            } else {
+                (header.exit_code == 0) == (header.streams[2] > 0)
+            },
         "wrong request, exit or result in build receipt",
     )?;
     let mut remaining = expected.plan.output_limit;
@@ -590,7 +608,16 @@ impl Plan {
                     pending.push(path);
                 } else {
                     let name = source_name(&path)?;
-                    validate_entry(name)?;
+                    if self.saved_test() {
+                        require(
+                            matches!(name, "suite.wasm" | "target.wasm")
+                                && before.uid() == uid()?
+                                && before.mode() & 0o7777 == 0o400,
+                            "unexpected or unsealed saved test input",
+                        )?;
+                    } else {
+                        validate_entry(name)?;
+                    }
                     require(
                         before.is_file() && before.nlink() == 1,
                         "unexpected build source type",
@@ -627,6 +654,10 @@ impl Plan {
             }
             require(!empty, "unexpected empty input directory")?;
         }
+        require(
+            !self.saved_test() || files.len() == 2,
+            "incomplete saved test pair",
+        )?;
         let mut hash = Sha256::new_with_prefix(b"watt-source-snapshot-v1\0");
         hash.update((self.entry.len() as u64).to_le_bytes());
         hash.update(&self.entry);
@@ -981,10 +1012,24 @@ fn worker_command(plan: &Plan, worker: &Tool) -> Command {
         .env("LLVM_PROFILE_FILE", plan.profiles.join("worker-%p.profraw"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .arg("build")
-        .arg(format!("./{}", plan.entry))
-        .args(["--root", ".", "--no-cache", "-o", "../result.wasm"]);
+        .stderr(Stdio::piped());
+    if plan.saved_test() {
+        command.args([
+            "test",
+            "./suite.wasm",
+            "--target",
+            "./target.wasm",
+            "--no-cache",
+        ]);
+    } else {
+        command.arg("build").arg(format!("./{}", plan.entry)).args([
+            "--root",
+            ".",
+            "--no-cache",
+            "-o",
+            "../result.wasm",
+        ]);
+    }
     for (name, value) in &plan.host_limits {
         command.env(name, value.to_string());
     }
@@ -1007,7 +1052,7 @@ fn run(
     let (exit_code, stdout, stderr) = collect(&mut child, &mut remaining, check)
         .inspect_err(|_| reap_helper(&mut child, Duration::from_secs(1)))?;
     plan.check()?;
-    let module = if exit_code == 0 {
+    let module = if exit_code == 0 && !plan.saved_test() {
         let path = plan.work.join("result.wasm");
         let pin = pin_path(&path)?;
         let meta = pin.metadata()?;
@@ -1386,6 +1431,45 @@ mod tests {
     }
 
     #[test]
+    fn saved_test_receipt_requires_a_report_on_success_and_never_a_module() {
+        let mut job = request();
+        job.plan.entry = "suite.wasm".into();
+        job.plan.output_limit = 6;
+        let receipt = |status, stdout: &[u8]| {
+            let (mut client, mut worker) = UnixStream::pair().unwrap();
+            send(
+                &mut worker,
+                &serde_json::to_vec(&job).unwrap(),
+                Captured {
+                    identity: job.leaf.clone(),
+                    child_pid: 9,
+                    exit_code: status,
+                    stdout: stdout.to_vec(),
+                    stderr: b"err".to_vec(),
+                    module: None,
+                },
+            )
+            .expect("send test receipt");
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).unwrap();
+            parse(&job, &bytes)
+        };
+        let passed = receipt(0, b"out").expect("both streams fit the exact grant");
+        assert_eq!(passed.stdout, b"out");
+        assert_eq!(passed.stderr, b"err");
+        assert!(passed.module.is_none());
+        assert_eq!(receipt(2, b"").unwrap().exit_code, 2);
+        assert!(receipt(0, b"").is_err());
+        assert!(receipt(0, b"more").is_err());
+        job.plan.output_limit = 16;
+        let module = envelope(&job, 0).unwrap();
+        assert_eq!(
+            parse(&job, &module).err().unwrap().to_string(),
+            "wrong request, exit or result in build receipt"
+        );
+    }
+
+    #[test]
     fn build_protocol_denies_binary_input_path_escape_or_non_numeric_environment() {
         for name in [
             "main.wasm",
@@ -1675,6 +1759,118 @@ mod tests {
         let path = parent.join(name);
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(path)
+    }
+
+    #[test]
+    fn saved_test_gate_binds_the_exact_sealed_pair_and_fixed_command() {
+        use crate::build_jobs::snapshot::{SavedPair, SUITE, TARGET};
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = super::super::tests::Scratch::new().unwrap();
+        let mut job = request();
+        let plan = &mut job.plan;
+        plan.work = private(&scratch.0, "work").unwrap();
+        plan.profiles = private(&scratch.0, "profiles").unwrap();
+        plan.work_id = checked_private_root(&plan.work).unwrap();
+        plan.profile_id = checked_private_root(&plan.profiles).unwrap();
+        let originals = private(&scratch.0, "originals").unwrap();
+        let input = private(&plan.work, "input").unwrap();
+        let suite = wat::parse_str(
+            r#"(module (import "target" "probe" (func (result i32)))
+                (func (export "test_probe") (result i32) call 0))"#,
+        )
+        .unwrap();
+        let target =
+            wat::parse_str(r#"(module (func (export "probe") (result i32) i32.const 1))"#).unwrap();
+        let pins = [(SUITE, &suite), (TARGET, &target)].map(|(name, bytes)| {
+            for root in [&originals, &input] {
+                let path = root.join(name);
+                fs::write(&path, bytes).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            format!("{:x}", Sha256::digest(bytes))
+        });
+        plan.input_limit = (suite.len() + target.len()) as u64;
+        let pair = SavedPair::open(&originals, pins, plan.input_limit).unwrap();
+        plan.snapshot = pair.capture().unwrap().digest;
+        for invalid in [
+            TARGET,
+            "./suite.wasm",
+            "nested/suite.wasm",
+            "arbitrary.wasm",
+        ] {
+            plan.entry = invalid.into();
+            assert!(plan.check_start().is_err());
+        }
+        plan.entry = SUITE.into();
+        let build_domain = Sha256::new_with_prefix(b"watt-gated-build-plan-v1\0")
+            .chain_update(serde_json::to_vec(plan).unwrap())
+            .finalize();
+        assert_ne!(plan.digest().unwrap(), <[u8; 32]>::from(build_domain));
+        plan.check_start().unwrap();
+        plan.verify_sources(&|| Ok(())).unwrap();
+        plan.files = 1;
+        assert!(plan.verify_sources(&|| Ok(())).is_err());
+        plan.files = 3;
+        let unexpected = input.join("extra.watt");
+        fs::write(&unexpected, b"(module)").unwrap();
+        assert!(plan.verify_sources(&|| Ok(())).is_err());
+        fs::remove_file(unexpected).unwrap();
+        plan.entry = "main.watt".into();
+        assert!(plan.verify_sources(&|| Ok(())).is_err());
+        plan.entry = SUITE.into();
+        let path = input.join(TARGET);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(plan.verify_sources(&|| Ok(())).is_err());
+        let mut changed = target.clone();
+        changed[0] ^= 1;
+        fs::write(&path, changed).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            plan.verify_sources(&|| Ok(())).unwrap_err().to_string(),
+            "materialized source snapshot differs"
+        );
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            plan.verify_sources(&|| Ok(())).unwrap_err().to_string(),
+            "incomplete saved test pair"
+        );
+        fs::write(&path, target).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        plan.verify_sources(&|| Ok(())).unwrap();
+
+        // Exercise the post-GO collector only. Actual suite execution and
+        // report authentication belong to the controller integration test.
+        let worker = scratch.tool("worker", "printf 'out'").unwrap();
+        plan.compiler = worker.digest();
+        let command = worker_command(plan, &worker);
+        assert_eq!(command.get_current_dir(), Some(input.as_path()));
+        assert!(command.get_args().eq([
+            "test",
+            "./suite.wasm",
+            "--target",
+            "./target.wasm",
+            "--no-cache"
+        ]
+        .map(OsStr::new)));
+        let end = deadline(Duration::from_secs(5)).unwrap();
+        let check = || require(Instant::now() < end, "fixture deadline exceeded");
+        let output = run(command, &job, &worker, &check).unwrap();
+        assert_eq!(output.exit_code, 0);
+        assert_eq!(output.stdout, b"out");
+        assert!(output.module.is_none());
+        let writer = scratch
+            .tool("writer", "printf 'extra' > ../result.wasm")
+            .unwrap();
+        job.plan.compiler = writer.digest();
+        let command = worker_command(&job.plan, &writer);
+        assert_eq!(
+            run(command, &job, &writer, &check)
+                .err()
+                .unwrap()
+                .to_string(),
+            "unexpected previous build result"
+        );
     }
 
     #[test]

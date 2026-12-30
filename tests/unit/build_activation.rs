@@ -123,7 +123,8 @@ fn durable_eof_never_confirms_an_unsettled_worker() -> Result<()> {
     cancelled.store(false, Ordering::Release);
     assert!(continue_serving(true, true, &cancelled, unresolved()).is_err());
     assert!(continue_serving(true, true, &cancelled, contended())?);
-    check_controller_refusal()
+    check_controller_refusal(false)?;
+    check_controller_refusal(true)
 }
 
 #[test]
@@ -280,7 +281,7 @@ fn rejected_product_root_leaves_ledger_and_other_projects_usable() -> Result<()>
 
 // Exercise the real supervisor pipe, endpoint and queued ticket without
 // a manager. No authority check here may reach an actual worker launch.
-fn check_controller_refusal() -> Result<()> {
+fn check_controller_refusal(shared: bool) -> Result<()> {
     use crate::build_jobs::{broker::PendingObservationFailure, digest, Recipe};
     use std::os::unix::fs::DirBuilderExt;
 
@@ -291,6 +292,7 @@ fn check_controller_refusal() -> Result<()> {
     let pin = digest(&compiler)?;
     input["compiler_sha256"] = json!(pin);
     input["durable"] = settings_json(&root.0);
+    input["durable"]["shared_host_affinity"] = json!(shared);
     input["immutable_source"] = json!(true);
     input["grants"]["cancel"] = json!(true);
     // This directory is deliberately not a kernel cgroup mount.
@@ -332,6 +334,7 @@ fn check_controller_refusal() -> Result<()> {
     let mut endpoint = Endpoint::bind(&config.socket, config.settings())?;
     let controller = Controller {
         config: &config,
+        saved: None,
         authority,
         policy,
         budget,
@@ -697,5 +700,152 @@ fn dispatch_needs_a_matching_sealed_worker_and_capped_controller() -> Result<()>
     for name in ["journal", "products", "scratch", "profiles"] {
         assert!(fs::read_dir(root.0.join(name))?.next().is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn saved_dispatch_requires_a_sealed_pair_and_exclusive_test_authority() -> Result<()> {
+    use crate::build_jobs::digest;
+    let (root, mut input) = fixture()?;
+    input["durable"] = settings_json(&root.0);
+    input["immutable_source"] = json!(true);
+    input["grants"]["cancel"] = json!(true);
+    input["grants"]["build"] = json!(false);
+    input["grants"]["test"] = json!(true);
+    let decode = |value: &Value| serde_json::from_value::<Config>(value.clone());
+    let check = |config: &Config| config.durable.as_ref().unwrap().limits(config);
+    assert!(check(&decode(&input)?).is_err());
+    let source = root.0.join("source");
+    let suite = source.join(snapshot::SUITE);
+    let target = source.join(snapshot::TARGET);
+    for file in [&suite, &target] {
+        fs::write(file, b"\0asm\x01\0\0\0")?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o400))?;
+    }
+    input["saved_test"] = json!({
+        "suite": snapshot::SUITE, "suite_sha256": digest(&suite)?,
+        "target": snapshot::TARGET, "target_sha256": digest(&target)?,
+    });
+    let config = decode(&input)?;
+    check(&config)?;
+    let saved = config.saved_pair()?.unwrap();
+    let limits = config.limits()?;
+    let capture = |config: &Config, recipe, entry: &str| {
+        authorized_input(config, Some(&saved), recipe, entry, limits)
+    };
+    let original = capture(&config, Recipe::Test, snapshot::SUITE)?;
+    assert_eq!(original.files.len(), 2);
+    assert!(capture(&config, Recipe::Test, "main.watt").is_err());
+    assert!(capture(&config, Recipe::Build, snapshot::SUITE).is_err());
+    assert!(authorized_input(&config, None, Recipe::Test, snapshot::SUITE, limits).is_err());
+    for (field, invalid) in [
+        ("/grants/build", true),
+        ("/grants/read", false),
+        ("/grants/cancel", false),
+        ("/grants/pull", true),
+        ("/immutable_source", false),
+    ] {
+        let mut bad = input.clone();
+        *bad.pointer_mut(field).unwrap() = json!(invalid);
+        assert!(check(&decode(&bad)?).is_err(), "{field}");
+    }
+    input["grants"]["test"] = json!(false);
+    input["grants"]["build"] = json!(true);
+    assert!(check(&decode(&input)?).is_err());
+    input["grants"]["build"] = json!(false);
+    input["grants"]["cancel"] = json!(false);
+    assert!(decode(&input)?.saved_pair().is_err());
+    input["durable"]["action"] = json!("open");
+    let reader = decode(&input)?;
+    check(&reader)?;
+    assert_eq!(reader.saved_pair()?.unwrap().capture()?, original);
+    assert!(capture(&reader, Recipe::Test, snapshot::SUITE).is_err());
+    for file in [&suite, &target] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o500))?;
+        for policy in [&config, &reader] {
+            assert_eq!(
+                policy.saved_pair().err().unwrap().to_string(),
+                "expected private, single-link sealed input"
+            );
+        }
+        fs::set_permissions(file, fs::Permissions::from_mode(0o400))?;
+    }
+    input["saved_test"]["suite_sha256"] = json!("0".repeat(64));
+    assert!(decode(&input)?.saved_pair().is_err());
+    // An identical replacement cannot satisfy the writer's original pin.
+    let repinned = config.saved_pair()?.unwrap();
+    assert_eq!(repinned.capture()?, original);
+    fs::rename(&suite, source.join("prior"))?;
+    fs::copy(&target, &suite)?;
+    assert!(authorized_input(
+        &config,
+        Some(&repinned),
+        Recipe::Test,
+        snapshot::SUITE,
+        limits
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn shared_affinity_narrows_only_the_disposable_attempt() -> Result<()> {
+    let (root, mut input) = fixture()?;
+    input["durable"] = settings_json(&root.0);
+    input["immutable_source"] = json!(true);
+    input["grants"]["cancel"] = json!(true);
+    let decode = |value: &Value| serde_json::from_value::<Config>(value.clone());
+    let binding = |value: &Value| decode(value)?.durable.unwrap().binding();
+    let legacy = binding(&input)?;
+    input["durable"]["shared_host_affinity"] = json!(false);
+    assert_eq!(binding(&input)?, legacy);
+    input["durable"]["shared_host_affinity"] = json!("true");
+    assert!(decode(&input).is_err());
+    input["durable"]["shared_host_affinity"] = json!(true);
+    assert_ne!(binding(&input)?, legacy);
+    let inherited = sched_getaffinity(None)?;
+    let allowed: BTreeSet<_> = (0..CpuSet::MAX_CPU)
+        .filter(|&cpu| inherited.is_set(cpu))
+        .map(|cpu| cpu as u32)
+        .collect();
+    let worker = *allowed.first().unwrap();
+    input["admission"]["budget"]["cpus"] = json!(allowed);
+    input["admission"]["worker"]["cpus"] = json!([worker]);
+    let config = decode(&input)?;
+    let settings = config.durable.as_ref().unwrap();
+    settings.limits(&config)?;
+    let outside = CpuSet::MAX_CPU as u32;
+    input["admission"]["worker"]["cpus"] = json!([outside]);
+    assert!(settings.limits(&decode(&input)?).is_err());
+    input["admission"]["budget"]["cpus"] = json!([worker, worker]);
+    assert!(settings.limits(&decode(&input)?).is_err());
+    let budget = Budget {
+        cpus: allowed,
+        tasks: 16,
+        memory: 100,
+        disk: 100,
+        jobs: 1,
+    };
+    check_affinity(&budget.cpus)?;
+    let mut wrong = budget.clone();
+    wrong.cpus.insert(outside);
+    assert!(dispatch_capacity(&config, &wrong).is_err());
+    thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                assert!(bind_attempt(&[outside], &budget).is_err());
+                assert!(bind_attempt(&[worker], &wrong).is_err());
+                bind_attempt(&[worker], &budget)?;
+                check_affinity(&[worker].into())?;
+                if budget.cpus.len() > 1 {
+                    assert!(dispatch_capacity(&config, &budget).is_err());
+                    assert!(bind_attempt(&[worker], &budget).is_err());
+                }
+                Ok(())
+            })
+            .join()
+            .unwrap()
+    })?;
+    assert!(sched_getaffinity(None)? == inherited);
     Ok(())
 }
