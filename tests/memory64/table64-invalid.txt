@@ -1,0 +1,21 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+;; First case is Core memory64/table64.wast:16 at the pinned revision in README.md.
+(module (table i64 1 0 funcref))
+(module (table i64 10000001 funcref))
+(module (table i64 0 18446744073709551616 funcref))
+(module (table i32 0 4294967296 funcref))
+(module (table i64 1 funcref) (elem (i32.const 0) func))
+(module (table i64 1 funcref) (func i32.const 0 table.get 0 drop))
+(module (table i64 1 funcref) (func i32.const 0 ref.null func table.set 0))
+(module (table i64 1 funcref) (func (result i32) table.size 0))
+(module (table i64 1 funcref) (func ref.null func i32.const 0 table.grow 0 drop))
+(module (table i64 1 funcref) (func i64.const 0 ref.null func i32.const 0 table.fill 0))
+(module (table i64 1 funcref) (func (call_indirect (i32.const 0))))
+(module (table i64 1 funcref) (func i32.const 0 return_call_indirect))
+(module (table i64 1 funcref) (elem func) (func i64.const 0 i64.const 0 i32.const 1 table.init 0))
+(module (table i64 1 funcref) (elem func) (func i64.const 0 i32.const 0 i64.const 1 table.init 0))
+(module (table i64 1 funcref) (func i64.const 0 i64.const 0 i32.const 1 table.copy))
+(module (table 1 funcref) (table i64 1 funcref) (func i32.const 0 i64.const 0 i64.const 1 table.copy 0 1))
+(module (table 1 funcref) (table i64 1 funcref) (func i32.const 0 i32.const 0 i32.const 1 table.copy 1 0))
+(module (table i64 1 funcref) (table 1 funcref) (func i32.const 0 i32.const 0 i32.const 1 table.copy 1 0))

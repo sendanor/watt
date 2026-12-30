@@ -248,7 +248,10 @@ fn compiler_source_lines() -> Result<()> {
                 if host == Host::CompileWideMemory {
                     use wasmparser::WasmFeatures;
                     Validator::new_with_features(
-                        WasmFeatures::WASM2 | WasmFeatures::MULTI_MEMORY | WasmFeatures::MEMORY64,
+                        WasmFeatures::WASM2
+                            | WasmFeatures::MULTI_MEMORY
+                            | WasmFeatures::MEMORY64
+                            | WasmFeatures::TAIL_CALL,
                     )
                     .validate_all(&fs::read(&output)?)?;
                 } else if host == Host::CompileTypedReference {
@@ -971,12 +974,16 @@ fn compiler_source_lines() -> Result<()> {
         "(module (memory i64 0 281474976710656))",
         include_str!("memory64/access.wat.txt"),
         include_str!("memory64/mixed.wat.txt"),
+        include_str!("memory64/table64-mixed.wat.txt"),
+        include_str!("memory64/table64.wat.txt"),
+        "(module (table i64 10000000 0xffff_ffff_ffff_ffff funcref))",
         "(module (memory 1) (memory $wide i64 1) (func (result v128) (v128.load $wide offset=18446744073709551615 (i64.const 0))))",
     ] {
         run(wat, &build, 0, Host::CompileWideMemory)?;
     }
     for wat in include_str!("memory64/invalid.txt")
         .lines()
+        .chain(include_str!("memory64/table64-invalid.txt").lines())
         .filter(|line| !line.is_empty() && !line.starts_with(";;"))
     {
         run(wat, &build, 2, Host::Normal)?;

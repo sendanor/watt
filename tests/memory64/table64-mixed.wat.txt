@@ -1,0 +1,24 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (type $T (func (result i32)))
+  (import "state" "wide" (table $imported i64 1 funcref))
+  (table $plain (import "state" "plain") i32 1 4 funcref)
+  (table $wide (export "wide") i64 2 4 funcref)
+  (table $inline i64 funcref (elem $answer))
+  (export "external" (table $imported))
+  (func $answer (type $T) i32.const 42)
+  (elem (table $wide) (offset i64.const 1) func $answer)
+  (elem $segment func $answer)
+  (func (export "update") (result i64)
+    (table.init $wide $segment (i64.const 0) (i32.const 0) (i32.const 1))
+    (table.set $wide (i64.const 0) (table.get $plain (i32.const 0)))
+    (table.fill $wide (i64.const 0) (ref.null func) (i64.const 1))
+    i32.const 0 i64.const 0 i32.const 1 table.copy 1 2
+    i64.const 0 i32.const 0 i32.const 1 table.copy 2 1
+    (table.copy $imported $inline (i64.const 0) (i64.const 0) (i64.const 1))
+    (table.grow $wide (ref.null func) (table.size $imported)))
+  (func (export "main") (result i32)
+    (call_indirect $inline (type $T) (i64.const 0)))
+  (func (export "tail") (result i32)
+    i64.const 0 return_call_indirect (type $T)))

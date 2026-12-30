@@ -1,0 +1,10 @@
+;; @copyright 2026 Sendanor <info@sendanor.fi>
+;; @license MIT
+(module
+  (alias $Index i64)
+  (type $Reply (func (result i32)))
+  (import-source "leaf.watt" "answer" (func $answer (result i32)))
+  (table $calls (export "calls") i64 1 (ref $Reply) (ref.func $answer))
+  (func (export "main") (result i32)
+    (local $index $Index)
+    (call_indirect $calls (type $Reply) (local.get $index))))
