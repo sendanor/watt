@@ -38,7 +38,7 @@ class BrokerEvidence(unittest.TestCase):
         for key in ("WATT_BUILD_CLI", "WATT_SYSTEMCTL", "WATT_SYSTEMD_RUN"):
             tools[key], tools[key + "_SHA256"] = "/" + key.lower(), sha(key.encode())
         self.plan = dict(tree="reviewed", trust="cooperative-user-manager", storage="trusted-cooperative",
-                         tools=tools, cpu=4, free_floor_bytes=12345)
+                         service_cases="withdraw-loss-recover-dispatch", tools=tools, cpu=4, free_floor_bytes=12345)
         save(root / "approved.json", self.plan)
         pins = broker["validate"](self.plan, "reviewed")
         pins.update(BROKER_PROOF=self.unit["binary"], BROKER_PROOF_SHA256=self.unit["binary_sha256"])
@@ -204,7 +204,7 @@ class BrokerEvidence(unittest.TestCase):
     def test_strict_operator_policy(self):
         for changed in (dict(tree="other"), dict(trust="implicit"), dict(storage="auto"),
                         dict(cpu=True), dict(free_floor_bytes=0), dict(free_floor_bytes=2**64),
-                        dict(bin="arbitrary"), dict(tools={})):
+                        dict(service_cases="implicit"), dict(bin="arbitrary"), dict(tools={})):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 broker["validate"](self.plan | changed, "reviewed")
         with self.assertRaises(ValueError):

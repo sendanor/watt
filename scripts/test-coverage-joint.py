@@ -273,7 +273,7 @@ def publication_fixture(work, receipt):
     """Populate only synthetic receipts for the shell lease/publication test."""
     spec, clean = Joint().mapping()
     scopes = {}
-    for name in ("jit", "extra-operator", "extra-threads", "broker", "rust-leaf", "selfgate"):
+    for name in ("jit", "extra-operator", "extra-threads", "broker", "rust-leaf", "service", "selfgate"):
         stage = receipt / name
         stage.mkdir()
         (stage / "profile").write_bytes(b"data")
@@ -288,6 +288,7 @@ def publication_fixture(work, receipt):
     files = {path.name: joint.digest(path) for path in receipt.iterdir() if path.is_file()}
     joint.json_new(receipt / "base-seal.json", {"run": joint.run_identity(work, receipt), "files": files,
                                                 "ordinary": {"broker_manifest_sha256": scopes["broker"],
+                                                             "service_manifest_sha256": scopes["service"],
                                                              "selfgate_manifest_sha256": scopes["selfgate"],
                                                              "rust_leaf_manifest_sha256": scopes["rust-leaf"]},
                                                 "jit": {"manifest_sha256": scopes["jit"]}})

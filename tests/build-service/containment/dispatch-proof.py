@@ -85,7 +85,7 @@ class Pilot(service.Proof):
         require(not os.path.lexists(self.socket), "unexpected existing endpoint")
         env = dict(self.env, **self.grants, WATT_BROKER_DISPATCH="operator-sealed-cli",
                    WATT_BROKER_COVERAGE_ROLE="dispatch", WATT_BROKER_CONFIG=str(policy),
-                   LLVM_PROFILE_FILE=str(self.root / "controller-raw" / f"{name}-%p.profraw"))
+                   LLVM_PROFILE_FILE=str(self.root / "controller-raw" / f"{name}-%m-%p.profraw"))
         start = service.now()
         stdout, stderr = self.root / f"{name}.stdout", self.root / f"{name}.stderr"
         with stdout.open("xb") as out, stderr.open("xb") as err, subprocess.Popen(
@@ -121,7 +121,9 @@ class Pilot(service.Proof):
 
 
 def raw(root, name, pid):
-    path = root / "controller-raw" / f"{name}-{pid}.profraw"
+    matches = list((root / "controller-raw").glob(f"{name}-*-{pid}.profraw"))
+    require(len(matches) == 1, "expected exactly one controller module for this PID")
+    path = matches[0]
     meta = path.lstat()
     require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_nlink == 1
             and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_size > 64,
@@ -186,10 +188,10 @@ def controller(root, request):
          free=broker.capacity(root, request["floor"]), **history_seals(root)))
 
 
-def check_lease(root):
+def check_lease(root, coverage):
     # The outer launcher retains the exclusive scratch lease even while
     # the system manager owns the service. No descriptor enters the worker.
-    lease = root.parent / "lease"
+    lease = root.parent.parent / ".watt-test-lock" if coverage else root.parent / "lease"
     lock = os.fstat(9)
     require(stat.S_ISREG(lock.st_mode) and lock.st_uid == os.getuid() and lock.st_nlink == 1
             and os.path.samestat(lock, lease.lstat())
@@ -198,14 +200,14 @@ def check_lease(root):
             "expected original private FD9 lease")
 
 
-def launch(root):
+def launch(root, *, coverage=False):
     require(os.environ.get("WATT_BROKER_DISPATCH") == "operator-sealed-cli"
             and os.environ.get("WATT_BROKER_PROOF") == "1"
             and os.environ.get("WATT_BROKER_STORAGE") == "trusted-cooperative",
             "explicit cooperative controller proof approval required")
     require(root.is_absolute() and root.resolve() == root and "%" not in str(root),
             "expected canonical fresh profile root")
-    check_lease(root)
+    check_lease(root, coverage)
     floor = int(os.environ["WATT_BROKER_FREE_FLOOR_BYTES"])
     broker.capacity(root.parent, floor)
     pins = {k: os.environ[k] for tool in broker.TOOLS if tool != "WATT_GATE"
@@ -233,7 +235,7 @@ def launch(root):
     done = subprocess.run(command, stdin=subprocess.DEVNULL, env={"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"})
     save(root / "launch-status.json", done.returncode)
     done.check_returncode()
-    check_lease(root)
+    check_lease(root, coverage)
     inputs(root, request)
     report = json.loads((root / "verified.json").read_bytes())
     profiles = [raw(root, name, report[name]) for name in ("writer", "reader")]

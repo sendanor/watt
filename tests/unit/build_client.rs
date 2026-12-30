@@ -571,8 +571,8 @@ fn worker_event(
 
 fn reserved_loopback(
     base: &Path,
-    input: impl BufRead,
-    output: impl Write,
+    mut input: impl BufRead,
+    mut output: impl Write,
     busy: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     use crate::build_jobs::{
@@ -604,19 +604,25 @@ fn reserved_loopback(
     )?
     .tasks(budget.tasks)
     .enforce()?;
+    // Use the same transport adapter for refused and admitted sessions.
+    let serve = |reader: &mut dyn BufRead,
+                 writer: &mut dyn Write,
+                 observe: &mut dyn FnMut() -> Result<Available>| {
+        wire::serve_reserved(base, reader, writer, &policy, observe)
+    };
     // Preflight must reject a missing output root before greeting or
     // sampling the host. Restore the original directory before real use.
     let output_root = base.join("output");
     let held = base.join("held-output");
     fs::rename(&output_root, &held)?;
     let mut greeting = Vec::new();
-    let result = wire::serve_reserved(base, &b""[..], &mut greeting, &policy, || {
+    let result = serve(&mut &b""[..], &mut greeting, &mut || {
         panic!("invalid project must not request admission")
     });
     fs::rename(held, output_root)?;
     assert!(result.is_err());
     assert!(greeting.is_empty());
-    wire::serve_reserved(base, input, output, &policy, || {
+    serve(&mut input, &mut output, &mut || {
         Ok(Available {
             cpus: if busy.load(std::sync::atomic::Ordering::SeqCst) {
                 Default::default()

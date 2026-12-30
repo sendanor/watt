@@ -222,6 +222,9 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
     producers = BROKER["verify"](broker, records["watt"], identity["tree"])
     require(producers == json.loads((broker / "producers.json").read_bytes()),
             "broker producer receipt differs")
+    service = BROKER["verified_service"](receipt, work, identity["tree"])
+    service_manifest = manifest_tree(receipt / "service")
+    require(manifest_tree(work / "service") == service_manifest, "service evidence differs from original")
     gate = BROKER["verified_gate"](receipt, work, identity["tree"])
     gate_manifest = manifest_tree(receipt / "selfgate")
     require(manifest_tree(work / "selfgate") == gate_manifest, "self-gate evidence differs from original")
@@ -230,6 +233,7 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
     require(leaf == manifest_tree(work / "rust-leaf"), "Rust leaf evidence differs from original")
     return {**context, "profile_count": len(all_profiles), "inventory_sha256": inventory_sha, "shards": shards,
             "rust_leaf_manifest_sha256": leaf,
+            "service_manifest_sha256": service_manifest, "service_profile_count": len(service),
             "selfgate_manifest_sha256": gate_manifest, "selfgate_profile_count": len(gate),
             "broker_manifest_sha256": manifest, "broker_profile_count": len(producers)}
 
@@ -488,6 +492,7 @@ def verify_publication(work, receipt, assessment_sha):
     })
     manifests = {"jit": base["jit"]["manifest_sha256"],
                  "broker": base["ordinary"]["broker_manifest_sha256"],
+                 "service": base["ordinary"]["service_manifest_sha256"],
                  "selfgate": base["ordinary"]["selfgate_manifest_sha256"],
                  "rust-leaf": base["ordinary"]["rust_leaf_manifest_sha256"],
                  "extra-operator": result["extra_manifests"]["operator"],

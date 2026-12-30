@@ -22,7 +22,8 @@ def decode(data):
 
 
 def validate(plan, tree):
-    require(set(plan) == {"tree", "cpu", "storage", "free_floor_bytes", "trust", "tools"}
+    require(set(plan) == {"tree", "cpu", "storage", "free_floor_bytes", "trust", "tools", "service_cases"}
+            and plan["service_cases"] == "withdraw-loss-recover-dispatch"
             and plan["tree"] == tree and plan["storage"] == "trusted-cooperative"
             and plan["trust"] == "cooperative-user-manager"
             and type(plan["cpu"]) is int and plan["cpu"] >= 0
@@ -230,7 +231,17 @@ def verified_gate(receipt, work, tree):
 
 
 
-def run(work, receipt):
+def verified_service(receipt, work, tree):
+    service = runpy.run_path(str(HERE / "coverage-service.py"))
+    paths = service["verify"](receipt, work, tree)
+    require(len(paths) == len(set(paths)) == 5 and all(
+        path.resolve(strict=True) == path and path.is_file() and path.suffix == ".profraw"
+        and path.is_relative_to(receipt / "service") for path in paths),
+        "unexpected service merge inputs")
+    return {path: digest(path) for path in paths}
+
+
+def collect(work, receipt):
     raw, plan, pins = approval(work)
     require((work / "broker-plan.json").read_bytes() == raw, "changed broker plan after preflight")
     unit = decode((receipt / "shard-receipts.json").read_bytes())["watt"]
@@ -266,11 +277,23 @@ def run(work, receipt):
     PROOF["save"](root / "SHA256SUMS", "".join(inventory).encode())
     shutil.copytree(root, kept, symlinks=True)
     require(verify(kept, unit, plan["tree"]) == records, "copied broker profiles differ")
+    # These are fresh unit processes. Never collect the deliberately
+    # interrupted controller or the provision helpers by globbing raw files.
+    subprocess.run([sys.executable, "-IB", HERE / "coverage-service.py", "run", work, receipt],
+                   check=True, env=launch_env, pass_fds=(7, 9))
+    service = verified_service(receipt, work, plan["tree"])
     # The CLI proof inherits the original operator approval and both
     # leases, without broker unit-test authority or a coverage role.
     subprocess.run([sys.executable, "-IB", HERE / "coverage-selfgate.py", "run", work, receipt],
                    check=True, env=launch_env, pass_fds=(7, 9))
     gate = verified_gate(receipt, work, plan["tree"])
+    return unit, records, service, gate, plan["tree"]
+
+
+def run(work, receipt):
+    unit, records, service, gate, tree = collect(work, receipt)
+    kept = receipt / "broker"
+    binary = Path(unit["binary"])
     # Keep separate producer inventories. Pass LLVM exactly the approved
     # profiles, never an ambient recursive wildcard over worker scratch.
     shards = decode((receipt / "shard-receipts.json").read_bytes())
@@ -278,10 +301,15 @@ def run(work, receipt):
     require(set(ordinary) == set(work.glob("*.profraw")) and len(ordinary) == len(set(ordinary)),
             "changed sharded inventory before broker merge")
     selected = [kept / "raw" / record["id"] for record in records.values()]
+    inputs = [*ordinary, *selected, *service, *gate]
+    require(len({(p.stat().st_dev, p.stat().st_ino) for p in inputs}) == len(inputs),
+            "aliased profile in ordinary merge")
     SHARDS["phase"]("ordinary-merge")
-    subprocess.run(["llvm-profdata", "merge", "-failure-mode=any", "-sparse", *ordinary, *selected, *gate,
+    subprocess.run(["llvm-profdata", "merge", "-failure-mode=any", "-sparse", *inputs,
                     "-o", work / "merged"], check=True, pass_fds=(7, 9))
     SHARDS["phase"]("ordinary-merged")
+    require(verified_service(receipt, work, tree) == service,
+            "changed service profiles during merge")
     require(all(digest(path) == sha for path, sha in gate.items()),
             "changed self-gate profiles during merge")
     require(profiles(kept, unit["discovery"], producer_records(kept, unit, str(binary))) == records,

@@ -145,8 +145,10 @@ if [ "$jit_gate" = 1 ]; then
         python3 -IB scripts/test-coverage-extra.py
         python3 -IB scripts/test-coverage-joint.py
         python3 -IB scripts/test-coverage-broker.py
+        python3 -IB scripts/test-coverage-service.py
         python3 -IB scripts/test-coverage-rust-leaf.py
         python3 -IB scripts/coverage-broker.py preflight "$work" "$coverage_evidence"
+        python3 -IB scripts/coverage-service.py preflight "$work" "$coverage_evidence"
         python3 -IB scripts/coverage-selfgate.py preflight "$work" "$coverage_evidence"
     fi
 fi

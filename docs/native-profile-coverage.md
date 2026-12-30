@@ -169,9 +169,11 @@ object with exactly the following fields. Supply the reviewed digest of
 its original bytes in `WATT_COVERAGE_BROKER_PLAN_SHA256`.
 
 - `tree` is the full Git tree ID for the ordinary inventory.
-- `cpu` is one integer CPU in the current physical reservation.
+- `cpu` is CPU 4 in the current physical reservation.
+- `service_cases` must be `withdraw-loss-recover-dispatch`. This authorizes
+  the two additional supervised trials on that CPU under the same leases.
 - `trust` is `cooperative-user-manager`. `storage` is `trusted-cooperative`.
-- `free_floor_bytes` is the operator's positive free space floor above
+- `free_floor_bytes` is the required 1 GiB floor (1073741824 bytes) above
   the 64 MiB reservation.
 - `tools` contains canonical absolute paths under `WATT_SYSTEMCTL`,
   `WATT_SYSTEMD_RUN` and `WATT_BUILD_CLI`, plus each corresponding lowercase
@@ -190,13 +192,31 @@ permits, refuses a malformed plan, and builds the reference module under a
 10 s gate deadline. It exits normally so its counters can flush. Require
 the bound receipt and the same reference bytes. Each process needs its own
 raw profile, actual PID, unit module ID and matching discovery schema.
-The merge takes only those four additional records. Keep
+This restart check contributes exactly four records. Keep
 `broker/SHA256SUMS`, the byte witnesses, journal, ledger and raw profiles
 with the ordinary receipt. The base seal and final publication verify
 the manifest again. The operator proof's standalone test executable cannot
 substitute for these unit profiles. No profile is attributed to the stopped
 CLI gate. The hidden CLI dispatch and full line and function thresholds
 remain separate requirements.
+
+The ordinary runner also executes withdrawal, loss recovery and dispatch.
+Standalone trials previously ran outside this runner, so their counters
+could not attest to the current object. The service supplement now uses
+the ordinary unit executable and the same sealed normal worker. Only the
+successful provision, withdrawal, recovery, writer and reader processes
+supply profiles. The deliberately interrupted controller must exit 76 and
+never supplies coverage. Keep the service manifest and raw files alongside
+the broker receipts. Each role is verified before merging, on replay and
+before publication. An earlier diagnostic run cannot substitute for them.
+
+Nested Cargo fixtures inherit the outer workspace wrapper unless the test
+runner separates their environment. The outer wrapper authenticates a
+single WATT CLI link and rejects an unrelated workspace's compiler probes.
+Discovery and test children use the ordinary instrumentation wrapper after
+the runner checks the outer wrapper and lease directory. They retain the
+group profile destination. The shared-target regression switches workspaces
+three times and checks the embedded tools after every switch.
 
 ## Extra-scope runner prototype
 
