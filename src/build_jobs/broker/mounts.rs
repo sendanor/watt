@@ -181,9 +181,12 @@ mod tests {
         let before = parse(b"1 0 8:1 / / rw - ext4 /dev/x rw\n")?;
         let unrelated =
             parse(b"1 0 8:1 / / rw - ext4 /dev/x rw\n2 1 8:1 /alias /other rw - ext4 /dev/x rw\n")?;
-        let related = parse(
-            b"1 0 8:1 / / rw - ext4 /dev/x rw\n2 1 8:1 /alias /project/child rw - ext4 /dev/x rw\n",
-        )?;
+        let child =
+            b"1 0 8:1 / / rw - ext4 /dev/x rw\n2 1 8:1 /alias /project/child rw - ext4 /dev/x rw\n";
+        let related = parse(child)?;
+        // A truncated update is not an unrelated mount change.
+        let error = parse(&child[..child.len() - 1]).err().unwrap();
+        assert_eq!(error.to_string(), "incomplete mount table");
         assert_eq!(
             relevant(&before, Path::new("/project")),
             relevant(&unrelated, Path::new("/project"))

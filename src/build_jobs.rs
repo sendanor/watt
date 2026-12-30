@@ -847,18 +847,11 @@ impl Project {
         );
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("{}-{now}-{}", std::process::id(), self.jobs.len());
-        ensure!(
-            directory(&self.storage)? == self.storage_id
-                && fs::metadata(&self.storage)?.mode() & 0o777 == 0o700,
-            "private storage changed"
-        );
-        if let Some((policy, _)) = admit {
-            policy.check(self)?;
-        }
+        self.check_submission_storage(admit.map(|(policy, _)| policy))?;
         let identity = Identity {
             version: 1,
             project: self.id.clone(),
-            job: name.clone(),
+            job: name,
             generation: local.number,
             recipe,
             entry: snapshot.entry.clone(),
@@ -871,11 +864,36 @@ impl Project {
         };
         // The socket must be able to acknowledge this exact identity before
         // allocating worker scratch, reserving resources or launching a job.
-        let mut rust = match entry {
+        let rust = match entry {
             Input::Source(_) => None,
             Input::Rust(target, profile) => Some(Box::new(target.bind(profile, &identity)?)),
         };
         check_reply(&identity)?;
+        self.admit_submission(identity, local, snapshot, rust, saved, admit)
+    }
+
+    fn check_submission_storage(&self, policy: Option<&reserved::Policy>) -> Result<()> {
+        ensure!(
+            directory(&self.storage)? == self.storage_id
+                && fs::metadata(&self.storage)?.mode() & 0o777 == 0o700,
+            "private storage changed"
+        );
+        if let Some(policy) = policy {
+            policy.check(self)?;
+        }
+        Ok(())
+    }
+
+    fn admit_submission(
+        &mut self,
+        identity: Identity,
+        local: Arc<Generation>,
+        snapshot: snapshot::Snapshot,
+        mut rust: Option<Box<compiler_features::BoundRust>>,
+        saved: bool,
+        admit: Option<(&reserved::Policy, AdmissionMode<'_>)>,
+    ) -> Result<Identity> {
+        let name = identity.job.clone();
         let dir = self.storage.join(&name);
         DirBuilder::new().mode(0o700).create(&dir)?;
         let mut scratch = Some(Scratch(dir.clone()));

@@ -668,6 +668,30 @@ struct Ledger {
     stores: BTreeMap<PathBuf, Store>,
 }
 impl Ledger {
+    fn check_recovery_store(&self, retention: &Retention<'_>) -> Result<()> {
+        let store = self
+            .stores
+            .get(retention.root)
+            .ok_or_else(|| invalid("missing retained store at recovery"))?;
+        check(
+            store.owner == Some(retention.owner)
+                && store.bytes == retention.previous
+                && retention.additional == 0,
+            "different recovery product store",
+        )
+    }
+
+    fn charge_retention(&mut self, retention: Option<&Retention<'_>>, disk: u64) -> Result<()> {
+        if let Some(retention) = retention {
+            let store = self
+                .stores
+                .get_mut(retention.root)
+                .ok_or_else(|| invalid("missing retained store at retirement"))?;
+            store.charge(retention, disk)?;
+        }
+        Ok(())
+    }
+
     fn permits(&self, claim: &Claim) -> bool {
         self.stores.iter().all(|(path, store)| {
             claim.resources.iter().all(|resource| {
@@ -1144,16 +1168,7 @@ impl Pool {
         }
         self.transaction(|ledger| {
             let number = self.recovery_ticket(ledger, ticket, claim)?;
-            let store = ledger
-                .stores
-                .get(retention.root)
-                .ok_or_else(|| invalid("missing retained store at recovery"))?;
-            check(
-                store.owner == Some(retention.owner)
-                    && store.bytes == retention.previous
-                    && retention.additional == 0,
-                "different recovery product store",
-            )?;
+            ledger.check_recovery_store(&retention)?;
             let original = ledger.encode();
             let ledger_file = pin_path(&self.root.join("ledger"))?;
             let ledger_id = id(&ledger_file.metadata()?);
@@ -1767,13 +1782,7 @@ impl Lease {
                 "active generation claim differs",
             )?;
             claim.verify(&self.pool, &self.pool.mount_view()?)?;
-            if let Some(retention) = &retention {
-                let store = ledger
-                    .stores
-                    .get_mut(retention.root)
-                    .ok_or_else(|| invalid("missing retained store at retirement"))?;
-                store.charge(retention, claim.disk)?;
-            }
+            ledger.charge_retention(retention.as_ref(), claim.disk)?;
             // The final authority check and journal commit run with this
             // exact claim locked. An error keeps the reservation intact.
             if operation()? {

@@ -48,18 +48,22 @@ fn exact_terminal_and_unsettled_states_survive_restart() -> Result<()> {
     journal.queue("complete", binding("complete", generation))?;
     journal.running("complete", binding("complete", 1))?;
     let envelope = b"sealed canonical receipt and product digest".to_vec();
-    journal.publish_terminal(
-        "complete",
-        binding("complete", 1),
-        TerminalStatus::Succeeded,
-        envelope.clone(),
-    )?;
-    journal.publish_terminal(
-        "complete",
-        binding("complete", 1),
-        TerminalStatus::Succeeded,
-        envelope.clone(),
-    )?;
+    journal
+        .publish_terminal(
+            "complete",
+            binding("complete", 1),
+            TerminalStatus::Succeeded,
+            envelope.clone(),
+        )
+        .expect("publish the first terminal record");
+    journal
+        .publish_terminal(
+            "complete",
+            binding("complete", 1),
+            TerminalStatus::Succeeded,
+            envelope.clone(),
+        )
+        .expect("accept an identical publication retry");
     assert!(journal
         .publish_terminal(
             "complete",
@@ -126,12 +130,14 @@ fn exact_terminal_and_unsettled_states_survive_restart() -> Result<()> {
             vec![1]
         )
         .is_err());
-    journal.publish_terminal(
-        "waiting",
-        binding("waiting", 1),
-        TerminalStatus::Cancelled,
-        vec![1],
-    )?;
+    journal
+        .publish_terminal(
+            "waiting",
+            binding("waiting", 1),
+            TerminalStatus::Cancelled,
+            vec![1],
+        )
+        .expect("publish cancellation of the waiting job");
     assert_eq!(
         journal.records()?[1].state,
         State::Terminal {
@@ -162,7 +168,8 @@ fn corrupted_or_unsettled_state_never_restarts_empty() -> Result<()> {
     fs::write(
         &state,
         [MAGIC, &Sha256::digest(malformed)[..], malformed].concat(),
-    )?;
+    )
+    .expect("install malformed checksummed state");
     assert_eq!(
         Journal::open(&scratch.0, B, LIMIT).err().unwrap().kind(),
         io::ErrorKind::InvalidData
@@ -450,6 +457,18 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
         .state
         .stop_reserve(false)? as u64;
     assert!(extra > stop && stop > 0);
+    let state = &journal.record("generation", ticket)?.state;
+    for (include_loss, reserve) in [(true, extra), (false, stop)] {
+        let room = usize::MAX - usize::try_from(reserve).unwrap();
+        assert_eq!(state.charge_stop(room, include_loss)?, usize::MAX);
+        assert_eq!(
+            state
+                .charge_stop(room + 1, include_loss)
+                .unwrap_err()
+                .to_string(),
+            "journal stop evidence size overflow"
+        );
+    }
     journal.commit(planned)?;
     let prior = fs::read(scratch.0.join(STATE))?;
     journal.budget.bytes = bound + extra - 1;
@@ -476,7 +495,8 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
             bytes: bound,
             ..LIMIT
         },
-    )?;
+    )
+    .expect("open the bound record with no stop reserve");
     reduced.bound_worker("generation", ticket)?;
     assert!(rejected_before_write(
         &reduced.check_stop_capacity().unwrap_err()
@@ -491,7 +511,8 @@ fn bound_worker_reserves_retirement_bytes_before_dispatch_and_recovery() -> Resu
             bytes: bound + stop,
             ..exact
         },
-    )?;
+    )
+    .expect("open with the exact stop reserve");
     journal.check_stop_capacity()?;
     let retired = Retired::fixture(leaf, std::time::Duration::MAX);
     journal.mark_retired("generation", &retired, None)?;
@@ -694,6 +715,21 @@ enum WorkerCase {
     UnchargedSibling,
 }
 
+// Never apply a corruption probe to the wrong class of durable record.
+fn cancellation_mut(state: &mut State) -> Option<&mut StopEvidence> {
+    match state {
+        State::WorkerCancelled { evidence, .. } => Some(evidence),
+        _ => None,
+    }
+}
+
+fn terminal_bytes_mut(state: &mut State) -> Option<&mut [u8]> {
+    match state {
+        State::WorkerTerminal { envelope, .. } => Some(envelope),
+        _ => None,
+    }
+}
+
 fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     let loss = matches!(
         case,
@@ -758,7 +794,8 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             disk: 2 << 20,
             memory: 100,
         },
-    )?;
+    )
+    .expect("initialize the single-slot admission ledger");
     let profiles = make("profiles")?;
     let make_policy = || {
         reserved::Policy::new(
@@ -822,13 +859,15 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         fs::write(source.join("pending.watt"), "(module)")?;
         let mut pending = project;
         pending.attach_durable_queue(&policy, journal)?;
-        let identity = pending.submit_inner(
-            Recipe::Build,
-            Input::Source(Path::new("pending.watt")),
-            None,
-            Some((&policy, AdmissionMode::Queue(1))),
-            |_| Ok(()),
-        )?;
+        let identity = pending
+            .submit_inner(
+                Recipe::Build,
+                Input::Source(Path::new("pending.watt")),
+                None,
+                Some((&policy, AdmissionMode::Queue(1))),
+                |_| Ok(()),
+            )
+            .expect("queue the pending build");
         let id = &identity.job;
         let ledger = scratch.0.join("ledger/ledger");
         let before = fs::read(&ledger)?;
@@ -877,13 +916,15 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     ) {
         use std::sync::atomic::AtomicBool;
 
-        let mut reservation = policy.prepare(
-            &project,
-            "saved",
-            crate::build_jobs::Scratch(make("storage/saved")?),
-            false,
-            None,
-        )?;
+        let mut reservation = policy
+            .prepare(
+                &project,
+                "saved",
+                crate::build_jobs::Scratch(make("storage/saved")?),
+                false,
+                None,
+            )
+            .expect("prepare the saved worker reservation");
         let input = serde_json::to_vec(&identity)?;
         let binding = JobBinding {
             generation: identity.generation,
@@ -894,15 +935,17 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             ticket: reservation.journal_ticket()?,
         };
         journal.queue("saved", binding)?;
-        assert!(reservation.start_recorded(
-            &admission::Available {
-                cpus: [cpu].into_iter().collect(),
-                tasks: 4,
-                disk: 2 << 20,
-                memory: 100,
-            },
-            || journal.admitting("saved", binding, input)
-        )?);
+        assert!(reservation
+            .start_recorded(
+                &admission::Available {
+                    cpus: [cpu].into_iter().collect(),
+                    tasks: 4,
+                    disk: 2 << 20,
+                    memory: 100,
+                },
+                || journal.admitting("saved", binding, input)
+            )
+            .expect("commit admission before spawning"));
         reservation.before_spawn();
         let leaf = LeafIdentity {
             binding,
@@ -1015,7 +1058,8 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         &[(&compiler, &pin)],
         &make(if loss { "storage/saved" } else { "work" })?,
         &make(if loss { "profiles/saved" } else { "raw" })?,
-    )?
+    )
+    .expect("claim the sealed compiler and private worker directories")
     .with_tasks(4)?;
     let charged = pool.submit(claim.clone())?;
     let lease = pool
@@ -1027,7 +1071,8 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
                 disk: 2 << 20,
                 memory: 100,
             },
-        )?
+        )
+        .expect("start the recovery lease")
         .unwrap();
     let ticket = JobBinding {
         generation: identity.generation,
@@ -1072,12 +1117,9 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         // Independently size the actual typed receipt at both maximum
         // variable widths. A one-byte-short grant cannot authorize GO.
         let mut worst = journal.contents.clone();
-        let State::Bound {
-            worker: Some(plan), ..
-        } = &worst.records[0].state
-        else {
-            unreachable!()
-        };
+        let (plan, bound_leaf) = journal.bound_worker("saved", ticket)?;
+        assert_eq!(bound_leaf, &leaf);
+        assert_eq!(worst.records[0].job, "saved");
         let mut failure = receipt.clone();
         failure.status = Status::Failed;
         failure.exit_code = None;
@@ -1088,7 +1130,7 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         worst.records[0].state = State::WorkerLost {
             leaf: Box::new(leaf.clone()),
             evidence: Box::new(StopEvidence {
-                worker: *plan.clone(),
+                worker: plan.clone(),
                 elapsed: Duration::MAX,
                 captured: None,
                 cancelled: false,
@@ -1189,9 +1231,10 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         journal.mark_retired("saved", &retired, None)?;
         let stopped = fs::read(journal_root.join(STATE))?;
         let archive: Binding = Sha256::digest(&stopped).into();
-        let settle = |j: &mut Journal, proof: &Retired| {
-            project.settle_retired_build(j, "saved", proof, &policy, archive, |_| Ok(archive))
+        let settle_with = |j: &mut Journal, proof: &Retired, approved| {
+            project.settle_retired_build(j, "saved", proof, &policy, archive, |_| Ok(approved))
         };
+        let settle = |j: &mut Journal, proof: &Retired| settle_with(j, proof, archive);
         if let Some(reason) = sibling_error {
             let error = settle(&mut journal, &retired).unwrap_err();
             assert_eq!(error.to_string(), reason);
@@ -1207,11 +1250,10 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         assert!(settle(&mut journal, &ordinary).is_err());
         let other = Retired::recovered_fixture(leaf.clone(), seal, elapsed);
         assert!(settle(&mut journal, &other).is_err());
-        assert!(project
-            .settle_retired_build(&mut journal, "saved", &retired, &policy, archive, |_| Ok(
-                [9; 32]
-            ))
-            .is_err());
+        let wrong = settle_with(&mut journal, &retired, [9; 32]).unwrap_err();
+        assert_eq!(wrong.to_string(), "recovery archive differs");
+        assert_eq!(fs::read(&ledger)?, original);
+        assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
         let artifact = make("products/receipt-saved")?;
         assert!(settle(&mut journal, &retired).is_err());
         fs::remove_dir(artifact)?;
@@ -1230,7 +1272,8 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             fs::rename(
                 dir.join("provisional"),
                 scratch.0.join(format!("evidence-{index}")),
-            )?;
+            )
+            .expect("preserve provisional evidence before retry");
         }
         assert_eq!(fs::read(&ledger)?, original);
         assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
@@ -1332,24 +1375,28 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         assert_eq!(fs::read(&ledger)?, released);
         let mut broker = Broker::new(1, 1)?;
         broker.register(restored)?;
-        let session = broker.authorize(
-            "restore",
-            Grants {
-                build: true,
-                read: true,
-                cancel: true,
-                test: false,
-            },
-        )?;
+        let session = broker
+            .authorize(
+                "restore",
+                Grants {
+                    build: true,
+                    read: true,
+                    cancel: true,
+                    test: false,
+                },
+            )
+            .expect("authorize the replacement session");
         fs::write(source.join("other.watt"), "(module)")?;
-        let fresh = broker.submit_checked(
-            &session,
-            Recipe::Build,
-            Path::new("other.watt"),
-            &policy,
-            None,
-            |_| Ok(()),
-        )?;
+        let fresh = broker
+            .submit_checked(
+                &session,
+                Recipe::Build,
+                Path::new("other.watt"),
+                &policy,
+                None,
+                |_| Ok(()),
+            )
+            .expect("submit the next generation");
         assert!(fresh.generation > ticket.generation);
         assert!(matches!(
             broker.dispatch(&session, Request::Cancel { job: fresh.job })?,
@@ -1388,12 +1435,9 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             journal.commit(held.clone())?;
         }
         let interrupted = Err(BuildCapture::check_cancelled(&requested).unwrap_err());
-        assert!(!journal.mark_after_capture(
-            "saved",
-            &retired,
-            &interrupted,
-            &AtomicBool::new(false)
-        )?);
+        assert!(!journal
+            .mark_after_capture("saved", &retired, &interrupted, &AtomicBool::new(false))
+            .expect("record interruption without a cancellation request"));
         assert!(journal
             .prepare_cancelled_stop("saved", &retired, vec![1])
             .is_err());
@@ -1450,23 +1494,22 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
             (5, 255, true),
         ] {
             let mut changed = original.clone();
-            let State::WorkerCancelled { evidence, .. } = &mut changed.records[0].state else {
-                unreachable!()
-            };
+            let evidence =
+                cancellation_mut(&mut changed.records[0].state).expect("cancelled worker");
             evidence.captured = Some((pid, code));
             let json = serde_json::to_vec(&changed)?;
             fs::write(
                 journal_root.join(STATE),
                 [MAGIC, &Sha256::digest(&json)[..], &json].concat(),
-            )?;
+            )
+            .expect("install the checksummed cancellation record");
             assert_eq!(reopen().is_ok(), valid, "pid {pid}, exit {code}");
         }
         let mut journal = reopen()?;
         let mut changed = journal.contents.clone();
-        let State::WorkerCancelled { evidence, .. } = &mut changed.records[0].state else {
-            unreachable!()
-        };
+        let evidence = cancellation_mut(&mut changed.records[0].state).expect("cancelled worker");
         evidence.cancelled = false;
+        assert!(terminal_bytes_mut(&mut changed.records[0].state).is_none());
         assert!(journal.commit(changed).is_err());
         return Ok(());
     }
@@ -1622,9 +1665,8 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
     // A canonical, correctly checksummed envelope carrying a different
     // snapshot still fails the original submission digest.
     let mut altered = next.clone();
-    let State::WorkerTerminal { envelope, .. } = &mut altered.records[0].state else {
-        unreachable!()
-    };
+    assert!(cancellation_mut(&mut altered.records[0].state).is_none());
+    let envelope = terminal_bytes_mut(&mut altered.records[0].state).expect("terminal worker");
     let slot = envelope.windows(64).position(|w| w == [b'b'; 64]).unwrap();
     envelope[slot] = b'c';
     journal.commit(altered)?;
@@ -1706,13 +1748,15 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         read: true,
         cancel: false,
     };
-    let denied = broker.authorize(
-        "restore",
-        Grants {
-            read: false,
-            ..read
-        },
-    )?;
+    let denied = broker
+        .authorize(
+            "restore",
+            Grants {
+                read: false,
+                ..read
+            },
+        )
+        .expect("issue a session without read access");
     let fresh = broker.authorize("restore", read)?;
     let get = || Request::Get {
         job: "saved".into(),
@@ -1890,6 +1934,17 @@ fn journal_readback_rejects_replaced_and_linked_files() -> Result<()> {
     let journal = Journal::initialize(&scratch.0, B, LIMIT)?;
     let state = scratch.0.join(STATE);
     let old = scratch.0.join("original");
+    let other = Scratch::new()?;
+    let directory = File::open(&other.0)?;
+    assert_eq!(
+        lock_directory(&directory, journal.identity)
+            .unwrap_err()
+            .to_string(),
+        "journal directory changed during opening"
+    );
+    // A rejected descriptor must not hold the lock on the other directory.
+    let second = Journal::initialize(&other.0, B, LIMIT)?;
+    assert!(second.records()?.is_empty());
     let pinned = journal.pin_file(STATE)?;
     let identity = id(&pinned.metadata()?);
     fs::rename(&state, &old)?;

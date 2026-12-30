@@ -441,6 +441,31 @@ fn readonly_activation() -> Result<()> {
         enrolled.starts_with(b"watt-admission-v4\t") && enrolled.ends_with(b"\t0\n"),
         "reader store was not enrolled empty"
     );
+    // The same sealed image and supervisor may not start a direct
+    // service on another owner's scratch. No request or worker is needed.
+    let mut direct = input;
+    direct.as_object_mut().unwrap().remove("durable");
+    direct["admission"]["host"]
+        .as_object_mut()
+        .unwrap()
+        .remove("service_unit");
+    let probe = root.join("direct.json");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe)?;
+    serde_json::to_writer(&mut file, &direct)?;
+    file.sync_all()?;
+    drop(file);
+    let held = claim_scratch(&config.scratch)?;
+    let refusal = super::serve(&probe).unwrap_err();
+    ensure!(
+        refusal.to_string() == "claim private build scratch" && !config.socket.try_exists()?,
+        "unexpected direct startup result: {refusal:#}"
+    );
+    check_empty(&held, &config.scratch)?;
+    drop(held);
     super::serve(&path)?;
     ensure!(
         fs::read(&record)? == history

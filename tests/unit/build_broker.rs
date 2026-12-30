@@ -3015,3 +3015,89 @@ fn check_flight_cancellation(fault: Option<SettlementFault>) -> Result<()> {
     assert_eq!(Journal::open(&root, binding, budget)?.records()?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn recorded_start_keeps_only_retryable_tickets_pending() -> Result<()> {
+    use crate::build_jobs::{
+        generation_supervisor::VolumeWatch,
+        journal::{Budget, JobBinding, Journal},
+        AdmissionMode, Input,
+    };
+    use sha2::{Digest, Sha256};
+
+    let fixture = MaintenanceFixture::new()?;
+    let mut project = fixture.project("handoff")?;
+    let policy = fixture.policy(0)?;
+    let root = fixture.root.0.join("journal");
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let budget = Budget {
+        bytes: 16384,
+        jobs: 1,
+    };
+    let store = Journal::initialize(&root, policy.journal_binding(&project)?, budget)?;
+    project.attach_durable_queue(&policy, store)?;
+    let identity = project.submit_inner(
+        Recipe::Build,
+        Input::Source(Path::new("short.watt")),
+        None,
+        Some((&policy, AdmissionMode::Queue(1))),
+        check_submission_reply,
+    )?;
+    let queue = project.durable.as_ref().unwrap().worker_handle();
+    let lease = project.reservations.get_mut(&identity.job).unwrap();
+    queue.check_queued(&identity, lease)?;
+    let binding = JobBinding {
+        ticket: lease.journal_ticket()?,
+        generation: identity.generation,
+        submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+            .chain_update(serde_json::to_vec(&identity)?)
+            .finalize()
+            .into(),
+    };
+    let scratch = project.storage.join(&identity.job);
+    let watch = VolumeWatch::open(&scratch, &lease.profiles, 1 << 20, 1, 1 << 20)?;
+    let ledger = fixture.root.0.join("ledger/ledger");
+    let ticket = fs::read(&ledger)?;
+    let before = fs::read(root.join("journal"))?;
+    let message = serde_json::to_vec(&identity)?;
+    let submission = || (identity.job.as_str(), message.clone());
+    let pending = &mut project.pending;
+    let mut busy = fixture.available();
+    busy.tasks = 0;
+    assert!(!queue.start_recorded_build(submission(), binding, lease, pending, &busy, &watch)?);
+    assert!(lease.never_started());
+    assert_eq!(pending.as_ref().unwrap().id, identity.job);
+    assert_eq!(fs::read(&ledger)?, ticket);
+    assert_eq!(fs::read(root.join("journal"))?, before);
+
+    // Loss of the pinned profiles directory precedes journal recording.
+    // Restoring that exact directory permits a fresh admission attempt.
+    let saved = fixture.root.0.join("saved");
+    fs::rename(&lease.profiles, &saved)?;
+    let available = fixture.available();
+    assert!(queue
+        .start_recorded_build(submission(), binding, lease, pending, &available, &watch)
+        .is_err());
+    fs::rename(&saved, &lease.profiles)?;
+    assert!(lease.never_started());
+    assert_eq!(pending.as_ref().unwrap().id, identity.job);
+    queue.check_queued(&identity, lease)?;
+
+    // An unsettled journal after the ledger has accepted the claim must
+    // retain the ticket. Even dropping the project cannot sweep its roots.
+    let staged = root.join("journal.next");
+    fs::write(&staged, b"unfinished")?;
+    let error = queue
+        .start_recorded_build(submission(), binding, lease, pending, &available, &watch)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "journal files are missing or unsettled");
+    assert!(pending.is_none());
+    assert!(!lease.never_started());
+    assert!(lease.settle_now().is_err());
+    drop(project);
+    assert_eq!(fs::read(&ledger)?, ticket);
+    assert_eq!(fs::read(root.join("journal"))?, before);
+    assert_eq!(fs::read(staged)?, b"unfinished");
+    assert!(scratch.is_dir());
+    Ok(())
+}

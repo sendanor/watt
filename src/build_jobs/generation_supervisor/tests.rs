@@ -292,7 +292,7 @@ fn one_go_only_after_two_observations_and_exact_durable_binding() -> Result<()> 
         let result = dispatch(
             active,
             &mut approval,
-            |_| {
+            &mut |_| {
                 observations += 1;
                 require(
                     fail_at != if observations == 1 { "first" } else { "second" },
@@ -526,7 +526,8 @@ fn recovery_keeps_the_bound_claim_when_the_source_grant_or_live_gate_is_missing(
     let lease = pool
         .try_start_with(ticket, &available, Duration::from_secs(1), || {
             journal.admitting(job, binding, submitted.clone())
-        })?
+        })
+        .expect("durably admit the recovery fixture")
         .expect("reserve the private test ticket");
     let deadline = Instant::now() + limits.time;
     build_jobs::materialize(
@@ -1228,13 +1229,7 @@ fn zero_grace_kills_only_the_owned_helper_and_allows_explicit_wait() -> Result<(
 
 #[test]
 fn gate_accept_propagates_a_socket_that_is_not_listening() -> Result<()> {
-    use rustix::net::{socket_with, AddressFamily, SocketFlags, SocketType};
-    let socket = socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC,
-        None,
-    )?;
+    let socket = gate_socket(rustix::net::SocketFlags::CLOEXEC)?;
     let listener = UnixListener::from(socket);
     let error = accept_gate(&listener, Duration::from_secs(1)).unwrap_err();
     assert_eq!(
@@ -1322,15 +1317,17 @@ fn overflowing_reap_grace_never_skips_the_owned_child_kill() -> Result<()> {
 #[test]
 fn manager_discovery_rejects_mount_command_owner_and_file_in_sequence() -> Result<()> {
     let scratch = Scratch::new()?;
-    let script = scratch.tool(
-        "query",
-        r#"
+    let script = scratch
+        .tool(
+            "query",
+            r#"
 [ "$*" = "--user show --property=ControlGroup --value" ] || exit 4
 printf x >> "$XDG_RUNTIME_DIR/contacted"
 if [ ! -f "$XDG_RUNTIME_DIR/reply" ]; then exit 5; fi
 read -r reply < "$XDG_RUNTIME_DIR/reply"
 printf '%s\n' "$reply""#,
-    )?;
+        )
+        .expect("pin the private discovery script");
     // The test mount record selects a private local fixture only. It
     // must never return a usable manager, activate a unit or call systemd.
     let mount = fd_mount_id(&pin_path(&scratch.0)?)?;
@@ -1408,5 +1405,48 @@ fn gate_identity_rejects_changed_invocation_affinity_and_process_binding() -> Re
     leaf.check_process(image, cwd, "wrong process")?;
     assert!(!scratch.0.join("launched").try_exists()?);
     assert!(!scratch.0.join("stopped").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn manager_rechecks_the_tool_deadline_and_preserves_pipe_failures() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let tool = scratch.tool("control", "exit 0")?;
+    let end = Instant::now();
+    assert_eq!(
+        verify_manager_tool(&tool, end, "expired manager pin")
+            .unwrap_err()
+            .to_string(),
+        "expired manager pin"
+    );
+    assert_eq!(pipe_read(Err(io::ErrorKind::Interrupted.into()))?, None);
+    // EOF on the manager pipe is not a successful wait. This helper
+    // closes stdout and blocks opening a private FIFO with no writer.
+    use rustix::fs::{mkfifoat, Mode, CWD};
+    mkfifoat(CWD, &scratch.0.join("hold"), Mode::RUSR | Mode::WUSR)?;
+    let blocked = scratch
+        .tool(
+            "closed",
+            r#"exec 1>&-; read -r line < "$XDG_RUNTIME_DIR/hold""#,
+        )
+        .expect("pin the manager with a closed pipe");
+    let error = command(&blocked, &scratch.0, &[], Duration::from_millis(250)).unwrap_err();
+    assert_eq!(error.to_string(), "manager command deadline exceeded");
+    let (mut pipe, mut writer) = UnixStream::pair()?;
+    pipe.set_nonblocking(true)?;
+    let mut buffer = [0; 1];
+    assert_eq!(pipe_read(pipe.read(&mut buffer))?, None);
+    writer.write_all(b"m")?;
+    assert_eq!(pipe_read(pipe.read(&mut buffer))?, Some(1));
+    assert_eq!(buffer, *b"m");
+    drop(writer);
+    assert_eq!(pipe_read(pipe.read(&mut buffer))?, Some(0));
+    let mut sink = File::create(scratch.0.join("sink"))?;
+    assert_eq!(
+        pipe_read(sink.read(&mut buffer))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(rustix::io::Errno::BADF.raw_os_error())
+    );
     Ok(())
 }

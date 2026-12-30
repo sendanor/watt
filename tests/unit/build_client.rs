@@ -148,6 +148,52 @@ fn ok(data: Value) -> Value {
 }
 
 #[test]
+fn metadata_and_transfer_share_reply_binding_and_sequence_rules() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for (request, length, data) in [
+        (
+            json!({"op":"status","job":JOB}),
+            0,
+            json!({"job":JOB,"status":"Running"}),
+        ),
+        (
+            json!({"op":"get","job":JOB,"artifact":MODULE}),
+            WASM.len() as u64,
+            fixture.replies()[3]["data"].clone(),
+        ),
+    ] {
+        let replies = [
+            ok(data.clone()),
+            json!({"ok":false,"error":"denied"}),
+            json!({"ok":false,"data":data}),
+        ];
+        let mut client = fixture.session(&replies)?;
+        let mut seen = 0;
+        for (index, error) in [
+            None,
+            Some(r#"worker rejected request: "denied""#),
+            Some("invalid worker reply"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let result = client.exchange(request.clone(), length, |_, value: Value| {
+                seen += 1;
+                assert_eq!(value["job"], JOB);
+                Ok(value)
+            });
+            match error {
+                Some(message) => assert_eq!(result.unwrap_err().to_string(), message),
+                None => assert_eq!(result?, data),
+            }
+            assert_eq!(client.next, [Some(2), Some(3), None][index]);
+        }
+        assert_eq!(seen, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn request_framing_distinguishes_short_json_from_missing_newline() -> Result<()> {
     let permit = "a".repeat(64);
     let request = json!({"op":"list","job":JOB});

@@ -1355,6 +1355,41 @@ fn refused_thread_start_retires_the_unlaunched_lease() -> Result<()> {
     use std::io::ErrorKind;
     let f = Fixture::new()?;
     let mut p = f.project("spawn")?;
+    // An unreserved failure must propagate the original error without
+    // synthesizing a lease or touching any other worker.
+    let unreserved = p
+        .record_spawn("unreserved", Err(ErrorKind::PermissionDenied.into()))
+        .err()
+        .context("unexpected worker")?;
+    assert_eq!(
+        unreserved.downcast_ref::<std::io::Error>().unwrap().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(p.reservations.is_empty());
+    // If the ledger sync fails after a refused spawn, keep the exact
+    // reservation until its owner can confirm retirement.
+    let uncertain = "failed-retirement";
+    let path = p.storage.join(uncertain);
+    DirBuilder::new().mode(0o700).create(&path)?;
+    let policy = f.policy(0)?;
+    let mut held = policy.prepare(&p, uncertain, Scratch(path.clone()), false, None)?;
+    assert!(held.start(&available())?);
+    held.before_spawn();
+    p.reservations.insert(uncertain.into(), held);
+    f.pool.inject_sync_failure(true);
+    let error = p
+        .record_spawn(uncertain, Err(ErrorKind::WouldBlock.into()))
+        .err()
+        .context("unexpected worker")?;
+    f.pool.inject_sync_failure(false);
+    assert_eq!(
+        error.to_string(),
+        "retain unsettled host admission after spawn failure"
+    );
+    assert!(p.reservations.contains_key(uncertain) && path.is_dir());
+    p.settle_reservation(uncertain)?;
+    assert!(p.reservations.is_empty() && !path.try_exists()?);
+
     let name = "never-started";
     let work = p.storage.join(name);
     DirBuilder::new().mode(0o700).create(&work)?;

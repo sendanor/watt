@@ -106,6 +106,10 @@ impl Verified {
         authorize: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         authorize()?;
+        self.verify_published_files(root, receipt, charge)
+    }
+
+    fn verify_published_files(&self, root: &Path, receipt: &Receipt, charge: u64) -> Result<()> {
         // The authority callback may block. Authenticate the actual bytes
         // and original inodes again after it returns, before publication.
         let manifest = self.manifest().cloned().collect::<Vec<_>>();

@@ -537,6 +537,22 @@ fn receive(
     })
 }
 
+// An identical duplicate is still an ambiguous manifest. Check uniqueness
+// independently of the order in which the directory supplies names.
+fn record_source(
+    files: &mut BTreeMap<String, (u64, sha2::digest::Output<Sha256>)>,
+    name: &str,
+    size: u64,
+    digest: Sha256,
+) -> Result<()> {
+    require(
+        files
+            .insert(name.to_owned(), (size, digest.finalize()))
+            .is_none(),
+        "duplicate build input",
+    )
+}
+
 // Recompute snapshot::seal's v1 digest over the *materialized* tree. The
 // operator excludes other writers. Pin before I/O, reject aliases and hidden
 // extra inputs, and never rely on length alone for the original bytes.
@@ -594,12 +610,7 @@ impl Plan {
                             && after.nlink() == 1,
                         "source changed while hashing",
                     )?;
-                    require(
-                        files
-                            .insert(name.to_owned(), (before.len(), digest.finalize()))
-                            .is_none(),
-                        "duplicate build input",
-                    )?;
+                    record_source(&mut files, name, before.len(), digest)?;
                 }
                 require(
                     files.len() + pending.len() <= self.files,
@@ -860,23 +871,15 @@ fn append(buffer: &mut Vec<u8>, bytes: &[u8], remaining: &mut u64) -> Result<()>
     buffer.extend_from_slice(bytes);
     Ok(())
 }
-fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>, remaining: &mut u64) -> Result<bool> {
+fn drain(pipe: &mut dyn Read, bytes: &mut Vec<u8>, remaining: &mut u64) -> Result<bool> {
     let mut buffer = [0; 8192];
-    match pipe.read(&mut buffer) {
-        Ok(0) => Ok(true),
-        Ok(n) => {
+    match pipe_read(pipe.read(&mut buffer))? {
+        Some(0) => Ok(true),
+        Some(n) => {
             append(bytes, &buffer[..n], remaining)?;
             Ok(false)
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(e) => Err(e),
+        None => Ok(false),
     }
 }
 
@@ -921,6 +924,23 @@ fn collect(
     }
 }
 
+fn check_worker_leaf(identity: &LeafIdentity) -> Result<File> {
+    let leaf = pin_path(&identity.cgroup)?;
+    require(
+        id(&leaf.metadata()?) == (identity.device, identity.inode)
+            && fd_mount_id(&leaf)? == identity.gate_mount,
+        "worker cgroup changed before build",
+    )?;
+    Ok(leaf)
+}
+
+fn check_worker_path(worker: &Tool) -> Result<()> {
+    require(
+        id(&pin_path(&worker.path)?.metadata()?) == id(&worker.pin.metadata()?),
+        "changed build executable",
+    )
+}
+
 fn prepare_worker(request: &Request, worker: &Tool, check: Check<'_>) -> Result<Command> {
     let plan = &request.plan;
     require(
@@ -931,22 +951,14 @@ fn prepare_worker(request: &Request, worker: &Tool, check: Check<'_>) -> Result<
             && std::env::current_dir()? == plan.work,
         "build gate identity differs",
     )?;
-    let leaf = pin_path(&request.leaf.cgroup)?;
-    require(
-        id(&leaf.metadata()?) == (request.leaf.device, request.leaf.inode)
-            && fd_mount_id(&leaf)? == request.leaf.gate_mount,
-        "worker cgroup changed before build",
-    )?;
+    let _leaf = check_worker_leaf(&request.leaf)?;
     verify_membership(&request.leaf)?;
     let command = worker_command(plan, worker);
     plan.check_start()?;
     check()?;
     worker.check_with(check)?;
     plan.verify_sources(check)?;
-    require(
-        id(&pin_path(&worker.path)?.metadata()?) == id(&worker.pin.metadata()?),
-        "changed build executable",
-    )?;
+    check_worker_path(worker)?;
     check()?;
     Ok(command)
 }
@@ -1086,26 +1098,53 @@ fn wait_for_release(
 // Only the self-gate can run a coverage image as its own compiler. The
 // operator's profile path fixes the private case root independently of
 // the request. The job profile directory must still stay empty.
-#[cfg(watt_selfgate_proof)]
-fn coverage_command(worker: &Tool, plan: &Plan, mut command: Command) -> Result<(Command, Root)> {
+#[cfg(any(test, watt_selfgate_proof))]
+fn check_coverage_image(worker: &Tool) -> Result<()> {
     require(
         id(&worker.pin.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
         "gate coverage worker differs from running image",
-    )?;
-    let mut base = plan.work.clone();
-    let has_parent = base.pop();
-    let raw = base.join("raw");
-    let path = base.join("worker-raw");
-    let pattern = "%m-%p.profraw";
+    )
+}
+
+#[cfg(any(test, watt_selfgate_proof))]
+fn check_coverage_layout(
+    plan: &Plan,
+    base: &Path,
+    has_parent: bool,
+    actual: Option<&OsStr>,
+    pattern: &str,
+) -> Result<()> {
     require(
         has_parent
             && !base.as_os_str().as_encoded_bytes().contains(&b'%')
             && plan.work == base.join("gate-work")
             && plan.profiles == base.join("gate-profiles")
-            && std::env::var_os("LLVM_PROFILE_FILE").as_deref()
-                == Some(raw.join(pattern).as_os_str()),
+            && actual == Some(base.join("raw").join(pattern).as_os_str()),
         "unexpected gate coverage layout",
-    )?;
+    )
+}
+
+#[cfg(any(test, watt_selfgate_proof))]
+fn check_coverage_dirs(plan: &Plan, base: &Path, root: &Root, mount: u64) -> Result<()> {
+    let mut identities = std::collections::BTreeSet::from([plan.work_id, plan.profile_id]);
+    for dir in [base, base.join("raw").as_path(), root.path.as_path()] {
+        require(
+            identities.insert(checked_private_root(dir)?) && fd_mount_id(&pin_path(dir)?)? == mount,
+            "gate coverage root overlaps or crosses mounts",
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(watt_selfgate_proof)]
+fn coverage_command(worker: &Tool, plan: &Plan, mut command: Command) -> Result<(Command, Root)> {
+    check_coverage_image(worker)?;
+    let mut base = plan.work.clone();
+    let has_parent = base.pop();
+    let path = base.join("worker-raw");
+    let pattern = "%m-%p.profraw";
+    let profile = std::env::var_os("LLVM_PROFILE_FILE");
+    check_coverage_layout(plan, &base, has_parent, profile.as_deref(), pattern)?;
     let mount = fd_mount_id(&pin_path(&plan.work)?)?;
     let pin = pin_path(&path)?;
     let root = Root {
@@ -1113,19 +1152,13 @@ fn coverage_command(worker: &Tool, plan: &Plan, mut command: Command) -> Result<
         pin,
         path,
     };
-    let mut identities = std::collections::BTreeSet::from([plan.work_id, plan.profile_id]);
-    for dir in [base.as_path(), raw.as_path(), root.path.as_path()] {
-        require(
-            identities.insert(checked_private_root(dir)?) && fd_mount_id(&pin_path(dir)?)? == mount,
-            "gate coverage root overlaps or crosses mounts",
-        )?;
-    }
+    check_coverage_dirs(plan, &base, &root, mount)?;
     check_coverage_root(&root, true)?;
     command.env("LLVM_PROFILE_FILE", root.path.join(pattern));
     Ok((command, root))
 }
 
-#[cfg(watt_selfgate_proof)]
+#[cfg(any(test, watt_selfgate_proof))]
 fn check_coverage_root(root: &Root, fresh: bool) -> Result<()> {
     require(
         checked_private_root(&root.path)? == root.identity
@@ -1547,7 +1580,7 @@ mod tests {
                 recorded: None,
             };
             approval.record_running(&active.prepared)?;
-            let outcome = dispatch(active, &mut approval, |_| Ok(()), Some(&pending));
+            let outcome = dispatch(active, &mut approval, &mut |_| Ok(()), Some(&pending));
             assert_eq!(outcome.is_ok(), action == "accept");
             if action == "overflow" {
                 assert_eq!(
@@ -1738,9 +1771,10 @@ mod tests {
     #[test]
     fn direct_worker_reaps_and_checks_exit_pipes_and_result_as_one_grant() -> Result<()> {
         let scratch = super::super::tests::Scratch::new()?;
-        let worker = scratch.tool(
-            "compiler",
-            r#"
+        let worker = scratch
+            .tool(
+                "compiler",
+                r#"
 case "$1" in
     signal) kill -KILL "$$" ;;
     fail) printf 'failed' >&2; exit 2 ;;
@@ -1749,7 +1783,8 @@ case "$1" in
     module) printf 'x'; printf 'y' >&2; printf '\000asm\001\000\000\000' > ../result.wasm ;;
     *) exit 3 ;;
 esac"#,
-        )?;
+            )
+            .expect("pin the private worker script");
         let work = private(&scratch.0, "work")?;
         let profiles = private(&scratch.0, "profiles")?;
         let input = private(&work, "input")?;
@@ -1757,7 +1792,8 @@ esac"#,
         fs::write(
             input.join(entry),
             b"(module (func (result i32) i32.const 42))",
-        )?;
+        )
+        .expect("materialize the input for the post-release reader");
         let end = deadline(Duration::from_secs(5))?;
         let check = || require(Instant::now() < end, "fixture deadline exceeded");
         let spec = BuildCapture {
@@ -1855,10 +1891,12 @@ esac"#,
     #[test]
     fn result_inode_replacement_after_open_refuses_identical_module_bytes() -> Result<()> {
         let scratch = super::super::tests::Scratch::new()?;
-        let worker = scratch.tool(
-            "writer",
-            r"printf '\000asm\001\000\000\000' > ../result.wasm",
-        )?;
+        let worker = scratch
+            .tool(
+                "writer",
+                r"printf '\000asm\001\000\000\000' > ../result.wasm",
+            )
+            .expect("pin the private result writer");
         let mut job = request();
         let plan = &mut job.plan;
         plan.compiler = worker.digest();
@@ -1870,7 +1908,8 @@ esac"#,
         fs::write(
             input.join(&plan.entry),
             b"(module (func (result i32) i32.const 42))",
-        )?;
+        )
+        .expect("materialize the input for the post-release reader");
         plan.snapshot = "de23b286350d13e97f85783f197120c51e12901b1ddd6f2f927e126f69406794".into();
         plan.check_start()?;
         plan.verify_sources(&|| Ok(()))?;
@@ -2193,6 +2232,166 @@ esac"#,
         req.plan.work.push("different-root");
         req.leaf.plan = Some(req.plan.digest()?);
         denied(&serde_json::to_vec(&req)?, digest);
+        Ok(())
+    }
+
+    #[test]
+    fn prelaunch_rejects_duplicate_sources_and_replaced_leaf_or_compiler() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let mut files = BTreeMap::new();
+        let data = b"(module)";
+        let digest = Sha256::new_with_prefix(data);
+        record_source(
+            &mut files,
+            "nested/main.watt",
+            data.len() as u64,
+            digest.clone(),
+        )
+        .expect("record the original manifest entry");
+        let duplicate = record_source(&mut files, "nested/main.watt", data.len() as u64, digest);
+        assert_eq!(duplicate.unwrap_err().to_string(), "duplicate build input");
+        let mut identity = request().leaf;
+        identity.cgroup = private(&scratch.0, "leaf")?;
+        let pin = pin_path(&identity.cgroup)?;
+        (identity.device, identity.inode) = id(&pin.metadata()?);
+        identity.gate_mount = fd_mount_id(&pin)?;
+        check_worker_leaf(&identity)?;
+        identity.gate_mount ^= 1;
+        assert_eq!(
+            check_worker_leaf(&identity).unwrap_err().to_string(),
+            "worker cgroup changed before build"
+        );
+        identity.gate_mount = fd_mount_id(&pin)?;
+        fs::rename(&identity.cgroup, scratch.0.join("old-leaf"))?;
+        private(&scratch.0, "leaf")?;
+        assert_eq!(
+            check_worker_leaf(&identity).unwrap_err().to_string(),
+            "worker cgroup changed before build"
+        );
+        let worker = scratch.tool("compiler", "exit 1")?;
+        check_worker_path(&worker)?;
+        fs::rename(worker.path(), scratch.0.join("old-compiler"))?;
+        let replacement = scratch.tool("compiler", "exit 1")?;
+        assert_eq!(worker.digest(), replacement.digest());
+        assert_eq!(
+            check_worker_path(&worker).unwrap_err().to_string(),
+            "changed build executable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_stderr_does_not_finish_a_worker_still_writing_stdout() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let worker = scratch
+            .tool(
+                "writer",
+                "exec 2>&-; printf r > ready; read -r line || exit 3; printf done",
+            )
+            .expect("pin the two-pipe writer");
+        let mut child = Command::new(worker.path())
+            .current_dir(&scratch.0)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let release = std::cell::RefCell::new(child.stdin.take().unwrap());
+        // The script closes stderr before announcing readiness. Keep its
+        // stdin open for two full polls so stderr EOF cannot end collection.
+        let marker = scratch.0.join("ready");
+        let mut remaining = 4;
+        let end = deadline(Duration::from_secs(5))?;
+        let polls = std::cell::Cell::new(0);
+        let result = collect(&mut child, &mut remaining, &|| {
+            require(Instant::now() < end, "writer fixture deadline exceeded")?;
+            if polls.get() < 3 && marker.try_exists()? {
+                polls.set(polls.get() + 1);
+                if polls.get() == 3 {
+                    release.borrow_mut().write_all(b"go\n")?;
+                }
+            }
+            Ok(())
+        });
+        // Close stdin even on error so the pipe reader can never outlive this test.
+        drop(release);
+        let status = child.wait()?;
+        let (code, out, err) = result?;
+        assert_eq!(polls.get(), 3);
+        assert!(status.success());
+        assert_eq!(code, 0);
+        assert_eq!(out, b"done");
+        assert!(err.is_empty());
+        assert_eq!(remaining, 0);
+        assert_eq!(child.try_wait()?, Some(status));
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_checks_refuse_foreign_images_and_mixed_or_replaced_directories() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let other = scratch.tool("other", "exit 1")?;
+        assert_eq!(
+            check_coverage_image(&other).unwrap_err().to_string(),
+            "gate coverage worker differs from running image"
+        );
+        let mut plan = request().plan;
+        let base = &scratch.0;
+        plan.work = private(base, "gate-work")?;
+        plan.profiles = private(base, "gate-profiles")?;
+        plan.work_id = checked_private_root(&plan.work)?;
+        plan.profile_id = checked_private_root(&plan.profiles)?;
+        let raw = private(base, "raw")?;
+        let path = private(base, "worker-raw")?;
+        let pattern = "%m-%p.profraw";
+        let profile = raw.join(pattern);
+        let layout = |name| check_coverage_layout(&plan, base, true, name, pattern);
+        layout(Some(profile.as_os_str()))?;
+        for other in [
+            None,
+            Some(plan.profiles.as_os_str()),
+            Some(path.as_os_str()),
+        ] {
+            assert_eq!(
+                layout(other).unwrap_err().to_string(),
+                "unexpected gate coverage layout"
+            );
+        }
+        let root = Root {
+            identity: checked_private_root(&path)?,
+            pin: pin_path(&path)?,
+            path,
+        };
+        let mount = fd_mount_id(&pin_path(&plan.work)?)?;
+        check_coverage_dirs(&plan, base, &root, mount)?;
+        assert_eq!(
+            check_coverage_dirs(&plan, base, &root, mount ^ 1)
+                .unwrap_err()
+                .to_string(),
+            "gate coverage root overlaps or crosses mounts"
+        );
+        plan.profile_id = checked_private_root(&raw)?;
+        assert_eq!(
+            check_coverage_dirs(&plan, base, &root, mount)
+                .unwrap_err()
+                .to_string(),
+            "gate coverage root overlaps or crosses mounts"
+        );
+        check_coverage_root(&root, true)?;
+        fs::write(root.path.join("extra"), b"unexpected")?;
+        assert_eq!(
+            check_coverage_root(&root, true).unwrap_err().to_string(),
+            "unexpected gate coverage producer"
+        );
+        check_coverage_root(&root, false)?;
+        fs::rename(&root.path, base.join("displaced"))?;
+        private(base, "worker-raw")?;
+        for fresh in [true, false] {
+            assert_eq!(
+                check_coverage_root(&root, fresh).unwrap_err().to_string(),
+                "gate coverage directory changed"
+            );
+        }
         Ok(())
     }
 }

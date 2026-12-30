@@ -302,6 +302,17 @@ fn verify_unit_sample(
     limits: UnitLimits,
     read: impl Fn(&Path, Option<u64>) -> Result<String>,
 ) -> Result<(u64, UnitLimits, (u64, u64))> {
+    verify_controls(root, unit, limits, &read)
+}
+
+type ReadControl<'a> = dyn Fn(&Path, Option<u64>) -> Result<String> + 'a;
+
+fn verify_controls(
+    root: &Path,
+    unit: &Path,
+    limits: UnitLimits,
+    read: &ReadControl<'_>,
+) -> Result<(u64, UnitLimits, (u64, u64))> {
     check_unit_path(root, unit)?;
     check(
         limits.cpu_quota_us > 0
@@ -382,6 +393,10 @@ impl HostView<'_> {
     }
 
     fn sample(&self, read: impl Fn(&Path, Option<u64>) -> Result<String>) -> Result<Observation> {
+        self.sample_controls(&read)
+    }
+
+    fn sample_controls(&self, read: &ReadControl<'_>) -> Result<Observation> {
         let proc = |name| read(Path::new(name), None);
         let scope = || -> Result<_> {
             let (id, path) = membership(

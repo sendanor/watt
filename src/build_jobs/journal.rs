@@ -37,6 +37,16 @@ fn verify_identity(file: &File, expected: Identity, message: &str) -> Result<()>
     require(id(&file.metadata()?) == expected, message)
 }
 
+// Verify the reopened descriptor before taking the exclusive writer lock.
+fn lock_directory(directory: &File, identity: Identity) -> Result<()> {
+    verify_identity(
+        directory,
+        identity,
+        "journal directory changed during opening",
+    )?;
+    directory.try_lock().map_err(io::Error::from)
+}
+
 fn verify_readback(
     actual: Identity,
     expected: Identity,
@@ -229,6 +239,14 @@ fn insert_loss_identity(envelope: &mut Vec<u8>, identity: &[u8]) -> Result<()> {
 }
 
 impl State {
+    fn charge_stop(&self, charged: usize, include_loss: bool) -> Result<usize> {
+        add_metadata_bytes(
+            charged,
+            self.stop_reserve(include_loss)?,
+            "journal stop evidence size overflow",
+        )
+    }
+
     // All sizes include the journal's outer JSON encoding of byte vectors.
     // The operator probe uses an opaque, shorter envelope. Production embeds
     // the canonical submission verbatim. Account for it without parsing or
@@ -530,12 +548,7 @@ impl Journal {
         let pinned = pin_path(root)?;
         verify_identity(&pinned, identity, "journal root changed during opening")?;
         let directory = File::open(descriptor(&pinned))?;
-        verify_identity(
-            &directory,
-            identity,
-            "journal directory changed during opening",
-        )?;
-        directory.try_lock().map_err(io::Error::from)?;
+        lock_directory(&directory, identity)?;
         let journal = Self {
             root: root.into(),
             directory,
@@ -663,11 +676,7 @@ impl Journal {
         let header = add_metadata_bytes(MAGIC.len(), 32, "journal size overflow")?;
         let mut charged = add_metadata_bytes(header, json.len(), "journal size overflow")?;
         for record in &next.records {
-            charged = add_metadata_bytes(
-                charged,
-                record.state.stop_reserve(include_loss)?,
-                "journal stop evidence size overflow",
-            )?;
+            charged = record.state.charge_stop(charged, include_loss)?;
         }
         if charged as u64 > self.budget.bytes {
             return Err(refused_before_write(invalid(
@@ -736,18 +745,33 @@ impl Journal {
         self.verify_root()?;
         // Read through the pinned directory entry to catch substitution,
         // truncation and same-size edits before replacing a usable state.
-        let (staged, bytes) = self.read_file(STAGED)?;
-        verify_readback(
-            staged,
-            id(&before),
-            &bytes,
-            &expected,
-            "staged journal file changed",
-        )?;
-        drop(bytes);
+        let staged = self.staged_identity(&before, &expected)?;
         // Recheck the grant after all blocking staging and readback. A
         // refusal leaves the previous durable state and private evidence.
         authorize()?;
+        self.verify_after_authorization(staged, &expected)?;
+        fs::rename(directory.join(STAGED), directory.join(STATE))?;
+        sync(&self.directory)?;
+        self.verify_root()?;
+        self.state_seal = Some(self.published_seal(staged, &expected)?);
+        self.contents = next;
+        self.poisoned = false;
+        Ok(())
+    }
+
+    fn staged_identity(&self, before: &fs::Metadata, expected: &[u8]) -> Result<Identity> {
+        let (staged, bytes) = self.read_file(STAGED)?;
+        verify_readback(
+            staged,
+            id(before),
+            &bytes,
+            expected,
+            "staged journal file changed",
+        )?;
+        Ok(staged)
+    }
+
+    fn verify_after_authorization(&self, staged: Identity, expected: &[u8]) -> Result<()> {
         if self.recovery.is_some() {
             // The archive check can block. A substituted journal or staged
             // candidate must never overwrite the sole stopped witness.
@@ -761,21 +785,19 @@ impl Journal {
                 "recovery journal changed during authorization",
             )?;
         }
-        fs::rename(directory.join(STAGED), directory.join(STATE))?;
-        sync(&self.directory)?;
-        self.verify_root()?;
+        Ok(())
+    }
+
+    fn published_seal(&self, staged: Identity, expected: &[u8]) -> Result<(Identity, Binding)> {
         let (identity, bytes) = self.read_state()?;
         verify_readback(
             identity,
             staged,
             &bytes,
-            &expected,
+            expected,
             "published journal differs from committed state",
         )?;
-        self.state_seal = Some((identity, Sha256::digest(&bytes).into()));
-        self.contents = next;
-        self.poisoned = false;
-        Ok(())
+        Ok((identity, Sha256::digest(&bytes).into()))
     }
 
     /// Allocate before returning an externally visible generation; no number

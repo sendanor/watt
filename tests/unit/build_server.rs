@@ -968,3 +968,52 @@ fn direct_service_refuses_cooperative_and_unverifiable_capacity() -> Result<()> 
     assert_eq!(ledger.lines().count(), 1);
     Ok(())
 }
+
+#[test]
+fn direct_listener_reports_disappearing_socket_and_releases_scratch() -> Result<()> {
+    let (root, mut value) = fixture()?;
+    service_ledger(&mut value)?;
+    let compiler = root.0.join("compiler");
+    fs::write(&compiler, b"sealed")?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    value["compiler_sha256"] = json!(digest(&compiler)?);
+    let config: Config = serde_json::from_value(value)?;
+    let project = config.reserved_project(compiler)?;
+    let (policy, budget) = config.admission.policy(&config.profiles)?;
+    let policy = policy.enforce()?;
+    let (reader, writer) = io::pipe()?;
+    let pipe = supervisor(reader)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let c = &config;
+        let client = scope.spawn(move || -> Result<()> {
+            let _supervisor = writer;
+            let start = Instant::now();
+            while Connection::open(&c.socket, c.settings()).is_err() {
+                ensure!(start.elapsed() < c.settings().timeout, "listener not ready");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            fs::remove_file(&c.socket)?;
+            // Keep the supervisor alive until the tick has failed on its
+            // own and the listener has returned its exclusive scratch.
+            while claim_scratch(&c.scratch).is_err() {
+                ensure!(
+                    start.elapsed() < c.settings().timeout,
+                    "scratch not released"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        });
+        let result = listen_direct(&config, project, &policy, &budget, pipe);
+        client.join().unwrap()?;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
+    })?;
+    assert!(!config.socket.try_exists()?);
+    assert!(fs::read_dir(&config.profiles)?.next().is_none());
+    Ok(())
+}

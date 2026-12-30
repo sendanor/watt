@@ -513,6 +513,37 @@ fn admission_requires_hold(recording: bool, error: &io::Error) -> bool {
     recording || admission::may_be_published(error)
 }
 
+impl DurableQueue {
+    // The pending slot and the release proof must change together if
+    // either durable handoff may have become visible before an error.
+    pub(in crate::build_jobs) fn start_recorded_build(
+        &self,
+        submission: (&str, Vec<u8>),
+        binding: JobBinding,
+        reservation: &mut reserved::Reservation,
+        pending: &mut Option<crate::build_jobs::PendingAdmission>,
+        available: &admission::Available,
+        watch: &manager::VolumeWatch,
+    ) -> Result<bool> {
+        let (id, submitted) = submission;
+        let mut recording = false;
+        let result = reservation.start_recorded(available, || {
+            // Refresh free space under the same ledger gate that verified
+            // this job against the aggregate reservation and current peers.
+            watch.observe()?;
+            let mut journal = self.journal().map_err(io::Error::other)?;
+            record_admission(&mut recording, &mut journal, id, binding, submitted)
+        });
+        if let Err(error) = &result {
+            if admission_requires_hold(recording, error) {
+                reservation.before_spawn();
+                *pending = None;
+            }
+        }
+        Ok(result?)
+    }
+}
+
 impl Project {
     /// Operator-only stop of a still-live original gate under exclusive
     /// ownership of the same journal and retained store. The host grants
@@ -767,25 +798,15 @@ impl Project {
             .reservations
             .get_mut(id)
             .context("missing pending lease")?;
-        let submitted = serde_json::to_vec(&identity)?;
-        let mut recording = false;
-        let result = reservation.start_recorded(available, || {
-            // Refresh free space under the same ledger gate that verified
-            // this job against the aggregate reservation and current peers.
-            watch.observe()?;
-            let mut journal = queue.journal().map_err(io::Error::other)?;
-            record_admission(&mut recording, &mut journal, id, binding, submitted)
-        });
-        match result {
-            Ok(false) => return Ok(false),
-            Err(error) => {
-                if admission_requires_hold(recording, &error) {
-                    reservation.before_spawn();
-                    self.pending = None;
-                }
-                return Err(error.into());
-            }
-            Ok(true) => {}
+        if !queue.start_recorded_build(
+            (id, serde_json::to_vec(&identity)?),
+            binding,
+            reservation,
+            &mut self.pending,
+            available,
+            &watch,
+        )? {
+            return Ok(false);
         }
         // Never allow the ordinary cancellation path to release a lease
         // after this point. Loss at any step leaves the exact inputs, ledger

@@ -77,6 +77,23 @@ fn interleave_review_and_scheduler_respect_stack_and_window_boundaries() -> Resu
     assert_eq!(hint.code, "SIMD_INTERLEAVE");
     assert_eq!(&text[hint.span.start..hint.span.end], body);
 
+    // Float slots exclude an otherwise eligible window in either the
+    // signature or the locals. The vector slots stay numbered 0..2.
+    for slots in ["(param v128 v128 v128 f32)", "(local v128 v128 v128 f32)"] {
+        let mixed = text.replace("(local v128 v128 v128)", slots);
+        let bytes = encode(&mixed)?;
+        assert_eq!(apply_validated(bytes.clone(), &Policy::Auto)?, bytes);
+        assert!(hints::review(&Tree::parse(&mixed)?, "mixed.wat", false)?
+            .hints
+            .is_empty());
+    }
+
+    // A name section emitted after code cancels even a tentative permutation.
+    let named = text.replace("(func (local", "(func $chains (local");
+    let bytes = encode(&named)?;
+    assert_ne!(bytes, encode(&text)?);
+    assert_eq!(apply_validated(bytes.clone(), &Policy::Auto)?, bytes);
+
     // The full stack is valid, but the first not borrows across a barrier.
     // The remaining 17 assignments cannot qualify on their own.
     let split = text.replacen(first, "local.get 0 nop v128.not local.set 0 ", 1);

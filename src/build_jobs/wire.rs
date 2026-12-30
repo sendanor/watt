@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// This experimental adapter serves just one approved source closure.
@@ -31,6 +31,39 @@ struct Permit {
     max_output: u64,
     max_ms: u64,
     jobs: usize,
+}
+
+impl Permit {
+    fn open_reserved(
+        &self,
+        source: PathBuf,
+        storage: PathBuf,
+        output: PathBuf,
+        limits: Limits,
+        compiler: PathBuf,
+    ) -> Result<Project> {
+        Project::open_reserved(
+            self.project.clone(),
+            source,
+            storage,
+            output,
+            limits,
+            compiler,
+            &self.compiler,
+        )
+    }
+
+    fn authorize(&self, broker: &mut Broker) -> Result<Session> {
+        broker.authorize(
+            &self.project,
+            Grants {
+                build: self.build,
+                test: self.test,
+                read: true,
+                cancel: true,
+            },
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -143,29 +176,19 @@ pub fn serve_reserved(
     let compiler = base.join("watt");
     admission::checked_private_root(&source)?;
     let _compiler = admission::sealed_input(&compiler, &grant.compiler, true)?;
-    let project = Project::open_reserved(
-        grant.project.clone(),
+    let project = grant.open_reserved(
         source,
         storage.clone(),
         base.join("output"),
         limits,
         compiler,
-        &grant.compiler,
     )?;
     let scratch = super::server::claim_scratch(&storage)?;
     policy.check(&project)?;
     let greeting = greeting(&project, &grant, &permit, limits)?;
     let mut broker = Broker::new(1, 1)?;
     broker.register(project)?;
-    let session = broker.authorize(
-        &grant.project,
-        Grants {
-            build: grant.build,
-            test: grant.test,
-            read: true,
-            cancel: true,
-        },
-    )?;
+    let session = grant.authorize(&mut broker)?;
     let result = {
         // The authenticated transport may wait for input or a reader until
         // its own deadline. Never hold a finished job's lease for that wait.
@@ -174,25 +197,8 @@ pub fn serve_reserved(
         std::thread::scope(|scope| -> Result<()> {
             let (stop, wake) = std::sync::mpsc::channel::<()>();
             let shared = &shared;
-            let maintenance = std::thread::Builder::new().spawn_scoped(scope, move || {
-                let mut first = None;
-                while matches!(
-                    wake.recv_timeout(Duration::from_millis(2)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    if let Ok(mut broker) = shared.try_lock() {
-                        if let Err(error) = broker.reap_finished() {
-                            if !error
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
-                            {
-                                first.get_or_insert(error);
-                            }
-                        }
-                    }
-                }
-                first
-            })?;
+            let maintenance = std::thread::Builder::new()
+                .spawn_scoped(scope, move || maintain_until_stopped(shared, wake))?;
             let result = emit(&mut out, greeting).and_then(|()| {
                 frames(input, out, &permit, |request| {
                     let mut owner = lock_worker(shared)?;
@@ -218,6 +224,29 @@ pub fn serve_reserved(
     super::server::check_empty(&scratch, &storage).context("cannot confirm worker cleanup")?;
     revoked?;
     result
+}
+
+fn maintain_until_stopped(
+    shared: &std::sync::Mutex<&mut Broker>,
+    wake: std::sync::mpsc::Receiver<()>,
+) -> Option<anyhow::Error> {
+    let mut first = None;
+    while matches!(
+        wake.recv_timeout(Duration::from_millis(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ) {
+        if let Ok(mut broker) = shared.try_lock() {
+            if let Err(error) = broker.reap_finished() {
+                if !error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    first.get_or_insert(error);
+                }
+            }
+        }
+    }
+    first
 }
 
 fn lock_worker<'a, 'b>(
@@ -402,12 +431,21 @@ fn frames(
     permit: &str,
     mut dispatch: impl FnMut(Request) -> Result<Value>,
 ) -> Result<()> {
+    process_frames(&mut input, &mut out, permit, &mut dispatch)
+}
+
+fn process_frames(
+    mut input: &mut dyn BufRead,
+    mut out: &mut dyn Write,
+    permit: &str,
+    dispatch: &mut dyn FnMut(Request) -> Result<Value>,
+) -> Result<()> {
     // Length bounds apply before allocation. An invalid envelope ends the
     // session, while a denied operation leaves the original job available.
     let mut sequence = 1;
     loop {
         let mut line = Vec::new();
-        if input.by_ref().take(4097).read_until(b'\n', &mut line)? == 0 {
+        if Read::take(&mut input, 4097).read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
         ensure!(
@@ -446,6 +484,18 @@ mod tests {
     #[test]
     fn maintenance_panic_denies_further_worker_access() -> Result<()> {
         let mut broker = Broker::new(1, 1)?;
+        let permit = json!({
+            "protocol": 1, "project": "absent", "entry": "main.watt",
+            "snapshot": "a".repeat(64), "compiler": "b".repeat(64),
+            "toolchain": "c".repeat(64), "build": true, "test": false,
+            "max_files": 1, "max_input": 4096, "max_output": 4096, "max_ms": 1000, "jobs": 1
+        });
+        let (_, grant, _) = parse_permit(&serde_json::to_vec(&permit)?)?;
+        let denial = grant
+            .authorize(&mut broker)
+            .err()
+            .context("unexpected session")?;
+        assert_eq!(denial.to_string(), "unknown project");
         let shared = std::sync::Mutex::new(&mut broker);
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
@@ -506,6 +556,13 @@ mod tests {
 
     #[test]
     fn last_worker_sequence_cannot_wrap_to_zero() -> Result<()> {
+        let request =
+            br#"{"protocol":1,"permit":"p","sequence":1,"request":{"op":"list","job":"one"}}
+"#;
+        let mut output = [0; 1];
+        let error = frames(&request[..], &mut output[..], "p", |_| Ok(json!([]))).unwrap_err();
+        assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_io());
+        assert_eq!(output, [b'{']);
         assert_eq!(next_sequence(u32::MAX - 1)?, u32::MAX);
         assert_eq!(
             next_sequence(u32::MAX).unwrap_err().to_string(),

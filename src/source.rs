@@ -1758,6 +1758,19 @@ mod recursive_type_site_tests {
             }
         }
         assert_eq!(sections, 1, "expected exactly one type section");
+        // An implicit singleton group containing a struct has no function
+        // operand. Its diagnostic belongs to the explicit type declaration.
+        let record = "(module (type $record (struct (field i32))))";
+        let image = wat::parse_str(record)?;
+        let mut location = None;
+        for section in wasmparser::Parser::new(0).parse_all(&image) {
+            if let wasmparser::Payload::TypeSection(types) = section? {
+                let (offset, _) = types.into_iter_with_offsets().next().unwrap()?;
+                location = binary_location(record, &image, offset);
+            }
+        }
+        assert_eq!(location, Some(record.find("(type $record").unwrap()));
+
         // A synthesized signature after a recursion group must still point
         // to the first written operand or the owning tag. The memory import
         // consumes neither a function index nor a tag ordinal.
@@ -1768,6 +1781,10 @@ mod recursive_type_site_tests {
                 "(tag $bad",
             ),
             ("(tag $bad (param anyref))", "(tag $bad"),
+            (
+                "(tag $other (param i64)) (tag $bad (param anyref))",
+                "(tag $bad",
+            ),
             (
                 "(tag $bad (param anyref)) (func (param anyref))",
                 "(tag $bad",

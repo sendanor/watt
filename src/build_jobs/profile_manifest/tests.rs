@@ -206,17 +206,34 @@ fn malformed_expected_plan_fails_before_any_result_can_be_accepted() {
 // A valid inventory must open every slot. A metadata refusal must open none.
 fn check_open_boundary(expected: &Expected, records: Vec<Observed>, valid: bool) {
     let count = records.len();
-    let mut opened = 0;
-    let result = expected.verify_successful(records, |record| {
-        assert!(
-            valid,
-            "invalid metadata or failed producer opened a profile"
-        );
-        opened += 1;
-        read(record)
-    });
-    assert_eq!(result.is_ok(), valid);
-    assert_eq!(opened, if valid { count } else { 0 });
+    for substitute in [false, true] {
+        let mut opened = 0;
+        let result = expected.verify_successful(records.clone(), |record| {
+            assert!(
+                valid,
+                "invalid metadata or failed producer opened a profile"
+            );
+            opened += 1;
+            let mut input = read(record)?;
+            if substitute {
+                input.file.inode += 1;
+            }
+            Ok(input)
+        });
+        if substitute {
+            assert_eq!(opened, 1, "stop at the first substituted output");
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "opened coverage output identity mismatch"
+            );
+        } else {
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(opened, if valid { count } else { 0 });
+        }
+        if !valid {
+            break;
+        }
+    }
 }
 
 #[test]

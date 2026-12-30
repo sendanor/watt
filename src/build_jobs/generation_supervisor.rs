@@ -454,6 +454,28 @@ fn take_pipe<T>(pipe: &mut Option<T>, error: &str) -> Result<T> {
     pipe.take().ok_or_else(|| invalid(error))
 }
 
+// Both pipes use the owning loop's deadline and poll cadence. Distinguish
+// a transient read from EOF without retrying inside the deadline check.
+fn pipe_read(result: io::Result<usize>) -> Result<Option<usize>> {
+    match result {
+        Ok(n) => Ok(Some(n)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn verify_manager_tool(tool: &Tool, end: Instant, reason: &str) -> Result<()> {
+    tool.check()?;
+    require(Instant::now() < end, reason)
+}
+
 fn command(
     tool: &Tool,
     runtime: &Path,
@@ -461,11 +483,7 @@ fn command(
     timeout: Duration,
 ) -> Result<(ExitStatus, String)> {
     let end = deadline(timeout)?;
-    tool.check()?;
-    require(
-        Instant::now() < end,
-        "supervisor tool verification exceeded deadline",
-    )?;
+    verify_manager_tool(tool, end, "supervisor tool verification exceeded deadline")?;
     let mut child = Command::new(&tool.path)
         .env_clear()
         .env("XDG_RUNTIME_DIR", runtime)
@@ -486,18 +504,16 @@ fn command(
         loop {
             require(Instant::now() < end, "manager command deadline exceeded")?;
             if !eof {
-                match stdout.read(&mut buffer) {
-                    Ok(0) => eof = true,
-                    Ok(n) => {
+                match pipe_read(stdout.read(&mut buffer))? {
+                    Some(0) => eof = true,
+                    Some(n) => {
                         require(
                             data.len() as u64 + n as u64 <= CONTROL_OUTPUT,
                             "manager metadata exceeded allowance",
                         )?;
                         data.extend_from_slice(&buffer[..n]);
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
+                    None => {}
                 }
             }
             if status.is_none() {
@@ -505,11 +521,7 @@ fn command(
             }
             if let Some(status) = status {
                 if eof {
-                    tool.check()?;
-                    require(
-                        Instant::now() < end,
-                        "manager verification exceeded deadline",
-                    )?;
+                    verify_manager_tool(tool, end, "manager verification exceeded deadline")?;
                     return Ok((
                         status,
                         String::from_utf8(data)
@@ -667,8 +679,8 @@ pub trait Authorization {
 // worker is authorized. There is no operation to dispatch a second time.
 fn dispatch(
     mut active: Active,
-    approval: &mut impl Authorization,
-    mut verify: impl FnMut(&Active) -> Result<()>,
+    approval: &mut dyn Authorization,
+    verify: &mut dyn FnMut(&Active) -> Result<()>,
     build: Option<&build::Pending<'_>>,
 ) -> Result<Active> {
     verify(&active)?;
@@ -868,27 +880,25 @@ fn connect_gate(timeout: Duration) -> Result<UnixStream> {
     connect_named_gate(&unit, parent, &invocation, timeout)
 }
 
+fn gate_socket(flags: rustix::net::SocketFlags) -> Result<std::os::fd::OwnedFd> {
+    use rustix::net::{socket_with, AddressFamily, SocketType};
+    socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).map_err(io::Error::from)
+}
+
 fn connect_named_gate(
     unit: &str,
     parent: u32,
     invocation: &str,
     timeout: Duration,
 ) -> Result<UnixStream> {
-    use rustix::net::{
-        connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
-    };
+    use rustix::net::{connect, SocketAddrUnix, SocketFlags};
     require(
         invocation.len() == 32
             && invocation.bytes().all(|b| b.is_ascii_hexdigit())
             && invocation.bytes().any(|b| b != b'0'),
         "invalid operator invocation",
     )?;
-    let fd = socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-        None,
-    )?;
+    let fd = gate_socket(SocketFlags::NONBLOCK | SocketFlags::CLOEXEC)?;
     connect(&fd, &SocketAddrUnix::new_abstract_name(unit.as_bytes())?)?;
     let mut channel = UnixStream::from(fd);
     check_peer(&channel, parent)?;
@@ -1119,7 +1129,7 @@ impl Supervisor {
         mut prepared: Prepared,
         gate: &Tool,
         cwd: &Path,
-        approval: &mut impl Authorization,
+        approval: &mut dyn Authorization,
         build: Option<&build::Pending<'_>>,
     ) -> Result<Active> {
         require(
@@ -1167,7 +1177,7 @@ impl Supervisor {
         dispatch(
             active,
             approval,
-            |active| {
+            &mut |active| {
                 gate.check()?;
                 let reason = "worker gate executable or root changed";
                 active
@@ -1370,6 +1380,19 @@ impl Supervisor {
         gate: &Tool,
         build: &BuildCapture<'_>,
         mut approve: impl FnMut(&PreparedSeal, &LeafIdentity) -> Result<()>,
+    ) -> Result<Retired> {
+        self.recover_bound(seal, bound, gate, build, &mut approve)
+    }
+
+    // One recovery sequence for all approval providers. Never cache the
+    // grant across the live inspection.
+    fn recover_bound(
+        &self,
+        seal: &PreparedSeal,
+        bound: &LeafIdentity,
+        gate: &Tool,
+        build: &BuildCapture<'_>,
+        approve: &mut dyn FnMut(&PreparedSeal, &LeafIdentity) -> Result<()>,
     ) -> Result<Retired> {
         seal.check_binding(bound)?;
         let until = deadline(self.control_timeout)?;

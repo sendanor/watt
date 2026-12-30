@@ -227,20 +227,32 @@ impl Pending {
         settings: Settings,
         dispatch: impl FnOnce(Request, usize) -> Result<Response>,
     ) -> Result<bool> {
+        let (request, limit) = match self.transfer(settings)? {
+            std::ops::ControlFlow::Break(keep) => return Ok(keep),
+            std::ops::ControlFlow::Continue(call) => call,
+        };
+        self.prepare_reply(dispatch(request, limit), limit)
+    }
+
+    fn transfer(
+        &mut self,
+        settings: Settings,
+    ) -> Result<std::ops::ControlFlow<bool, (Request, usize)>> {
+        use std::ops::ControlFlow::{Break, Continue};
         if self.accepted.elapsed() >= settings.timeout {
-            return Ok(false);
+            return Ok(Break(false));
         }
         if let Some(sent) = self.written {
             let n = match self.stream.write(&self.bytes[sent..]) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Break(true)),
                 result => result?,
             };
             self.written = Some(sent + n);
-            return Ok(n != 0 && sent + n < self.bytes.len());
+            return Ok(Break(n != 0 && sent + n < self.bytes.len()));
         }
         let mut buffer = [0; 8192];
         let n = match self.stream.read(&mut buffer) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Break(true)),
             result => result?,
         };
         if n != 0 {
@@ -249,12 +261,16 @@ impl Pending {
                 "oversized build request"
             );
             self.bytes.extend_from_slice(&buffer[..n]);
-            return Ok(true);
+            return Ok(Break(true));
         }
         let call: Call = serde_json::from_slice(&self.bytes)?;
         ensure!(call.version == 1, "unsupported build protocol");
         let limit = settings.message_bytes.min(call.reply_bytes);
-        let (result, unconfirmed) = match dispatch(call.request, limit) {
+        Ok(Continue((call.request, limit)))
+    }
+
+    fn prepare_reply(&mut self, reply: Result<Response>, limit: usize) -> Result<bool> {
+        let (result, unconfirmed) = match reply {
             Ok(mut response) => {
                 // Rust's error chain can mention host paths. Only the
                 // declared artifacts carry diagnostics for a client.
@@ -369,6 +385,18 @@ impl Endpoint {
         self.accept_pending(settings)?;
         // Never dispatch Submit through the legacy unreserved path.
         // Each operation, including chunk reads, checks the live session.
+        self.advance_clients(settings, broker, session, policy, flight);
+        host_result
+    }
+
+    fn advance_clients(
+        &mut self,
+        settings: Settings,
+        broker: &mut Broker,
+        session: &Session,
+        policy: &Policy,
+        flight: Option<&Flight>,
+    ) {
         self.clients.retain_mut(|client| {
             client
                 .advance(settings, |request, limit| match request {
@@ -410,7 +438,6 @@ impl Endpoint {
                 })
                 .unwrap_or(false)
         });
-        host_result
     }
     fn accept_pending(&mut self, settings: Settings) -> Result<()> {
         if self.clients.len() < settings.clients {
@@ -460,10 +487,46 @@ fn descriptor_pressure_preserves_pending_socket_and_both_errors() -> Result<()> 
     use std::os::unix::fs::DirBuilderExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    fn wait_until(child: &mut std::process::Child, deadline: Instant) -> Result<()> {
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                let killed = child.kill();
+                child.wait()?;
+                killed?;
+                anyhow::bail!("descriptor pressure child timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn fill_descriptors(path: &Path) -> Result<Vec<fs::File>> {
+        let mut files = Vec::new();
+        while files.len() < 64 {
+            match fs::File::open(path) {
+                Ok(file) => files.push(file),
+                Err(err) if err.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()) => {
+                    break
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(files)
+    }
+
     // Restrict only a fresh child process. The parent test harness and
     // unrelated coverage writers must retain their normal descriptor budget.
     const CHILD: &str = "WATT_TEST_LOCAL_FD_LIMIT";
     if std::env::var_os(CHILD).is_none() {
+        // Keep stdin open so the shell cannot finish before the deadline.
+        let mut blocked = std::process::Command::new("/bin/sh")
+            .args(["-c", "read -r value"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let error = wait_until(&mut blocked, Instant::now()).unwrap_err();
+        assert_eq!(error.to_string(), "descriptor pressure child timed out");
+        assert!(!blocked.try_wait()?.unwrap().success());
+
         let mut child = std::process::Command::new("/bin/sh")
             .args([
                 "-c",
@@ -479,16 +542,7 @@ fn descriptor_pressure_preserves_pending_socket_and_both_errors() -> Result<()> 
             .env(CHILD, "64")
             .stdout(std::process::Stdio::piped())
             .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while child.try_wait()?.is_none() {
-            if Instant::now() >= deadline {
-                let killed = child.kill();
-                child.wait()?;
-                killed?;
-                anyhow::bail!("descriptor pressure child timed out");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(&mut child, Instant::now() + Duration::from_secs(30))?;
         let output = child.wait_with_output()?;
         assert!(output.status.success(), "{output:?}");
         assert!(
@@ -523,16 +577,12 @@ fn descriptor_pressure_preserves_pending_socket_and_both_errors() -> Result<()> 
     let mut server = Endpoint::bind(&root.join("socket"), settings)?;
     let mut queued = server.connection.connect()?;
     queued.write_all(b"pending")?;
-    let mut files = Vec::new();
-    while files.len() < 64 {
-        match fs::File::open("/dev/null") {
-            Ok(file) => files.push(file),
-            Err(err) if err.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()) => {
-                break
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
+    let error = fill_descriptors(&root.join("missing")).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+    let files = fill_descriptors(Path::new("/dev/null"))?;
     let connect = server.connection.connect().unwrap_err();
     let accept = server.accept_pending(settings).unwrap_err();
     drop(files);

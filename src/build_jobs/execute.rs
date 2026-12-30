@@ -207,6 +207,36 @@ fn sampled_entry(metadata: io::Result<Metadata>) -> io::Result<Option<Metadata>>
     }
 }
 
+// DirEntry::metadata does not follow symlinks. The descriptor also
+// keeps this enumeration bound to the checked directory. Only a file
+// that vanished after enumeration is harmless.
+fn charge_entry(
+    entry: &fs::DirEntry,
+    path: &Path,
+    device: u64,
+    directories: &mut Vec<(std::path::PathBuf, u64)>,
+    used: &mut u64,
+    maximum: u64,
+) -> Result<()> {
+    let Some(entry_meta) = sampled_entry(entry.metadata())? else {
+        return Ok(());
+    };
+    ensure!(
+        entry_meta.dev() == device,
+        "WATT job storage crossed devices"
+    );
+    if entry_meta.is_dir() {
+        directories.push((path.join(entry.file_name()), entry_meta.ino()));
+    } else {
+        ensure!(
+            entry_meta.is_file() && entry_meta.nlink() == 1,
+            "unexpected WATT job file type or link"
+        );
+        add_blocks(used, &entry_meta, maximum)?;
+    }
+    Ok(())
+}
+
 fn tree_blocks(
     tree: &WatchedTree<'_>,
     used: &mut u64,
@@ -229,25 +259,7 @@ fn tree_blocks(
         add_blocks(used, &meta, maximum)?;
         for entry in fs::read_dir(descriptor(&dir))? {
             limits.check()?;
-            let entry = entry?;
-            // DirEntry::metadata does not follow symlinks. The descriptor
-            // also keeps this enumeration bound to the checked directory.
-            let Some(entry_meta) = sampled_entry(entry.metadata())? else {
-                continue;
-            };
-            ensure!(
-                entry_meta.dev() == top.dev(),
-                "WATT job storage crossed devices"
-            );
-            if entry_meta.is_dir() {
-                directories.push((path.join(entry.file_name()), entry_meta.ino()));
-            } else {
-                ensure!(
-                    entry_meta.is_file() && entry_meta.nlink() == 1,
-                    "unexpected WATT job file type or link"
-                );
-                add_blocks(used, &entry_meta, maximum)?;
-            }
+            charge_entry(&entry?, &path, top.dev(), &mut directories, used, maximum)?;
         }
     }
     Ok(())
@@ -910,7 +922,8 @@ mod tests {
             let mut replies = answers.into_iter();
             let finished = reaped_after_sample(deadline, || {
                 Ok(replies.next().expect("unbounded wait for a missing sample"))
-            })?;
+            })
+            .expect("read the scripted child wait sequence");
             assert_eq!(finished, expected);
             assert_eq!(replies.next(), None);
         }
@@ -944,12 +957,17 @@ mod tests {
         let sample = |status: &str, reap: &mut dyn FnMut() -> io::Result<bool>| {
             verified_process_sample(process_usage(status), Instant::now(), reap)
         };
-        assert_eq!(
-            sample("State: R\nVmRSS: 21 kB\nThreads: 1\n", &mut || panic!(
-                "live sample requested a reap"
-            ))?,
-            Some((21 * 1024, 1))
-        );
+        let calls = std::cell::Cell::new(0);
+        let mut reap = || {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        };
+        let live = sample("State: R\nVmRSS: 21 kB\nThreads: 1\n", &mut reap)?;
+        assert_eq!(live, Some((21 * 1024, 1)));
+        assert_eq!(calls.get(), 0, "live sample requested a reap");
+        let exited = sample("State: Z\nThreads: 1\n", &mut reap)?;
+        assert_eq!(exited, None);
+        assert_eq!(calls.get(), 1, "terminal sample needs one confirmed reap");
         for state in ["Z", "X", "x"] {
             let status = format!("State: {state}\nThreads: 1\n");
             let mut replies = [false, true].into_iter();
@@ -958,7 +976,8 @@ mod tests {
                     Ok(replies
                         .next()
                         .expect("unbounded wait for a terminal sample"))
-                })?,
+                })
+                .expect("observe the second wait after a terminal sample"),
                 None
             );
             assert_eq!(replies.next(), None);
@@ -1025,6 +1044,19 @@ mod tests {
             .unwrap();
         fs::remove_file(&removed)?;
         assert!(sampled_entry(entry.metadata())?.is_none());
+        let mut pending = Vec::new();
+        let mut charged = 11;
+        charge_entry(
+            &entry,
+            &work,
+            fs::metadata(&work)?.dev(),
+            &mut pending,
+            &mut charged,
+            11,
+        )
+        .expect("skip only the removed directory entry");
+        assert_eq!(charged, 11);
+        assert!(pending.is_empty());
         let under_file = work.join("input/source.watt/child");
         assert_eq!(
             sampled_entry(fs::symlink_metadata(under_file))
@@ -1045,7 +1077,8 @@ mod tests {
         .into_iter()
         .try_fold(0, |sum, path| {
             Ok::<_, io::Error>(sum + fs::metadata(root.0.join(path))?.blocks() * 512)
-        })?;
+        })
+        .expect("measure every private fixture entry");
         assert!(expected > 0);
         let cancelled = AtomicBool::new(false);
         let limits = Limits {

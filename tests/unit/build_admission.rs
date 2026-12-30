@@ -1451,6 +1451,7 @@ fn aggregate_overflow_and_invalid_resource_roles_fail_closed() -> Result<()> {
     let mut b = f.light("b", &sealed, &[1], 1, 1);
     let mut ledger = pool.load()?;
     assert!(ledger.fits([&a, &b].into_iter(), &free()));
+    assert!(!ledger.fits([&a, &a].into_iter(), &free()));
     b.tasks = u64::MAX;
     assert!(!ledger.fits([&a, &b].into_iter(), &free()));
     b.tasks = 1;
@@ -1477,6 +1478,8 @@ fn aggregate_overflow_and_invalid_resource_roles_fail_closed() -> Result<()> {
         );
     }
     assert!(!ledger.fits(std::iter::empty(), &free()));
+    let candidate = f.light("candidate", &sealed, &[1], 1, 1);
+    assert!(!ledger.fits([&a, &candidate].into_iter(), &free()));
     Ok(())
 }
 
@@ -1775,6 +1778,15 @@ fn overflow_owner_is_trusted_only_above_the_private_single_uid_anchor() -> Resul
             );
         }
         let overflow: u32 = num(fs::read_to_string("/proc/sys/kernel/overflowuid")?.trim())?;
+        // The modeled namespace must not map the kernel's overflow owner
+        // to the trusted user, even under a verified private HOME.
+        let collision = format!("{overflow} 0 1");
+        assert_eq!(
+            namespace_anchor(&path, overflow, &collision)
+                .unwrap_err()
+                .to_string(),
+            "invalid namespace overflow UID"
+        );
         if overflow == 0 || overflow == uid {
             assert_eq!(
                 namespace_anchor(&path, uid, &map).unwrap_err().to_string(),

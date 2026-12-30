@@ -543,6 +543,22 @@ mod tests {
                 (start, start + window.len())
             );
         }
+        // Default review still audits a stale scheduling directive after
+        // scalarization, without exposing other optional SIMD rules.
+        let scalar = "(module (func
+            ;; @lint-ignore SIMD_INTERLEAVE: old schedule
+            nop
+            ;; @lint-ignore SIMD_I64_PAIR: old pair
+            nop))";
+        let plain = review(&Tree::parse(scalar)?, "scalar.wat", false)?;
+        assert!(plain.hints.is_empty());
+        assert_eq!(plain.lint_ignores.len(), 1);
+        let stale = &plain.lint_ignores[0];
+        assert_eq!(stale.code, INTERLEAVE);
+        assert_eq!(stale.status, "unmatched");
+        assert_eq!(stale.reason, "old schedule");
+        assert!(stale.target.is_none());
+
         let rows = &report.lint_ignores;
         assert_eq!(
             rows.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(),
