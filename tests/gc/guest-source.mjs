@@ -43,24 +43,24 @@ export function guestSources() {
   return reconstruct(...inputs)
 }
 
-// The three derived hashes pin the closed trial at 443923d, its authorized
-// private build source and the separate disposable identity probe.
+// Pin the closed trial, private compiler and identity probe derived from
+// 80870414. The saved 443923d binary pair has separate pins in guest-dispatch.mjs.
 function reconstruct(ordinary, helpers, probe) {
   const source = pinned("ordinary compiler", ordinary,
-    "6159ec93b05d8319638f192486dbf15561852bcdab17cbe37cc73e5fe8a0a81b")
+    "fa7f87cf0f2e0d2695d1a1cf46d1341ab413e2fe17a240b43f28747734f4c00c")
   const fixture = pinned("GC fixture", helpers,
     "b1264be7c2ac542ddeb0499f082c5f0a66a4771ee53f775ccb60b4a10daa1c9e")
   const probes = pinned("identity probe", probe,
     "0249fbeb89c1f350fc99f09df386b0254afe59e96843432cf75753151add44b5")
   const closed = pinned("closed trial", extend(source, fixture),
-    "fa42e72ebe19706b8e95839e0dab17d2885fb07f6538dc71bb97d6813746a08b")
+    "1c181624d4565717826007fa19417e6505d552faeee52f7624cf879afdf64b17")
   const gate = "(global $private-gc-build i32 (i32.const 0))"
   anchor(closed, gate)
   const privateSource = pinned("private compiler", closed.replace(gate, gate.replace("const 0", "const 1")),
-    "077f0693e77a7efad162a068c0913e3e6c536bdba18b51c1b61923c356b22955")
+    "6391e38bd99cb4da9ca15f42ac5570e4b84b67a731119abae4b6c82fd6d53693")
   const end = anchor(privateSource, "\n)\n\n;; @copyright")
   const instrumented = pinned("test compiler", privateSource.slice(0, end) + "\n" + probes + privateSource.slice(end),
-    "56f943fd0d8299f560b824a535127d6708c654d9d75479880c5477fe8e448cf8")
+    "5abf0f24b0966521c31c7980a780fbe0458e61bfd3493640c6db10ee25f32110")
   return { source, privateSource, instrumented }
 }
 

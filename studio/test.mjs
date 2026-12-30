@@ -6582,10 +6582,10 @@ test("Studio resolves table 1 for tail transfers and restricts external referenc
 test("strip-custom preserves ordinary section bytes and rejects malformed lengths", () => {
   const module = (...bytes) => Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, ...bytes);
   const type = [1, 0x84, 0, 1, 0x60, 0, 0];
-  assert.deepEqual(stripCustom(module(0, 1, 0, ...type, 0, 1, 0)), module(...type));
-  assert.throws(() => stripCustom(module(0, 0x80)), /Invalid Wasm compiler output/);
-  assert.throws(() => stripCustom(module(0, 128, 128, 128, 128, 16)), /Invalid Wasm compiler output/);
-  assert.throws(() => stripCustom(module(0, 2, 0)), /Invalid Wasm compiler output/);
+  assert.deepEqual(stripCustom(modules.runtime, module(0, 1, 0, ...type, 0, 1, 0)), module(...type));
+  assert.throws(() => stripCustom(modules.runtime, module(0, 0x80)), /Invalid Wasm compiler output/);
+  assert.throws(() => stripCustom(modules.runtime, module(0, 128, 128, 128, 128, 16)), /Invalid Wasm compiler output/);
+  assert.throws(() => stripCustom(modules.runtime, module(0, 2, 0)), /Invalid Wasm compiler output/);
 });
 
 test("strip-custom checks the compiler result and changes only the requested build", async () => {
@@ -7124,6 +7124,7 @@ test("Studio builds shared pages and atomic instructions but declines execution"
     assert.equal(new WebAssembly.Instance(new WebAssembly.Module(data)).exports.main(), 42);
     artifacts[name + ".wasm"] = encode(data);
   }
+  files["max.wat"] = "(module (memory i64 281474976710656 281474976710656 shared))";
   files["invalid.wat"] = files["both.wat"].replace("i32.atomic.store", "i32.atomic.store align=2");
   artifacts["local.wasm"] = encode(modules.compilerBytes);
   await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
@@ -7188,6 +7189,14 @@ test("Studio builds shared pages and atomic instructions but declines execution"
     assert.equal(denied.passed, false);
     assert.match(denied.output, /^Error: threads must be enabled for shared memories/);
     assert.deepEqual(snapshot(), saved);
+  }
+  const maximum = compile(modules.compiler, files, "max.wat");
+  assert.equal(WebAssembly.validate(maximum), false);
+  for (const prefix of ["", "--compiler local.wasm "]) {
+    const raw = prefix + "build max.wat out.wasm --strip-custom";
+    const built = await post({ action: "shell", raw, revision }, owner);
+    assert.equal(built.revision, ++revision, built.error);
+    assert.equal(built.download.wasm, encode(maximum));
   }
 });
 

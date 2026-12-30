@@ -119,8 +119,9 @@ of the private trial. The [test harness](guest-source.mjs) applies 13
 [WATT substitutions](guest-compiler.watt.txt) in memory. Each anchor must
 occur exactly once in the original input, in order and without overlap.
 The harness checks SHA-256 for the ordinary compiler, substitutions and
-probe, then for all three derived sources from the reviewed `443923d`
-trial. A change to any input requires a new review. No external patch
+probe, then for all three derived sources. The current source pins include
+the Threads encoder and reference checks. The original `443923d` binary
+identities remain specific to that earlier comparison. A change to any input requires a new review. No external patch
 command, Git checkout or write to the source files is needed.
 
 Verify source reconstruction and rejection of changed inputs with Node.js 24.
@@ -163,6 +164,10 @@ from ordinary numeric and bulk instructions. The guest still refuses
 require independent recursion-group support in the measurement reader.
 
 ## Compare source execution with the native GC operator
+
+The historical binary guard still rejects a newly derived private pair.
+Review and pin that pair independently before repeating this comparison.
+A passing source reconstruction grants no operator access.
 
 Use a reviewed seed CLI, a separately authorized operator executable and
 an unused absolute directory in private scratch. The comparison mode skips

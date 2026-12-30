@@ -313,7 +313,7 @@ export async function shell(env, owner, body, modules, localRun) {
     requireInput(!outputs.includes(candidatePath), "Choose a separate output for the compiler.");
     const override = candidatePath ? decode(artifacts[candidatePath]) : undefined;
     const { writes, origin } = compileWith(modules, toolset, args, sources, outputs, override, strip);
-    if (strip) writes.set(out, stripCustom(writes.get(out)));
+    if (strip) writes.set(out, stripCustom(modules.runtime, writes.get(out)));
     // The shell can request a probe or a separate suite between the
     // implementation build and the test. Neither replaces that object.
     // The final launch must still present the exact pending outputs.

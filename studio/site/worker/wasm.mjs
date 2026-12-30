@@ -195,13 +195,28 @@ export function evaluate(modules, operation, source) {
   }
 }
 
+// Keep product validation separate from execution. Only the trusted Worker
+// can fill this request-local buffer. Pinned index results have already passed
+// the same validator in candidate.rs before crossing the candidate boundary.
+export function productValidator(runtime, alreadyChecked = false) {
+  let validator;
+  return bytes => {
+    if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > (4 << 20)) return false;
+    if (alreadyChecked) return true;
+    validator ??= runtimeExports(runtime);
+    const pointer = validator.prepare_product(bytes.length);
+    new Uint8Array(validator.memory.buffer, pointer, bytes.length).set(bytes);
+    return validator.valid_product() === 1;
+  };
+}
+
 // The bundled compiler verifies hints as it builds. Pinned and replacement
 // compilers must pass the interpreter's role 10 checks first. Compact the
 // private result in place, retaining even nonminimal section size encodings.
-export function stripCustom(bytes) {
+export function stripCustom(runtime, bytes) {
   // Validate the full module before relying on its u32 section lengths.
   // This checks structure only and never instantiates the output.
-  if (!WebAssembly.validate(bytes)) throw Error("Invalid Wasm compiler output");
+  if (!productValidator(runtime)(bytes)) throw Error("Invalid Wasm compiler output");
   let write = 8;
   for (let read = 8; read < bytes.length;) {
     const start = read, id = bytes[read++];

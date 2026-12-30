@@ -167,3 +167,47 @@ fn threads_and_exceptions_have_distinct_runtime_denials() {
         );
     }
 }
+
+#[test]
+fn saved_worker_command_refuses_threads_on_either_side_before_start() {
+    let p = Project::new("atomic-saved-worker");
+    // Match the exact argv of the saved Test worker, including cache bypass.
+    let args = [
+        "test",
+        "./suite.wasm",
+        "--target",
+        "./target.wasm",
+        "--no-cache",
+    ];
+    let suite = r#"(module (import "target" "value" (func $value (result i32)))
+      (func (export "test_value") (result i32) call $value))"#;
+    let target = r#"(module (func (export "value") (result i32) i32.const 1))"#;
+    let blocked = "(func $fail unreachable) (start $fail)";
+    for (left, right) in [
+        (
+            suite.replace(
+                "(func (export",
+                &format!("(memory 1 1 shared) {blocked} (func (export"),
+            ),
+            target.to_owned(),
+        ),
+        (
+            suite.to_owned(),
+            target.replace("(module", &format!("(module (func atomic.fence) {blocked}")),
+        ),
+    ] {
+        for (file, source) in [("suite.wasm", left), ("target.wasm", right)] {
+            fs::write(p.0.join(file), wat::parse_str(source).unwrap()).unwrap();
+            p.cli(&["check", file], 0);
+        }
+        let error = p.cli(&args, 2);
+        assert!(error.contains("threads must be enabled"), "{error}");
+        assert!(
+            !error.contains("wasm trap") && !error.contains("PASS"),
+            "{error}"
+        );
+    }
+    fs::write(p.0.join("suite.wasm"), wat::parse_str(suite).unwrap()).unwrap();
+    fs::write(p.0.join("target.wasm"), wat::parse_str(target).unwrap()).unwrap();
+    assert!(p.cli(&args, 0).contains("PASS test_value (1)"));
+}

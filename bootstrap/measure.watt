@@ -478,7 +478,7 @@
     (if (i32.ge_u (local.get $index) (global.get $memory-count)) (then unreachable))
     (local.set $offset (call $unsigned (i32.const 64)))
     (if (i32.and (i32.eqz (i32.load8_u offset=4001700 (local.get $index)))
-          (i64.gt_u (local.get $offset) (i64.const 4294967295))) (then unreachable)))
+        (i64.gt_u (local.get $offset) (i64.const 4294967295))) (then unreachable)))
 
   ;; Threads uses a memarg for notify, both waits and all nine groups
   ;; of seven accesses. Fence alone consumes a literal zero byte.
@@ -488,7 +488,7 @@
     (if (i32.eq (local.get $op) (i32.const 3))
       (then (if (call $octet) (then unreachable)) (return)))
     (if (i32.and (i32.gt_u (local.get $op) (i32.const 2))
-          (i32.ge_u (i32.sub (local.get $op) (i32.const 16)) (i32.const 63))) (then unreachable))
+        (i32.ge_u (i32.sub (local.get $op) (i32.const 16)) (i32.const 63))) (then unreachable))
     (call $memarg))
 
   ;; A validated block type is empty, a signed index or a value type.
@@ -504,8 +504,8 @@
     ;; A tagless module can still use throw_ref or try_table. Reject both
     ;; and the remaining standard and legacy exception opcodes before copying.
     (if (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 6)) (i32.const 5))
-          (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 24)) (i32.const 2))
-            (i32.eq (local.get $op) (i32.const 31)))) (then unreachable))
+        (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 24)) (i32.const 2))
+          (i32.eq (local.get $op) (i32.const 31)))) (then unreachable))
     (if (i32.eq (local.get $op) (i32.const 254)) (then (call $atomic) (return)))
     ;; The validator has checked the subopcode and lane range. The private
     ;; copy keeps every byte of the instruction, including padded LEBs.
@@ -668,7 +668,7 @@
     ;; An immediate may not consume the final end or span into a sibling body.
     (local.set $limit (i32.wrap_i64 (call $unsigned (i32.const 32))))
     (if (i32.or (i32.gt_u (global.get $cursor) (local.get $stop))
-          (i32.gt_u (local.get $limit) (i32.sub (local.get $stop) (global.get $cursor)))) (then unreachable))
+        (i32.gt_u (local.get $limit) (i32.sub (local.get $stop) (global.get $cursor)))) (then unreachable))
     (local.set $limit (i32.add (local.get $limit) (global.get $cursor)))
     (local.set $mark (call $reserve (i32.const 5)))
     (local.set $p (global.get $cursor))

@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { readFileSync as read } from "node:fs";
 import { commit, snapshot } from "./site/worker/disk.mjs";
 import { indexSources, restoreIndexEntry } from "./site/worker/index-sources.mjs";
+import { runtimeExports } from "./site/worker/policy.mjs";
 import { encode, tool } from "./site/worker/toolset.mjs";
+import { compile } from "./site/worker/wasm.mjs";
 
 const hash = text => createHash("sha256").update(text).digest("hex");
 const file = "axis.watt";
@@ -35,6 +37,91 @@ export function indexTransferTests({ modules, env, post, dir }) {
     bytes[offset] = firstByte;
     return { source: encode(bytes) };
   }
+
+  test("checked index and duplicate bindings accept memory64 beyond the V8 page limit", async () => {
+    const caller = name => `(module
+      (import-source "lib.watt" "value" (func $get (result i32)))
+      (memory i64 281474976710656 281474976710656 shared)
+      (func $${name} (result i32) call $get i32.const 2 i32.add))`;
+    const files = {
+      "first.watt": caller("one"), "second.watt": caller("two"),
+      "lib.watt": '(module (func (export "value") (result i32) i32.const 40))',
+    };
+    const selected = Object.keys(files).join("\n");
+    const bytes = compile(modules.compiler, files, "first.watt");
+    assert.equal(WebAssembly.validate(bytes), false, "expected the V8 memory64 limit");
+    const pinned = { index: true, source: encode(modules.sourceBytes), compiler: encode(modules.compilerBytes) };
+    for (const toolset of [null, pinned]) {
+      const disk = { files, directories: [], toolset };
+      const before = hash(JSON.stringify(disk));
+      const run = async mode => JSON.parse(await indexSources(modules, disk, "", ["index", mode, ".", selected]));
+      assert.deepEqual((await run("json")).entries.map(row => row.file), Object.keys(files));
+      const exact = (await run("duplicates")).groups.filter(group => group.kind === "exact");
+      assert.deepEqual(exact.map(group => group.occurrences.map(row => row.path)), [["first.watt", "second.watt"]]);
+      assert.equal(hash(JSON.stringify(disk)), before);
+    }
+  });
+
+  test("bundled index rejects malformed products and consumes each private buffer once", async () => {
+    const vm = runtimeExports(modules.runtime);
+    const check = bytes => {
+      const offset = vm.prepare_product(bytes.length);
+      new Uint8Array(vm.memory.buffer, offset, bytes.length).set(bytes);
+      return vm.valid_product();
+    };
+    const empty = Buffer.from("0061736d01000000", "hex");
+    assert.equal(check(empty), 1);
+    assert.equal(vm.valid_product(), 0);
+    assert.equal(check(empty.subarray(0, 7)), 0);
+    assert.equal(vm.valid_product(), 0);
+    assert.equal(check(empty), 1);
+    assert.throws(() => runtimeExports(modules.runtime).prepare_product((4 << 20) + 1), WebAssembly.RuntimeError);
+
+    // This test-only WASI writer emits a truncated module under the exact
+    // output name requested by both commands. The source files are valid.
+    const template = read("tests/strip-compiler.wat.txt", "utf8")
+      .replace('"out.wasm"', '"result.wasm"')
+      .replace("(i32.const 64) (i32.const 8)", "(i32.const 64) (i32.const 11)");
+    // The address selects memory32 in a mixed-width module. Change only
+    // the offset from 2^32 - 1 to 2^32, preserving section and body sizes.
+    const mixed = Buffer.from(compile(modules.compiler, {
+      "mixed.watt": "(module (memory i64 0) (memory 1) (func i32.const 0 i32.atomic.load 1 offset=4294967295 drop))",
+    }, "mixed.watt"));
+    const at = mixed.indexOf(Buffer.from("fe104201ffffffff0f", "hex"));
+    assert.ok(at >= 0);
+    assert.equal(check(mixed), 1);
+    mixed.set(Buffer.from("8080808010", "hex"), at + 4);
+    assert.equal(check(mixed), 0);
+    assert.equal(vm.valid_product(), 0);
+    assert.equal(check(empty), 1);
+    const files = {
+      "main.watt": '(module (import-source "lib.watt" "f" (func $f)))',
+      "lib.watt": '(module (func (export "f")))',
+    };
+    const disk = { files, directories: [], revision: 1, artifacts: { "kept.wasm": encode(empty) } };
+    const before = hash(JSON.stringify(disk));
+    for (const invalid of [empty.subarray(0, 7), mixed]) {
+      const payload = [...invalid].map(b => "\\" + b.toString(16).padStart(2, "0")).join("");
+      const writer = template.replace(/\(data \(i32.const 128\)[^)]*\)/, `(data (i32.const 128) "${payload}")`)
+        .replace("(i32.const 63)", `(i32.const ${invalid.length})`);
+      const code = compile(modules.compiler, { "writer.wat": writer }, "writer.wat");
+      const compiler = new WebAssembly.Module(code);
+      const pinned = { index: true, source: encode(modules.sourceBytes), compiler: encode(code) };
+      for (const [mode, reason] of [["json", /Invalid index module/], ["duplicates", /Invalid binding module/]]) {
+        const plan = ["index", mode, ".", "main.watt\nlib.watt"];
+        await assert.rejects(indexSources({ ...modules, compiler }, disk, "", plan), reason);
+        await assert.rejects(indexSources(modules, { ...disk, toolset: pinned }, "", plan),
+          mode === "duplicates" ? reason : /compiler: (Expected a core WebAssembly module|atomic offset out of range)/);
+        assert.equal(hash(JSON.stringify(disk)), before);
+      }
+    }
+    const oversized = template.replace('(memory (export "memory") 1)', '(memory (export "memory") 65)')
+      .replace("(i32.const 63)", "(i32.const 4194305)");
+    const compiler = new WebAssembly.Module(compile(modules.compiler, { "large.wat": oversized }, "large.wat"));
+    await assert.rejects(indexSources({ ...modules, compiler }, disk, "",
+      ["index", "json", ".", "main.watt\nlib.watt"]), /Invalid index module/);
+    assert.equal(hash(JSON.stringify(disk)), before);
+  });
 
   test("private index transfer restores exact UTF-8 bytes, fields, tasks and suite rules", async () => {
     const reader = { source: encode(modules.sourceBytes) };

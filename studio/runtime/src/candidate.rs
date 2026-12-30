@@ -500,6 +500,28 @@ fn validate_product(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Only the trusted Worker fills this buffer for indexing or custom section removal.
+// The compiler's 4 MiB output arena is independent of the smaller candidate
+// frame. Neither guest code nor the execution adapter can read this buffer.
+thread_local! {
+    static COMPILER_PRODUCT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[no_mangle]
+pub extern "C" fn prepare_product(size: usize) -> *mut u8 {
+    assert!(size <= 4 * LIMIT);
+    COMPILER_PRODUCT.with_borrow_mut(|bytes| {
+        bytes.resize(size, 0);
+        bytes.as_mut_ptr()
+    })
+}
+
+// Consume one complete module even on rejection. No compilation or linking.
+#[no_mangle]
+pub extern "C" fn valid_product() -> i32 {
+    i32::from(validate_product(&COMPILER_PRODUCT.take()).is_ok())
+}
+
 // The trusted adapter sends length-prefixed byte strings. Only the first
 // string is executable. Remaining strings are stdin, argv, outputs, names and file pairs.
 pub(super) fn execute(
@@ -751,7 +773,14 @@ pub(super) fn execute(
         for (index, (name, data)) in state.outputs.iter().enumerate() {
             if index == 0 || !name.ends_with(b".json") {
                 if product {
-                    validate_product(data)?;
+                    if state.args[1] == b"bound\0" {
+                        // Distinguish invalid compiler output from an unlinked
+                        // draft, for which duplicate analysis can still proceed.
+                        validate_product(data)
+                            .map_err(|e| Error::new(format!("Invalid binding module. {e}")))?;
+                    } else {
+                        validate_product(data)?;
+                    }
                 } else {
                     interpreted_module(&engine, data)?;
                 }

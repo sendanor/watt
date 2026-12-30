@@ -201,6 +201,8 @@ Use `query main.watt` for field IDs and the saved revision. Create a file named 
 
 Run `index` to list saved files and digests below the current directory. Use `index main.watt --json` for a [checked report](../bootstrap/agent.md#index-saved-sources) with source text, symbols and test rules. Name all imported files in the command. Unsaved editor changes stay out of the report. Indexing uses compute quota and works without an API key. Profiles pinned before this command use the bundled tools for indexing. Use the native CLI for CPU benchmarks, generated cases and contracts.
 
+Checked indexing, duplicate analysis and custom section removal validate compiler products without running them. For the bundled compiler, the Worker copies one complete module into the private runtime buffer returned by `prepare_product(size)` (up to 4 MiB). The call `valid_product()` consumes that buffer and returns 1 for a valid target or 0 on rejection. Pinned compilers use the same validator before returning their existing bounded output. Neither route changes execution grants.
+
 **Remove key** disables the AI commands. Revoke a compromised key separately at OpenAI. **Erase my workspace** removes stored files, directories, credentials and connections. Rate counters and provider backups may outlive deletion.
 
 ## Build and host a copy

@@ -56,6 +56,11 @@ The [native C0 compiler](bootstrap/seed.md#c0-profile) and the [guest compiler](
 
 The native and self-hosted compilers can build [standard exception handlers](bootstrap/compatibility.md#exception-handling) for an external engine. Try `target/debug/watt build tests/exceptions.wat.txt -o target/exceptions.wasm`. For a local pure call or direct WASIp1 command, use the [operator-authorized exception profile](docs/relaxed-simd-profile.md#standard-exception-operator-profile-watt-066). Ordinary execution, WATTLE and Studio decline these modules. On Linux, the separate [native thread pair](docs/threads.md#explicit-native-pair) can run two selected exports against one fixed shared memory.
 
+The [Threads compiler candidate](docs/threads.md#candidate-compiler-check)
+adds shared memory and atomic instructions to the build target. Building
+a module gives it no execution rights. The ordinary runtime still declines
+these modules. The compatibility checks are in progress.
+
 ## Use the CLI written in WATT
 
 [**WATTLE**](bootstrap/mvp2.md) stands for **WATT Light Environment**. It’s the WebAssembly development environment where you can edit, build and test WATT programs, including the compiler itself. Run it locally or open [WATT Studio](https://studio.wattlang.site/) for a browser terminal and editor.

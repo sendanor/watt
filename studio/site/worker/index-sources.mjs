@@ -3,6 +3,7 @@
 import { directory } from "./paths.mjs";
 import { pathOf, loadSources, loadTools, projectSources } from "./disk.mjs";
 import { compiler, encode, tool } from "./toolset.mjs";
+import { productValidator } from "./wasm.mjs";
 import { hex } from "./access.mjs";
 
 const utf8 = new TextEncoder();
@@ -93,11 +94,10 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
   // entry with the bundled parser on a view containing only selected files.
   // This view has no backing store from which to fetch an unselected import.
   const inputs = file => snapshot ? projectSources({ files }, modules, [file]) : files;
-  // A pinned compiler's single bound/check output has already passed
-  // candidate.rs target validation. Do not require the JS engine to
-  // support the same features. Bundled output bypasses that adapter.
-  const checkedProduct = bytes => bytes instanceof Uint8Array && bytes.length > 0 &&
-    (snapshot !== null || WebAssembly.validate(bytes));
+  // Pinned bound/check results have already passed candidate.rs validation.
+  // Feed bundled results to the same validator in a request-local runtime.
+  // Only the trusted runtime is instantiated, never the compiler's product.
+  const checkedProduct = productValidator(modules.runtime, !!snapshot);
   if (mode === "duplicates") {
     if (selection.includes("@") || pins.size !== selection.split("\n").length)
       throw Error("Select distinct source paths without pins.");
@@ -111,7 +111,8 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
         result = compiler(modules, snapshot, args, await inputs(file), ["result.wasm"]);
       } catch (error) {
         // Unlinked drafts can still contain comparable local functions.
-        if (error instanceof WebAssembly.RuntimeError || !error.message.includes("compiler:")) throw error;
+        if (error instanceof WebAssembly.RuntimeError || !error.message.includes("compiler:") ||
+            error.message.startsWith("compiler: Invalid binding module.")) throw error;
         continue;
       }
       const bytes = result.writes.get("result.wasm");

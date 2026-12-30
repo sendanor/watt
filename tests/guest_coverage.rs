@@ -284,6 +284,45 @@ fn compiler_source_lines() -> Result<()> {
     };
     compiler_annotation_lines(&output, &mut run)?;
     let build = ["build", "input.watt", "-o", "output.wasm"];
+    // Compile only. Exercise the mapped atomic path and its folded operands
+    // without linking shared memory or executing the rendezvous.
+    for wat in [
+        include_str!("native-thread-pair/pair.wat.txt"),
+        "(module (memory $m 1 1 shared) (func atomic.fence
+          i32.const 0 i32.atomic.load $m offset=128 align=4 drop))",
+        "(module (tag (param (ref func))) (func (result funcref exnref)
+          (try_table (catch_ref 0 0)) unreachable))",
+    ] {
+        run(
+            wat,
+            &["mapped", "input.watt", "-o", "output.wasm"],
+            0,
+            Host::Normal,
+        )?;
+    }
+    // A leading ref.func must not refine a block or else-arm input.
+    let declared = r#"(module (type $T (func)) (func $f (export "f") (type $T))
+        (func (param (ref null $T)) local.get 0 block (param (ref null $T))
+          ref.func $f drop call_ref $T end))"#;
+    run(declared, &build, 0, Host::CompileTypedReference)?;
+    run(
+        &declared.replace("(ref null $T)", "funcref"),
+        &build,
+        2,
+        Host::Normal,
+    )?;
+    for wat in [
+        r#"(module (type $T (func)) (func $f (export "f") (type $T))
+          (func (param funcref i32) local.get 0 local.get 1 if (param funcref)
+            drop else ref.func $f drop call_ref $T end))"#,
+        "(module (tag (param funcref)) (func (result (ref func))
+          (try_table (catch 0 0)) unreachable))",
+        "(module (memory 1 shared))",
+        "(module (memory 1 1 shared) (func i32.const 0 i32.atomic.load align=2 drop))",
+        "(module (memory 1) (func i32.const 0 i32.const 0 i32.const 0 memory.atomic.wait32 drop))",
+    ] {
+        run(wat, &build, 2, Host::Normal)?;
+    }
     // Exercise byte diagnostics with raw control characters and with
     // decoded control bytes that occur in a missing identifier.
     for bad in [
