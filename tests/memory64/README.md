@@ -50,7 +50,7 @@ table declarations separately.
 
 The [C0 validator](../../src/compiler.rs) accepts memory64 for ordinary WAT
 `build` and `check`. The [guest compiler](../../bootstrap/compiler.watt)
-also encodes wide declarations. Both reject imported and defined table64.
+also encodes wide declarations. Both support imported and defined table64.
 The [CLI cases](../cli.rs) check C0 and C1 output, including mixed widths,
 wide offsets, validation failures and preservation of the previous file.
 The [shared negative case](../compat-invalid.txt) now expects rejection
@@ -76,6 +76,32 @@ available only on the memory64 route. The allowance reserves no memory. The
 [reference tests](../unit/aggregate.rs) also compare memory32 and memory64
 under the same byte grants.
 
+## Table64 build targets
+
+The [CLI cases](../cli.rs) use [Core memory64/table64.wast](https://github.com/WebAssembly/spec/blob/7296ef2a49f97948933a429d754ef3beb4a132ac/test/core/memory64/table64.wast#L1-L18)
+at `7296ef2a49f97948933a429d754ef3beb4a132ac`. Lines 1 and 10
+are valid, including the latter's unsigned 64-bit maximum. The module
+on line 16 has a maximum below its minimum and must fail validation
+without replacing an existing output. The pinned validator limits
+each initial table to 10,000,000 entries at either width. It does not
+reserve the declared maximum during compilation.
+
+The [mixed example](table64-mixed.wat.txt) combines two imports, two
+definitions, active and passive segments, both copy directions, growth
+and indirect calls. The [typed entry](table64-linked.watt.txt) requires a
+local `leaf.watt` exporting `answer` of type `() -> i32`. The test uses
+`(module (func (export "answer") (result i32) i32.const 42))`. It checks
+that the linked product has no unresolved import and that changing
+the index alias to i32 fails. The [negative cases](table64-invalid.txt)
+also exercise individual operand widths and unsigned limits.
+
+Use `wasm-validate --enable-memory64 --enable-tail-call` for the
+mixed output. WABT 1.0.41 reads a table maximum as a 32-bit integer,
+even with memory64 enabled. For the larger maxima use Node 24's
+`WebAssembly.validate` on the emitted bytes. The build checks do not
+instantiate these modules. The ordinary native host and the separate
+memory64 operator both deny table64 execution.
+
 ## Studio raw execution
 
 The [Studio service controls](../../studio/test-memory64.mjs) pin the
@@ -89,15 +115,14 @@ The source controls use the bundled compiler in both the editor shell
 and MCP. They compare the binary output of the access and mixed fixtures
 with the same C1 bytes, run the saved module alongside the original
 source, and check one through four pages of aggregate memory. A wrong
-address width or a table64 declaration must preserve the previous output
+address width must preserve the previous output
 and disk revision.
 
 Wasmi couples table64 to its memory64 validation flag. The
 [table64 fixture](table64.wat.txt) checks small raw tables, wide indices
 and growth. WABT encodes the [overflow fixture](table64-overflow.wat.txt)
 with `--no-check` for the expected rejection of its maximum by the wasm32
-runtime. Its minimum is zero. C0, the guest compiler and the native
-operator profile still reject table64.
+runtime. Its minimum is zero. The same maximum is valid as a build target.
 
 ## Native measurements
 

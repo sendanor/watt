@@ -593,6 +593,7 @@ fn bootstrap_fixed_point_and_independent_source_changes() {
     p.guest("c2.wasm", &["build", "compiler.watt", "-o", "c3.wasm"], 0);
     assert_eq!(p.read("c2.wasm"), p.read("c3.wasm"));
     p.cli(&["check", "c3.wasm"], 0);
+    table64_targets(&p, Some("c3.wasm"));
 
     // Check that the successor reads its source, including data segments.
     let edited = COMPILER.replacen("usage: ", "edited usage: ", 1);
@@ -1660,7 +1661,7 @@ fn memory64_c1_build_preserves_selected_widths_and_unsigned_offsets() {
 }
 
 #[test]
-fn memory64_c1_rejects_width_mismatches_limits_and_table64() {
+fn memory64_c1_rejects_width_mismatches_and_limits() {
     let p = semantic_workspace("memory64-c1-invalid");
     p.put("keep.wasm", "original");
     let inputs = include_str!("memory64/invalid.txt");
@@ -1678,14 +1679,127 @@ fn memory64_c1_rejects_width_mismatches_limits_and_table64() {
     for source in [
         "(module (memory i64 1) (func (result v128) (v128.load (i32.const 0))))",
         "(module (memory i64 1) (func (result i32) (i32.load offset=18446744073709551616 (i64.const 0))))",
-        "(module (table i64 1 funcref))",
-        "(module (import \"env\" \"t\" (table i64 1 funcref)))",
-        "(module (memory i64 1) (table i64 1 funcref))",
     ] {
         p.put("input.wat", source);
         p.guest("c1.wasm", &["build", "input.wat", "-o", "keep.wasm"], 2);
         assert_eq!(p.read("keep.wasm"), b"original", "{source}");
     }
+}
+
+/// Use the same source through the seed, its guest and the fixed point.
+/// The target is validated as data. No table import or start function runs.
+fn table64_targets(p: &Project, guest: Option<&str>) {
+    use wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
+
+    let compile = |source: &str, code| {
+        p.put("index.watt", source);
+        let args = ["build", "index.watt", "-o", "table.wasm"];
+        match guest {
+            Some(compiler) => p.guest(compiler, &args, code),
+            None => p.cli(&args, code),
+        }
+    };
+    let profile = WasmFeatures::WASM2
+        | WasmFeatures::MEMORY64
+        | WasmFeatures::TAIL_CALL
+        | WasmFeatures::FUNCTION_REFERENCES;
+    p.put(
+        "leaf.watt",
+        r#"(module (func (export "answer") (result i32) i32.const 42))"#,
+    );
+    let mixed = include_str!("memory64/table64-mixed.wat.txt");
+    let linked = include_str!("memory64/table64-linked.watt.txt");
+    for (source, expected) in [
+        // Core memory64/table64.wast:1,10. See tests/memory64/README.md for the pin.
+        ("(module (table i64 0 funcref))", &[(true, 0, None)][..]),
+        (
+            "(module (table i64 0 0xffff_ffff_ffff_ffff funcref))",
+            &[(true, 0, Some(u64::MAX))][..],
+        ),
+        (
+            mixed,
+            &[
+                (true, 1, None),
+                (false, 1, Some(4)),
+                (true, 2, Some(4)),
+                (true, 1, Some(1)),
+            ][..],
+        ),
+        (
+            include_str!("memory64/table64-overflow.wat.txt"),
+            &[(true, 0, Some(4294967296))][..],
+        ),
+        (linked, &[(true, 1, None)][..]),
+    ] {
+        compile(source, 0);
+        let bytes = p.read("table.wasm");
+        Validator::new_with_features(profile)
+            .validate_all(&bytes)
+            .unwrap();
+        let mut imports = Vec::new();
+        let mut exports = Vec::new();
+        let mut tables = Vec::new();
+        let descriptor = |t: wasmparser::TableType| (t.table64, t.initial, t.maximum);
+        for item in Parser::new(0).parse_all(&bytes) {
+            match item.unwrap() {
+                Payload::ImportSection(section) => {
+                    for import in section {
+                        let import = import.unwrap();
+                        imports.push((import.module, import.name));
+                        let TypeRef::Table(t) = import.ty else {
+                            panic!("unexpected unresolved import {import:?}");
+                        };
+                        tables.push(descriptor(t));
+                    }
+                }
+                Payload::TableSection(section) => {
+                    tables.extend(section.into_iter().map(|t| descriptor(t.unwrap().ty)));
+                }
+                Payload::ExportSection(section) => {
+                    for export in section {
+                        let export = export.unwrap();
+                        if export.kind == wasmparser::ExternalKind::Table {
+                            exports.push((export.name, export.index));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(tables, expected, "{guest:?} {source}");
+        if source == mixed {
+            assert_eq!(imports, [("state", "wide"), ("state", "plain")]);
+            exports.sort_unstable();
+            assert_eq!(exports, [("external", 0), ("wide", 2)]);
+        } else {
+            assert!(imports.is_empty());
+            if source == linked {
+                assert_eq!(exports, [("calls", 0)]);
+            } else {
+                assert!(exports.is_empty());
+            }
+        }
+    }
+    p.cli(&["check", "table.wasm"], 0);
+    let error = p.cli(&["run", "table.wasm"], 2);
+    assert!(error.contains("table64 is not supported"), "{error}");
+    let kept = p.read("table.wasm");
+    let wrong_index = linked.replace("(alias $Index i64)", "(alias $Index i32)");
+    for source in [
+        "(module (table i64 1 0 funcref))",
+        "(module (import \"env\" \"t\" (table i64 1 funcref)) (func i32.const 0 table.get 0 drop))",
+        &wrong_index,
+    ] {
+        compile(source, 2);
+        assert_eq!(p.read("table.wasm"), kept, "{guest:?} {source}");
+    }
+}
+
+#[test]
+fn table64_build_preserves_wide_limits_and_checks_selected_indices() {
+    let p = semantic_workspace("table64-build");
+    table64_targets(&p, None);
+    table64_targets(&p, Some("c1.wasm"));
 }
 
 // Keep the compiler fixture private to this process, like the immutable
