@@ -288,6 +288,7 @@ fn compiler_source_lines() -> Result<()> {
     // without linking shared memory or executing the rendezvous.
     for wat in [
         include_str!("native-thread-pair/pair.wat.txt"),
+        "(module (memory (export \"shared\") i32 1 1 shared))",
         "(module (memory $m 1 1 shared) (func atomic.fence
           i32.const 0 i32.atomic.load $m offset=128 align=4 drop))",
         "(module (tag (param (ref func))) (func (result funcref exnref)

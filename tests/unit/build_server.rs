@@ -1053,3 +1053,115 @@ fn direct_listener_reports_disappearing_socket_and_releases_scratch() -> Result<
     assert!(fs::read_dir(&config.profiles)?.next().is_none());
     Ok(())
 }
+
+#[test]
+fn shared_build_product_is_readable_but_reserved_saved_test_denies_execution() -> Result<()> {
+    use crate::build_jobs::Status;
+    use sha2::Digest;
+
+    let (root, mut settings) = fixture()?;
+    let compiler = root.0.join("compiler");
+    let unit = std::env::current_exe()?;
+    fs::copy(
+        unit.parent().unwrap().parent().unwrap().join("watt"),
+        &compiler,
+    )?;
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
+    settings["compiler_sha256"] = json!(digest(&compiler)?);
+    let path = root.0.join("service.json");
+    fs::write(&path, serde_json::to_vec(&settings)?)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let c = config(&path)?;
+    let mut project = Project::open_reserved(
+        c.project.clone(),
+        c.source.clone(),
+        c.scratch.clone(),
+        c.output.clone(),
+        c.limits()?,
+        compiler,
+        &c.compiler_sha256,
+    )?;
+
+    // Use the fixture's logical admission budget for both actual CLI children.
+    // No listener, cgroup or enforced volume is involved.
+    let budget = &c.admission.budget;
+    let free = Available {
+        tasks: budget.tasks,
+        cpus: cpus(&budget.cpus)?,
+        memory: budget.memory_bytes,
+        disk: budget.disk_bytes,
+    };
+    let pool = Pool::initialize_new(
+        &c.admission.ledger,
+        Budget {
+            tasks: free.tasks,
+            cpus: free.cpus.clone(),
+            memory: free.memory,
+            disk: free.disk,
+            jobs: budget.jobs,
+        },
+    )?;
+    let worker = &c.admission.worker;
+    let policy = Policy::new(
+        pool,
+        cpus(&worker.cpus)?,
+        worker.memory_bytes,
+        worker.disk_bytes,
+        c.profiles.clone(),
+    )?;
+    let source = r#"(module (memory 1 1 shared)
+        (func (export "value") (result i32) i32.const 1))"#;
+    fs::write(c.source.join("main.wat"), source)?;
+    let built = project.submit_reserved(Recipe::Build, Path::new("main.wat"), &policy, &free)?;
+    let receipt = project.result(&built.job)?;
+    assert_eq!(receipt.status, Status::Succeeded, "{receipt:?}");
+    assert_eq!(receipt.exit_code, Some(0));
+    let bytes = project.get(&built.job, "module.wasm")?;
+    assert_eq!(bytes, wat::parse_str(source)?);
+    let module = project
+        .list(&built.job)?
+        .into_iter()
+        .find(|m| m.name == "module.wasm")
+        .context("missing shared build product")?;
+    assert_eq!(module.media_type, "application/wasm");
+    assert_eq!(module.length, bytes.len() as u64);
+    assert_eq!(module.sha256, format!("{:x}", sha2::Sha256::digest(bytes)));
+
+    // Bind the actual retrieved product and an ABI-compatible saved suite.
+    let suite = c.source.join(snapshot::SUITE);
+    let target = c.source.join(snapshot::TARGET);
+    fs::write(
+        &suite,
+        wat::parse_str(
+            r#"(module
+        (import "target" "value" (func $value (result i32)))
+        (func (export "test_value") (result i32) call $value))"#,
+        )?,
+    )?;
+    fs::write(&target, bytes)?;
+    for file in [&suite, &target] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o400))?;
+    }
+    settings["immutable_source"] = json!(true);
+    settings["grants"]["build"] = json!(false);
+    settings["grants"]["test"] = json!(true);
+    settings["saved_test"] = json!({
+        "suite": snapshot::SUITE, "suite_sha256": digest(&suite)?,
+        "target": snapshot::TARGET, "target_sha256": module.sha256,
+    });
+    fs::write(&path, serde_json::to_vec(&settings)?)?;
+    project.saved = config(&path)?.saved_pair()?.map(std::sync::Arc::new);
+    let tested =
+        project.submit_reserved(Recipe::Test, Path::new(snapshot::SUITE), &policy, &free)?;
+    let receipt = project.result(&tested.job)?;
+    assert_eq!(receipt.status, Status::Failed, "{receipt:?}");
+    assert_eq!(receipt.exit_code, Some(2), "{receipt:?}");
+    let error = std::str::from_utf8(project.get(&tested.job, "stderr")?)?;
+    assert!(error.contains("threads must be enabled"), "{error}");
+    assert!(project.get(&tested.job, "stdout").is_err());
+    assert!(project.get(&tested.job, "module.wasm").is_err());
+    assert_eq!(project.get(&built.job, "module.wasm")?, fs::read(target)?);
+    assert!(project.reservations.is_empty());
+    assert!(fs::read_dir(&c.scratch)?.next().is_none());
+    Ok(())
+}
