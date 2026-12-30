@@ -847,6 +847,7 @@ fn product_validation_consumes_each_independent_transfer() {
         b"bad",
         b"\0asm",
         b"\0asm\x01\0\0\0\x02\x01\x01",
+        b"\0asm\x01\0\0\0\x04\x01\x01",
         b"\0asm\x01\0\0\0\x05\x01\x01",
         b"\0asm\x01\0\0\0\x02",
     ] {

@@ -7197,6 +7197,40 @@ test("Studio builds shared pages and atomic instructions but declines execution"
   }
 });
 
+test("strip-custom keeps GC, relaxed SIMD and table64 execution checks intact", async () => {
+  for (const [fixture, call, reason] of [
+    ["gc/tree", "nullable", /^Error: .*gc.*(?:not enabled|must be enabled|requires|enabled)/i],
+    ["relaxed-simd/swizzle", "probe", /^Error:.*relaxed SIMD/i],
+    ["memory64/table64", "far", /out of bounds table access/],
+  ]) {
+    const owner = "strip-" + call;
+    const source = read("tests/" + fixture + ".wat.txt", "utf8");
+    const plain = compile(modules.compiler, { "main.wat": source }, "main.wat");
+    const files = { "main.wat": source.replace("(module", '(module (@custom "tag" "payload")') };
+    const artifacts = { "local.wasm": encode(modules.compilerBytes) };
+    await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
+    const full = await tool("build", { path: "main.wat" }, owner);
+    assert.equal(full.isError, false);
+    assert.ok(full.structuredContent.bytes > plain.length);
+    assert.ok(WebAssembly.validate(plain));
+    let revision = 1;
+    for (const prefix of ["", "--compiler local.wasm "]) {
+      const raw = prefix + "build main.wat out.wasm --strip-custom";
+      const result = await post({ action: "shell", raw, revision }, owner);
+      assert.equal(result.revision, ++revision, result.error);
+      assert.equal(result.download.wasm, encode(plain));
+    }
+    const before = storedDisk(owner);
+    const run = await post({ action: "shell", raw: "run --invoke " + call + " out.wasm", revision }, owner);
+    assert.equal(run.passed, false);
+    assert.match(run.output, reason);
+    const mcp = await tool("run", { path: "main.wat", call }, owner);
+    assert.equal(mcp.isError, true);
+    assert.match(mcp.structuredContent.output, reason);
+    assert.deepEqual(storedDisk(owner), before);
+  }
+});
+
 test("strip-custom accepts maximum shared memory64 on both compiler routes", async () => {
   const owner = "thread-strip-maximum";
   const files = { "max.wat": "(module (memory i64 281474976710656 281474976710656 shared))" };

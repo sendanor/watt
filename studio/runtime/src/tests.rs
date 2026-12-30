@@ -146,6 +146,8 @@ fn candidate_build_validates_atomic_products_without_preparing_them_for_executio
     assert!(emit(target, 0, "cover").is_err());
     assert!(interpreted_module(&interpreter(), &bytes).is_err());
     for product in [
+        "(module (table 1 funcref))",
+        r#"(module (import "device" "t" (table 1 funcref)))"#,
         "(module (table i64 1 funcref))",
         r#"(module (import "device" "t" (table i64 0 4294967296 funcref)))"#,
         "(module (memory i64 1) (table i64 1 funcref))",
