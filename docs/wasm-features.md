@@ -256,7 +256,7 @@ checks those records and the exact candidate before integration. Keep the
 WATT-060 covers nullable function and external references in ordinary WAT.
 The `gc-drc` feature of Wasmtime 48.0.12 supplies storage for `externref`.
 The [disabled controls](../tests/references/disabled.txt) cover i31, a
-struct and relaxed SIMD. Keep their ordinary source, execution and
+struct and relaxed SIMD. Build each artifact and verify the ordinary execution and
 profiling refusals. Typed calls have [separate fixtures](#typed-function-references).
 
 Run the [reference check](../scripts/check-references.mjs) from the project

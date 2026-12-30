@@ -50,7 +50,9 @@ Use `return_call` for direct tail recursion and `return_call_indirect` for dispa
 
 The [typed function reference profile](bootstrap/compatibility.md#typed-function-references) adds `call_ref` and `return_call_ref` to C0 and the guest compilers. In the [dispatch example](tests/typed-references/calls.wat.txt), the direct, table, typed and tail calls all return `42`. The deterministic profile runs typed calls on native Wasmtime with fuel enabled. WATT Studio's Wasmi interpreter cannot run them.
 
-On Linux with procfs, an authorized operator can compile and run a local `.wat` or `.watt` program with WebAssembly GC in one command. See the [recursive struct and array example](docs/gc-native-operator.md#try-a-source-program-on-linux). The private companion also runs saved `.wasm` modules. Ordinary `watt`, WATTLE and WATT Studio keep GC disabled.
+Build [GC](tests/gc/tree.wat.txt), [relaxed SIMD](tests/relaxed-simd/README.md) and [wide table](tests/memory64/README.md#table64-build-targets) modules as portable artifacts. For example, run `target/debug/watt build tests/gc/tree.wat.txt -o tree.wasm` to compile the tree fixture without instantiating it. A receiving host still checks its own execution policy.
+
+On Linux with procfs, an authorized operator can compile and run a local `.wat` or `.watt` program with WebAssembly GC in one command. See the [recursive struct and array example](docs/gc-native-operator.md#try-a-source-program-on-linux). The private companion also runs saved `.wasm` modules. Ordinary `watt`, WATTLE and WATT Studio keep GC execution disabled.
 
 The [native C0 compiler](bootstrap/seed.md#c0-profile) and the [guest compiler](bootstrap/compatibility.md) preserve explicit custom sections in ordinary WAT and remap [branch hints](tests/branch-hints.md) when linking. Other well-formed WAT annotations act as whitespace. Use [`build --strip-custom`](docs/cli.md#omit-custom-sections-from-one-build) to omit all custom sections from one validated production module.
 

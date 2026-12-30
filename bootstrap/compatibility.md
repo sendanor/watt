@@ -70,9 +70,9 @@ The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
-The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. GC and components fall outside this shared source profile.
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Components remain outside the shared profile.
 
-The [private GC operator](../docs/gc-native-operator.md) can run a saved `.wasm` module or, on Linux with procfs, compile and run a local `.wat` or `.watt` graph in memory. It supports recursive groups, structs, arrays, i31 values and casts. The selected export must have type `() -> i32`. The operator publishes no build output. Ordinary C0, the shipping guest compiler, WATTLE and WATT Studio keep their existing GC refusals.
+The [private GC operator](../docs/gc-native-operator.md) can run a saved `.wasm` module or, on Linux with procfs, compile and run a local `.wat` or `.watt` graph in memory. It supports recursive groups, structs, arrays, i31 values and casts. The selected export must have type `() -> i32`. The operator publishes no build output. The build target is independent of this operator. Ordinary native execution, WATTLE and WATT Studio retain their runtime restrictions.
 
 For [memory64](../tests/memory64/README.md), use an explicit declaration such as `(memory $wide i64 1 2)`. C0 and the guest compiler encode wide addresses, offsets, size and growth. A mixed-width `memory.copy` uses each memory's address type and an i32 length. The guest still requires memory32 for inline data abbreviations and lexical borrows. Ordinary native execution rejects wide modules. The [local operator profile](../docs/relaxed-simd-profile.md#memory64-operator-profile) accepts a saved pure module with wide memory and no wide tables.
 
