@@ -125,6 +125,7 @@ fn failure_reason(output: Output, reason: &str) {
 fn explicit_fixed_shared_pair_preserves_default_denial_and_checks_real_atomic_operations() {
     let scratch = Scratch::new();
     let input = scratch.module("pair.wasm", SOURCE);
+    check_engine_grants(&scratch, &input);
     for (first, second, result) in [
         ("send", "receive32", &b"1 42\n"[..]),
         ("receive64", "send", &b"42 1\n"[..]),
@@ -314,10 +315,59 @@ fn after_actual_wake_deadline_or_cancellation_reaps_the_pair_without_publishing(
     }
 }
 
+fn command_boundary(input: &(PathBuf, String)) {
+    let help = |args: &[&str]| {
+        let mut cli = Command::new(PAIR);
+        cli.env_clear()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = run(cli);
+        assert!(output.status.success() && output.stderr.is_empty());
+        output.stdout
+    };
+    let usage = help(&[]);
+    assert!(
+        usage.starts_with(b"watt-thread-pair ") && usage.ends_with(b"after complete reaping.\n")
+    );
+    assert_eq!(help(&["help"]), usage);
+    assert_eq!(help(&["--help"]), usage);
+    assert_eq!(
+        help(&["--version"]),
+        format!(
+            "watt-thread-pair {} Wasmtime 48.0.12\n",
+            env!("CARGO_PKG_VERSION")
+        )
+        .as_bytes()
+    );
+    let relative = (PathBuf::from(input.0.file_name().unwrap()), input.1.clone());
+    let mut launch = command(&relative, "send", "receive32");
+    launch.current_dir(input.0.parent().unwrap());
+    success(run(launch), b"1 42\n");
+    failure_reason(
+        run(command(
+            &(input.0.clone(), "A".repeat(64)),
+            "send",
+            "receive32",
+        )),
+        "expected the pinned lowercase SHA-256",
+    );
+    for options in [
+        &["--unknown"][..],
+        &["--trace", "--trace"],
+        &["--cancel-on-eof", "--cancel-on-eof"],
+    ] {
+        let mut invalid = command(input, "send", "receive32");
+        invalid.args(options);
+        failure_reason(run(invalid), "unknown or repeated native pair option");
+    }
+}
+
 #[test]
 fn pin_rejects_nonregular_or_replaced_inode_and_hidden_ticket_wait_is_bounded() {
     let scratch = Scratch::new();
     let input = scratch.module("pair.wasm", SOURCE);
+    command_boundary(&input);
     let link = scratch.0.join("link.wasm");
     symlink(&input.0, &link).unwrap();
     failure_reason(
@@ -454,4 +504,53 @@ fn fixed_pair_checks_memory_indices_zero_growth_and_busy_cancellation() {
     success(run(command(&input, "size", "size")), b"1 1\n");
     let fresh = scratch.module("fresh.wasm", SOURCE);
     success(run(command(&fresh, "send", "receive32")), b"1 42\n");
+}
+
+fn check_engine_grants(scratch: &Scratch, input: &(PathBuf, String)) {
+    for key in [
+        "WATT_MEMORY_BYTES",
+        "WATT_TABLE_ELEMENTS",
+        "WATT_RUN_FUEL",
+        "WATT_TEST_FUEL",
+        "WATT_COMMAND_FUEL",
+        "WATT_COMMAND_TIMEOUT_MS",
+    ] {
+        let mut invalid = command(input, "fixed", "fixed");
+        invalid.env(key, "0");
+        failure_reason(
+            run(invalid),
+            &format!("{key} must be a positive decimal integer"),
+        );
+    }
+    let mut overflow = command(input, "fixed", "fixed");
+    overflow.env("WATT_TABLE_ELEMENTS", "4294967296");
+    failure_reason(run(overflow), "WATT_TABLE_ELEMENTS exceeds a table index");
+    let mut underfunded = command(input, "fixed", "fixed");
+    underfunded.env("WATT_COMMAND_FUEL", "1");
+    failure_reason(
+        run(underfunded),
+        "insufficient total fuel for the selected pair",
+    );
+
+    let divide = scratch.module(
+        "division.wasm",
+        r#"(module
+        (import "watt" "memory" (memory 1 1 shared))
+        (func (export "divide") (result i32) i32.const 1 i32.const 0 i32.div_s))"#,
+    );
+    failure_reason(
+        run(command(&divide, "divide", "divide")),
+        "native worker trapped",
+    );
+
+    let mut traced = command(input, "fixed", "fixed");
+    traced
+        .env("WATT_TABLE_ELEMENTS", "4294967295")
+        .arg("--trace");
+    let output = run(traced);
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    for message in ["worker 0 returned", "worker 1 returned"] {
+        assert_eq!(log.lines().filter(|line| *line == message).count(), 1);
+    }
+    success(output, b"-1 -1\n");
 }

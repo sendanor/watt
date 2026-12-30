@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fast independent mapping fixtures; does not compile or run WATT."""
+import hashlib
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -9,6 +10,138 @@ here = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("profile_regions", here / "coverage-profile-regions.py")
 profile = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(profile)
+
+
+class ExternalMappingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.rustc = "commit-hash: " + profile.RUSTC_COMMIT
+        self.tracked, self.blobs = set(), {}
+        self.source("src/compiler.rs", '#[cfg(test)]\n#[path = "../tests/unit/compiler.rs"]\nmod tests;')
+        self.source("tests/unit/compiler.rs", "fn sample() {}")
+        self.test_path = str(self.root / "src/../tests/unit/compiler.rs")
+        self.main = str(self.root / "src/compiler.rs")
+
+    def source(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (text + "\n").encode()
+        path.write_bytes(data)
+        if name.startswith("src/"):
+            self.tracked.add(name)
+        else:
+            self.blobs[name] = hashlib.sha256(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+    def allowed(self, mode="ordinary", role="watt-unit"):
+        return profile.external_sources(self.root, self.tracked, self.rustc, self.blobs)[mode, role]
+
+    def function(self, *names, count=1):
+        return dict(name="sample", count=count, filenames=list(names), regions=[[1, 1, 1, 5, count, 0, 0, 0]])
+
+    def parse(self, *functions, role="watt-unit"):
+        doc = {"type": "llvm.coverage.json.export", "version": "3.0.1",
+               "data": [{"functions": list(functions)}]}
+        return profile.parse_json(self.root, self.tracked, doc, self.allowed(role=role))
+
+    def test_external_hits_cannot_cover_an_identically_shaped_src_function(self):
+        functions, regions = self.parse(self.function(profile.NATIVE_TLS), self.function(self.test_path),
+                                        self.function(self.main, count=0))
+        key = ("src/compiler.rs", 1, 1, 1, 5)
+        self.assertEqual(functions, {(key,): False})
+        self.assertEqual(regions, {key: False})
+        self.assertEqual(self.parse(self.function(self.main)), ({(key,): True}, {key: True}))
+        # File summaries remain restricted to Rust sources.
+        with self.assertRaises(ValueError):
+            profile.source_path(self.root, self.test_path, self.tracked)
+
+    def test_mixed_and_aliased_filename_tables_fail_even_with_only_one_used_id(self):
+        for names in ((self.main, self.test_path), (self.test_path, self.main),
+                      (profile.NATIVE_TLS, self.main), (self.test_path, profile.NATIVE_TLS),
+                      (self.test_path, self.test_path), (self.main, self.main)):
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                self.parse(self.function(*names))
+
+    def test_virtual_source_must_match_the_compiler_and_full_path(self):
+        for bad in (profile.NATIVE_TLS.replace(profile.RUSTC_COMMIT, "f" * 40),
+                    profile.NATIVE_TLS.replace("native/", "native/./"), profile.NATIVE_TLS + ".extra"):
+            with self.assertRaises((ValueError, OSError)):
+                self.parse(self.function(bad))
+        self.rustc = "commit-hash: " + "1" * 40
+        with self.assertRaisesRegex(ValueError, "rustc"):
+            self.allowed()
+
+    def test_external_mapping_is_still_validated(self):
+        for index, value in ((0, 0), (4, -1), (5, 1), (6, 1), (7, 4), (7, 3)):
+            item = self.function(self.test_path)
+            item["regions"][0][index] = value
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                self.parse(item)
+
+    def test_not_a_blanket_test_directory_or_role_exception(self):
+        self.source("tests/unit/unrelated.rs", "fn another() {}")
+        for path in (str(Path(self.test_path).resolve()), str(self.root / "src/../tests/unit/unrelated.rs")):
+            with self.assertRaises(ValueError):
+                self.parse(self.function(path))
+        with self.assertRaises(ValueError):
+            self.parse(self.function(self.test_path), role="watt-cli")
+        self.source("src/compiler.rs", '#[cfg(test)]\n#[path = "../tests/unit/compiler.rs"]\nmod other;')
+        with self.assertRaises(ValueError):
+            self.parse(self.function(self.test_path))
+
+    def test_git_membership_content_and_real_path(self):
+        path = Path(self.test_path)
+        path.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "changed Git"):
+            self.allowed()
+        path.unlink()
+        path.symlink_to(self.main)
+        with self.assertRaisesRegex(ValueError, "untracked test"):
+            self.allowed()
+        self.blobs.clear()
+        with self.assertRaises(ValueError):
+            self.allowed()
+
+    def test_nested_broker_fixture_and_shared_include_have_exact_owners(self):
+        self.source("src/build_jobs/server.rs", '#[cfg(test)]\n'
+                    '#[path = "../../tests/build-service/containment/broker_fixture.rs"]\npub mod broker_fixture;')
+        self.source("tests/build-service/containment/broker_fixture.rs",
+                    '#[path = "service_cases.rs"]\nmod service_cases;')
+        self.source("tests/build-service/containment/service_cases.rs", "fn body() {}")
+        fixture = str(self.root / "src/build_jobs/../../tests/build-service/containment/service_cases.rs")
+        self.assertIn(fixture, self.allowed())
+        self.source("src/host/cache.rs", '#[cfg(test)]\n#[path = "../../tests/unit/cache.rs"]\nmod tests;')
+        self.source("src/measure/profile/reports.rs",
+                    '#[cfg(test)]\n#[path = "../../../tests/unit/profile_reports.rs"]\nmod tests;')
+        for owner in ("cache", "profile_reports"):
+            self.source(f"tests/unit/{owner}.rs", 'include!("engine_profile.rs");')
+        self.source("tests/unit/engine_profile.rs", "fn helper() {}")
+        first = str(self.root / "src/host/../../tests/unit/engine_profile.rs")
+        second = str(self.root / "src/measure/profile/../../../tests/unit/engine_profile.rs")
+        self.assertEqual(self.parse(self.function(first), self.function(second)), ({}, {}))
+        with self.assertRaises(ValueError):
+            self.parse(self.function(first, second))
+        self.source("tests/unit/cache.rs", "fn changed() {}")
+        self.assertNotIn(first, self.allowed())
+        self.assertIn(second, self.allowed())
+
+    def test_thread_helper_requires_the_matching_feature_role_and_complete_chain(self):
+        self.source("src/thread_pair/main.rs",
+                    '#[cfg(all(target_os = "linux", watt_coverage))]\n'
+                    '#[path = "../../tests/common/coverage_process.rs"]\nmod coverage_process;\n'
+                    '#[cfg(all(test, target_os = "linux"))]\n#[path = "../../tests/unit/thread_pair.rs"]\nmod tests;')
+        self.source("tests/common/coverage_process.rs", "fn process() {}")
+        self.source("tests/unit/thread_pair.rs", "fn check() {}")
+        helper = str(self.root / "src/thread_pair/../../tests/common/coverage_process.rs")
+        pair_test = str(self.root / "src/thread_pair/../../tests/unit/thread_pair.rs")
+        self.assertIn(helper, self.allowed("threads", "watt-thread-pair"))
+        self.assertNotIn(helper, self.allowed("threads"))
+        self.source("src/main.rs", '#[cfg(all(feature = "native-threads", test, target_os = "linux"))]\n'
+                    '#[path = "thread_pair/main.rs"]\nmod thread_pair;')
+        self.assertTrue({helper, pair_test} <= self.allowed("threads"))
+        self.assertNotIn(helper, self.allowed())
+        self.assertNotIn(pair_test, self.allowed("threads", "watt-thread-pair"))
 
 
 class MappingTests(unittest.TestCase):

@@ -58,6 +58,7 @@ class Tests(unittest.TestCase):
 
     def test_required_unit_selectors_exist_before_discovery(self):
         files = {
+            "thread_pair::tests": "tests/unit/thread_pair.rs",
             "host::cache::tests": "tests/unit/cache.rs",
             "measure::profile::reports::tests": "tests/unit/profile_reports.rs",
             "native_operator::tests": "src/native_operator.rs",

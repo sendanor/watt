@@ -798,6 +798,47 @@ fn operator_memory64_profile_reports_exact_mixed_growth_and_numeric_results() {
 fn operator_memory64_profile_refuses_ungranted_routes_and_withholds_reports_on_traps() {
     let p = Project::new("native-operator-memory64-profile-denials");
     fs::create_dir(p.0.join("cache")).unwrap();
+    let request = ["profile", "missing.wasm", "--wasm-profile", "memory64"];
+    // The same missing path distinguishes option rejection from an
+    // authorized request that actually reaches the descriptor pin.
+    assert!(operator(&p, &request, 2, &[]).contains("read missing.wasm"));
+    for (tail, reason) in [
+        (vec!["--invoke"], "missing value for --invoke"),
+        (vec!["--arg"], "missing value for --arg"),
+        (vec!["--iterations"], "missing value for --iterations"),
+        (vec!["--iterations", "x"], "invalid digit"),
+        (
+            vec!["--no-sampling", "--wasm-profile", "gc"],
+            "duplicate argument --wasm-profile",
+        ),
+    ] {
+        let mut args = request.to_vec();
+        args.extend(tail);
+        let error = operator(&p, &args, 2, &[]);
+        assert!(
+            error.contains(reason) && !error.contains("read missing"),
+            "{args:?}: {error}"
+        );
+    }
+    let error = operator(
+        &p,
+        &[
+            "run",
+            "missing.wasm",
+            "--wasm-profile",
+            "memory64",
+            "--wasi",
+            "--",
+            "guest",
+        ],
+        2,
+        &[],
+    );
+    assert!(
+        error.contains("operator profile requires a pure native run")
+            && !error.contains("read missing"),
+        "{error}"
+    );
     for extra in [
         vec!["--wasi"],
         vec!["--root", "missing"],

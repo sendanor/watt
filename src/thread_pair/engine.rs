@@ -90,6 +90,12 @@ fn authorize(bytes: &[u8], grant: Option<u64>) -> Result<FixedAllocation> {
     Validator::new_with_features(profile())
         .validate_all(bytes)
         .context("invalid shared-memory module or unsupported proposal")?;
+    inspect_imports(bytes, grant)
+}
+
+// Keep the decoder fallible independently of validation. The parser sees
+// the same bytes and only the validated path can reach the native engine.
+fn inspect_imports(bytes: &[u8], grant: Option<u64>) -> Result<FixedAllocation> {
     let mut allocation = None;
     for section in Parser::new(0).parse_all(bytes) {
         match section? {
@@ -110,20 +116,7 @@ fn authorize(bytes: &[u8], grant: Option<u64>) -> Result<FixedAllocation> {
                             && ty.page_size_log2.is_none(),
                         "expected fixed shared memory32"
                     );
-                    let pages = u32::try_from(ty.initial).context("memory page count")?;
-                    let count = u64::from(pages)
-                        .checked_mul(PAGE)
-                        .context("shared allocation overflow")?;
-                    ensure!(count <= 1u64 << 32, "shared allocation exceeds memory32");
-                    ensure!(
-                        grant.is_none_or(|limit| count <= limit),
-                        "WATT_MEMORY_BYTES below fixed shared allocation"
-                    );
-                    allocation = Some(FixedAllocation {
-                        pages,
-                        bytes: usize::try_from(count)
-                            .context("shared allocation exceeds host address space")?,
-                    });
+                    allocation = Some(fixed_allocation(ty.initial, grant)?);
                 }
             }
             Payload::MemorySection(s) if s.count() != 0 => bail!("additional memory allocation"),
@@ -145,11 +138,25 @@ fn authorize(bytes: &[u8], grant: Option<u64>) -> Result<FixedAllocation> {
     allocation.context("missing fixed shared memory import")
 }
 
-pub fn run(bytes: &[u8], entries: [&str; 2], grants: Grants, trace: bool) -> Result<[i32; 2]> {
-    // All checks precede SharedMemory::new; one allocation is charged once
-    // and both stores import its same handle. No store can create a memory.
-    let allocation = authorize(bytes, grants.memory)?;
-    let fuel = grants.split()?;
+fn fixed_allocation(initial: u64, grant: Option<u64>) -> Result<FixedAllocation> {
+    let pages = u32::try_from(initial).context("memory page count")?;
+    let bytes = checked_bytes(u64::from(pages), grant)?;
+    Ok(FixedAllocation { pages, bytes })
+}
+
+fn checked_bytes(pages: u64, grant: Option<u64>) -> Result<usize> {
+    let count = pages
+        .checked_mul(PAGE)
+        .context("shared allocation overflow")?;
+    ensure!(count <= 1u64 << 32, "shared allocation exceeds memory32");
+    ensure!(
+        grant.is_none_or(|limit| count <= limit),
+        "WATT_MEMORY_BYTES below fixed shared allocation"
+    );
+    usize::try_from(count).context("shared allocation exceeds host address space")
+}
+
+fn configuration() -> Config {
     use wasmtime::WasmFeatures as Features;
     let allowed = Features::WASM2
         | Features::TAIL_CALL
@@ -166,7 +173,35 @@ pub fn run(bytes: &[u8], entries: [&str; 2], grants: Grants, trace: bool) -> Res
         .wasm_branch_hinting(false)
         .consume_fuel(true)
         .epoch_interruption(true);
-    let engine = Engine::new(&config)?;
+    config
+}
+
+pub fn run(bytes: &[u8], entries: [&str; 2], grants: Grants, trace: bool) -> Result<[i32; 2]> {
+    // All checks precede SharedMemory::new; one allocation is charged once
+    // and both stores import its same handle. No store can create a memory.
+    let allocation = authorize(bytes, grants.memory)?;
+    let fuel = grants.split()?;
+    execute(
+        &configuration(),
+        bytes,
+        entries,
+        allocation,
+        fuel,
+        grants.timeout,
+        trace,
+    )
+}
+
+fn execute(
+    config: &Config,
+    bytes: &[u8],
+    entries: [&str; 2],
+    allocation: FixedAllocation,
+    fuel: [u64; 2],
+    timeout: Duration,
+    trace: bool,
+) -> Result<[i32; 2]> {
+    let engine = Engine::new(config)?;
     let module = Module::from_binary(&engine, bytes)?;
     let memory = SharedMemory::new(
         &engine,
@@ -199,24 +234,47 @@ pub fn run(bytes: &[u8], entries: [&str; 2], grants: Grants, trace: bool) -> Res
         workers.push((store, function));
     }
     let clock = engine.clone();
-    thread::Builder::new().spawn(move || {
-        thread::sleep(grants.timeout);
+    let timer = thread::Builder::new().spawn(move || {
+        thread::sleep(timeout);
         clock.increment_epoch();
-    })?;
+    });
 
-    let gate = Arc::new(Barrier::new(2));
+    // A failed launch must return immediately: joining a lone worker at
+    // the two-party barrier would deadlock this disposable child.
     let (send, receive) = mpsc::sync_channel(2);
-    let mut handles = Vec::new();
-    for (index, (mut store, function)) in workers.into_iter().enumerate() {
-        let gate = gate.clone();
-        let send = send.clone();
-        handles.push(thread::Builder::new().spawn(move || {
-            gate.wait();
-            let result = function.call(&mut store, ());
-            let _ = send.send((index, result));
-        })?);
-    }
+    let handles = timer.and_then(|timer| {
+        drop(timer);
+        let gate = Arc::new(Barrier::new(2));
+        workers
+            .into_iter()
+            .enumerate()
+            .map(|(index, (mut store, function))| {
+                let gate = gate.clone();
+                let send = send.clone();
+                thread::Builder::new().spawn(move || {
+                    gate.wait();
+                    let result = function.call(&mut store, ());
+                    let _ = send.send((index, result));
+                })
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+    });
     drop(send);
+    handles.map_err(anyhow::Error::from).and_then(|handles| {
+        let results = collect_pair(receive, handles, trace)?;
+        ensure!(
+            memory.data_size() == allocation.bytes,
+            "shared allocation changed"
+        );
+        Ok(results)
+    })
+}
+
+fn collect_pair(
+    receive: mpsc::Receiver<(usize, wasmtime::Result<i32>)>,
+    handles: Vec<thread::JoinHandle<()>>,
+    trace: bool,
+) -> Result<[i32; 2]> {
     let mut results = [0; 2];
     for _ in 0..2 {
         let (index, value) = receive.recv()?;
@@ -234,7 +292,7 @@ pub fn run(bytes: &[u8], entries: [&str; 2], grants: Grants, trace: bool) -> Res
         })?;
         if trace {
             // Fixed host progress only, never a partial guest result.
-            eprintln!("worker {index} returned");
+            std::eprintln!("worker {index} returned");
         }
     }
     for handle in handles {
@@ -242,9 +300,79 @@ pub fn run(bytes: &[u8], entries: [&str; 2], grants: Grants, trace: bool) -> Res
             .join()
             .map_err(|_| anyhow::anyhow!("shared worker panicked"))?;
     }
-    ensure!(
-        memory.data_size() == allocation.bytes,
-        "shared allocation changed"
-    );
     Ok(results)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn check_failures() {
+    // Invalid sections, then truncated import and data entries. The public
+    // route rejects these earlier in Validator, before inspecting imports.
+    let empty = b"\0asm\x01\0\0\0";
+    for tail in [&[2, 1][..], &[2, 2, 1, 1], &[11, 2, 1, 3]] {
+        let bytes = [&empty[..], tail].concat();
+        let error = inspect_imports(&bytes, None).err().unwrap();
+        assert!(error.is::<wasmparser::BinaryReaderError>());
+    }
+    assert_eq!(
+        fixed_allocation(1 << 32, None).err().unwrap().to_string(),
+        "memory page count"
+    );
+    assert_eq!(
+        checked_bytes(u64::MAX, None).unwrap_err().to_string(),
+        "shared allocation overflow"
+    );
+    assert_eq!(
+        checked_bytes(65537, None).unwrap_err().to_string(),
+        "shared allocation exceeds memory32"
+    );
+
+    // Exercise independent host failures before launching any guest.
+    // The empty module takes no imports, so it cannot accept our memory.
+    let refuse = |config: &Config, bytes: &[u8]| {
+        execute(
+            config,
+            bytes,
+            ["a", "b"],
+            fixed_allocation(1, None).unwrap(),
+            [100; 2],
+            Duration::from_secs(1),
+            false,
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(refuse(configuration().max_wasm_stack(0), empty).contains("max_wasm_stack"));
+    let engine = Engine::new(&configuration()).unwrap();
+    let malformed = Module::from_binary(&engine, b"broken").err().unwrap();
+    assert_eq!(refuse(&configuration(), b"broken"), malformed.to_string());
+    let mut disabled = configuration();
+    disabled.shared_memory(false);
+    let restricted = Engine::new(&disabled).unwrap();
+    let forbidden = SharedMemory::new(&restricted, MemoryType::shared(1, 1))
+        .err()
+        .unwrap();
+    assert_eq!(refuse(&disabled, empty), forbidden.to_string());
+    assert!(refuse(configuration().consume_fuel(false), empty).contains("fuel"));
+    assert!(refuse(&configuration(), empty).contains("import"));
+
+    let (tx, rx) = mpsc::sync_channel(2);
+    drop(tx);
+    assert!(collect_pair(rx, Vec::new(), false)
+        .unwrap_err()
+        .is::<mpsc::RecvError>());
+
+    // Even two delivered values do not prove both producers returned.
+    let (tx, rx) = mpsc::sync_channel(2);
+    let peer = tx.clone();
+    let first = thread::spawn(move || tx.send((0, Ok(1))).unwrap());
+    let last = thread::spawn(move || {
+        peer.send((1, Ok(2))).unwrap();
+        panic!("lost worker after send");
+    });
+    assert_eq!(
+        collect_pair(rx, vec![first, last], false)
+            .unwrap_err()
+            .to_string(),
+        "shared worker panicked"
+    );
 }

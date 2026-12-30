@@ -1043,6 +1043,29 @@ impl Ledger {
     }
 }
 
+// Only tests carry a fault flag shared across clones. Both builds use
+// the same pin and directory sync when the operation is allowed.
+#[derive(Clone, Debug, Default)]
+struct SyncState {
+    #[cfg(test)]
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn pin_sync_root(pool: &Pool) -> Result<(File, fs::Metadata)> {
+    checked_pin(&pool.root, Some(pool.identity))
+}
+
+#[cfg(not(test))]
+use self::pin_sync_root as prepare_sync;
+
+#[cfg(test)]
+fn prepare_sync(pool: &Pool) -> Result<(File, fs::Metadata)> {
+    if pool._sync.fail.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(io::Error::other("injected ledger directory sync failure"));
+    }
+    pin_sync_root(pool)
+}
+
 /// All cooperating worktrees use one canonical host-private directory. The
 /// operator must keep this directory and its ancestors protected; the caller's
 /// environment or project path must not select a different ledger per job.
@@ -1055,13 +1078,13 @@ pub struct Pool {
     namespace: Identity,
     mount: u64,
     budget: Budget,
-    #[cfg(test)]
-    fail_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _sync: SyncState,
 }
 impl Pool {
     #[cfg(test)]
     pub(super) fn inject_sync_failure(&self, fail: bool) {
-        self.fail_sync
+        self._sync
+            .fail
             .store(fail, std::sync::atomic::Ordering::Release);
     }
     pub(super) fn journal_epoch_bytes(&self) -> Result<[u8; 56]> {
@@ -1304,8 +1327,7 @@ impl Pool {
             namespace: namespace_id()?,
             mount: mount_probe(root, identity)?.1,
             budget,
-            #[cfg(test)]
-            fail_sync: Default::default(),
+            _sync: SyncState::default(),
         };
         pool.mount_view()?;
         Ok(pool)
@@ -1591,11 +1613,7 @@ impl Pool {
         result
     }
     fn sync_root(&self) -> Result<()> {
-        #[cfg(test)]
-        if self.fail_sync.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(io::Error::other("injected ledger directory sync failure"));
-        }
-        let (pinned, meta) = checked_pin(&self.root, Some(self.identity))?;
+        let (pinned, meta) = prepare_sync(self)?;
         Self::sync_pinned_directory(&pinned, &meta)
     }
     fn sync_pinned_directory(pinned: &File, meta: &fs::Metadata) -> Result<()> {

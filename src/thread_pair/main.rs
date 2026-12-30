@@ -84,7 +84,7 @@ fn pinned_regular(path: &std::path::Path) -> Result<(File, FileIdentity)> {
         .read(true)
         .custom_flags(O_PATH | O_NOFOLLOW)
         .open(path)?;
-    let identity = regular_identity(&pin.metadata()?)?;
+    let identity = file_identity(&pin)?;
     Ok((pin, identity))
 }
 
@@ -98,31 +98,52 @@ fn read_pinned(input: &Input) -> Result<Vec<u8>> {
     use std::os::fd::AsRawFd;
     let (pin, identity) = pinned_regular(&input.path)?;
     ensure!(identity == input.identity, "pinned module identity changed");
-    let mut file = File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
-    ensure!(
-        regular_identity(&file.metadata()?)? == identity,
-        "pinned module identity changed"
-    );
-    let size = usize::try_from(identity.len).context("module exceeds host address space")?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size)?;
-    (&mut file)
-        .take(
-            identity
-                .len
+    File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+        .map_err(anyhow::Error::from)
+        .and_then(|mut file| read_verified(&mut file, input))
+}
+
+#[cfg(target_os = "linux")]
+fn file_identity(file: &File) -> Result<FileIdentity> {
+    file.metadata()
+        .map_err(anyhow::Error::from)
+        .and_then(|meta| regular_identity(&meta))
+}
+
+#[cfg(target_os = "linux")]
+fn read_verified(file: &mut File, input: &Input) -> Result<Vec<u8>> {
+    let identity = file_identity(file)?;
+    ensure!(identity == input.identity, "pinned module identity changed");
+    // Reserve only the reviewed length. A single additional byte detects
+    // growth without reading an unbounded concurrently extended file.
+    read_bounded(file, identity.len).and_then(|bytes| {
+        file_identity(file).and_then(|final_id| {
+            ensure!(final_id == identity, "pinned module identity changed");
+            ensure!(
+                bytes.len() as u64 == identity.len
+                    && format!("{:x}", Sha256::digest(&bytes)) == input.hash,
+                "pinned module changed"
+            );
+            Ok(bytes)
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_bounded(file: &mut File, length: u64) -> Result<Vec<u8>> {
+    usize::try_from(length)
+        .context("module exceeds host address space")
+        .and_then(|size| {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size)?;
+            length
                 .checked_add(1)
-                .context("module size overflow")?,
-        )
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        regular_identity(&file.metadata()?)? == identity,
-        "pinned module identity changed"
-    );
-    ensure!(
-        bytes.len() == size && format!("{:x}", Sha256::digest(&bytes)) == input.hash,
-        "pinned module changed"
-    );
-    Ok(bytes)
+                .context("module size overflow")
+                .and_then(|limit| {
+                    file.take(limit).read_to_end(&mut bytes)?;
+                    Ok(bytes)
+                })
+        })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -135,6 +156,11 @@ fn read_pinned(_input: &Input) -> Result<Vec<u8>> {
 #[cfg(target_os = "linux")]
 fn process_start(pid: u32) -> Result<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    parse_start(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_start(stat: &str) -> Result<u64> {
     let (_, rest) = stat
         .rsplit_once(')')
         .context("invalid child process identity")?;
@@ -158,18 +184,30 @@ fn child(input: Input, trace: bool, grants: Grants) -> Result<()> {
     let deadline = Instant::now()
         .checked_add(grants.timeout)
         .context("native pair timeout exceeds host clock")?;
-    thread::Builder::new().spawn(move || {
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        process::exit(TIMEOUT);
-    })?;
+    thread::Builder::new()
+        .spawn(move || {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            process::exit(TIMEOUT);
+        })
+        .map_err(anyhow::Error::from)
+        .and_then(|_watchdog| await_launch(input, trace, grants))
+}
+
+fn await_launch(input: Input, trace: bool, grants: Grants) -> Result<()> {
     let mut ticket = [0];
     if std::io::stdin().read_exact(&mut ticket).is_err() || ticket != [1] {
         process::exit(CANCELLED);
     }
-    thread::Builder::new().spawn(|| {
-        let _ = std::io::stdin().read_exact(&mut [0]);
-        process::exit(CANCELLED);
-    })?;
+    thread::Builder::new()
+        .spawn(|| {
+            let _ = std::io::stdin().read_exact(&mut [0]);
+            process::exit(CANCELLED);
+        })
+        .map_err(anyhow::Error::from)
+        .and_then(|_control| run_pair(input, trace, grants))
+}
+
+fn run_pair(input: Input, trace: bool, grants: Grants) -> Result<()> {
     let bytes = read_pinned(&input)?;
     let result = engine::run(
         &bytes,
@@ -177,12 +215,14 @@ fn child(input: Input, trace: bool, grants: Grants) -> Result<()> {
         grants,
         trace,
     )?;
-    let mut out = std::io::stdout().lock();
+    write_pair(&mut std::io::stdout().lock(), result)
+}
+
+fn write_pair(out: &mut dyn Write, result: [i32; 2]) -> Result<()> {
     for value in result {
         out.write_all(&value.to_le_bytes())?;
     }
-    out.flush()?;
-    Ok(())
+    out.flush().map_err(anyhow::Error::from)
 }
 
 struct Job(Child);
@@ -198,8 +238,7 @@ impl Job {
     fn stop(&mut self) -> Result<()> {
         // A racing natural exit never changes a cancelled/expired result.
         let _ = self.0.kill();
-        self.0.wait().context("reap native shared pair")?;
-        Ok(())
+        self.0.wait().context("reap native shared pair").map(drop)
     }
 }
 
@@ -207,12 +246,21 @@ fn supervise(input: Input, trace: bool, cancel_on_eof: bool, end: Instant) -> Re
     let cancelled = Arc::new(AtomicBool::new(false));
     if cancel_on_eof {
         let flag = cancelled.clone();
-        thread::Builder::new().spawn(move || {
-            // Any input or EOF is cancellation. Do not construct commands.
-            let _ = std::io::stdin().read(&mut [0]);
-            flag.store(true, Ordering::Release);
-        })?;
+        thread::Builder::new()
+            .spawn(move || {
+                // Any input or EOF is cancellation. Do not construct commands.
+                let _ = std::io::stdin().read(&mut [0]);
+                flag.store(true, Ordering::Release);
+            })
+            .map(drop)
+    } else {
+        Ok(())
     }
+    .map_err(anyhow::Error::from)
+    .and_then(|()| launch(input, trace, &cancelled, end))
+}
+
+fn launch(input: Input, trace: bool, cancelled: &AtomicBool, end: Instant) -> Result<[i32; 2]> {
     ensure!(
         Instant::now() < end,
         "native pair deadline exceeded before launch"
@@ -221,7 +269,14 @@ fn supervise(input: Input, trace: bool, cancel_on_eof: bool, end: Instant) -> Re
         !cancelled.load(Ordering::Acquire),
         "native pair cancelled before launch"
     );
-    let mut command = Command::new(std::env::current_exe()?);
+    std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|exe| worker_command(exe, &input, trace))
+        .and_then(|mut command| start(&mut command, trace, cancelled, end))
+}
+
+fn worker_command(exe: PathBuf, input: &Input, trace: bool) -> Result<Command> {
+    let mut command = Command::new(exe);
     command
         .arg("--worker")
         .arg(&input.path)
@@ -241,61 +296,87 @@ fn supervise(input: Input, trace: bool, cancel_on_eof: bool, end: Instant) -> Re
         }
     }
     #[cfg(all(target_os = "linux", watt_coverage))]
-    coverage_process::forward(&mut command)?;
+    return coverage_process::forward(&mut command).map(|()| command);
+    #[cfg(not(all(target_os = "linux", watt_coverage)))]
+    Ok(command)
+}
+
+fn start(
+    command: &mut Command,
+    trace: bool,
+    cancelled: &AtomicBool,
+    end: Instant,
+) -> Result<[i32; 2]> {
     let mut job = Job(command.spawn()?);
     if trace {
-        eprintln!(
-            "supervised child {} {}",
-            job.0.id(),
-            process_start(job.0.id())?
-        );
+        let pid = job.0.id();
+        process_start(pid).map(|start| std::eprintln!("supervised child {pid} {start}"))
+    } else {
+        Ok(())
     }
+    .and_then(|()| exchange(&mut job, cancelled, end))
+}
+
+fn exchange(job: &mut Job, cancelled: &AtomicBool, end: Instant) -> Result<[i32; 2]> {
     let mut control = job.0.stdin.take().context("missing control pipe")?;
     if cancelled.load(Ordering::Acquire) {
-        job.stop()?;
-        bail!("native pair cancelled before launch");
+        return job
+            .stop()
+            .and(Err(anyhow::anyhow!("native pair cancelled before launch")));
     }
     control.write_all(&[1])?;
     // Keep the write end alive until the direct child has exited and reaped.
     loop {
         if cancelled.load(Ordering::Acquire) {
-            job.stop()?;
-            bail!("native pair cancelled");
+            return job
+                .stop()
+                .and(Err(anyhow::anyhow!("native pair cancelled")));
         }
         if Instant::now() >= end {
-            job.stop()?;
-            bail!("native pair deadline exceeded");
+            return job
+                .stop()
+                .and(Err(anyhow::anyhow!("native pair deadline exceeded")));
         }
-        if let Some(status) = job.0.try_wait()? {
-            ensure!(Instant::now() < end, "late native pair response");
-            ensure!(!cancelled.load(Ordering::Acquire), "native pair cancelled");
-            match status.code() {
-                Some(TIMEOUT) => bail!("native pair deadline exceeded"),
-                Some(CANCELLED) => bail!("native pair cancelled"),
-                _ => ensure!(status.success(), "native pair failed"),
-            }
-            break;
+        if let Some(status) = job.0.try_wait().transpose() {
+            return status
+                .map_err(anyhow::Error::from)
+                .and_then(|status| check_exit(status, cancelled, end))
+                .and_then(|()| {
+                    drop(control);
+                    let stdout = job.0.stdout.take().context("missing result pipe")?;
+                    response(stdout, cancelled, end)
+                });
         }
         thread::sleep(Duration::from_millis(2));
     }
-    drop(control);
+}
+
+fn check_exit(status: process::ExitStatus, cancelled: &AtomicBool, end: Instant) -> Result<()> {
+    ensure!(Instant::now() < end, "late native pair response");
+    ensure!(!cancelled.load(Ordering::Acquire), "native pair cancelled");
+    match status.code() {
+        Some(TIMEOUT) => bail!("native pair deadline exceeded"),
+        Some(CANCELLED) => bail!("native pair cancelled"),
+        _ => ensure!(status.success(), "native pair failed"),
+    }
+    Ok(())
+}
+
+fn response(reader: impl Read, cancelled: &AtomicBool, end: Instant) -> Result<[i32; 2]> {
     // The child has exited and been reaped. It cannot spawn guest processes;
     // all output is a fixed pair of scalars, never an arbitrary guest stream.
     let mut bytes = Vec::new();
-    job.0
-        .stdout
-        .take()
-        .context("missing result pipe")?
-        .take(9)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() == 8, "invalid native pair response");
+    reader.take(9).read_to_end(&mut bytes)?;
+    let [a, b, c, d, e, f, g, h] = bytes.as_slice() else {
+        bail!("invalid native pair response");
+    };
     ensure!(
         Instant::now() < end && !cancelled.load(Ordering::Acquire),
         "native pair response no longer authorized"
     );
     Ok([
-        i32::from_le_bytes(bytes[..4].try_into()?),
-        i32::from_le_bytes(bytes[4..].try_into()?),
+        i32::from_le_bytes([*a, *b, *c, *d]),
+        i32::from_le_bytes([*e, *f, *g, *h]),
     ])
 }
 
@@ -308,33 +389,38 @@ fn parse_input(path: PathBuf, hash: String, entries: [String; 2]) -> Result<Inpu
         "expected nonempty entry names"
     );
     let path = if path.is_absolute() {
-        path
+        Ok(path)
     } else {
-        std::env::current_dir()?.join(path)
+        std::env::current_dir().map(|directory| directory.join(path))
     };
-    let (_pin, identity) = pinned_regular(&path)?;
-    Ok(Input {
-        path,
-        hash,
-        identity,
-        entries,
+    path.map_err(anyhow::Error::from).and_then(|path| {
+        let (_pin, identity) = pinned_regular(&path)?;
+        Ok(Input {
+            path,
+            hash,
+            identity,
+            entries,
+        })
     })
 }
 
-fn execute() -> Result<()> {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+fn execute(args: &[OsString]) -> Result<()> {
     if args.is_empty() || args.len() == 1 && (args[0] == "--help" || args[0] == "help") {
-        println!("{HELP}");
+        std::println!("{HELP}");
         return Ok(());
     }
     if args.len() == 1 && args[0] == "--version" {
-        println!(
+        std::println!(
             "watt-thread-pair {} Wasmtime 48.0.12",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
     }
     let grants = Grants::read()?;
+    execute_granted(args, grants)
+}
+
+fn execute_granted(args: &[OsString], grants: Grants) -> Result<()> {
     if args.len() == 9 && args[0] == "--worker" {
         let input = Input {
             path: PathBuf::from(&args[1]),
@@ -377,12 +463,13 @@ fn execute() -> Result<()> {
         [text(args[3].clone())?, text(args[4].clone())?],
     )?;
     let result = supervise(input, trace, cancel, end)?;
-    println!("{} {}", result[0], result[1]);
+    std::println!("{} {}", result[0], result[1]);
     Ok(())
 }
 
 fn main() -> ExitCode {
-    match execute() {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match execute(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Reject/trap details are bounded host diagnostics. No guest
@@ -392,8 +479,12 @@ fn main() -> ExitCode {
                 .take(600)
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .collect();
-            eprintln!("error: {text}");
+            std::eprintln!("error: {text}");
             ExitCode::from(2)
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/unit/thread_pair.rs"]
+mod tests;

@@ -7,12 +7,34 @@ use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
+type Verdict = std::result::Result<(), String>;
+#[cfg(not(test))]
+type Validation = OnceLock<Verdict>;
+
+// Count actual initializations, including failed validations, inside the
+// same OnceLock boundary used for concurrent callers in production.
+#[cfg(test)]
+#[derive(Default)]
+struct Validation {
+    value: OnceLock<Verdict>,
+    checks: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl Validation {
+    fn get_or_init(&self, verify: impl FnOnce() -> Verdict) -> &Verdict {
+        self.value.get_or_init(|| {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            verify()
+        })
+    }
+}
+
 pub(super) struct Product {
     info: Artifact,
     bytes: Box<[u8]>,
-    validation: OnceLock<std::result::Result<(), String>>,
-    #[cfg(test)]
-    checks: std::sync::atomic::AtomicUsize,
+    validation: Validation,
 }
 
 impl Product {
@@ -30,9 +52,7 @@ impl Product {
         Self {
             info,
             bytes: bytes.into_boxed_slice(),
-            validation: OnceLock::new(),
-            #[cfg(test)]
-            checks: std::sync::atomic::AtomicUsize::new(0),
+            validation: Validation::default(),
         }
     }
 
@@ -45,9 +65,6 @@ impl Product {
     /// immutable bytes. Authorization is checked independently by each caller.
     pub(super) fn verified(&self) -> Result<&[u8]> {
         match self.validation.get_or_init(|| {
-            #[cfg(test)]
-            self.checks
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.info
                 .verify_bytes(&self.bytes)
                 .map_err(|error| error.to_string())
@@ -68,6 +85,8 @@ impl Product {
 
     #[cfg(test)]
     pub(super) fn validation_count(&self) -> usize {
-        self.checks.load(std::sync::atomic::Ordering::Relaxed)
+        self.validation
+            .checks
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }

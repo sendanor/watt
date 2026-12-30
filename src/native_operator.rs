@@ -117,56 +117,77 @@ fn pin_profile_input(path: &Path) -> Result<std::fs::File> {
 
 #[cfg(target_os = "linux")]
 fn read_profile_bytes_from_pin(path: &Path, pin: std::fs::File) -> Result<Vec<u8>> {
-    use std::{
-        fs,
-        io::Read,
-        os::{fd::AsRawFd, unix::fs::MetadataExt},
-    };
+    use std::os::fd::AsRawFd;
+    // Keep the pin alive until both the descriptor and the pathname have
+    // been rechecked after the bounded read.
+    read_profile_snapshot(path, pin.metadata(), &|| {
+        std::fs::File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+    })
+}
 
-    fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-        a.is_file()
-            && b.is_file()
-            && a.dev() == b.dev()
-            && a.ino() == b.ino()
-            && a.len() == b.len()
-            && a.mtime() == b.mtime()
-            && a.mtime_nsec() == b.mtime_nsec()
-            && a.ctime() == b.ctime()
-            && a.ctime_nsec() == b.ctime_nsec()
-    }
-
-    let expected = pin.metadata()?;
+#[cfg(target_os = "linux")]
+fn read_profile_snapshot(
+    path: &Path,
+    metadata: std::io::Result<std::fs::Metadata>,
+    reopen: &dyn Fn() -> std::io::Result<std::fs::File>,
+) -> Result<Vec<u8>> {
+    let expected = metadata?;
     ensure!(expected.is_file(), "expected a regular profile input");
     ensure!(
         expected.len() > 0 && expected.len() <= crate::measure::RAW_PROFILE_MAX_BYTES as u64,
         "invalid profile size or iterations"
     );
-    let still_named = || -> Result<bool> {
-        Ok(same(
-            &expected,
-            &fs::metadata(path).context("profile input changed")?,
-        ))
+    check_profile_name(path, &expected)?;
+    let file = reopen().context("open pinned profile input")?;
+    read_profile_content(path, &expected, &mut &file, &|| file.metadata())
+}
+
+#[cfg(target_os = "linux")]
+fn same_profile_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.is_file()
+        && b.is_file()
+        && a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+
+#[cfg(target_os = "linux")]
+fn check_profile_name(path: &Path, expected: &std::fs::Metadata) -> Result<()> {
+    let named = std::fs::metadata(path).context("profile input changed")?;
+    ensure!(same_profile_file(expected, &named), "profile input changed");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_profile_content(
+    path: &Path,
+    expected: &std::fs::Metadata,
+    file: &mut dyn std::io::Read,
+    metadata: &dyn Fn() -> std::io::Result<std::fs::Metadata>,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let verify = || -> Result<()> {
+        ensure!(
+            same_profile_file(expected, &metadata()?),
+            "profile input changed"
+        );
+        check_profile_name(path, expected)
     };
-    ensure!(still_named()?, "profile input changed");
-    let mut file = fs::File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
-        .context("open pinned profile input")?;
-    ensure!(
-        same(&expected, &file.metadata()?) && still_named()?,
-        "profile input changed"
-    );
+    verify()?;
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(crate::measure::RAW_PROFILE_MAX_BYTES as u64 + 1)
+    file.take(crate::measure::RAW_PROFILE_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 == expected.len()
             && bytes.len() <= crate::measure::RAW_PROFILE_MAX_BYTES,
         "invalid profile size or iterations"
     );
-    ensure!(
-        same(&expected, &file.metadata()?) && still_named()?,
-        "profile input changed"
-    );
+    verify()?;
     Ok(bytes)
 }
 
@@ -319,14 +340,18 @@ mod tests {
                 profile: super::OperatorProfile::Gc,
             },
         };
-        let super::OperatorResult::Scalar(value) = crate::host::run_operator(grant)? else {
+        scalar(crate::host::run_operator(grant)?)
+    }
+
+    fn scalar(result: super::OperatorResult) -> anyhow::Result<i32> {
+        let super::OperatorResult::Scalar(value) = result else {
             anyhow::bail!("unexpected non-scalar GC result");
         };
         Ok(value)
     }
 
     #[test]
-    fn gc_grant_runs_only_checked_local_source_graphs() -> anyhow::Result<()> {
+    fn gc_grant_runs_only_checked_local_source_graphs() {
         use crate::compiler::selected_gc_source;
         use std::{collections::BTreeMap, path::PathBuf};
 
@@ -346,9 +371,9 @@ mod tests {
             selected_gc_source(name, &files)
         };
         let file = "src/main.watt";
-        let bytes = compile(file, entry)?;
+        let bytes = compile(file, entry).unwrap();
         assert!(crate::compiler::validate_for_build(&bytes).is_err());
-        assert_eq!(gc(&bytes, "main")?, 42);
+        assert_eq!(gc(&bytes, "main").unwrap(), 42);
 
         // A failed source check cannot mint a raw operator request. Even
         // a real file outside the selected buffers may not be opened.
@@ -390,16 +415,15 @@ mod tests {
         // Ordinary imports stay in the linked bytes. The pure operator
         // must independently reject them instead of resolving a capability.
         let imported = entry.replace("(global $g", r#"(import "env" "f" (func)) (global $g"#);
-        let denied = gc(&compile(file, &imported)?, "main").unwrap_err();
+        let denied = gc(&compile(file, &imported).unwrap(), "main").unwrap_err();
         assert!(denied.to_string().contains("import-free"), "{denied:#}");
-        assert_eq!(compile(file, entry)?, bytes);
-        Ok(())
+        assert_eq!(compile(file, entry).unwrap(), bytes);
     }
 
     #[test]
-    fn gc_grant_uses_fresh_raw_instances_and_preserves_cast_traps() -> anyhow::Result<()> {
-        let bytes = wat::parse_str(include_str!("../tests/gc/tree.wat.txt"))?;
-        assert_eq!(gc(&bytes, "nullable")?, 1);
+    fn gc_grant_uses_fresh_raw_instances_and_preserves_cast_traps() {
+        let bytes = wat::parse_str(include_str!("../tests/gc/tree.wat.txt")).unwrap();
+        assert_eq!(gc(&bytes, "nullable").unwrap(), 1);
         assert_eq!(
             gc(&bytes, "wrong_type")
                 .unwrap_err()
@@ -412,20 +436,28 @@ mod tests {
             (func (export "next") (result i32)
               global.get $n i32.const 1 i32.add global.set $n
               global.get $n ref.i31 i31.get_s))"#,
-        )?;
-        assert_eq!(gc(&mutable, "next")?, 42);
-        assert_eq!(gc(&mutable, "next")?, 42);
-        Ok(())
+        )
+        .expect("assemble the GC fixture");
+        assert_eq!(gc(&mutable, "next").unwrap(), 42);
+        assert_eq!(gc(&mutable, "next").unwrap(), 42);
     }
 
     #[test]
-    fn gc_grant_checks_the_scalar_boundary_before_start() -> anyhow::Result<()> {
+    fn gc_grant_checks_the_scalar_boundary_before_start() {
+        // A command exit status must never count as a scalar export.
+        assert_eq!(
+            scalar(super::OperatorResult::Command(42))
+                .unwrap_err()
+                .to_string(),
+            "unexpected non-scalar GC result"
+        );
         let bytes = wat::parse_str(
             r#"(module
             (func $stop unreachable) (start $stop)
             (func (export "ref") (result (ref i31)) i32.const 1 ref.i31)
             (func (export "ok") (result i32) i32.const 42))"#,
-        )?;
+        )
+        .expect("assemble the GC fixture");
         for name in ["missing", "ref"] {
             let error = gc(&bytes, name).unwrap_err();
             assert!(error.is::<crate::host::Rejection>(), "{error:#}");
@@ -440,18 +472,17 @@ mod tests {
         let imported = wat::parse_str(
             r#"(module (import "host" "f" (func))
             (func (export "main") (result i32) i32.const 42))"#,
-        )?;
+        )
+        .expect("assemble the GC fixture");
         assert!(gc(&imported, "main")
             .unwrap_err()
             .to_string()
             .contains("import-free"));
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn profile_input_rejects_fifo_and_replaced_path_without_reading_replacement(
-    ) -> anyhow::Result<()> {
+    fn profile_input_rejects_fifo_and_replaced_path_without_reading_replacement() {
         use rustix::fs::{mkfifoat, Mode, CWD};
         use std::{
             fs,
@@ -464,10 +495,11 @@ mod tests {
             "watt-profile-pin-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
                 .as_nanos()
         ));
-        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
             fn drop(&mut self) {
@@ -476,23 +508,23 @@ mod tests {
         }
         let scratch = Scratch(root);
         let path = scratch.0.join("regular.wasm");
-        fs::write(&path, b"captured")?;
-        assert_eq!(super::read_profile_bytes(&path)?, b"captured");
+        fs::write(&path, b"captured").unwrap();
+        assert_eq!(super::read_profile_bytes(&path).unwrap(), b"captured");
         for size in [0, crate::measure::RAW_PROFILE_MAX_BYTES as u64 + 1] {
             let input = scratch.0.join(format!("size-{size}.wasm"));
-            fs::File::create(&input)?.set_len(size)?;
+            fs::File::create(&input).unwrap().set_len(size).unwrap();
             assert_eq!(
                 super::read_profile_bytes(&input).unwrap_err().to_string(),
                 "invalid profile size or iterations"
             );
         }
         let alias = scratch.0.join("alias.wasm");
-        symlink(&path, &alias)?;
-        assert_eq!(super::read_profile_bytes(&alias)?, b"captured");
+        symlink(&path, &alias).unwrap();
+        assert_eq!(super::read_profile_bytes(&alias).unwrap(), b"captured");
         let fifo = scratch.0.join("fifo.wasm");
-        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR)?;
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
         let fifo_alias = scratch.0.join("fifo-link.wasm");
-        symlink(&fifo, &fifo_alias)?;
+        symlink(&fifo, &fifo_alias).unwrap();
         // A regression must fail quickly instead of hanging the suite on
         // a FIFO with no writer. No external process or writer is needed.
         for input in [fifo, fifo_alias] {
@@ -509,15 +541,67 @@ mod tests {
                 "expected a regular profile input"
             );
         }
-        let pinned = super::pin_profile_input(&path)?;
+        // The metadata lookup and the descriptor reopen can fail separately.
+        // Never substitute another pathname or release partial bytes.
+        let missing = scratch.0.join("missing");
+        let open_missing = || fs::File::open(&missing);
+        let error =
+            super::read_profile_snapshot(&path, fs::metadata(&missing), &open_missing).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let error =
+            super::read_profile_snapshot(&path, fs::metadata(&path), &open_missing).unwrap_err();
+        assert_eq!(error.to_string(), "open pinned profile input");
+        let error = super::read_profile_snapshot(&path, fs::metadata(&path), &|| {
+            fs::OpenOptions::new().write(true).open(&path)
+        })
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(rustix::io::Errno::BADF.raw_os_error())
+        );
+
+        let expected = fs::metadata(&path).unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        let error =
+            super::read_profile_content(&path, &expected, &mut file, &|| fs::metadata(&missing))
+                .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // The alias is valid on entry and disappears only after the
+        // complete payload was read, just before the second identity check.
+        let checks = std::cell::Cell::new(0);
+        let error = super::read_profile_content(&alias, &expected, &mut file, &|| {
+            let count = checks.get() + 1;
+            checks.set(count);
+            if count == 2 {
+                fs::remove_file(&alias).unwrap();
+            }
+            fs::metadata(&path)
+        })
+        .unwrap_err();
+        assert_eq!(checks.get(), 2);
+        assert_eq!(error.to_string(), "profile input changed");
+        assert_eq!(
+            std::io::Seek::stream_position(&mut file).unwrap(),
+            expected.len()
+        );
+
+        let pinned = super::pin_profile_input(&path).unwrap();
         let old = scratch.0.join("old.wasm");
-        fs::rename(&path, &old)?;
-        fs::write(&path, b"replacement")?;
+        fs::rename(&path, &old).unwrap();
+        fs::write(&path, b"replacement").unwrap();
         let error = super::read_profile_bytes_from_pin(&path, pinned).unwrap_err();
         assert_eq!(error.to_string(), "profile input changed");
-        assert_eq!(fs::read(&old)?, b"captured");
-        assert_eq!(fs::read(&path)?, b"replacement");
-        Ok(())
+        assert_eq!(fs::read(&old).unwrap(), b"captured");
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
     }
     #[test]
     fn feature_on_ordinary_identity_cannot_construct_operator_authority() {
@@ -531,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn gc_grant_checks_typed_alias_writes_and_store_bounds() -> anyhow::Result<()> {
+    fn gc_grant_checks_typed_alias_writes_and_store_bounds() {
         use wasmtime::Trap;
 
         // Only the write index varies. Reading slot zero distinguishes a
@@ -554,8 +638,8 @@ mod tests {
           (func (export "null") (result i32) i32.const 1 call $through_alias)
           (func (export "end") (result i32) i32.const 2 call $through_alias)
           (func (export "negative") (result i32) i32.const -1 call $through_alias))"#;
-        let bytes = wat::parse_str(source)?;
-        assert_eq!(gc(&bytes, "alias")?, 42);
+        let bytes = wat::parse_str(source).unwrap();
+        assert_eq!(gc(&bytes, "alias").unwrap(), 42);
         for (entry, trap) in [
             ("null", Trap::NullReference),
             ("end", Trap::ArrayOutOfBounds),
@@ -590,7 +674,7 @@ mod tests {
                 "array is immutable",
             ),
         ] {
-            let invalid = wat::parse_str(source.replace(from, to))?;
+            let invalid = wat::parse_str(source.replace(from, to)).unwrap();
             let error = gc(&invalid, "alias").unwrap_err();
             let message = error.to_string();
             assert!(
@@ -599,11 +683,10 @@ mod tests {
                 "{from}: {error:#}"
             );
         }
-        Ok(())
     }
 
     #[test]
-    fn gc_grant_and_memory64_cannot_be_combined() -> anyhow::Result<()> {
+    fn gc_grant_and_memory64_cannot_be_combined() {
         use wasmparser::{Validator, WasmFeatures as F};
 
         // Use a real wide memory and only scalar signatures so each grant
@@ -611,9 +694,11 @@ mod tests {
         let bytes = wat::parse_str(
             r#"(module (memory i64 1)
           (func (export "main") (result i32) i32.const 42 ref.i31 i31.get_s))"#,
-        )?;
+        )
+        .expect("assemble the GC fixture");
         Validator::new_with_features(F::WASM2 | F::FUNCTION_REFERENCES | F::GC | F::MEMORY64)
-            .validate_all(&bytes)?;
+            .validate_all(&bytes)
+            .unwrap();
         let error = gc(&bytes, "main").unwrap_err();
         assert!(
             error
@@ -628,13 +713,12 @@ mod tests {
                 profile: super::OperatorProfile::Memory64,
             },
         };
-        let Err(error) = crate::host::run_operator(wide) else {
-            panic!("Memory64 accepted a GC instruction");
-        };
+        let error = crate::host::run_operator(wide)
+            .err()
+            .expect("Memory64 accepted a GC instruction");
         assert!(
             format!("{error:#}").contains("gc support is not enabled"),
             "{error:#}"
         );
-        Ok(())
     }
 }

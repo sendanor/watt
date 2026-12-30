@@ -333,9 +333,7 @@ pub(crate) fn run_operator(
                 false,
                 ExecutionProfile::Exceptions,
             )?;
-            Ok(OperatorResult::Command(operator_command_status(
-                status, mount,
-            )?))
+            operator_command_status(status, mount).map(OperatorResult::Command)
         }
         OperatorOperation::Memory64Profile {
             name,

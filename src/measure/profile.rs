@@ -432,7 +432,7 @@ pub(crate) fn profile_operator_memory64(
         "invalid profile size or iterations"
     );
     compiler::validate_with_profile(bytes, ExecutionProfile::Memory64)?;
-    let mut report = profile_wasm(
+    profile_wasm(
         bytes,
         &mut Invocation::new(name, iterations, Some(arguments)),
         "json",
@@ -440,11 +440,7 @@ pub(crate) fn profile_operator_memory64(
         None,
         sample,
         ExecutionProfile::Memory64,
-    )?;
-    let mut json: Value = serde_json::from_str(&report.json)?;
-    json["wasm_profile"] = json!("memory64");
-    report.json = json.to_string();
-    Ok(report)
+    )
 }
 
 // The guest reads a little-endian frame count for each stack, followed by
@@ -670,6 +666,16 @@ fn profile_wasm(
         json!({"wasm_sha256":digest,"instrumented_sha256":instrumented_sha256,"export":name,"instructions":instructions,
         "growth_bytes":growth_bytes,"sites":sites,"cpu":cpu,"timing":timing,
         "unavailable":unavailable}))?;
+    // Label the selected execution profile on the report object before
+    // serialization. Ordinary reports retain their original field set.
+    #[cfg(any(test, feature = "native-operator-profiles"))]
+    let report = if profile == ExecutionProfile::Memory64 {
+        let mut report = report;
+        report["wasm_profile"] = json!("memory64");
+        report
+    } else {
+        report
+    };
     let json = report.to_string();
     let text = if format == "json" {
         None
@@ -820,6 +826,7 @@ fn profile_checks_affected_bodies_and_section_boundaries() -> Result<()> {
     )
     .expect("profile the wide module under its selected profile");
     let report: Value = serde_json::from_str(&report.json)?;
+    assert_eq!(report["wasm_profile"], "memory64");
     assert_eq!(report["results"], json!([42, 42]));
     assert_eq!(report["wasm_sha256"], sha(&wide));
     let counted = report["instrumented_sha256"]

@@ -627,3 +627,7 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 pub mod build_jobs;
+
+#[cfg(all(feature = "native-threads", test, target_os = "linux"))]
+#[path = "thread_pair/main.rs"]
+mod thread_pair;

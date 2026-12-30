@@ -46,6 +46,7 @@ CASES = {
     "threads": {
         "integration": {name.decode("ascii") for name in SEED["THREAD_TESTS"]},
         "unit": {
+            "thread_pair::tests::supervisor_refuses_invalid_frames_and_reaps_failed_launches",
             "host::cache::tests::engines_support_typed_and_external_values_without_gc_or_relaxed_simd",
             "measure::profile::reports::tests::profile_engines_enforce_the_raw_module_profile",
         },
