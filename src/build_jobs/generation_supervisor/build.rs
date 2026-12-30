@@ -191,7 +191,18 @@ impl VolumeWatch {
         )?))
     }
 
+    fn debit_blocks(remaining: u64, blocks: u64) -> Result<u64> {
+        blocks
+            .checked_mul(512)
+            .and_then(|bytes| remaining.checked_sub(bytes))
+            .ok_or_else(|| invalid("job allocated disk exceeds reservation"))
+    }
+
     fn sample(&self, extra: u64) -> Result<()> {
+        self.sample_with(extra, |_| {})
+    }
+
+    fn sample_with(&self, extra: u64, mut charged: impl FnMut(&fs::Metadata)) -> Result<()> {
         self.check_roots(extra)?;
         let owner = uid()?;
         let mut remaining = self
@@ -206,11 +217,8 @@ impl VolumeWatch {
                     && (meta.is_dir() || (meta.is_file() && meta.nlink() == 1)),
                 "unsupported monitored file, owner, link or mount",
             )?;
-            remaining = meta
-                .blocks()
-                .checked_mul(512)
-                .and_then(|bytes| remaining.checked_sub(bytes))
-                .ok_or_else(|| invalid("job allocated disk exceeds reservation"))?;
+            remaining = Self::debit_blocks(remaining, meta.blocks())?;
+            charged(&meta);
             Ok(meta.is_dir())
         };
         for root in &self.roots {
@@ -2018,25 +2026,77 @@ esac"#,
             File::open(path)?.sync_all()?;
         }
         assert!(monitor.reserve_products(1, cap).is_err());
-        let allocated = |paths: &[&Path]| -> Result<u64> {
-            paths
-                .iter()
-                .try_fold(0, |sum, path| Ok(sum + fs::metadata(path)?.blocks() * 512))
-        };
-        let total = allocated(&[
-            &work, &nested, &profiles, &products, &output, &temp, &profile, &copy,
-        ])?;
-        let retained = allocated(&[&products, &copy])?;
-        assert!(total > retained && retained > 1);
+        // A filesystem can account for delayed allocation even after fsync.
+        // Test the live walk at unambiguous limits, then exercise the exact
+        // byte boundaries against one observation of each inode.
         monitor.observe()?;
-        let exact = VolumeWatch::quota(&work, &profiles, total)?.with_products(&products)?;
-        exact.observe()?;
-        assert!(exact.reserve_products(1, 0).is_err());
-        assert!(VolumeWatch::quota(&work, &profiles, total - 1)?
-            .with_products(&products)
-            .is_err());
-        VolumeWatch::verify_products(&products, retained)?;
-        assert!(VolumeWatch::verify_products(&products, retained - 1).is_err());
+        VolumeWatch::quota(&work, &profiles, cap)?
+            .with_products(&products)?
+            .observe()?;
+        VolumeWatch::verify_products(&products, cap)?;
+        let denied = "job allocated disk exceeds reservation";
+        assert_eq!(
+            monitor
+                .reserve_products(1, cap - 1)
+                .unwrap_err()
+                .to_string(),
+            denied
+        );
+        assert_eq!(
+            VolumeWatch::quota(&work, &profiles, 1)
+                .err()
+                .expect("tiny quota accepted")
+                .to_string(),
+            denied
+        );
+        assert_eq!(
+            VolumeWatch::verify_products(&products, 1)
+                .unwrap_err()
+                .to_string(),
+            denied
+        );
+
+        let mut observed = std::collections::BTreeMap::new();
+        let mut sample = |extra| {
+            observed.clear(); // A rejected walk can have visited zero-block directories.
+            monitor.sample_with(extra, |meta| {
+                assert!(observed.insert(id(meta), meta.blocks()).is_none());
+            })
+        };
+        assert_eq!(
+            sample(cap + 1).unwrap_err().to_string(),
+            "retained copy exceeds job reservation"
+        );
+        assert_eq!(sample(cap).unwrap_err().to_string(), denied);
+        sample(0).expect("all eight private inodes must be chargeable");
+        let snapshot = [
+            &work, &nested, &profiles, &output, &temp, &profile, &products, &copy,
+        ]
+        .map(|path| {
+            let key = id(&fs::metadata(path).expect("fixture metadata"));
+            observed.remove(&key).expect("missing monitored inode")
+        });
+        assert!(observed.is_empty());
+        let check = |entries: &[u64]| {
+            let bytes = entries.iter().map(|entry| entry * 512).sum::<u64>();
+            let charge = |limit| {
+                entries
+                    .iter()
+                    .try_fold(limit, |left, entry| VolumeWatch::debit_blocks(left, *entry))
+            };
+            assert_eq!(charge(bytes).unwrap(), 0);
+            assert_eq!(charge(bytes - 1).unwrap_err().to_string(), denied);
+            bytes
+        };
+        let total = check(&snapshot);
+        let retained = check(&snapshot[6..]);
+        let before_products = snapshot[..6]
+            .iter()
+            .try_fold(total - 1, |left, &n| VolumeWatch::debit_blocks(left, n))
+            .unwrap();
+        assert_eq!(before_products, retained - 1);
+        assert!(total > retained && retained > 1);
+        assert!(VolumeWatch::debit_blocks(u64::MAX, u64::MAX).is_err());
         Ok(())
     }
 
