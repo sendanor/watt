@@ -618,7 +618,7 @@ pub fn command(
 }
 
 // Cargo assembles only the trusted tools. Each command still gets a fresh
-// store, and the build cache keys the exact bytes of its compiler.
+// store and an exact compiler cache key. TODO WATT-158: encode Threads in the guest compiler.
 fn bundled_source() -> &'static [u8] {
     include_bytes!(concat!(env!("OUT_DIR"), "/source.wasm"))
 }

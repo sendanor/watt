@@ -18,6 +18,8 @@ The embedder creates and joins agents. A shared declaration alone must never
 start a worker. Shared-everything threads and a guest thread-spawn ABI are
 outside this review.
 
+**Open compiler work.** [WATT-157 through WATT-160](compiler-capability-audit.md) tracks source compilation and artifact validation independently of this execution review. The pair consumes a prebuilt module. Its acceptance supplies no evidence about the ordinary compiler accepting that source.
+
 ## What the current hosts do
 
 **Validation.** [C0 execution](../src/compiler.rs#L75) uses wasmparser 0.217.1 with

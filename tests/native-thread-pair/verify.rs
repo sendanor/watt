@@ -191,7 +191,7 @@ fn explicit_fixed_shared_pair_preserves_default_denial_and_checks_real_atomic_op
         failure_reason(run(command(&bad, "main", "main")), reason);
     }
 
-    // The feature never loosens the ordinary CLI execution validator.
+    // TODO WATT-160: require successful compilation and retain the independent execution denial.
     let mut deny = Command::new(WATT);
     deny.env_clear()
         .arg("run")

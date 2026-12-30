@@ -193,7 +193,7 @@ fn memory_widths(bytes: &[u8]) -> Result<(bool, Option<usize>)> {
     Ok((wide, table64))
 }
 
-// Build-only proposals do not confer execution authority on another profile.
+// TODO WATT-157: validate Threads artifacts independently of execution authority.
 pub(crate) fn validate_for_build(bytes: &[u8]) -> Result<()> {
     validate_build_with_profile(bytes, ExecutionProfile::Deterministic)
 }
