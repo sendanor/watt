@@ -1056,6 +1056,33 @@ fn direct_listener_reports_disappearing_socket_and_releases_scratch() -> Result<
 
 #[test]
 fn shared_build_product_is_readable_but_reserved_saved_test_denies_execution() -> Result<()> {
+    let source = r#"(module (memory 1 1 shared)
+        (func (export "value") (result i32) i32.const 1))"#;
+    check_build_and_saved_test_denial(source, "threads must be enabled")
+}
+
+#[test]
+fn gc_relaxed_and_table64_builds_are_readable_but_saved_tests_deny_execution() -> Result<()> {
+    check_build_and_saved_test_denial(
+        r#"(module (type (struct (field i32)))
+            (func (export "value") (result i32)
+                i32.const 1 struct.new 0 struct.get 0 0))"#,
+        "GC is not supported",
+    )?;
+    check_build_and_saved_test_denial(
+        r#"(module (func (export "value") (result i32)
+            v128.const i32x4 0 0 0 0 v128.const i32x4 0 0 0 0
+            i8x16.relaxed_swizzle drop i32.const 1))"#,
+        "relaxed SIMD is not supported",
+    )?;
+    check_build_and_saved_test_denial(
+        r#"(module (table i64 1 2 funcref)
+            (func (export "value") (result i32) table.size 0 i32.wrap_i64))"#,
+        "table64 is not supported",
+    )
+}
+
+fn check_build_and_saved_test_denial(source: &str, denial: &str) -> Result<()> {
     use crate::build_jobs::Status;
     use sha2::Digest;
 
@@ -1109,8 +1136,6 @@ fn shared_build_product_is_readable_but_reserved_saved_test_denies_execution() -
         worker.disk_bytes,
         c.profiles.clone(),
     )?;
-    let source = r#"(module (memory 1 1 shared)
-        (func (export "value") (result i32) i32.const 1))"#;
     fs::write(c.source.join("main.wat"), source)?;
     let built = project.submit_reserved(Recipe::Build, Path::new("main.wat"), &policy, &free)?;
     let receipt = project.result(&built.job)?;
@@ -1122,7 +1147,7 @@ fn shared_build_product_is_readable_but_reserved_saved_test_denies_execution() -
         .list(&built.job)?
         .into_iter()
         .find(|m| m.name == "module.wasm")
-        .context("missing shared build product")?;
+        .context("missing build product")?;
     assert_eq!(module.media_type, "application/wasm");
     assert_eq!(module.length, bytes.len() as u64);
     assert_eq!(module.sha256, format!("{:x}", sha2::Sha256::digest(bytes)));
@@ -1157,9 +1182,11 @@ fn shared_build_product_is_readable_but_reserved_saved_test_denies_execution() -
     assert_eq!(receipt.status, Status::Failed, "{receipt:?}");
     assert_eq!(receipt.exit_code, Some(2), "{receipt:?}");
     let error = std::str::from_utf8(project.get(&tested.job, "stderr")?)?;
-    assert!(error.contains("threads must be enabled"), "{error}");
+    assert!(error.contains(denial), "{error}");
     assert!(project.get(&tested.job, "stdout").is_err());
     assert!(project.get(&tested.job, "module.wasm").is_err());
+    // A denied run must leave the original sealed suite and target intact.
+    project.saved.as_ref().unwrap().capture()?;
     assert_eq!(project.get(&built.job, "module.wasm")?, fs::read(target)?);
     assert!(project.reservations.is_empty());
     assert!(fs::read_dir(&c.scratch)?.next().is_none());
