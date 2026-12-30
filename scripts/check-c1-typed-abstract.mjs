@@ -112,7 +112,7 @@ try {
     '(func (param (ref extern)) (result (ref func)) local.get 0)',
     '(func (param (ref func)) (result (ref exn)) local.get 0)',
     '(func (local (ref exn)) local.get 0 drop)',
-    '(func (param (ref any)))',
+    '(func (param (ref (shared any))))',
   ]) compileBoth(compilers,`(module (type $T (func (result i32)))
     (func $answer (type $T) i32.const 42) (elem declare func $answer) ${bad})`,2)
   compileBoth(compilers,'(module (type $T (func)) (import "env" "t" (table 1 (ref extern))) (func i32.const 0 call_indirect 0 (type $T)))',2)

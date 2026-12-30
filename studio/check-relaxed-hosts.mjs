@@ -40,11 +40,6 @@ const files = {
 };
 const denied = ["swizzle", "q15"];
 const artifacts = {};
-const near = name => {
-  const match = /\w+\.relaxed_/.exec(files[name + ".wat"]);
-  assert.ok(match);
-  return new RegExp("near byte " + Buffer.byteLength(match.input.slice(0, match.index)) + "\\b");
-};
 function command(exe, args, expected, options) {
   const run = spawnSync(exe, args, { timeout: 60000, ...options });
   if (run.error) throw run.error;
@@ -89,10 +84,10 @@ function wattle(cwd) {
   const unchanged = () => assert.equal(read(join(cwd, disk)).equals(before), true, "disk changed");
   assert.equal(shell("run kept.wasm").stdout, "42\n");
   for (const name of denied) {
-    for (const op of ["build " + name + ".wat kept.wasm", "run " + name + ".wat"]) {
+    for (const op of ["build " + name + ".wat kept.wasm\nrun kept.wasm", "run " + name + ".wat"]) {
       const result = shell(op, 2);
       assert.equal(result.stdout, "");
-      assert.match(result.stderr, near(name));
+      assert.match(result.stderr, /relaxed SIMD/i);
       unchanged();
     }
     // Read the pending write back before the real saved-module failure. The
@@ -254,16 +249,19 @@ async function studio() {
     assert.match(failed.output, /^Error:.*relaxed SIMD/i);
     // Browser JSON can carry an extra field. It supplies no runtime grant.
     assert.deepEqual(await cmd(raw, { wasmProfile: profile }), failed);
-    for (const line of ["run " + name + ".wat", "build " + name + ".wat stable.wasm"]) {
-      const sourceError = await cmd(line);
-      assert.match(sourceError.error, near(name));
-      assert.equal(sourceError.output, undefined);
-    }
-    const error = await mcp(name + ".wat");
+    const path = name + ".wat";
+    const built = await tool("build", { path }, owner);
+    assert.equal(built.isError, false);
+    assert.equal(built.structuredContent.revision, 1);
+    assert.ok(WebAssembly.validate(Buffer.from(built.structuredContent.wasm, "base64")));
+    unchanged();
+    const sourceError = await cmd("run " + path);
+    assert.equal(sourceError.passed, false);
+    assert.match(sourceError.output, /^Error:.*relaxed SIMD/i);
+    const error = await mcp(path);
     assert.equal(error.isError, true);
-    assert.equal(error.structuredContent, undefined);
-    // MCP sanitizes guest errors beginning with "unknown operator".
-    assert.equal(error.content[0].text, "Wasm execution failed.");
+    assert.equal(error.structuredContent.passed, false);
+    assert.equal(error.structuredContent.output, sourceError.output);
   }
   const badPath = await mcp("swizzle.wasm");
   assert.equal(badPath.isError, true);

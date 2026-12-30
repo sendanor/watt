@@ -158,12 +158,20 @@ export function memory64Tests({ test, env, post, rpc, tool, commit, storedDisk, 
     const files = {
       "access.watt": readFileSync(fixtures.access.source, "utf8"),
       "mixed.watt": readFileSync(fixtures.mixed.source, "utf8"),
+      "invalid-table.watt": "(module (table i64 2 1 funcref))",
       "table64.watt": readFileSync("tests/memory64/table64.wat.txt", "utf8"),
     };
     await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts: {} });
     let revision = 1;
     // Use the editor's Build and Run requests. The disk has no replacement tools.
     const editor = (current, raw) => post({ action: "shell", raw, current, cwd: "", dirty: false, revision }, owner);
+    const table = await editor("table64.watt", "build /home/table64.watt");
+    assert.equal(table.passed, true, table.error);
+    assert.equal(table.revision, ++revision);
+    const wide = await tool("build", { path: "table64.watt" }, owner);
+    assert.equal(wide.isError, false);
+    assert.equal(wide.structuredContent.wasm, table.download.wasm);
+    assert.ok(WebAssembly.validate(Buffer.from(table.download.wasm, "base64")));
     for (const name of ["access", "mixed"]) {
       const path = name + ".watt";
       const bytes = Buffer.from(fixtures[name].hex, "hex");
@@ -179,9 +187,9 @@ export function memory64Tests({ test, env, post, rpc, tool, commit, storedDisk, 
 
     const saved = storedDisk(owner);
     assert.equal(saved.artifacts["out.wasm"], Buffer.from(fixtures.mixed.hex, "hex").toString("base64"));
-    const rejected = await editor("table64.watt", "build /home/table64.watt");
-    assert.match(rejected.error, /table64\.watt: compiler: invalid or unsupported source near byte \d+/);
-    assert.equal((await tool("build", { path: "table64.watt" }, owner)).isError, true);
+    const rejected = await editor("invalid-table.watt", "build /home/invalid-table.watt");
+    assert.match(rejected.error, /invalid-table\.watt: compiler: .*near byte \d+/);
+    assert.equal((await tool("build", { path: "invalid-table.watt" }, owner)).isError, true);
     assert.deepEqual(storedDisk(owner), saved);
 
     assert.equal(Object.hasOwn(env, key), false);

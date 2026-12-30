@@ -6531,10 +6531,16 @@ test("stable SIMD keeps scalar suite bindings and source positions in Studio", a
   assert.deepEqual(report.results, [42]);
   assert.ok(report.sites.some(site => site.line === 12));
   const before = await post({ action: "workspace" }, owner);
-  for (const file of ["bad", "relaxed"]) {
-    assert.match((await cmd("build " + file + ".watt app.wasm")).error, /near byte/);
-    assert.deepEqual(await post({ action: "workspace" }, owner), before);
-  }
+  assert.match((await cmd("build bad.watt app.wasm")).error, /near byte/);
+  assert.deepEqual(await post({ action: "workspace" }, owner), before);
+  const built = await tool("build", { path: "relaxed.watt" }, owner);
+  assert.equal(built.isError, false);
+  assert.equal(built.structuredContent.revision, 2);
+  assert.ok(WebAssembly.validate(Buffer.from(built.structuredContent.wasm, "base64")));
+  const refused = await cmd("run relaxed.watt");
+  assert.equal(refused.passed, false);
+  assert.match(refused.output, /^Error:.*relaxed SIMD/i);
+  assert.deepEqual(await post({ action: "workspace" }, owner), before);
 });
 
 test("Studio resolves table 1 for tail transfers and restricts external references", async () => {
@@ -7208,8 +7214,8 @@ test("strip-custom accepts maximum shared memory64 on both compiler routes", asy
 });
 
 // WATT-067. Run the existing recursive-group reference in V8 first.
-// Studio must decline both its bytes and source without changing the owner disk.
-test("ordinary Studio declines recursive GC without changing the disk", async () => {
+// Studio builds the same source, but neither form gets a GC execution grant.
+test("ordinary Studio builds recursive GC and refuses execution without changing the disk", async () => {
   const owner = "gc-boundary";
   const source = read(new URL("../tests/gc/tree.wat.txt", import.meta.url), "utf8");
   const tree = Buffer.from(
@@ -7242,8 +7248,12 @@ test("ordinary Studio declines recursive GC without changing the disk", async ()
   const command = "run --invoke nullable tree.wasm";
   const raw = await shell(command);
   const forged = await shell(command, { wasmProfile: "gc" });
-  const rejected = await shell("build tree.wat plain.wasm");
-  const fromSource = await tool("run", { path: "tree.wat" }, owner);
+  const built = await tool("build", { path: "tree.wat" }, owner);
+  assert.equal(built.isError, false);
+  assert.equal(built.structuredContent.revision, 1);
+  assert.ok(WebAssembly.validate(Buffer.from(built.structuredContent.wasm, "base64")));
+  assert.deepEqual(snapshot(), before);
+  const fromSource = await tool("run", { path: "tree.wat", call: "nullable" }, owner);
   assert.deepEqual(snapshot(), before);
   const unknown = await rpc("tools/call", {
     name: "run", arguments: { path: "plain.wat", wasmProfile: "gc" },
@@ -7258,11 +7268,8 @@ test("ordinary Studio declines recursive GC without changing the disk", async ()
   assert.equal(raw.revision, 1);
   assert.deepEqual(forged, raw);
   assert.match(raw.output, /^Error: .*gc.*(?:not enabled|must be enabled|requires|enabled)/i);
-  const offset = Buffer.byteLength(source.slice(0, source.indexOf("(rec")));
-  assert.equal(offset, 148);
-  assert.ok(rejected.error.endsWith("tree.wat: compiler: invalid or unsupported source near byte " + offset));
   assert.equal(fromSource.isError, true);
-  assert.equal(fromSource.content[0].text, "Wasm execution failed.");
-  assert.equal(fromSource.structuredContent, undefined);
+  assert.equal(fromSource.structuredContent.passed, false);
+  assert.match(fromSource.structuredContent.output, /^Error: .*gc.*(?:not enabled|must be enabled|requires|enabled)/i);
   assert.equal(unknown.error?.code, -32602);
 });
