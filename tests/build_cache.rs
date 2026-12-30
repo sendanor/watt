@@ -676,6 +676,15 @@ fn typed_cache_keeps_wide_and_exception_targets_out_of_execution() {
 }
 
 #[test]
+fn typed_cache_keeps_relaxed_vectors_out_of_execution() {
+    typed_target_cache(
+        "(func (param v128 v128) (result v128) local.get 0 local.get 1 i8x16.relaxed_swizzle)",
+        "(func (param v128 i32) (result v128) local.get 0 local.get 1 i8x16.relaxed_swizzle)",
+        "relaxed SIMD",
+    );
+}
+
+#[test]
 fn typed_cache_keeps_shared_memory_targets_out_of_execution() {
     typed_target_cache(
         "(memory 1 1 shared)",

@@ -43,7 +43,7 @@ impl Probe {
 fn private_relaxed_simd_preserves_the_full_swizzle_result_set_and_default_gate() -> Result<()> {
     let source = include_str!("../relaxed-simd/swizzle.wat.txt");
     let bytes = wat::parse_str(source)?;
-    assert!(crate::compiler::validate_for_build(&bytes).is_err());
+    crate::compiler::validate_for_build(&bytes)?;
     assert!(run_module(&bytes, DEFAULT).is_err());
     assert!(Module::validate(&engine()?, &bytes).is_err());
     let mut relaxed = Probe::new(source, RELAXED)?;
@@ -91,6 +91,7 @@ fn private_relaxed_simd_q15_rounding_and_operand_rejection() -> Result<()> {
         // The text assembler can encode the wrong operand; prove that both
         // independent binary validators reject it even with opt-in.
         let invalid = wat::parse_str(source.replace("v128.load", "i32.load"))?;
+        assert!(crate::compiler::validate_for_build(&invalid).is_err());
         assert!(crate::compiler::validate_with_profile(&invalid, RELAXED).is_err());
         assert!(Module::validate(&Engine::new(&runtime_config_for(RELAXED))?, &invalid).is_err());
     }

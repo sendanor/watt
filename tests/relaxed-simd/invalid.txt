@@ -1,0 +1,7 @@
+(module (func (result v128) (v128.and (v128.const i32x4 0 0 0 0) (i32.const 0))))
+(module (func (result v128) (i8x16.relaxed_swizzle (v128.const i32x4 0 0 0 0) (i32.const 0))))
+(module (func (param i64) (result v128) local.get 0 i32x4.relaxed_trunc_f64x2_u_zero))
+(module (func (param v128) (result v128) local.get 0 local.get 0 i64x2.relaxed_laneselect))
+(module (func (param v128) (result v128) (f64x2.relaxed_nmadd (local.get 0) (i32.const 0) (local.get 0))))
+(module (func (param v128) (result i32) local.get 0 local.get 0 f32x4.relaxed_min))
+(module (func (param v128) (result v128) local.get 0 local.get 0 i32.const 1 i32x4.relaxed_dot_i8x16_i7x16_add_s))

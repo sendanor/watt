@@ -1,0 +1,6 @@
+(module
+  (alias $Lane i32)
+  (import-source "vectors.wat" "i8x16.relaxed_swizzle" (func $shuffle (param v128 v128) (result v128)))
+  (func (export "main") (result $Lane)
+    (i32x4.extract_lane 0
+      (call $shuffle (v128.const i32x4 42 0 0 0) (v128.const i32x4 0x03020100 0 0 0)))))
