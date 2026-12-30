@@ -1,8 +1,8 @@
 # WATT build tools and distributed test workers
 
-**WATT-076 private Linux candidate.** The CLI and stdio MCP session
-share one operator-started service on a private Unix socket. Production
-resource enforcement, recovery and cross-host acceptance remain open.
+**WATT-076 private Linux service.** The CLI and stdio MCP session
+share one operator-started service on a private Unix socket. The operator
+authorizes local and SSH sessions separately.
 The local Rust test worker experiment exercises the compiler project's
 test adapter. Other WATT projects use the native WATT adapter by default.
 

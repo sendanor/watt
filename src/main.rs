@@ -185,7 +185,7 @@ impl RequestedWasmProfile {
     }
 }
 
-// TODO WATT-143 Admit build jobs against shared resource reservations before launch.
+// Dispatch the internal generation gate before ordinary CLI option parsing.
 fn cli(args: Vec<String>) -> Result<u8> {
     #[cfg(target_os = "linux")]
     if args

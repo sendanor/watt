@@ -165,9 +165,9 @@ struct MaintenanceFault {
 
 /// Lives for the service lifetime, not a request lifetime. Dropping it
 /// reaps the owned jobs. Disconnect/revoke alone does not cancel jobs.
-/// TODO WATT-076 Persist terminal receipts and generations across restart.
-/// Connect the independently authorized SSH worker to the same job service.
-/// Enforce host resource claims and the workspace mutation guard across workers.
+/// Durable projects restore receipts from their bound journal. A new
+/// session still needs its own grants. Recovery cannot transfer access
+/// from the submitting session to the reader.
 pub struct Broker {
     identity: Arc<()>,
     projects: BTreeMap<String, Project>,
