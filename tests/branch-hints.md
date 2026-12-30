@@ -115,31 +115,31 @@ emitted.
   [The encoder input](../src/source.rs) replaces it with spaces at the same
   byte positions while keeping CR and LF. Explicit user sections stay
   separate from generated debug information.
-* [Native linking](../src/compiler.rs#L1558) recognizes the hint section.
+* [Native linking](../src/compiler.rs#L1739) recognizes the hint section.
   Collect each runtime dependency once. Validate raw hints against each
   unlinked body. Use the actual emitted function index, `native_count +
   code.len()` before adding the body. Contract wrappers can redirect calls
   to a different index. In ordinary and [coverage](../src/source/coverage.rs#L107)
   paths, pair `reader.original_position() - body.range().start` before decoding
   with `function.byte_len()` after probes and before emitting the opcode.
-* [Guest scanning](../bootstrap/compiler.watt#L547) skips opaque annotations
-  before token allocation. [Linking](../bootstrap/compiler.watt#L5927)
+* [Guest scanning](../bootstrap/compiler.watt#L550) skips opaque annotations
+  before token allocation. [Linking](../bootstrap/compiler.watt#L8119)
   retains source locations.
   The guest tracks call and type operand widths relative to the unlinked
   guest encoding and excludes inserted probes when checking raw offsets.
-  In [each body](../bootstrap/compiler.watt#L4535), the locals vector starts
-  at `mark + 5`. The [branch recorder](../bootstrap/compiler.watt#L6781)
+  In [each body](../bootstrap/compiler.watt#L6608), the locals vector starts
+  at `mark + 5`. The [branch recorder](../bootstrap/compiler.watt#L9004)
   captures each output position after folded operands and probes, before
   the actual instruction. Pages for rows are allocated on demand.
   Type-only dependencies validate their hints without emitting records.
-* [Native emission](../src/compiler.rs#L1674) and
-  [guest assembly](../bootstrap/compiler.watt#L1821) must order records
+* [Native emission](../src/compiler.rs#L1855) and
+  [guest assembly](../bootstrap/compiler.watt#L2818) must order records
   around actual section anchors. A named anchor must be present and
   nonempty. Data count precedes code. Emit validated, ordered branch
   records before code. Reject invalid known hints at the source declaration
   before publishing any output. Preserve opaque bytes by default without
   interpreting their contents or promising that embedded offsets still
-  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L5545).
+  apply. Keep production records out of the [suite extraction](../bootstrap/compiler.watt#L7647).
 * [Native profiling](../src/measure/probes.rs) and
   [guest measurement](../bootstrap/measure.watt) remap hints after inserting
   probes. Each driver copy retains original report positions. A malformed

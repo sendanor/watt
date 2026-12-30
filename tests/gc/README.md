@@ -1,4 +1,21 @@
-# WATT-067 external GC reference
+# GC compilation and host checks
+
+## WATT-161 source compilation
+
+C0, C1 and C3 compile standalone GC modules. Keep the recursive group
+when emitting an import for a suite or benchmark. Instantiate the generated
+pair on a capable reference host to check the import identity. Validating
+the two modules separately cannot detect an incompatible import.
+
+Use [Core struct.wast](https://github.com/WebAssembly/spec/blob/7296ef2a49f97948933a429d754ef3beb4a132ac/test/core/gc/struct.wast#L25-L34)
+as raw WAT with the ordinary build target and no execution flags. Validate
+the mutually recursive fields and forward type reference with Node.js
+24.24.0 V8. Lines 59–63 must fail type validation because the selected
+field yields i64 where i32 is required. Preserve the previous output.
+Use the spec and V8 for this check because WABT 1.0.41 lacks these GC
+instructions. Typed WATT source linking and host denial are separate checks.
+
+## WATT-067 external GC reference
 
 Run the [reference test](../gc_reference.rs) from the repository root with Node.js 24.
 
@@ -74,9 +91,7 @@ The private aggregate emitter validates complete member and field records
 before publication, including kind, count, internal relative references,
 mutability, storage tags, memory ranges and non-aliasing with output. It
 emits nullable/non-null references using the reserved raw member base.
-Invalid group sizes, arena-exceeding reservations or implicit multi-member groups trap. No probe export or
-GC source syntax is enabled in the shipping compiler; canonical recursive
-identity, source binding and instruction validation remain separate gates.
+Invalid group sizes, arena-exceeding reservations or implicit multi-member groups trap. This historical probe predates shipping GC source support. Its private exports remain confined to the experiment.
 
 The private parser probe recognizes a restricted explicit source recursion
 group of named struct/array members, one unnamed storage type per field,

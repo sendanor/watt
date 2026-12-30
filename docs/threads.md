@@ -32,7 +32,7 @@ outside this review.
 tail calls, extended constants, multiple memories and
 [typed function references](wasm-features.md#typed-function-references). [Build validation](../src/compiler.rs#L230)
 also accepts standard exceptions, eligible memory64 modules and Threads.
-The [guest encoder](../bootstrap/compiler.watt#L1705) and
+The [guest encoder](../bootstrap/compiler.watt#L2185) and
 [measurement decoder](../bootstrap/measure.watt#L486) handle atomic
 instructions. The execution profile still excludes `THREADS`.
 
