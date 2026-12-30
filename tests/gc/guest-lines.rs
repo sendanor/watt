@@ -92,6 +92,14 @@ fn compiler_gc_lines(
     run(suite, &build, 0, Host::Normal)?;
     let target = gc_first_group(&fs::read(dir.0.join("output.wasm"))?)?;
     assert_eq!(target.types().len(), 2);
+    // When the scalar export is outside the group, the suite must
+    // restart its flattened indices with an empty type section.
+    let scalar = suite
+        .replace(
+            "(type $F (func (param i32) (result i32)))",
+            "(type $F (array i32))",
+        )
+        .replace("(type $F)", "(param i32) (result i32)");
     for command in ["test", "bench", "merged"] {
         let merged = command == "merged";
         let mode = if merged { "test" } else { command };
@@ -99,6 +107,9 @@ fn compiler_gc_lines(
         if merged {
             args.extend(["--suite", "gc-checks.watt"]);
         }
+        run(&scalar, &args, 0, Host::Normal)?;
+        let plain = gc_first_group(&fs::read(dir.0.join("output.wasm"))?)?;
+        assert_eq!(plain.types().len(), 1);
         run(suite, &args, 0, Host::Normal)?;
         let bytes = fs::read(dir.0.join("output.wasm"))?;
         assert_eq!(gc_first_group(&bytes)?, target);

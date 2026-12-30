@@ -2037,7 +2037,6 @@
       (br_if $emit (i32.lt_u (local.get $i) (local.get $n))))
     (call $select (local.get $sect)))
 
-
   ;; IDs 2..123 and their read-only views (130..251) are nominal.
   ;; Keep plain references in the remaining high bytes, distinct from
   ;; v128 (128) and from the encoded heap types (112, 111 and 105).
@@ -6521,7 +6520,8 @@
         (br $aliases)))
     (if (i32.eq (local.get $import) (i32.const 2)) (then (local.set $p (call $next (local.get $p)))))
     (local.set $p (call $use-signature (local.get $p) (local.get $sig)))
-    (if (call $gc-id (local.get $sig)) (then (global.set $group-abi (i32.const 1))))
+    (if (i32.eqz (global.get $type-only-depth))
+      (then (if (call $gc-id (local.get $sig)) (then (global.set $group-abi (i32.const 1))))))
     (local.set $type-index (call $types (local.get $sig)))
     (if (local.get $import)
       (then (call $finish (local.get $p)) (call $select (i32.const 2)))
@@ -7032,6 +7032,7 @@
 
   ;; Clear module state before another compilation pass.
   (func $reset (local $id i32)
+    (if (i32.eqz (global.get $group-abi)) (then (global.set $gc-extra (i32.const 0))))
     (call $canonical-reset-map)
     (global.set $needs-count (i32.const 0))
     (global.set $hint-rows (i32.const 0))
