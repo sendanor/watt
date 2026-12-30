@@ -58,7 +58,7 @@
 
   ;; Compare a fixed byte range. The caller owns both ranges.
   (func $equal (param $a i32) (param $b i32) (param $n i32) (result i32)
-    (loop $more
+    (loop $more ;; TODO SIMD_BYTE_EQUAL: Measure bounded 16-byte chunks. Preserve reverse exits and scalar tails.
       (if (local.get $n)
         (then
           (local.set $n (i32.sub (local.get $n) (i32.const 1)))
