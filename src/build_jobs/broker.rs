@@ -941,7 +941,7 @@ impl Flight {
             &self.identity.job,
             available,
             run,
-            |elapsed| {
+            &|elapsed| {
                 self.admitted.get_or_init(|| elapsed);
             },
         )

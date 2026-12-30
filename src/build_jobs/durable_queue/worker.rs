@@ -836,16 +836,18 @@ impl Project {
         available: &admission::Available,
         owner: &mut SupervisedBuild<'_>,
     ) -> Result<bool> {
-        self.run_durable_build_with(session, id, available, owner, |_| {})
+        self.run_durable_build_with(session, id, available, owner, &|_| {})
     }
 
+    // Keep one admission and publication path for the direct supervisor
+    // and broker. Only the broker records the elapsed time in a flight.
     pub(in crate::build_jobs) fn run_durable_build_with(
         &mut self,
         session: u64,
         id: &str,
         available: &admission::Available,
         owner: &mut SupervisedBuild<'_>,
-        on_admitted: impl FnOnce(std::time::Duration),
+        on_admitted: &dyn Fn(std::time::Duration),
     ) -> Result<bool> {
         let queue = &self
             .durable
