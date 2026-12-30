@@ -150,6 +150,7 @@ fn candidate_build_validates_atomic_products_without_preparing_them_for_executio
         r#"(module (import "device" "t" (table 1 funcref)))"#,
         "(module (table i64 1 funcref))",
         r#"(module (import "device" "t" (table i64 0 4294967296 funcref)))"#,
+        "(module (memory i64 1))",
         "(module (memory i64 1) (table i64 1 funcref))",
         include_str!("../../../tests/gc/tree.wat.txt"),
         include_str!("../../../tests/relaxed-simd/swizzle.wat.txt"),
