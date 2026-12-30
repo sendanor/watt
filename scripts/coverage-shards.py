@@ -334,6 +334,20 @@ def host_runner_key():
     return "CARGO_TARGET_" + hosts[0].upper().replace("-", "_") + "_RUNNER"
 
 
+def execution_env(work, parent):
+    # The per-run wrapper authenticates exactly one outer Cargo CLI link.
+    # A test may build its own workspace (including rustc target probes).
+    # Instrument those crates normally under the group's existing profile.
+    env = dict(parent)
+    if "WATT_COVERAGE_RUST_LEAF" in env or (work / "broker-plan.json").exists():
+        require(env.get("RUSTC_WORKSPACE_WRAPPER") == str(work / "ordinary-rustc")
+                and env.get("WATT_COVERAGE_WRAPPER") == "1"
+                and env.get("WATT_COVERAGE_RUST_LEAF") == str(work),
+                "unexpected ordinary execution wrapper")
+        env["RUSTC_WORKSPACE_WRAPPER"] = str(Path(__file__).resolve().with_name("coverage.sh"))
+    return env
+
+
 def runtime_sha256(env):
     # Null and an explicitly empty path are different. Do not retain local
     # search paths in a receipt, only their ordered digest.
@@ -575,7 +589,7 @@ def test_target(work):
 
 def list_target(work, binary, kind, names, slots, identity, cli_identity, runtime):
     discovery = Path(tempfile.mkdtemp(prefix="discovery-", dir=work))
-    env = os.environ | {"TMPDIR": str(discovery), "WATT_TEST_SCRATCH": str(discovery),
+    env = execution_env(work, os.environ) | {"TMPDIR": str(discovery), "WATT_TEST_SCRATCH": str(discovery),
                         "LLVM_PROFILE_FILE": str(discovery / "%m-%p.profraw")}
     require(runtime_sha256(env) == runtime, "Cargo discovery runtime changed")
     status, listing, discovery_pid = run([binary, "--list", "--format", "terse"], env, 10)
@@ -600,7 +614,7 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
         # still hold its inherited run lease. The outer trap owns cleanup.
         scratch = tempfile.mkdtemp(prefix=f"group-{kind}-{index}-", dir=work)
         prefix = f"group-{kind}-{index}"
-        env = os.environ | {"TMPDIR": scratch, "WATT_TEST_SCRATCH": scratch,
+        env = execution_env(work, os.environ) | {"TMPDIR": scratch, "WATT_TEST_SCRATCH": scratch,
                             "LLVM_PROFILE_FILE": str(work / (prefix + "-%m-%p.profraw"))}
         command = [binary, "--show-output", "--format", "pretty"]
         if kind in SHARDED:

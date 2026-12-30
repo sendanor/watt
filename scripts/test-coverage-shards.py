@@ -249,6 +249,23 @@ runner = ["other", "arg"]
 
 
 class ShardTests(unittest.TestCase):
+    def test_nested_cargo_keeps_group_instrumentation_without_outer_link_policy(self):
+        execution_env = runpy.run_path(str(RUNNER))["execution_env"]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            outer = str(work / "ordinary-rustc")
+            group = {"LLVM_PROFILE_FILE": str(work / "group-%m-%p.profraw")}
+            self.assertEqual(execution_env(work, group), group)
+            original = dict(group, WATT_COVERAGE_RUST_LEAF=tmp, WATT_COVERAGE_WRAPPER="1",
+                            RUSTC_WORKSPACE_WRAPPER=outer)
+            child = execution_env(work, original)
+            self.assertEqual(original["RUSTC_WORKSPACE_WRAPPER"], outer)
+            self.assertEqual(child, dict(original, RUSTC_WORKSPACE_WRAPPER=str(RUNNER.with_name("coverage.sh"))))
+            for key in ("WATT_COVERAGE_WRAPPER", "WATT_COVERAGE_RUST_LEAF", "RUSTC_WORKSPACE_WRAPPER"):
+                with self.assertRaises(ValueError):
+                    execution_env(work, original | {key: "different"})
+
+
     @classmethod
     def setUpClass(cls):
         fixture = tempfile.TemporaryDirectory()
