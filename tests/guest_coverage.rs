@@ -5439,6 +5439,28 @@ fn check_atomic_profile(store: &mut Store<()>, driver: &wasmtime::Instance) -> R
             memory.write(&mut *store, 0, &bytes)?;
             assert!(rewrite.call(&mut *store, bytes.len() as u32).is_err());
         }
+
+        // Valid exception modules are outside both rewriting profiles.
+        // Test a tag without EH instructions and tagless EH independently.
+        for bytes in [
+            wat::parse_str("(module (memory 1 1 shared) (tag) (func atomic.fence))")?,
+            module(&narrow, &[0x1f, 0x40, 0, 0x0b]),
+            module(&narrow, &[0x0a]),
+        ] {
+            Validator::new_with_features(features | WasmFeatures::EXCEPTIONS)
+                .validate_all(&bytes)?;
+            memory.write(&mut *store, 0, &bytes)?;
+            assert!(rewrite.call(&mut *store, bytes.len() as u32).is_err());
+            assert_eq!(&memory.data(&*store)[..bytes.len()], bytes);
+
+            // Reuse the same driver immediately after each rejection.
+            let valid = module(&narrow, &[0xfe, 3, 0]);
+            memory.write(&mut *store, 0, &valid)?;
+            let n = rewrite.call(&mut *store, valid.len() as u32)? as usize;
+            let data = memory.data(&*store);
+            assert_eq!(&data[..valid.len()], valid);
+            Validator::new_with_features(features).validate_all(&data[2097152..2097152 + n])?;
+        }
     }
     Ok(())
 }

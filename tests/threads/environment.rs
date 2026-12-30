@@ -78,3 +78,73 @@ fn shell_builds_shared_targets_without_execution() {
         "threads must be enabled",
     );
 }
+
+#[test]
+fn shell_indexes_and_diagnoses_shared_targets_without_execution() {
+    use serde_json::{json, Value};
+
+    let p = workspace("shared-analysis", false);
+    let source = r#"(module
+        (import-source "lib.watt" "address" (func $address (result i32)))
+        (memory 1 1 shared)
+        (func (export "main") (result i32) call $address i32.atomic.load))"#;
+    put(&p, "app.watt", source);
+    put(
+        &p,
+        "lib.watt",
+        r#"(module (func (export "address") (result i32) i32.const 0))"#,
+    );
+    let before = p.read("dev");
+    let parse = |text: String| serde_json::from_str::<Value>(&text).unwrap();
+    let index = parse(script(&p, "index --json app.watt lib.watt\n", 0));
+    assert_eq!(index["entries"][0]["file"], "app.watt");
+    assert_eq!(index["entries"][0]["source"], source);
+    let duplicates = parse(script(
+        &p,
+        "lint --duplicates --json app.watt lib.watt\n",
+        0,
+    ));
+    assert_eq!(duplicates["groups"], json!([]));
+    // The disk has the dependency, but an unselected file is outside the grant.
+    let error = script(&p, "index --json app.watt\n", 2);
+    assert!(error.contains("lib.watt"), "{error}");
+
+    let open = |uri: &str, text: &str| {
+        json!({"method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":uri,"version":1,"text":text}
+        }})
+    };
+    // didOpen checks the module, while patch preview builds a new one.
+    let text = r#"(module (memory 1 1 shared) (func (export "main") (result i32) (i32.const 2)))"#;
+    let revision = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text));
+    let input = [
+        json!({"id":0,"method":"initialize"}),
+        open("untitled:valid", text),
+        open("untitled:invalid", "(module (memory 1 shared))"),
+        json!({"id":1,"method":"watt/patch","params":{
+            "textDocument":{"uri":"untitled:valid"},
+            "patch":{"revision":revision,"edits":[{"id":"main/code/const/0","old":"2","value":"3"}]}
+        }}),
+        json!({"id":2,"method":"shutdown"}),
+        json!({"method":"exit"}),
+    ]
+    .iter()
+    .map(|request| {
+        let body = request.to_string();
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    })
+    .collect::<String>();
+    let replies = lsp_replies(&session(&p, &["lsp"], &input, 0));
+    assert_eq!(replies[1]["params"]["diagnostics"], json!([]));
+    assert_eq!(
+        replies[2]["params"]["diagnostics"][0]["code"],
+        "INVALID_SOURCE"
+    );
+    assert_eq!(
+        replies[3]["result"]["text"],
+        text.replace("const 2", "const 3")
+    );
+    let error = script(&p, "run app.watt\n", 2);
+    assert!(error.contains("threads must be enabled"), "{error}");
+    assert_eq!(p.read("dev"), before);
+}

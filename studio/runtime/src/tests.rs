@@ -134,7 +134,7 @@ fn candidate_build_validates_atomic_products_without_preparing_them_for_executio
         (func i64.const 0 i32.atomic.load offset=4294967296 drop
               i32.const 0 i32.atomic.load 1 offset=4294967295 drop atomic.fence))"#;
     let bytes = wat::parse_str(target).unwrap();
-    for (role, verb) in [(0, "build"), (0, "check"), (10, "build")] {
+    for (role, verb) in [(0, "build"), (0, "check"), (0, "bound"), (10, "build")] {
         let frame = emit(target, role, verb).unwrap();
         assert_eq!(&frame[4..4 + bytes.len()], bytes);
         assert!(

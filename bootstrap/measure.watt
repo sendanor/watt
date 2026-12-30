@@ -501,6 +501,11 @@
 
   ;; Classify operands before copying the original instruction verbatim.
   (func $operands (param $op i32)
+    ;; A tagless module can still use throw_ref or try_table. Reject both
+    ;; and the remaining standard and legacy exception opcodes before copying.
+    (if (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 6)) (i32.const 5))
+          (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 24)) (i32.const 2))
+            (i32.eq (local.get $op) (i32.const 31)))) (then unreachable))
     (if (i32.eq (local.get $op) (i32.const 254)) (then (call $atomic) (return)))
     ;; The validator has checked the subopcode and lane range. The private
     ;; copy keeps every byte of the instruction, including padded LEBs.
@@ -1035,6 +1040,9 @@
         (br_if $done (i32.ge_u (global.get $cursor) (global.get $end)))
         (local.set $p (global.get $cursor))
         (local.set $id (call $octet))
+        ;; The tag section precedes globals despite its higher section ID.
+        ;; Neither rewrite supports exceptions, even with no throwing code.
+        (if (i32.eq (local.get $id) (i32.const 13)) (then unreachable))
         (local.set $length (call $leb))
         (if (i32.gt_u (local.get $length) (i32.sub (global.get $end) (global.get $cursor))) (then unreachable))
         (local.set $stop (i32.add (global.get $cursor) (local.get $length)))

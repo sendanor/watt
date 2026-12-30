@@ -3911,12 +3911,17 @@
   ;; Covariance applies to value flow, never to source signature identity.
   ;; Return-call and implicit else results retain exact arity, nominal
   ;; scalar identities and concrete canonical targets.
-  (func $vector-subtype (param $expected i32) (param $actual i32) (result i32) (local $i i32)
+  (func $vector-subtype (param $expected i32) (param $actual i32) (result i32)
     (if (call $same-types (local.get $expected) (local.get $actual)) (then (return (i32.const 1))))
     (if (i32.ne (i32.load8_u (local.get $expected)) (i32.load8_u (local.get $actual)))
       (then (return (i32.const 0))))
+    (call $prefix-subtype (local.get $expected) (local.get $actual)))
+
+  ;; Both callers check arity first. Match each supplied value against its
+  ;; destination, leaving any trailing catch_ref exception to the handler.
+  (func $prefix-subtype (param $expected i32) (param $actual i32) (result i32) (local $i i32)
     (loop $more
-      (if (i32.lt_u (local.get $i) (i32.load8_u (local.get $expected)))
+      (if (i32.lt_u (local.get $i) (i32.load8_u (local.get $actual)))
         (then
           (if (i32.eqz (call $value-matches (call $param-type (local.get $expected) (local.get $i))
                 (call $param-type (local.get $actual) (local.get $i))))
@@ -4296,14 +4301,16 @@
   (func $unframe (global.set $frames (i32.sub (global.get $frames) (i32.const 1))))
 
   ;; Check a nested body and restore the enclosing stack boundary.
-  (func $scope (param $t i32) (param $sig i32) (result i32)
+  (func $scope (param $t i32) (param $sig i32) (param $origin i32) (result i32)
     (local $old i32) (local $dead i32) (local $init-height i32)
     (local.set $init-height (global.get $local-init-height))
     (local.set $old (global.get $floor))
     (local.set $dead (global.get $dead))
     (global.set $floor (global.get $sp))
     (global.set $dead (i32.const 0))
-    (call $produce (local.get $t) (local.get $sig))
+    ;; The control instruction supplies the declared inputs. A leading
+    ;; ref.func produces its own value and cannot narrow an input slot.
+    (call $produce (local.get $origin) (local.get $sig))
     (local.set $t (call $sequence (local.get $t)))
     (call $consume (i32.const 0) (call $results (local.get $sig)) (local.get $t))
     (call $require (i32.eq (global.get $sp) (global.get $floor)) (local.get $t))
@@ -4402,7 +4409,7 @@
       (i32.const 6300) (local.get $t))
     (if (local.get $n)
       (then
-        (call $check (call $same-prefix (local.get $sig) (local.get $target) (local.get $n)) (i32.const 6300) (local.get $t))))
+        (call $check (call $prefix-subtype (local.get $target) (local.get $sig)) (i32.const 6300) (local.get $t))))
     (if (local.get $ref)
       (then
         (call $check (call $value-matches (call $param-type (local.get $target) (local.get $n)) (i32.const 32770))
@@ -4464,21 +4471,21 @@
         (select (local.get $sig) (local.get $out) (i32.eq (local.get $op) (i32.const 3)))))
     (if (i32.and (local.get $folded) (local.get $if))
       (then
-        (call $finish (call $scope (call $first (local.get $p)) (local.get $sig)))
+        (call $finish (call $scope (call $first (local.get $p)) (local.get $sig) (local.get $t)))
         (local.set $p (call $next (local.get $p)))
         (local.set $has-else (call $form (local.get $p) (i32.const 5340))))
       (else
-        (local.set $p (call $scope (local.get $p) (local.get $sig)))
+        (local.set $p (call $scope (local.get $p) (local.get $sig) (local.get $t)))
         (local.set $has-else (i32.and (local.get $if) (call $is (local.get $p) (i32.const 5340))))))
     (if (local.get $has-else)
       (then
         (call $byte (i32.const 5))
         (if (local.get $folded)
           (then
-            (call $finish (call $scope (call $first (local.get $p)) (local.get $sig)))
+            (call $finish (call $scope (call $first (local.get $p)) (local.get $sig) (local.get $t)))
             (local.set $p (call $next (local.get $p))))
           (else
-            (local.set $p (call $scope (call $after-marker (local.get $p) (local.get $label)) (local.get $sig))))))
+            (local.set $p (call $scope (call $after-marker (local.get $p) (local.get $label)) (local.get $sig) (local.get $t))))))
       (else
         (if (local.get $if)
           (then (call $require (call $vector-subtype (local.get $out) (local.get $sig)) (local.get $label))))))

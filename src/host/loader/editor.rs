@@ -94,7 +94,8 @@ impl Scope {
                 &child.diagnostics.unwrap_or_default(),
             ));
         }
-        crate::compiler::validate(child.disk.get("out.wasm")?)?;
+        // Only the checker executes. The editor discards the proposed target.
+        crate::compiler::validate_for_build(child.disk.get("out.wasm")?)?;
         Ok(String::new())
     }
 

@@ -69,7 +69,8 @@ fn duplicate_input(disk: &Disk, prefix: &str, selection: &str) -> Result<Disk> {
             result => result?,
         };
         let bound = output.get("result.wasm")?;
-        super::super::validate(bound)?;
+        // The inspector reads binding metadata without instantiating the target.
+        crate::compiler::validate_for_build(bound)?;
         input.insert(&format!("{file}.bound"), bound.to_vec())?;
     }
     Ok(input)
@@ -141,7 +142,7 @@ pub(super) fn run(mount: &Mount, mode: &str, root: &str, selection: &str) -> Res
         if mode != "list" {
             let check = ["compiler.wasm", "check", file, "-o", "result.wasm"].map(String::from);
             let output = compile_private(&snapshot, &check)?;
-            super::super::validate(output.get("result.wasm")?)?;
+            crate::compiler::validate_for_build(output.get("result.wasm")?)?;
         }
     }
     if mode == "json" {

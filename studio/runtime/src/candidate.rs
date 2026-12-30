@@ -739,9 +739,13 @@ pub(super) fn execute(
     }
     require(state.opened[..count].iter().all(|opened| *opened))?;
     if role == 0 {
+        // The private bound command appends import bindings for duplicate
+        // analysis. Its output, like a checked module, is never executed here.
         let product = argc == 5
             && count == 1
-            && (state.args[1] == b"build\0" || state.args[1] == b"check\0")
+            && (state.args[1] == b"build\0"
+                || state.args[1] == b"check\0"
+                || state.args[1] == b"bound\0")
             && state.args[3] == b"-o\0"
             && state.args[4].strip_suffix(&[0]) == Some(state.outputs[0].0.as_slice());
         for (index, (name, data)) in state.outputs.iter().enumerate() {

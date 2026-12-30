@@ -93,6 +93,11 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
   // entry with the bundled parser on a view containing only selected files.
   // This view has no backing store from which to fetch an unselected import.
   const inputs = file => snapshot ? projectSources({ files }, modules, [file]) : files;
+  // A pinned compiler's single bound/check output has already passed
+  // candidate.rs target validation. Do not require the JS engine to
+  // support the same features. Bundled output bypasses that adapter.
+  const checkedProduct = bytes => bytes instanceof Uint8Array && bytes.length > 0 &&
+    (snapshot !== null || WebAssembly.validate(bytes));
   if (mode === "duplicates") {
     if (selection.includes("@") || pins.size !== selection.split("\n").length)
       throw Error("Select distinct source paths without pins.");
@@ -110,7 +115,7 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
         continue;
       }
       const bytes = result.writes.get("result.wasm");
-      if (!WebAssembly.validate(bytes)) throw Error("Invalid binding module.");
+      if (!checkedProduct(bytes)) throw Error("Invalid binding module.");
       analysis[file + ".bound"] = bytes;
     }
     return tool(modules, snapshot, "source", ["source.wasm", mode, selection], analysis, []).output;
@@ -133,7 +138,7 @@ export async function indexSources(modules, disk, cwd, [, mode, root, selection]
     if (mode !== "list") {
       const args = ["compiler.wasm", "check", file, "-o", "result.wasm"];
       const { writes } = compiler(modules, snapshot, args, await inputs(file), ["result.wasm"]);
-      if (!WebAssembly.validate(writes.get("result.wasm"))) throw Error("Invalid index module.");
+      if (!checkedProduct(writes.get("result.wasm"))) throw Error("Invalid index module.");
     }
   }
   const output = parts.join("");
