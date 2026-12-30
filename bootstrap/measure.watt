@@ -325,7 +325,7 @@
     (i32.store (i32.const 4001200) (local.get $i))
     local.get $end)
 
-  ;; Instrument a validated closed Wasm 2.0 module in a fresh instance.
+  ;; Instrument a validated closed core module in a fresh instance.
   ;; The host validates both binaries, grants no imports and only runs
   ;; the copy under its normal execution limits. Original bytes stay put.
   ;; 0..1 MiB input, 1048576..1310720 sites (16 bytes each), then code
@@ -499,6 +499,39 @@
     (if (i32.lt_u (i32.sub (i32.load8_u (local.get $p)) (i32.const 99)) (i32.const 2))
       (then (drop (call $leb)))))
 
+  ;; A validated GC heap type is a single abstract tag or a nonnegative
+  ;; s33 type index. The latter uses the same range of bits as a u32.
+  (func $heap (local $p i32) (local $b i32)
+    (local.set $p (global.get $cursor))
+    (local.set $b (call $octet))
+    (if (i32.lt_u (i32.sub (local.get $b) (i32.const 64)) (i32.const 64))
+      (then
+        (if (i32.ge_u (i32.sub (local.get $b) (i32.const 106)) (i32.const 10)) (then unreachable))
+        (return)))
+    (global.set $cursor (local.get $p))
+    (drop (call $unsigned (i32.const 32))))
+
+  ;; GC uses no immediate for array.len, conversions and i31 operations.
+  ;; Cast branches carry a literal flags byte, a label and two heap types.
+  (func $gc (local $op i32)
+    (local.set $op (i32.wrap_i64 (call $unsigned (i32.const 32))))
+    (if (i32.gt_u (local.get $op) (i32.const 30)) (then unreachable))
+    (if (i32.or (i32.eq (local.get $op) (i32.const 15)) (i32.ge_u (local.get $op) (i32.const 26))) (then (return)))
+    (if (i32.ge_u (local.get $op) (i32.const 24))
+      (then
+        (if (i32.gt_u (call $octet) (i32.const 3)) (then unreachable))
+        (drop (call $unsigned (i32.const 32)))
+        (call $heap) (call $heap)
+        (return)))
+    (if (i32.ge_u (local.get $op) (i32.const 20)) (then (call $heap) (return)))
+    ;; One type index, then a field, element count, segment or second type
+    ;; for struct.get/set, array.new_fixed/data/elem and array.copy/init.
+    (drop (call $unsigned (i32.const 32)))
+    (if (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 2)) (i32.const 4))
+        (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 8)) (i32.const 3))
+          (i32.ge_u (local.get $op) (i32.const 17))))
+      (then (drop (call $unsigned (i32.const 32))))))
+
   ;; Classify operands before copying the original instruction verbatim.
   (func $operands (param $op i32)
     ;; A tagless module can still use throw_ref or try_table. Reject both
@@ -506,13 +539,15 @@
     (if (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 6)) (i32.const 5))
         (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 24)) (i32.const 2))
           (i32.eq (local.get $op) (i32.const 31)))) (then unreachable))
+    (if (i32.eq (local.get $op) (i32.const 251)) (then (call $gc) (return)))
     (if (i32.eq (local.get $op) (i32.const 254)) (then (call $atomic) (return)))
     ;; The validator has checked the subopcode and lane range. The private
     ;; copy keeps every byte of the instruction, including padded LEBs.
     (if (i32.eq (local.get $op) (i32.const 253))
       (then
-        (local.set $op (call $leb))
-        (if (i32.ge_u (local.get $op) (i32.const 256)) (then unreachable))
+        ;; Standard relaxed SIMD adds 0x100..0x113, all without immediates.
+        (local.set $op (i32.wrap_i64 (call $unsigned (i32.const 32))))
+        (if (i32.gt_u (local.get $op) (i32.const 275)) (then unreachable))
         (if (i32.or (i32.lt_u (local.get $op) (i32.const 12))
             (i32.lt_u (i32.sub (local.get $op) (i32.const 84)) (i32.const 10)))
           (then (call $memarg)))
@@ -537,7 +572,8 @@
     (if (i32.or (i32.lt_u (i32.sub (local.get $op) (i32.const 213)) (i32.const 2))
         (i32.or (i32.eq (local.get $op) (i32.const 208)) (i32.eq (local.get $op) (i32.const 210))))
       (then (drop (call $leb)) (return)))
-    (if (i32.or (i32.eq (local.get $op) (i32.const 209)) (i32.eq (local.get $op) (i32.const 212))) (then (return)))
+    ;; ref.is_null, ref.eq and ref.as_non_null have no immediates.
+    (if (i32.lt_u (i32.sub (local.get $op) (i32.const 209)) (i32.const 4)) (then (return)))
     (if (i32.gt_u (local.get $op) (i32.const 196)) (then unreachable))
     (if (i32.eq (local.get $op) (i32.const 14))
       (then (call $skip (i32.add (call $leb) (i32.const 1))) (return)))
@@ -857,6 +893,56 @@
           (br_if $exports (i32.lt_u (local.get $i) (global.get $sites))))))
     (call $patch (local.get $mark)))
 
+  ;; Function signatures contain two value vectors. Struct fields and
+  ;; the single array element add one mutability byte per storage type.
+  (func $type-list (param $n i32) (param $fields i32)
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $n)))
+        (call $skip-type)
+        (if (local.get $fields) (then (if (i32.gt_u (call $octet) (i32.const 1)) (then unreachable))))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (br $more))))
+
+  ;; A subtype may name a parent before its composite type.
+  (func $subtype (local $kind i32) (local $parents i32)
+    (local.set $kind (call $octet))
+    (if (i32.lt_u (i32.sub (local.get $kind) (i32.const 79)) (i32.const 2))
+      (then
+        (local.set $parents (call $leb))
+        (if (i32.gt_u (local.get $parents) (i32.const 1)) (then unreachable))
+        (if (local.get $parents) (then (drop (call $leb))))
+        (local.set $kind (call $octet))))
+    (if (i32.eq (local.get $kind) (i32.const 96))
+      (then
+        (call $type-list (call $leb) (i32.const 0))
+        (call $type-list (call $leb) (i32.const 0))
+        (return)))
+    (if (i32.eq (local.get $kind) (i32.const 95))
+      (then (call $type-list (call $leb) (i32.const 1)) (return)))
+    (if (i32.ne (local.get $kind) (i32.const 94)) (then unreachable))
+    (call $type-list (i32.const 1) (i32.const 1)))
+
+  ;; The type section counts rec groups. The tick import needs the flat
+  ;; index following every member, including those in explicit rec groups.
+  (func $next-type (param $groups i32) (param $stop i32) (result i32) (local $n i32) (local $index i32)
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $groups)))
+        (local.set $groups (i32.sub (local.get $groups) (i32.const 1)))
+        (local.set $n (i32.const 1))
+        (if (i32.ge_u (global.get $cursor) (local.get $stop)) (then unreachable))
+        (if (i32.eq (i32.load8_u (global.get $cursor)) (i32.const 78))
+          (then (drop (call $octet)) (local.set $n (call $leb))))
+        (loop $members
+          (br_if $more (i32.eqz (local.get $n)))
+          (call $subtype)
+          (local.set $index (i32.add (local.get $index) (i32.const 1)))
+          (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+          (br $members))))
+    (if (i32.ne (global.get $cursor) (local.get $stop)) (then unreachable))
+    local.get $index)
+
   ;; Append the callback signature and its import after the type vector.
   (func $trace-types (param $stop i32) (local $mark i32) (local $count i32)
     (local.set $count (call $leb))
@@ -869,7 +955,7 @@
     (call $byte (i32.const 2))
     (local.set $mark (call $reserve (i32.const 5)))
     (call $copy (i32.const 4001150) (i32.const 12))
-    (call $varint (i64.extend_i32_u (local.get $count)))
+    (call $varint (i64.extend_i32_u (call $next-type (local.get $count) (local.get $stop))))
     (call $patch (local.get $mark)))
 
   ;; Only function exports shift. Preserve memory, table and global IDs.
@@ -899,17 +985,17 @@
 
   ;; Preserve signed constants verbatim. Initializers can contain
   ;; ref.func, which follows the same index shift as a direct call.
-  (func $initializer (local $op i32) (local $p i32)
+  (func $initializer (param $emit i32) (local $op i32) (local $p i32)
     (loop $more
       (local.set $op (call $octet))
-      (call $byte (local.get $op))
+      (if (local.get $emit) (then (call $byte (local.get $op))))
       (if (i32.eq (local.get $op) (i32.const 11)) (then (return)))
-      (if (i32.eq (local.get $op) (i32.const 210))
+      (if (i32.and (local.get $emit) (i32.eq (local.get $op) (i32.const 210)))
         (then (call $shift-function))
         (else
           (local.set $p (global.get $cursor))
           (call $operands (local.get $op))
-          (call $copy (local.get $p) (i32.sub (global.get $cursor) (local.get $p)))))
+          (if (local.get $emit) (then (call $copy (local.get $p) (i32.sub (global.get $cursor) (local.get $p)))))))
       (br $more)))
 
   ;; Preserve the original type bytes. A legacy element kind is one zero.
@@ -920,16 +1006,36 @@
 
   ;; The 0x40 0x00 prefix announces an explicit table initializer.
   ;; Keep its type and limits intact, then shift any ref.func it contains.
-  (func $trace-table (local $p i32) (local $init i32)
+  (func $table-entry (param $emit i32) (local $p i32) (local $init i32)
+    (local $flags i32) (local $width i32) (local $min i64)
     (local.set $p (global.get $cursor))
     (local.set $init (i32.eq (call $octet) (i32.const 64)))
     (if (local.get $init)
-      (then (drop (call $octet)))
+      (then (if (call $octet) (then unreachable)))
       (else (global.set $cursor (local.get $p))))
     (call $skip-type)
-    (call $skip (i32.add (i32.const 1) (i32.and (call $octet) (i32.const 1))))
-    (call $copy (local.get $p) (i32.sub (global.get $cursor) (local.get $p)))
-    (if (local.get $init) (then (call $initializer))))
+    (local.set $flags (call $octet))
+    ;; Only maximum and table64 bits are in this profile. Table indices in
+    ;; instructions are always u32, independent of the table's address type.
+    (if (i32.and (local.get $flags) (i32.const 250)) (then unreachable))
+    (local.set $width (select (i32.const 64) (i32.const 32) (i32.and (local.get $flags) (i32.const 4))))
+    (local.set $min (call $unsigned (local.get $width)))
+    (if (i32.and (local.get $flags) (i32.const 1))
+      (then (if (i64.gt_u (local.get $min) (call $unsigned (local.get $width))) (then unreachable))))
+    (if (local.get $emit) (then (call $copy (local.get $p) (i32.sub (global.get $cursor) (local.get $p)))))
+    (if (local.get $init) (then (call $initializer (local.get $emit)))))
+
+  ;; The counter pass preserves the table section verbatim. Check the same
+  ;; limits and initializer boundaries that the trace pass re-encodes.
+  (func $check-tables (param $stop i32) (local $n i32)
+    (local.set $n (call $leb))
+    (block $done
+      (loop $more
+        (br_if $done (i32.eqz (local.get $n)))
+        (call $table-entry (i32.const 0))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (br $more)))
+    (if (i32.ne (global.get $cursor) (local.get $stop)) (then unreachable)))
 
   ;; Segment flags encode mode in bits 0 and 1 and expressions in bit 2.
   ;; Active segments carry offsets. Only mode 2 names a table explicitly.
@@ -940,7 +1046,7 @@
     (local.set $mode (i32.and (local.get $flags) (i32.const 3)))
     (if (i32.eq (local.get $mode) (i32.const 2))
       (then (call $varint (i64.extend_i32_u (call $leb)))))
-    (if (i32.eqz (i32.and (local.get $mode) (i32.const 1))) (then (call $initializer)))
+    (if (i32.eqz (i32.and (local.get $mode) (i32.const 1))) (then (call $initializer (i32.const 1))))
     (if (local.get $mode) (then (call $copy-type)))
     (local.set $n (call $leb))
     (call $varint (i64.extend_i32_u (local.get $n)))
@@ -948,7 +1054,7 @@
       (loop $items
         (br_if $done (i32.eqz (local.get $n)))
         (if (i32.and (local.get $flags) (i32.const 4))
-          (then (call $initializer))
+          (then (call $initializer (i32.const 1)))
           (else (call $shift-function)))
         (local.set $n (i32.sub (local.get $n) (i32.const 1)))
         (br $items))))
@@ -967,10 +1073,10 @@
           (then
             (call $copy-type)
             (call $byte (call $octet))
-            (call $initializer))
+            (call $initializer (i32.const 1)))
           (else
             (if (i32.eq (local.get $id) (i32.const 4))
-              (then (call $trace-table))
+              (then (call $table-entry (i32.const 1)))
               (else (call $segment)))))
         (local.set $n (i32.sub (local.get $n) (i32.const 1)))
         (br $items)))
@@ -1076,6 +1182,8 @@
                   (else (call $copy (local.get $p) (i32.sub (local.get $stop) (local.get $p))))))))
           (else
             (if (i32.eq (local.get $id) (i32.const 2)) (then (if (call $leb) (then unreachable))))
+            (if (i32.and (i32.eq (local.get $id) (i32.const 4)) (i32.eqz (global.get $tracing)))
+              (then (call $check-tables (local.get $stop))))
             (if (i32.eq (local.get $id) (i32.const 5)) (then (call $memory-widths (local.get $stop))))
             (if (i32.eq (local.get $id) (i32.const 6)) (then (global.set $original (call $leb))))
             (if (i32.eq (local.get $id) (i32.const 7)) (then (call $names)))

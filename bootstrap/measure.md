@@ -462,6 +462,20 @@ clears the word. Never publish a report or consume a copy after a trap.
 
 Offsets are decimal positions in the original binary. Counters include generated instructions without source locations and exclude `else` and `end`. Match locations against the original source map before comparing mapped counts with a native report. Counter totals alone cannot reconstruct sampled stacks.
 
+The [private decoder tests](../tests/measurement/decoder.rs) validate closed
+modules and their two copies without executing them. They cover GC opcodes
+through `i31.get_u`, `ref.eq`, all 20 standard relaxed SIMD instructions and
+mixed 32- and 64-bit tables. The trace pass counts every type in a recursive
+group when appending the `watt.tick` signature. Wide table limits use u64
+while table indices remain u32. The decoder preserves instruction bytes and
+original site offsets, including the cast branch flags and heap types.
+
+The host must validate the input and both copies under the chosen feature
+set. The decoder assumes validated types, stack effects and instruction
+encodings. It rejects imports, exception tags and exception instructions.
+Shared-Everything Threads are outside the profile. Rewriting grants no
+execution rights and does not make relaxed SIMD results deterministic.
+
 ### Profile report ABI
 
 After reading attribution counts, call `limitations(samples, mapped, timed)`. Set `mapped` when every site has a source line and `timed` when both plain and instrumented times are available. Split the returned UTF-8 text on a comma followed by a space for the JSON list. Use the same labels in the pprof comment.

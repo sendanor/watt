@@ -5896,6 +5896,7 @@ fn measurement_driver_source_lines() -> Result<()> {
     check_profile_hints(&mut store, &driver)?;
     check_typed_profile(&mut store, &driver)?;
     check_atomic_profile(&mut store, &driver)?;
+    decoder::check(&mut store, &driver)?;
     let trace = driver.get_typed_func::<u32, u32>(&mut store, "trace")?;
     let instrument = driver.get_typed_func::<u32, u32>(&mut store, "instrument")?;
     let recursive = wat::parse_str(
@@ -6228,3 +6229,6 @@ fn bootstrap_data_ranges_use_unsigned_memory32_addresses() {
         r#"(data (i32.const 4294967295) "A") (data (i32.const -1) "B")"#,
     );
 }
+
+#[path = "measurement/decoder.rs"]
+mod decoder;
