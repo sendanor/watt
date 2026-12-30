@@ -179,8 +179,19 @@ impl VolumeWatch {
         self.sample(0)
     }
 
-    fn sample(&self, extra: u64) -> Result<()> {
+    // Resolve only the immediate child returned by read_dir. Disappearance
+    // between enumeration and pinning invalidates the entire sample.
+    fn pin_entry(dir: &File, entry: fs::DirEntry) -> Result<File> {
         use rustix::fs::{openat, Mode, OFlags};
+        Ok(File::from(openat(
+            dir,
+            entry.file_name(),
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?))
+    }
+
+    fn sample(&self, extra: u64) -> Result<()> {
         self.check_roots(extra)?;
         let owner = uid()?;
         let mut remaining = self
@@ -212,12 +223,7 @@ impl VolumeWatch {
                     stack.pop();
                     continue;
                 };
-                let child = File::from(openat(
-                    &*dir,
-                    entry?.file_name(),
-                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )?);
+                let child = Self::pin_entry(dir, entry?)?;
                 if charge(&child)? {
                     let entries = fs::read_dir(descriptor(&child))?;
                     stack.push((child, entries));
@@ -389,18 +395,22 @@ fn send(channel: &mut UnixStream, request: &[u8], output: Captured) -> Result<()
         streams: streams.each_ref().map(|b| b.len() as u64),
         hashes: streams.each_ref().map(|b| Sha256::digest(b).into()),
     };
-    let bytes = serde_json::to_vec(&header)?;
+    send_header(channel, &serde_json::to_vec(&header)?)?;
+    for bytes in streams {
+        channel.write_all(&bytes)?;
+    }
+    channel.shutdown(Shutdown::Write)
+}
+
+// Enforce the wire limit before writing even the success tag.
+fn send_header(channel: &mut UnixStream, bytes: &[u8]) -> Result<()> {
     require(
         bytes.len() as u64 <= CONTROL_OUTPUT,
         "build receipt too large",
     )?;
     channel.write_all(&[GATE_RESULT])?;
     channel.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    channel.write_all(&bytes)?;
-    for bytes in streams {
-        channel.write_all(&bytes)?;
-    }
-    channel.shutdown(Shutdown::Write)
+    channel.write_all(bytes)
 }
 
 type Check<'a> = &'a dyn Fn() -> Result<()>;
@@ -1022,6 +1032,18 @@ fn run(
     })
 }
 
+fn bound_request(bytes: &[u8], digest: [u8; 32]) -> Result<Request> {
+    let request: Request = serde_json::from_slice(bytes)?;
+    require(
+        serde_json::to_vec(&request)? == bytes
+            && request.leaf.plan == Some(request.plan.digest()?)
+            && request.plan.compiler == digest
+            && request.plan.work == std::env::current_dir()?,
+        "unbound build dispatch",
+    )?;
+    Ok(request)
+}
+
 fn read_plan(channel: &mut UnixStream) -> Result<Vec<u8>> {
     let mut tag = [0; 1];
     channel.read_exact(&mut tag)?;
@@ -1074,14 +1096,7 @@ pub fn serve_build(compiler: &Path, digest: [u8; 32], timeout: Duration) -> Resu
     let result = (|| -> Result<()> {
         let bytes = read_plan(&mut channel)?;
         stage = "validate plan";
-        let request: Request = serde_json::from_slice(&bytes)?;
-        require(
-            serde_json::to_vec(&request)? == bytes
-                && request.leaf.plan == Some(request.plan.digest()?)
-                && request.plan.compiler == digest
-                && request.plan.work == std::env::current_dir()?,
-            "unbound build dispatch",
-        )?;
+        let request = bound_request(&bytes, digest)?;
         request.plan.check_start()?;
         check()?;
         stage = "verify pinned compiler";
@@ -2060,6 +2075,63 @@ esac"#,
                 gate.write_all(&[GATE_ERROR])?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_entry_disappearing_before_pin_is_an_error() -> Result<()> {
+        let scratch = super::super::tests::Scratch::new()?;
+        let root = pin_path(&scratch.0)?;
+        let path = scratch.0.join("temporary");
+        fs::write(&path, b"data")?;
+        let entry = fs::read_dir(descriptor(&root))?.next().unwrap()?;
+        fs::remove_file(path)?;
+        assert_eq!(
+            VolumeWatch::pin_entry(&root, entry).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_receipt_header_writes_no_success_tag() -> Result<()> {
+        let (mut client, mut worker) = UnixStream::pair()?;
+        worker.set_nonblocking(true)?;
+        let oversized = vec![b'x'; CONTROL_OUTPUT as usize + 1];
+        assert_eq!(
+            send_header(&mut worker, &oversized)
+                .unwrap_err()
+                .to_string(),
+            "build receipt too large"
+        );
+        worker.shutdown(Shutdown::Write)?;
+        assert_eq!(client.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_requires_canonical_bytes_and_matching_plan_compiler_and_cwd() -> Result<()> {
+        let mut req = request();
+        let digest = req.plan.compiler;
+        req.plan.work = std::env::current_dir()?;
+        req.leaf.plan = Some(req.plan.digest()?);
+        let canonical = serde_json::to_vec(&req)?;
+        bound_request(&canonical, digest)?;
+        let denied = |bytes: &[u8], image| {
+            assert_eq!(
+                bound_request(bytes, image).err().unwrap().to_string(),
+                "unbound build dispatch"
+            );
+        };
+        let mut padded = canonical.clone();
+        padded.push(b' ');
+        denied(&padded, digest);
+        denied(&canonical, [7; 32]);
+        req.plan.output_limit += 1;
+        denied(&serde_json::to_vec(&req)?, digest);
+        req.plan.work.push("different-root");
+        req.leaf.plan = Some(req.plan.digest()?);
+        denied(&serde_json::to_vec(&req)?, digest);
         Ok(())
     }
 }

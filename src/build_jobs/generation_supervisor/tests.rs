@@ -1271,3 +1271,142 @@ fn collected_name_does_not_retire_a_leaf_behind_a_replaced_slice() -> Result<()>
     assert_eq!(fs::read(slice)?, b"unrelated");
     Ok(())
 }
+
+#[test]
+fn reopened_reader_and_directory_reject_equal_contents_at_different_inodes() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let path = scratch.0.join("control");
+    fs::write(&path, "populated 1")?;
+    let original = pin_path(&path)?;
+    let meta = original.metadata()?;
+    fs::rename(&path, scratch.0.join("old"))?;
+    fs::write(&path, "populated 1")?;
+    reader_for(&original, &meta, "reader changed")?;
+    let replacement = pin_path(&path)?;
+    assert_eq!(
+        reader_for(&replacement, &meta, "reader changed")
+            .unwrap_err()
+            .to_string(),
+        "reader changed"
+    );
+    let root = scratch.0.join("private");
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let held = pin_path(&root)?;
+    pinned_directory(&root, &held, "directory changed")?;
+    fs::rename(&root, scratch.0.join("old-private"))?;
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    assert_eq!(
+        pinned_directory(&root, &held, "directory changed")
+            .unwrap_err()
+            .to_string(),
+        "directory changed"
+    );
+    Ok(())
+}
+
+#[test]
+fn overflowing_reap_grace_never_skips_the_owned_child_kill() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let scratch = Scratch::new()?;
+    let mut child = Command::new(scratch.tool("read", "read -r input")?.path())
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    reap_helper(&mut child, Duration::MAX);
+    assert_eq!(child.wait()?.signal(), Some(9));
+    Ok(())
+}
+
+#[test]
+fn manager_discovery_rejects_mount_command_owner_and_file_in_sequence() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let script = scratch.tool(
+        "query",
+        r#"
+[ "$*" = "--user show --property=ControlGroup --value" ] || exit 4
+printf x >> "$XDG_RUNTIME_DIR/contacted"
+if [ ! -f "$XDG_RUNTIME_DIR/reply" ]; then exit 5; fi
+read -r reply < "$XDG_RUNTIME_DIR/reply"
+printf '%s\n' "$reply""#,
+    )?;
+    // The test mount record selects a private local fixture only. It
+    // must never return a usable manager, activate a unit or call systemd.
+    let mount = fd_mount_id(&pin_path(&scratch.0)?)?;
+    let discover = |mounts: &str| {
+        manager_cgroup(
+            &script,
+            &scratch.0,
+            &scratch.0,
+            mounts,
+            Duration::from_secs(2),
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    let mounts = format!("{mount} 0 0:0 / /sys/fs/cgroup rw - cgroup2 none rw\n");
+    let contacted = scratch.0.join("contacted");
+    for invalid in [
+        mounts.replace("cgroup2", "cgroup"),
+        mounts.replace("fs/cgroup", "fs/other"),
+    ] {
+        assert_eq!(discover(&invalid), "expected visible cgroup2 root");
+    }
+    assert!(!contacted.try_exists()?);
+    assert_eq!(discover(&mounts), "systemd manager command failed");
+    let reply = scratch.0.join("reply");
+    fs::write(&reply, "/user@other.service\n")?;
+    assert_eq!(discover(&mounts), "wrong systemd user manager");
+    let name = format!("user@{}.service", uid()?);
+    fs::write(reply, format!("/{name}\n"))?;
+    fs::write(scratch.0.join(name), b"regular file")?;
+    assert_eq!(discover(&mounts), "manager outside visible cgroup2 mount");
+    assert_eq!(fs::read(contacted)?, b"xxx");
+    Ok(())
+}
+
+#[test]
+fn gate_identity_rejects_changed_invocation_affinity_and_process_binding() -> Result<()> {
+    let scratch = Scratch::new()?;
+    let manager = scratch.local_manager()?;
+    let mut plan = manager.prepare(BINDING, LIMITS)?;
+    let leaf = scratch.local_leaf(&manager, &plan)?;
+    let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    assert_eq!(generation_nonce(&nonce)?, nonce.trim().replace('-', ""));
+    for text in ["1".repeat(31), "1".repeat(33), "z".repeat(32)] {
+        assert_eq!(
+            generation_nonce(&text).unwrap_err().to_string(),
+            "invalid generation nonce"
+        );
+    }
+    leaf.check_invocation(&[b'1'; 32])?;
+    assert_eq!(
+        leaf.check_invocation(&[b'2'; 32]).unwrap_err().to_string(),
+        "gate invocation differs"
+    );
+    // Read the same PID as the gate check. A test thread can have a
+    // different CPU mask from the test runner's main thread.
+    plan.affinity = affinity(&leaf.main_pid.to_string())?;
+    leaf.check_affinity(&plan)?;
+    plan.affinity.push_str(",999999");
+    assert_eq!(
+        leaf.check_affinity(&plan).unwrap_err().to_string(),
+        "worker gate CPU affinity differs"
+    );
+    let image = id(&fs::metadata(std::env::current_exe()?)?);
+    let cwd = id(&fs::metadata(std::env::current_dir()?)?);
+    let other = id(&fs::metadata(&scratch.0)?);
+    for (exe, dir) in [(other, cwd), (image, other)] {
+        assert_eq!(
+            leaf.check_process(exe, dir, "wrong process")
+                .unwrap_err()
+                .to_string(),
+            "wrong process"
+        );
+    }
+    leaf.check_process(image, cwd, "wrong process")?;
+    assert!(!scratch.0.join("launched").try_exists()?);
+    assert!(!scratch.0.join("stopped").try_exists()?);
+    Ok(())
+}

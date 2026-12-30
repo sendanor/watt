@@ -316,10 +316,21 @@ impl Limits<'_> {
     }
 
     fn monitor(&self, child: &mut Child, resources: Option<&ResourceMonitor<'_>>) -> Result<()> {
+        self.monitor_with_poll(child, resources, &mut |child| {
+            Ok(child.try_wait()?.is_some())
+        })
+    }
+
+    fn monitor_with_poll(
+        &self,
+        child: &mut Child,
+        resources: Option<&ResourceMonitor<'_>>,
+        poll: &mut dyn FnMut(&mut Child) -> io::Result<bool>,
+    ) -> Result<()> {
         let mut next_disk = Instant::now();
         loop {
             self.check()?;
-            if child.try_wait()?.is_some() {
+            if poll(child)? {
                 return Ok(());
             }
             if let Some(resources) = resources {
@@ -713,11 +724,31 @@ pub(super) fn run_rust(
 }
 
 fn run_monitored(
+    command: Command,
+    limits: &Limits<'_>,
+    resources: Option<&ResourceMonitor<'_>>,
+    reserved: bool,
+    child_safe: &mut bool,
+) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+    run_with_readers(
+        command,
+        limits,
+        resources,
+        reserved,
+        child_safe,
+        &mut || Ok(thread::Builder::new()),
+    )
+}
+
+// Both readers must start before dispatch. A refusal at either slot must
+// close the writers and join any started reader without launching a worker.
+fn run_with_readers(
     mut command: Command,
     limits: &Limits<'_>,
     resources: Option<&ResourceMonitor<'_>>,
     reserved: bool,
     child_safe: &mut bool,
+    reader: &mut dyn FnMut() -> io::Result<thread::Builder>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     let mut reaped = false;
     let done = AtomicBool::new(false);
@@ -728,19 +759,23 @@ fn run_monitored(
         // either thread then closes the pipes without leaving a live job.
         let (out, to_out) = io::pipe()?;
         let (err, to_err) = io::pipe()?;
-        let stdout = thread::Builder::new().spawn_scoped(scope, || {
-            if reserved {
-                limits.collect_pipe(nonblocking_pipe(out)?, &done, &stdout_eof)
-            } else {
-                limits.collect(out)
-            }
+        let stdout = reader().and_then(|builder| {
+            builder.spawn_scoped(scope, || {
+                if reserved {
+                    limits.collect_pipe(nonblocking_pipe(out)?, &done, &stdout_eof)
+                } else {
+                    limits.collect(out)
+                }
+            })
         })?;
-        let stderr = thread::Builder::new().spawn_scoped(scope, || {
-            if reserved {
-                limits.collect_pipe(nonblocking_pipe(err)?, &done, &stderr_eof)
-            } else {
-                limits.collect(err)
-            }
+        let stderr = reader().and_then(|builder| {
+            builder.spawn_scoped(scope, || {
+                if reserved {
+                    limits.collect_pipe(nonblocking_pipe(err)?, &done, &stderr_eof)
+                } else {
+                    limits.collect(err)
+                }
+            })
         })?;
         if let Some(resources) = resources {
             if let Err(error) = resources.verify_service_unit() {
@@ -879,6 +914,15 @@ mod tests {
             assert_eq!(finished, expected);
             assert_eq!(replies.next(), None);
         }
+        // An initial wait error is final. Retrying could mistake someone
+        // else's observation for the exit status of the owned child.
+        let mut calls = 0;
+        let first = reaped_after_sample(deadline, || {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(first.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
         let mut calls = 0;
         let failure = reaped_after_sample(Instant::now(), || {
             calls += 1;
@@ -1280,5 +1324,142 @@ mod tests {
         let status = wait_owned(&mut child, end)?;
         assert!(status.success());
         outcome
+    }
+
+    #[test]
+    fn exit_between_live_poll_and_proc_sample_finishes_without_disk_probe() -> Result<()> {
+        let path = std::env::temp_dir().canonicalize()?.join(format!(
+            "watt-poll-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let root = super::super::Scratch(path);
+        let work = root.0.join("work");
+        let profiles = root.0.join("profiles");
+        fs::create_dir(&work)?;
+        fs::create_dir(&profiles)?;
+        fs::write(work.join("allocation"), [9; 4096])?;
+        let budget = Resources {
+            memory: 1,
+            disk: 0,
+            tasks: 1,
+            service_unit: None,
+        };
+        let observer = ResourceMonitor {
+            work: WatchedTree::new(&work)?,
+            profiles: WatchedTree::new(&profiles)?,
+            budget: &budget,
+        };
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: 32,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: &AtomicBool::new(false),
+        };
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "IFS= read -r line || exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut polls = 0;
+        let result = limits.monitor_with_poll(&mut child, Some(&observer), &mut |child| {
+            polls += 1;
+            let polled = child.try_wait()?;
+            // Release the writer only after the actual initial live poll.
+            drop(child.stdin.take());
+            wait_owned(child, limits.deadline).map_err(io::Error::other)?;
+            Ok(polled.is_some())
+        });
+        drop(child.stdin.take());
+        let status = wait_owned(&mut child, limits.deadline)?;
+        result?;
+        assert!(status.success());
+        assert_eq!(polls, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_of_either_pipe_reader_keeps_the_worker_unlaunched() -> Result<()> {
+        for failed in [1, 2] {
+            let limits = Limits {
+                used: AtomicU64::new(0),
+                limit: 32,
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancelled: &AtomicBool::new(false),
+            };
+            let mut attempts = 0;
+            let mut safe = true;
+            // Do not change process-wide thread limits to force EAGAIN.
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "exit 7"]);
+            let error = run_with_readers(command, &limits, None, true, &mut safe, &mut || {
+                attempts += 1;
+                if attempts == failed {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                Ok(thread::Builder::new())
+            })
+            .unwrap_err();
+            assert_eq!(attempts, failed);
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(safe);
+            assert_eq!(limits.used.load(Ordering::Relaxed), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_service_before_spawn_withholds_release_and_never_runs_the_command() -> Result<()> {
+        let path = std::env::temp_dir().canonicalize()?.join(format!(
+            "watt-denied-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let root = super::super::Scratch(path);
+        let work = root.0.join("work");
+        let profiles = root.0.join("profiles");
+        fs::create_dir(&work)?;
+        fs::create_dir(&profiles)?;
+        let unit = super::super::reserved::ServiceUnit::invalidated_for_test(&root.0, 1 << 20)?;
+        let budget = Resources {
+            memory: 64 << 20,
+            disk: 1 << 20,
+            tasks: 1,
+            service_unit: Some(Arc::new(unit)),
+        };
+        let observer = ResourceMonitor {
+            work: WatchedTree::new(&work)?,
+            profiles: WatchedTree::new(&profiles)?,
+            budget: &budget,
+        };
+        let limits = Limits {
+            used: AtomicU64::new(0),
+            limit: 32,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: &AtomicBool::new(false),
+        };
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(&work)
+            .args(["-c", ": > unexpectedly-started"]);
+        let mut safe = true;
+        let error = run_monitored(command, &limits, Some(&observer), true, &mut safe).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "expected an exact worker unit below the host cgroup root"
+        );
+        assert!(!safe);
+        assert!(!work.join("unexpectedly-started").try_exists()?);
+        Ok(())
     }
 }

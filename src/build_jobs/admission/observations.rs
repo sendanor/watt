@@ -213,6 +213,19 @@ pub(crate) struct UnitSeal {
 }
 
 impl UnitSeal {
+    // Negative fixtures only. A zero mount and inode cannot identify any
+    // observed cgroup. Never return this seal from the live observation path.
+    #[cfg(test)]
+    pub(in crate::build_jobs) fn invalidated_unit_seal(controls: UnitLimits) -> Self {
+        Self {
+            mount: 0,
+            directory: (0, 0),
+            controls,
+            memory_capacity: 0,
+            task_capacity: 0,
+        }
+    }
+
     pub(crate) fn capacities(&self) -> (u64, u64) {
         (self.memory_capacity, self.task_capacity)
     }

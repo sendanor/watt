@@ -24,6 +24,26 @@ pub(super) enum StorageGrant {
 }
 
 impl StorageGrant {
+    // Select the sampler only after service verification. This records
+    // allocations, not evidence that a physical cap was enforced.
+    fn watch(
+        self,
+        work: &Path,
+        profiles: &Path,
+        disk: u64,
+    ) -> Result<super::generation_supervisor::VolumeWatch> {
+        use super::generation_supervisor::VolumeWatch;
+        let watch = match self {
+            StorageGrant::Quota(_) => VolumeWatch::quota(work, profiles, disk)?,
+            StorageGrant::TrustedCooperative {
+                free_floor,
+                aggregate,
+            } => VolumeWatch::open(work, profiles, disk, free_floor, aggregate)?,
+        };
+        watch.observe()?;
+        Ok(watch)
+    }
+
     pub(super) fn allowance(self) -> u64 {
         match self {
             Self::Quota(cap) => cap,
@@ -103,6 +123,30 @@ fn volume_total(blocks: u64, fragment_bytes: u64, cap: u64) -> Result<u64> {
 }
 
 impl ServiceUnit {
+    // A unit must be strictly below its hierarchy. Using the root itself
+    // forces a refusal before any cgroup read or storage grant can succeed.
+    #[cfg(test)]
+    pub(super) fn invalidated_for_test(root: &Path, aggregate: u64) -> Result<Self> {
+        let limits = UnitLimits {
+            cpu_quota_us: 100000,
+            cpu_period_us: 100000,
+            memory_bytes: 1,
+            swap_bytes: 0,
+            tasks: 1,
+        };
+        Ok(Self {
+            root: root.into(),
+            path: root.into(),
+            limits,
+            unit: UnitSeal::invalidated_unit_seal(limits),
+            storage: StorageGrant::TrustedCooperative {
+                free_floor: 1,
+                aggregate,
+            },
+            volume: (fd_mount_id(&pin_path(root)?)?, aggregate),
+        })
+    }
+
     pub(super) fn capture(
         root: &Path,
         path: &Path,
@@ -493,21 +537,12 @@ impl Policy {
         work: &Path,
         profiles: &Path,
     ) -> Result<super::generation_supervisor::VolumeWatch> {
-        use super::generation_supervisor::VolumeWatch;
         let unit = self
             .service_unit
             .as_ref()
             .context("missing supervised service and storage grant")?;
         unit.verify_paths(work, profiles)?;
-        let watch = match unit.storage {
-            StorageGrant::Quota(_) => VolumeWatch::quota(work, profiles, self.disk)?,
-            StorageGrant::TrustedCooperative {
-                free_floor,
-                aggregate,
-            } => VolumeWatch::open(work, profiles, self.disk, free_floor, aggregate)?,
-        };
-        watch.observe()?;
-        Ok(watch)
+        unit.storage.watch(work, profiles, self.disk)
     }
 
     pub(super) fn check_worker_limits(

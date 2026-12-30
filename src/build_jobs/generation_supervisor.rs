@@ -36,6 +36,20 @@ fn require(condition: bool, message: &str) -> Result<()> {
 fn id(meta: &fs::Metadata) -> Id {
     (meta.dev(), meta.ino())
 }
+// Both the tool and cgroup reader reopen an O_PATH pin for I/O.
+// Validate the actual reader before hashing or parsing any bytes.
+fn reader_for(pin: &File, expected: &fs::Metadata, reason: &str) -> Result<File> {
+    let reader = File::open(descriptor(pin))?;
+    require(id(&reader.metadata()?) == id(expected), reason)?;
+    Ok(reader)
+}
+
+fn pinned_directory(path: &Path, pin: &File, reason: &str) -> Result<Id> {
+    let expected = id(&pin.metadata()?);
+    require(checked_private_root(path)? == expected, reason)?;
+    Ok(expected)
+}
+
 fn uid() -> Result<u32> {
     Ok(fs::metadata("/proc/self")?.uid())
 }
@@ -89,11 +103,7 @@ impl Tool {
                 && id(&pin_path(&self.path)?.metadata()?) == id(&meta),
             "supervisor tool identity or permissions changed",
         )?;
-        let mut bytes = File::open(descriptor(&self.pin))?;
-        require(
-            id(&bytes.metadata()?) == id(&meta),
-            "supervisor tool changed while opening",
-        )?;
+        let mut bytes = reader_for(&self.pin, &meta, "supervisor tool changed while opening")?;
         let mut hash = Sha256::new();
         let mut buffer = [0; 16 * 1024];
         loop {
@@ -340,6 +350,33 @@ pub struct LeafIdentity {
     pub main_pid: u32,
     pub plan: Option<[u8; 32]>,
 }
+impl LeafIdentity {
+    fn check_invocation(&self, bytes: &[u8; 32]) -> Result<()> {
+        require(
+            self.invocation.as_bytes() == bytes,
+            "gate invocation differs",
+        )
+    }
+
+    fn check_affinity(&self, prepared: &Prepared) -> Result<()> {
+        require(
+            affinity(&self.main_pid.to_string())? == prepared.affinity,
+            "worker gate CPU affinity differs",
+        )
+    }
+
+    // Both initial dispatch and recovery compare the live process with
+    // pinned identities before checking the phase-specific owner binding.
+    fn check_process(&self, image: Id, directory: Id, reason: &str) -> Result<()> {
+        let process = PathBuf::from(format!("/proc/{}", self.main_pid));
+        require(
+            id(&fs::metadata(process.join("exe"))?) == image
+                && id(&fs::metadata(process.join("cwd"))?) == directory,
+            reason,
+        )
+    }
+}
+
 /// Keep the old exact inode pinned through stop. Only an observed live leaf
 /// yields this capability; a newly appearing path is never substituted.
 pub struct Active {
@@ -407,12 +444,9 @@ impl Retired {
 fn reap_helper(child: &mut Child, grace: Duration) {
     let _ = child.kill();
     if let Ok(end) = deadline(grace) {
-        while Instant::now() < end {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Err(_) => return,
-                _ => std::thread::sleep(Duration::from_millis(5)),
-            }
+        // Retry only while the child is known to be running.
+        while Instant::now() < end && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -593,11 +627,7 @@ fn read_control(dir: &File, name: &str, mount: u64) -> Result<String> {
         meta.is_file() && fd_mount_id(&pin)? == mount,
         "invalid cgroup control path",
     )?;
-    let file = File::open(descriptor(&pin))?;
-    require(
-        id(&file.metadata()?) == id(&meta),
-        "cgroup control identity changed",
-    )?;
+    let file = reader_for(&pin, &meta, "cgroup control identity changed")?;
     let mut data = String::new();
     file.take(CONTROL_OUTPUT + 1).read_to_string(&mut data)?;
     require(
@@ -766,6 +796,15 @@ pub fn serve_self() -> Result<()> {
     serve_build(&path, digest, gate_remaining(limit)?)
 }
 
+fn generation_nonce(raw: &str) -> Result<String> {
+    let nonce = raw.trim().replace('-', "");
+    require(
+        nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid generation nonce",
+    )?;
+    Ok(nonce)
+}
+
 fn check_generation(name: &str, member: &str) -> Result<()> {
     let suffix = format!("/{name}\n");
     require(
@@ -901,6 +940,52 @@ pub struct Supervisor {
     mount: u64,
     control_timeout: Duration,
 }
+// Verify the visible mount before consulting the user manager. Keep
+// its exact path, open directory and mount together for later checks.
+fn manager_cgroup(
+    systemctl: &Tool,
+    runtime: &Path,
+    cgroup_root: &Path,
+    mounts: &str,
+    control_timeout: Duration,
+) -> Result<(PathBuf, File, u64)> {
+    let root_mount = fd_mount_id(&pin_path(cgroup_root)?)?.to_string();
+    require(
+        mounts.lines().any(|line| {
+            line.split_ascii_whitespace().next() == Some(root_mount.as_str())
+                && line.split_ascii_whitespace().nth(4) == Some("/sys/fs/cgroup")
+                && line.contains(" - cgroup2 ")
+        }),
+        "expected visible cgroup2 root",
+    )?;
+    let output = success(
+        systemctl,
+        runtime,
+        &[
+            "--user".into(),
+            "show".into(),
+            "--property=ControlGroup".into(),
+            "--value".into(),
+        ],
+        control_timeout,
+    )?;
+    let relative = path_component(output.trim())?;
+    require(
+        relative.file_name() == Some(OsStr::new(&format!("user@{}.service", uid()?))),
+        "wrong systemd user manager",
+    )?;
+    let manager_path = cgroup_root.join(relative.strip_prefix("/").map_err(io::Error::other)?);
+    let manager_pin = pin_path(&manager_path)?;
+    let mount = fd_mount_id(&manager_pin)?;
+    require(
+        manager_pin.metadata()?.is_dir()
+            && manager_pin.metadata()?.uid() == uid()?
+            && mount.to_string() == root_mount,
+        "manager outside visible cgroup2 mount",
+    )?;
+    Ok((manager_path, manager_pin, mount))
+}
+
 impl Supervisor {
     pub fn connect(
         _: Trust,
@@ -914,46 +999,11 @@ impl Supervisor {
         )?;
         let runtime = PathBuf::from(format!("/run/user/{}", uid()?));
         let runtime_pin = pin_path(&runtime)?;
-        require(
-            checked_private_root(&runtime)? == id(&runtime_pin.metadata()?),
-            "runtime directory changed",
-        )?;
+        pinned_directory(&runtime, &runtime_pin, "runtime directory changed")?;
         let cgroup_root = PathBuf::from("/sys/fs/cgroup");
         let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-        let root_mount = fd_mount_id(&pin_path(&cgroup_root)?)?.to_string();
-        require(
-            mounts.lines().any(|line| {
-                line.split_ascii_whitespace().next() == Some(root_mount.as_str())
-                    && line.split_ascii_whitespace().nth(4) == Some("/sys/fs/cgroup")
-                    && line.contains(" - cgroup2 ")
-            }),
-            "expected visible cgroup2 root",
-        )?;
-        let output = success(
-            &systemctl,
-            &runtime,
-            &[
-                "--user".into(),
-                "show".into(),
-                "--property=ControlGroup".into(),
-                "--value".into(),
-            ],
-            control_timeout,
-        )?;
-        let relative = path_component(output.trim())?;
-        require(
-            relative.file_name() == Some(OsStr::new(&format!("user@{}.service", uid()?))),
-            "wrong systemd user manager",
-        )?;
-        let manager_path = cgroup_root.join(relative.strip_prefix("/").map_err(io::Error::other)?);
-        let manager_pin = pin_path(&manager_path)?;
-        let mount = fd_mount_id(&manager_pin)?;
-        require(
-            manager_pin.metadata()?.is_dir()
-                && manager_pin.metadata()?.uid() == uid()?
-                && mount.to_string() == root_mount,
-            "manager outside visible cgroup2 mount",
-        )?;
+        let (manager_path, manager_pin, mount) =
+            manager_cgroup(&systemctl, &runtime, &cgroup_root, &mounts, control_timeout)?;
         Ok(Self {
             manager: Arc::new(()),
             systemctl,
@@ -983,13 +1033,7 @@ impl Supervisor {
         self.check_manager()?;
         limits.check()?;
         require(binding.generation > 0, "missing durable generation")?;
-        let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .replace('-', "");
-        require(
-            nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid generation nonce",
-        )?;
+        let nonce = generation_nonce(&fs::read_to_string("/proc/sys/kernel/random/uuid")?)?;
         Ok(Prepared {
             manager: self.manager.clone(),
             binding,
@@ -1083,11 +1127,7 @@ impl Supervisor {
             "different supervisor generation",
         )?;
         let directory = pin_path(cwd)?;
-        let expected = id(&directory.metadata()?);
-        require(
-            checked_private_root(cwd)? == expected,
-            "worker root changed",
-        )?;
+        let expected = pinned_directory(cwd, &directory, "worker root changed")?;
         gate.check()?;
         let address = SocketAddr::from_abstract_name(prepared.unit.as_bytes())?;
         let listener = UnixListener::bind_addr(&address)?;
@@ -1123,22 +1163,17 @@ impl Supervisor {
         )?;
         let (channel, invocation) = accept_gate(&listener, self.control_timeout)?;
         let active = self.observe(prepared, channel)?;
-        require(
-            active.identity.invocation.as_bytes() == invocation,
-            "gate invocation differs",
-        )?;
+        active.identity.check_invocation(&invocation)?;
         dispatch(
             active,
             approval,
             |active| {
-                let process = PathBuf::from(format!("/proc/{}", active.identity.main_pid));
                 gate.check()?;
-                require(
-                    id(&fs::metadata(process.join("exe"))?) == id(&gate.pin.metadata()?)
-                        && id(&fs::metadata(process.join("cwd"))?) == expected
-                        && checked_private_root(cwd)? == expected,
-                    "worker gate executable or root changed",
-                )?;
+                let reason = "worker gate executable or root changed";
+                active
+                    .identity
+                    .check_process(id(&gate.pin.metadata()?), expected, reason)?;
+                require(checked_private_root(cwd)? == expected, reason)?;
                 self.verify_active(active)
             },
             build,
@@ -1288,10 +1323,7 @@ impl Supervisor {
             "stale worker invocation or leaf",
         )?;
         verify_membership(identity)?;
-        require(
-            affinity(&identity.main_pid.to_string())? == prepared.affinity,
-            "worker gate CPU affinity differs",
-        )?;
+        identity.check_affinity(prepared)?;
         self.check_limits(prepared, &pin)
     }
     fn seal_build(
@@ -1355,13 +1387,9 @@ impl Supervisor {
         };
         let confirm = |pin: &File| {
             seal.check_binding(bound)?;
-            let process = PathBuf::from(format!("/proc/{}", bound.main_pid));
-            require(
-                id(&fs::metadata(process.join("exe"))?) == seal.gate.inode
-                    && id(&fs::metadata(process.join("cwd"))?) == seal.directory
-                    && self.seal_build(&prepared, gate, build)? == *seal,
-                "recovered gate or root differs",
-            )?;
+            let reason = "recovered gate or root differs";
+            bound.check_process(seal.gate.inode, seal.directory, reason)?;
+            require(self.seal_build(&prepared, gate, build)? == *seal, reason)?;
             self.verify_leaf(&prepared, bound, pin)
         };
         let pin = recovery_pin(

@@ -1499,3 +1499,159 @@ fn retained_binding_rejects_non_unicode_store_without_ledger_change() -> Result<
     assert_eq!(fs::read(ledger)?, before);
     Ok(())
 }
+
+#[test]
+fn quota_sampler_rejects_overlapping_job_roots() -> Result<()> {
+    let f = Fixture::new()?;
+    // The sample must reject the duplicate inode even if the caller passed
+    // a quota selector. No cgroup or enforced volume is being claimed.
+    let error = StorageGrant::Quota(1 << 20)
+        .watch(&f.profiles, &f.profiles, 1 << 20)
+        .err()
+        .context("duplicate profile path accepted")?;
+    assert_eq!(error.to_string(), "overlapping or changed volume roots");
+    Ok(())
+}
+
+#[test]
+fn reserved_rust_target_reports_a_nonzero_exit_after_valid_discovery() -> Result<()> {
+    use crate::build_jobs::{compiler_features as feature, AdmissionMode, Input};
+    let f = Fixture::new()?;
+    let mut p = f.project("rust-failure")?;
+    let source = b"smoke";
+    let manifest = p.root.join("compiler.snapshot");
+    fs::write(&manifest, source)?;
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o400))?;
+    let executable = f.root.0.join("unit");
+    // Match the exact adapter argv, report an inventory, then return a
+    // nonzero exit. Never present these bytes as a passing Rust test.
+    fs::write(
+        &executable,
+        br#"#!/bin/sh
+set -eu
+case "$*" in
+    "--list --format pretty") printf 'smoke: test\n\n1 test, 0 benchmarks\n' ;;
+    "--show-output --format pretty --exact smoke --test-threads=1 --color never")
+        printf 'failed leaf\n' >&2
+        exit 7 ;;
+    *) exit 8 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o500))?;
+    let build: [u8; 32] = Sha256::digest(fs::read(&executable)?).into();
+    let candidate = feature::Identity {
+        snapshot: Sha256::digest(source).into(),
+        build,
+        toolchain: Sha256::digest(fs::read(&p.compiler)?).into(),
+        adapter: feature::rust_adapter_id(),
+    };
+    let id = feature::ProfileId {
+        name: "unit".into(),
+        version: 1,
+    };
+    let profile = feature::Profile {
+        id: id.clone(),
+        cases: vec![feature::Case {
+            phase: feature::Phase::Rust,
+            target: "unit".into(),
+            name: "smoke".into(),
+        }],
+        artifacts: vec![feature::ArtifactId {
+            phase: feature::Phase::Rust,
+            kind: feature::ArtifactKind::Report,
+            name: "stdout".into(),
+        }],
+    };
+    let registry =
+        Arc::new(feature::Registry::new(p.id.clone(), candidate, vec![profile]).unwrap());
+    let artifact = feature::RustArtifact {
+        target: "unit".into(),
+        sha256: build,
+        inventory: vec!["smoke".into()],
+    };
+    let target = Arc::new(feature::RustTarget::register(
+        &p, registry, artifact, executable,
+    )?);
+    let allowed = rustix::thread::sched_getaffinity(None)?;
+    let cpu = (0..rustix::thread::CpuSet::MAX_CPU)
+        .find(|&n| allowed.is_set(n))
+        .context("test CPU")? as u32;
+    let available = admission::Available {
+        cpus: cpus(&[cpu]),
+        memory: 64 << 20,
+        disk: 1 << 20,
+        tasks: 5,
+    };
+    let pool = admission::Pool::initialize_new(
+        &f.root.0.join("rust-pool"),
+        admission::Budget {
+            cpus: available.cpus.clone(),
+            memory: available.memory,
+            disk: available.disk,
+            tasks: 5,
+            jobs: 1,
+        },
+    )?;
+    let policy = Policy::new(
+        pool,
+        available.cpus.clone(),
+        available.memory,
+        available.disk,
+        f.profiles.clone(),
+    )?
+    .tasks(5)
+    .enforce()?;
+    let identity = p.submit_inner(
+        Recipe::Test,
+        Input::Rust(target, &id),
+        None,
+        Some((&policy, AdmissionMode::Queue(1))),
+        crate::build_jobs::tests::check_submission_reply,
+    )?;
+    p.advance_pending(&available)?;
+    let receipt = p.result(&identity.job)?;
+    assert_eq!(receipt.status, Status::Failed);
+    assert_eq!(receipt.exit_code, Some(7));
+    assert!(receipt.error.is_none());
+    let listed = p.list(&identity.job)?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "stderr");
+    listed[0].verify_bytes(b"failed leaf\n")?;
+    assert!(p.reservations.is_empty());
+    Ok(())
+}
+
+#[test]
+fn invalid_service_rejects_mismatched_budget_and_binding_before_affinity_change() -> Result<()> {
+    let f = Fixture::new()?;
+    let unit = ServiceUnit::invalidated_for_test(&f.root.0, f.pool.disk_budget() + 1)?;
+    let error = f
+        .policy(0)?
+        .service_unit(unit)
+        .err()
+        .context("accepted wrong aggregate")?;
+    assert_eq!(
+        error.to_string(),
+        "cooperative disk grant differs from ledger"
+    );
+    let unit = ServiceUnit::invalidated_for_test(&f.root.0, f.pool.disk_budget())?;
+    let placement = Placement {
+        audit_dir: pin_path(&f.profiles)?,
+        cpus: BTreeSet::new(),
+        limit: super::super::execute::Resources {
+            memory: 1,
+            disk: 1,
+            tasks: 1,
+            service_unit: Some(Arc::new(unit)),
+        },
+    };
+    let before = rustix::thread::sched_getaffinity(None)?;
+    let error = placement.bind(&f.root.0, &f.profiles).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "expected an exact worker unit below the host cgroup root"
+    );
+    assert!(rustix::thread::sched_getaffinity(None)? == before);
+    Ok(())
+}

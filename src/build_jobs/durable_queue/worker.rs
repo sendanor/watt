@@ -393,23 +393,9 @@ impl Approval<'_, '_> {
             queued_for: Some(waited),
             elapsed,
         };
-        let mut journal = self.queue.journal()?;
-        let bytes = cancelled_envelope(
-            &receipt,
-            retired.identity(),
-            journal.stopped_worker(id, retired)?,
-        )?;
-        let publication = journal.prepare_cancelled_stop(id, retired, bytes)?;
-        let retention = admission::Retention {
-            root: policy.retained_root()?,
-            owner: journal.binding(),
-            previous: journal.retained_bytes()?,
-            additional: 0,
-        };
-        reservation.publish_worker(retired, retention, || {
-            journal.publish_retired(publication, || check().map_err(io::Error::other))
-        })?;
-        Ok(receipt)
+        self.queue
+            .journal()?
+            .commit_cancelled_worker(receipt, retired, policy, reservation, &check)
     }
 
     fn verify_leaf(&mut self, leaf: &LeafIdentity) -> Result<()> {
@@ -421,6 +407,46 @@ impl Approval<'_, '_> {
             "supervisor leaf differs from durable identity"
         );
         self.check()
+    }
+}
+
+impl journal::Journal {
+    pub(in crate::build_jobs) fn plan_source_build(
+        &mut self,
+        identity: &Identity,
+        seal: &manager::PreparedSeal,
+    ) -> Result<()> {
+        self.plan_worker(&identity.job, seal, serde_json::to_vec(identity)?)?;
+        Ok(())
+    }
+
+    // The journal guard covers the stopped evidence and the ledger transaction.
+    // Recheck authority under both locks after staging, before publication.
+    pub(in crate::build_jobs) fn commit_cancelled_worker(
+        &mut self,
+        receipt: Receipt,
+        retired: &manager::Retired,
+        policy: &reserved::Policy,
+        reservation: &reserved::Reservation,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Receipt> {
+        let id = &receipt.identity.job;
+        let bytes = cancelled_envelope(
+            &receipt,
+            retired.identity(),
+            self.stopped_worker(id, retired)?,
+        )?;
+        let publication = self.prepare_cancelled_stop(id, retired, bytes)?;
+        let retention = admission::Retention {
+            root: policy.retained_root()?,
+            owner: self.binding(),
+            previous: self.retained_bytes()?,
+            additional: 0,
+        };
+        reservation.publish_worker(retired, retention, || {
+            self.publish_retired(publication, || check().map_err(io::Error::other))
+        })?;
+        Ok(receipt)
     }
 }
 
@@ -441,11 +467,9 @@ impl manager::Authorization for Approval<'_, '_> {
                     && seal.limits == prepared.limits(),
                 "prepared worker seal differs"
             );
-            self.queue.journal()?.plan_worker(
-                &self.identity.job,
-                seal,
-                serde_json::to_vec(self.identity)?,
-            )?;
+            self.queue
+                .journal()?
+                .plan_source_build(self.identity, seal)?;
             self.check()
         };
         start().map_err(io::Error::other)

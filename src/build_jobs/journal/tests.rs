@@ -346,7 +346,13 @@ fn failed_directory_sync_after_rename_is_not_a_prewrite_refusal() -> Result<()> 
 
 #[test]
 fn staged_drift_leaves_prior_journal_and_evidence_intact() -> Result<()> {
-    for fault in ["bytes", "length", "mode", "inode"] {
+    enum Drift {
+        Bytes,
+        Length,
+        Mode,
+        Inode,
+    }
+    for fault in [Drift::Bytes, Drift::Length, Drift::Mode, Drift::Inode] {
         let scratch = Scratch::new()?;
         let mut journal = Journal::initialize(&scratch.0, B, LIMIT)?;
         let prior = fs::read(scratch.0.join(STATE))?;
@@ -358,19 +364,18 @@ fn staged_drift_leaves_prior_journal_and_evidence_intact() -> Result<()> {
                 file.sync_all()?;
                 assert!(file.metadata()?.is_file());
                 match fault {
-                    "bytes" => {
+                    Drift::Bytes => {
                         let mut data = fs::read(&staged)?;
                         data[0] ^= 1;
                         fs::write(&staged, data)?;
                     }
-                    "length" => file.set_len(1)?,
-                    "mode" => file.set_permissions(fs::Permissions::from_mode(0o400))?,
-                    "inode" => {
+                    Drift::Length => file.set_len(1)?,
+                    Drift::Mode => file.set_permissions(fs::Permissions::from_mode(0o400))?,
+                    Drift::Inode => {
                         let substitute = scratch.0.join("substitute");
                         fs::copy(&staged, &substitute)?;
                         fs::rename(substitute, &staged)?;
                     }
-                    _ => unreachable!(),
                 }
                 Ok(())
             })
@@ -629,6 +634,12 @@ fn active_cancellation_reopens_without_products_only_after_verified_retirement(
 }
 
 #[test]
+fn cancelled_worker_publication_rechecks_authority_before_ledger_release() -> anyhow::Result<()> {
+    restore_worker_case(WorkerCase::PublishCancellation)?;
+    restore_worker_case(WorkerCase::LateProfile)
+}
+
+#[test]
 fn archived_worker_loss_releases_once_without_replay_or_products() -> anyhow::Result<()> {
     restore_worker_case(WorkerCase::Lost)
 }
@@ -667,6 +678,8 @@ fn supervised_dispatch_requires_the_recoverable_private_compiler() -> anyhow::Re
 #[derive(Clone, Copy, PartialEq)]
 enum WorkerCase {
     PendingCancel,
+    PublishCancellation,
+    LateProfile,
     CompilerMode,
     Complete,
     Cancelled,
@@ -858,6 +871,143 @@ fn restore_worker_case(case: WorkerCase) -> anyhow::Result<()> {
         limits: project.limits,
         host_limits: project.host_limits.clone(),
     };
+    if matches!(
+        case,
+        WorkerCase::PublishCancellation | WorkerCase::LateProfile
+    ) {
+        use std::sync::atomic::AtomicBool;
+
+        let mut reservation = policy.prepare(
+            &project,
+            "saved",
+            crate::build_jobs::Scratch(make("storage/saved")?),
+            false,
+            None,
+        )?;
+        let input = serde_json::to_vec(&identity)?;
+        let binding = JobBinding {
+            generation: identity.generation,
+            submission: Sha256::new_with_prefix(b"watt-build-submission-v1\0")
+                .chain_update(&input)
+                .finalize()
+                .into(),
+            ticket: reservation.journal_ticket()?,
+        };
+        journal.queue("saved", binding)?;
+        assert!(reservation.start_recorded(
+            &admission::Available {
+                cpus: [cpu].into_iter().collect(),
+                tasks: 4,
+                disk: 2 << 20,
+                memory: 100,
+            },
+            || journal.admitting("saved", binding, input)
+        )?);
+        reservation.before_spawn();
+        let leaf = LeafIdentity {
+            binding,
+            plan: Some([5; 32]),
+            unit: "fixture.service".into(),
+            invocation: "a".repeat(32),
+            cgroup: "/sys/fs/cgroup/fixture.service".into(),
+            device: 1,
+            inode: 2,
+            mount: 3,
+            gate_mount: 4,
+            main_pid: 4,
+        };
+        let plan = PreparedSeal::fixture(binding, leaf.unit.clone(), [5; 32]);
+        journal.plan_source_build(&identity, &plan)?;
+        let planned = fs::read(journal_root.join(STATE))?;
+        assert_eq!(
+            journal
+                .plan_source_build(&identity, &plan)
+                .unwrap_err()
+                .to_string(),
+            "different admission or generation already planned"
+        );
+        assert_eq!(fs::read(journal_root.join(STATE))?, planned);
+        journal.bind_worker("saved", &leaf)?;
+        let elapsed = Duration::from_millis(20);
+        let retired = Retired::fixture(leaf, elapsed);
+        let token = AtomicBool::new(true);
+        let interrupted = Err(BuildCapture::check_cancelled(&token).unwrap_err());
+        assert!(journal.mark_after_capture("saved", &retired, &interrupted, &token)?);
+        let ledger = scratch.0.join("ledger/ledger");
+        let before = fs::read(&ledger)?;
+        let stopped = fs::read(journal_root.join(STATE))?;
+        let mut cancelled = Receipt {
+            identity,
+            status: Status::Cancelled,
+            exit_code: None,
+            error: None,
+            queued_for: Some(Duration::ZERO),
+            elapsed: elapsed - Duration::from_nanos(1),
+        };
+        let check = || -> anyhow::Result<()> {
+            anyhow::ensure!(
+                fs::read_dir(&reservation.profiles)?.next().is_none(),
+                "unexpected profile at cancellation"
+            );
+            Ok(())
+        };
+        // A receipt cannot finish before its own verified retirement.
+        assert_eq!(
+            journal
+                .commit_cancelled_worker(cancelled.clone(), &retired, &policy, &reservation, &check)
+                .unwrap_err()
+                .to_string(),
+            "invalid cancelled generation"
+        );
+        assert_eq!(fs::read(&ledger)?, before);
+        assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
+        assert!(!journal_root.join(STAGED).try_exists()?);
+        reservation.check_worker(binding.ticket)?;
+        cancelled.elapsed = elapsed;
+        check()?;
+        let extra = reservation.profiles.join("late.profraw");
+        if case == WorkerCase::LateProfile {
+            fs::write(&extra, b"unexpected")?;
+        }
+        let result = journal.commit_cancelled_worker(
+            cancelled.clone(),
+            &retired,
+            &policy,
+            &reservation,
+            &check,
+        );
+        if case == WorkerCase::LateProfile {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "unexpected profile at cancellation"
+            );
+            assert_eq!(fs::read(&ledger)?, before);
+            assert_eq!(fs::read(journal_root.join(STATE))?, stopped);
+            assert!(journal_root.join(STAGED).is_file());
+            assert!(journal.records().is_err());
+            assert_eq!(fs::read(extra)?, b"unexpected");
+            reservation.check_worker(binding.ticket)?;
+            return Ok(());
+        }
+        assert_eq!(
+            serde_json::to_vec(&result?)?,
+            serde_json::to_vec(&cancelled)?
+        );
+        reservation.worker_published()?;
+        assert_ne!(fs::read(&ledger)?, before);
+        assert!(!reservation.profiles.try_exists()?);
+        drop(reservation);
+        drop(journal);
+        let mut reader = new_project()?;
+        reader.attach_durable_queue(&policy, Journal::open(&journal_root, epoch, LIMIT)?)?;
+        reader.restore_durable_history(&policy)?;
+        assert_eq!(
+            serde_json::to_vec(reader.result("saved")?)?,
+            serde_json::to_vec(&cancelled)?
+        );
+        assert!(reader.list("saved")?.is_empty());
+        return Ok(());
+    }
     let claim = admission::Claim::isolated(
         [cpu].into_iter().collect(),
         50,

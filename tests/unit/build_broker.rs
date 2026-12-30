@@ -228,6 +228,25 @@ fn broker_limits_registration_and_keeps_project_authorization_across_clients() -
 }
 
 #[test]
+fn revocation_survives_a_detached_project() -> Result<()> {
+    let (_root, project) = fixture("work")?;
+    let mut broker = Broker::new(1, 1)?;
+    broker.register(project)?;
+    let owner = broker.authorize("work", READER)?;
+    let marker = broker.binding(&owner)?;
+    // Model teardown in the opposite order. The session must stay revoked
+    // even if the same project is subsequently attached again.
+    let project = broker.projects.remove("work").unwrap();
+    broker.revoke(&owner)?;
+    assert!(!broker.live_binding(&owner, &marker)?);
+    broker.register(project)?;
+    assert!(broker.binding(&owner).is_err());
+    let next = broker.authorize("work", READER)?;
+    assert!(broker.live_binding(&next, &broker.binding(&next)?)?);
+    Ok(())
+}
+
+#[test]
 fn broker_polls_without_joining_running_job() -> Result<()> {
     let (_cleanup, p) = fixture("project")?;
     let id = "running";
@@ -1964,6 +1983,27 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
         assert_eq!(error.to_string(), "Rust worker submission changed");
         assert_eq!(fs::read_dir(&reservation.profiles)?.count(), 0);
     }
+    if profiled {
+        // The output budget is an input to the plan. Refuse an exhausted
+        // budget before creating any slots. Restore the exact admission
+        // limit before constructing the real plan and launching the worker.
+        let project = broker.projects.get_mut("rust").unwrap();
+        let bound = project.pending.as_ref().unwrap().rust.as_ref().unwrap();
+        let identity = &project.jobs[&job].receipt.identity;
+        let reservation = project.reservations.get_mut(&job).unwrap();
+        let placement = reservation.resources.as_mut().unwrap();
+        let original = std::mem::take(&mut placement.limit.disk);
+        let refused = bound.profiles(identity, &reservation.profiles, placement);
+        placement.limit.disk = original;
+        assert_eq!(
+            refused.err().unwrap().to_string(),
+            "invalid coverage job identity or byte budget"
+        );
+        assert!(bound
+            .profiles(identity, &reservation.profiles, placement)?
+            .is_some());
+        assert_eq!(fs::read_dir(&reservation.profiles)?.count(), 0);
+    }
     let list = |job: &str| Request::List { job: job.into() };
     assert!(broker.dispatch(&reader, list(&job)).is_err());
     maintenance_tick(&mut broker, Some(&available))?;
@@ -2106,6 +2146,63 @@ fn reserved_rust_feature(profiled: bool) -> Result<()> {
         }
     ));
     assert!(broker.dispatch(&reader, get(&cancelled)).is_err());
+    // A changed manifest *after* the admission transaction must still
+    // prevent the inventory child from running. Drop the write bit again
+    // only after the worker finishes, before retiring its lease.
+    let late = broker.submit_rust_feature(&session, &profile, &policy)?.job;
+    {
+        let project = broker.projects.get_mut("rust").unwrap();
+        assert!(project
+            .reservations
+            .get_mut(&late)
+            .unwrap()
+            .start_now(&available)?);
+        let pending = project.pending.take().unwrap();
+        fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o600))?;
+        project.launch_admitted(late.clone(), pending)?;
+        project.jobs.get_mut(&late).unwrap().finish(false);
+        fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o400))?;
+        let failed = project.result(&late)?;
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("expected private, single-link sealed input")
+        );
+        assert!(failed.exit_code.is_none());
+        assert!(project.list(&late)?.is_empty());
+        assert!(project.reservations.is_empty());
+    }
+    // A disposable launcher can lose its reserved CPU after approval.
+    // Narrow only that thread and only within its actual inherited set.
+    use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
+    let inherited = sched_getaffinity(None)?;
+    if let Some(other) = (0..CpuSet::MAX_CPU)
+        .find(|&cpu| inherited.is_set(cpu) && !available.cpus.contains(&(cpu as u32)))
+    {
+        let lost = broker.submit_rust_feature(&session, &profile, &policy)?.job;
+        let project = broker.projects.get_mut("rust").unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<()> {
+                    let mut narrowed = CpuSet::new();
+                    narrowed.set(other);
+                    sched_setaffinity(None, &narrowed)?;
+                    project.advance_pending(&available)?;
+                    Ok(())
+                })
+                .join()
+                .unwrap()
+        })?;
+        let failed = project.result(&lost)?;
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(failed.error.as_deref(), Some("worker CPU grant changed"));
+        assert!(failed.exit_code.is_none());
+        assert!(project.list(&lost)?.is_empty());
+        assert!(project.reservations.is_empty());
+        assert!(sched_getaffinity(None)? == inherited);
+    } else {
+        eprintln!("CPU withdrawal control requires two inherited CPUs");
+    }
     let stale = broker.submit_rust_feature(&session, &profile, &policy)?.job;
     fs::rename(&snapshot, snapshot.with_extension("prior"))?;
     fs::write(&snapshot, source)?;

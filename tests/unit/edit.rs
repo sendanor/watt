@@ -41,3 +41,57 @@ fn text_branch_hints_cannot_follow_an_edit_to_binary_notation() -> Result<()> {
     assert_eq!(error.span().offset(), text.find("(@metadata").unwrap());
     Ok(())
 }
+
+#[test]
+fn interleave_review_and_scheduler_respect_stack_and_window_boundaries() -> Result<()> {
+    use crate::compiler::interleave::{apply_validated, Policy};
+    use crate::source::tools::{hints, Tree};
+
+    // Anonymous bindings keep offset-bearing custom sections out of the input.
+    let module = |body: &str| {
+        format!(
+            "(module (func (result i32) i32.const 42)
+            (func (local v128 v128 v128) {body}))"
+        )
+    };
+    let encode = |text: &str| -> Result<Vec<u8>> {
+        let bytes = wat::parse_str(text)?;
+        compiler::validate_for_build(&bytes)?;
+        Ok(bytes)
+    };
+    let first = "(local.set 0 (v128.not (i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 (local.get 0) (local.get 0))))";
+    let x = "(local.set 0 (v128.not (local.get 0)))";
+    let y = "(local.set 1 (v128.not (local.get 1)))";
+    let z = "(local.set 2 (v128.not (local.get 2)))";
+    let body = format!("{first}{}{}{}", x.repeat(5), y.repeat(6), z.repeat(6));
+    let text = module(&body);
+    let original = encode(&text)?;
+    let ordered = module(&format!("{first}{y}{z}{}", format!("{x}{y}{z}").repeat(5)));
+    let expected = encode(&ordered)?;
+    assert_ne!(original, expected);
+    assert_eq!(apply_validated(original.clone(), &Policy::Off)?, original);
+    assert_eq!(apply_validated(original, &Policy::Auto)?, expected);
+    let review = hints::review(&Tree::parse(&text)?, "chains.wat", false)?;
+    assert_eq!(review.hints.len(), 1);
+    let hint = &review.hints[0];
+    assert_eq!(hint.code, "SIMD_INTERLEAVE");
+    assert_eq!(&text[hint.span.start..hint.span.end], body);
+
+    // The full stack is valid, but the first not borrows across a barrier.
+    // The remaining 17 assignments cannot qualify on their own.
+    let split = text.replacen(first, "local.get 0 nop v128.not local.set 0 ", 1);
+    let original = encode(&split)?;
+    assert_eq!(apply_validated(original.clone(), &Policy::Auto)?, original);
+    assert!(hints::review(&Tree::parse(&split)?, "split.wat", false)?
+        .hints
+        .is_empty());
+
+    // Assignment 257 cannot fill the third slot of the first wave.
+    let full = module(&format!("{}{}{z}", x.repeat(128), y.repeat(128)));
+    let bounded = module(&format!("{}{z}", format!("{x}{y}").repeat(128)));
+    assert_eq!(
+        apply_validated(encode(&full)?, &Policy::Width(3))?,
+        encode(&bounded)?
+    );
+    Ok(())
+}

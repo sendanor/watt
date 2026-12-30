@@ -449,3 +449,112 @@ pub(super) fn review(tree: &Tree<'_>, file: &str, extra: bool) -> Result<SimdRev
     }
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCALS: &str = "(local $x v128) (local $y v128) (local $z v128)";
+
+    fn window() -> String {
+        ["$x", "$y", "$z"]
+            .map(|id| format!("(local.set {id} (v128.not (local.get {id})))\n").repeat(6))
+            .concat()
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn recognized_operands_preserve_the_next_nested_window() -> Result<()> {
+        use std::fmt::Write;
+        let mut ops = String::new();
+        for ty in ["i32", "i64"] {
+            for op in [
+                "add", "sub", "mul", "and", "or", "xor", "shl", "shr_u", "shr_s", "rotl", "rotr",
+            ] {
+                writeln!(ops, "{ty}.const 7 {ty}.const 2 {ty}.{op} drop")?;
+            }
+        }
+        for op in ["v128.and", "v128.or", "i32x4.add", "i32x4.sub", "i32x4.mul"] {
+            writeln!(ops, "local.get 0 i32.const 1 i32x4.splat {op} drop")?;
+        }
+        for op in ["shl", "shr_u", "shr_s"] {
+            writeln!(ops, "local.get 0 i32.const 1 i32x4.{op} drop")?;
+        }
+        let lanes = "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15";
+        let window = window();
+        let text = format!(
+            "(module (func {LOCALS} {ops}
+            v128.const i8x16 {lanes} v128.const i16x8 0 1 2 3 4 5 6 7
+            i8x16.shuffle {lanes} drop
+            (block (loop nop {window}))))"
+        );
+        let report = review(&Tree::parse(&text)?, "ops.wat", false)?;
+        assert_eq!(report.hints.len(), 1);
+        let hint = &report.hints[0];
+        assert_eq!(hint.code, INTERLEAVE);
+        assert_eq!(&text[hint.span.start..hint.span.end], window);
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_function_retracts_only_its_own_suggestions() -> Result<()> {
+        let window = window();
+        let text = format!(
+            "(module (type $T (func))
+            (func {LOCALS} {window})
+            (func (type $T) {LOCALS} {window})
+            (func {LOCALS} (local f32) {window})
+            (func {LOCALS} {window} nop (block (loop nop)) i32.const 1 (drop (i32.const 2)) drop)
+            (func {LOCALS} {window} nop (drop (local.get 0) (local.set 0 (local.get 0))))
+            (func {LOCALS} {window} nop f32.const 0 drop))"
+        );
+        let report = review(&Tree::parse(&text)?, "mixed.wat", false)?;
+        assert_eq!(report.hints.len(), 1);
+        assert_eq!(report.hints[0].span.start, text.find(&window).unwrap());
+        // A checked CLI would reject this lane spelling before review.
+        let bad = Tree::parse("(module (func (drop (v128.const i3x9 0))))")?;
+        assert!(review(&bad, "bad.wat", false)?.hints.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn interleave_directives_bind_once_and_keep_visible_windows_in_order() -> Result<()> {
+        let window = window();
+        let text = format!(
+            "(module (func {LOCALS}
+            ;; @lint-ignore SIMD_INTERLEAVE: first
+            ;; @lint-ignore SIMD_INTERLEAVE: second
+            {window} nop
+            ;; @lint-ignore SIMD_INTERLEAVE: stale
+            nop {window} nop
+            ;; @lint-ignore SIMD_INTERLEAVE: measured
+            {window}))"
+        );
+        let starts: Vec<_> = text.match_indices(&window).map(|(i, _)| i).collect();
+        assert_eq!(starts.len(), 3);
+        let report = review(&Tree::parse(&text)?, "rules.wat", true)?;
+        assert_eq!(report.hints.len(), 2);
+        for (hint, &start) in report.hints.iter().zip(&starts) {
+            assert_eq!(hint.code, INTERLEAVE);
+            assert_eq!(hint.file, "rules.wat");
+            assert_eq!(
+                (hint.span.start, hint.span.end),
+                (start, start + window.len())
+            );
+        }
+        let rows = &report.lint_ignores;
+        assert_eq!(
+            rows.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(),
+            ["duplicate", "duplicate", "unmatched", "suppressed"]
+        );
+        assert!(rows[..3].iter().all(|row| row.target.is_none()));
+        assert_eq!(rows[3].reason, "measured");
+        let target = rows[3].target.as_ref().unwrap();
+        assert_eq!(
+            (target.start, target.end),
+            (starts[2], starts[2] + window.len())
+        );
+        Ok(())
+    }
+}
