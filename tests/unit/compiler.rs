@@ -574,6 +574,11 @@ fn table64_rejection_preserves_message_and_binary_location() -> Result<()> {
         let (_, expected) = memory_widths(&bytes)?;
         let expected = expected.context("expected table64 declaration offset")?;
         validate_for_build(&bytes)?;
+        let denied = validate(&bytes).unwrap_err();
+        assert_eq!(
+            denied.downcast_ref::<crate::host::Rejection>().unwrap().0,
+            "WebAssembly table64 is not supported by the Wasmtime runtime"
+        );
         let error = validate_with_profile(&bytes, ExecutionProfile::Memory64).unwrap_err();
         let validator = error
             .downcast_ref::<ValidationError>()
