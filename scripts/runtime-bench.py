@@ -1,5 +1,4 @@
 """Compare release hosts on the same development disk. Write raw samples to stdout."""
-# TODO WATT-167: verify the shared benchmark corpus and case identities before comparing consumers.
 import csv
 from pathlib import Path
 import statistics
