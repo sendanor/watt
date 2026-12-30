@@ -29,6 +29,13 @@ fn file_reserve(length: u64) -> Result<u64> {
         .context("retained product reservation overflow")
 }
 
+// Logical staging size is independent of the physical reservation.
+pub(super) fn add_payload_bytes(total: u64, length: u64) -> Result<u64> {
+    total
+        .checked_add(length)
+        .context("retained product size overflow")
+}
+
 pub(super) fn reservation<'a>(items: impl IntoIterator<Item = &'a Artifact>) -> Result<u64> {
     items.into_iter().try_fold(UNIT, |sum, item| {
         sum.checked_add(file_reserve(item.length)?)
@@ -388,6 +395,12 @@ mod tests {
         assert_eq!(file_reserve(4096)?, 8192);
         assert_eq!(file_reserve(4097)?, 12_288);
         assert!(file_reserve(u64::MAX).is_err());
+        let max = add_payload_bytes(u64::MAX - 334, diagnostic.info().length)?;
+        assert_eq!(max, u64::MAX);
+        assert_eq!(
+            add_payload_bytes(max, 1).unwrap_err().to_string(),
+            "retained product size overflow"
+        );
         let mut huge = diagnostic.info().clone();
         huge.length = u64::MAX - 8191;
         assert!(reservation([&huge]).is_err());

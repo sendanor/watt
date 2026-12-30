@@ -860,6 +860,7 @@ fn direct_service_refuses_cooperative_and_unverifiable_capacity() -> Result<()> 
     fs::write(&compiler, b"sealed")?;
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o500))?;
     value["compiler_sha256"] = json!(digest(&compiler)?);
+    let live = value.clone();
     let parent = &root.0;
     value["admission"]["host"]["cgroup_root"] = json!(parent);
     fs::DirBuilder::new()
@@ -902,6 +903,30 @@ fn direct_service_refuses_cooperative_and_unverifiable_capacity() -> Result<()> 
         "build supervisor disconnected at startup"
     );
     assert_eq!(decline(&value, false)?, "check build host admission");
+
+    // With a readable host hierarchy the live pipe reaches the listener,
+    // which must refuse a second owner before binding the socket. Hosts
+    // hiding cgroup ancestors must instead refuse the initial observation.
+    {
+        let config: Config = serde_json::from_value(live.clone())?;
+        let (_, budget) = config.admission.policy(&config.profiles)?;
+        let held = claim_scratch(&config.scratch)?;
+        let ledger = config.admission.ledger.join("ledger");
+        let before = fs::read(&ledger)?;
+        let expected = if config
+            .admission
+            .host
+            .available(&budget, &config.scratch)
+            .is_ok()
+        {
+            "claim private build scratch"
+        } else {
+            "check build host admission"
+        };
+        assert_eq!(decline(&live, false)?, expected);
+        check_empty(&held, &config.scratch)?;
+        assert_eq!(fs::read(ledger)?, before);
+    }
 
     // Model loss of the host counters after startup. A socket client can
     // submit and query a real queued job, but no sample can authorize GO.

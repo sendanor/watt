@@ -431,7 +431,7 @@ impl Endpoint {
                                 return Ok(reply);
                             }
                         }
-                        broker.dispatch_checked(session, request, |reply| {
+                        broker.dispatch_checked(session, request, &|reply| {
                             encode(Some(reply), None, limit).map(drop)
                         })
                     }

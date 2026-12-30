@@ -443,10 +443,9 @@ impl journal::Journal {
             previous: self.retained_bytes()?,
             additional: 0,
         };
-        reservation.publish_worker(retired, retention, || {
+        reservation.publish_worker(retired, retention, receipt, |_| {
             self.publish_retired(publication, || check().map_err(io::Error::other))
-        })?;
-        Ok(receipt)
+        })
     }
 }
 
@@ -541,6 +540,23 @@ impl DurableQueue {
             }
         }
         Ok(result?)
+    }
+}
+
+impl crate::build_jobs::PendingAdmission {
+    // Bind the later grant recheck to the snapshot actually staged. A failed
+    // write or cancellation cannot authorize dispatch or settle the lease.
+    pub(in crate::build_jobs) fn stage_source(
+        &self,
+        watch: &manager::VolumeWatch,
+        work: &Path,
+        budget: u64,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<&snapshot::Snapshot> {
+        watch.observe()?;
+        materialize(work, &self.snapshot, budget, deadline, cancelled)?;
+        Ok(&self.snapshot)
     }
 }
 
@@ -824,17 +840,11 @@ impl Project {
         let deadline = start
             .checked_add(self.limits.time)
             .context("invalid build deadline")?;
-        watch.observe()?;
-        materialize(
-            &work,
-            &pending.snapshot,
-            self.limits.input_bytes.min(owner.policy.disk_bytes()),
-            deadline,
-            owner.cancelled,
-        )?;
+        let budget = self.limits.input_bytes.min(owner.policy.disk_bytes());
+        let cancelled = owner.cancelled;
+        let source = pending.stage_source(&watch, &work, budget, deadline, cancelled)?;
         let supervisor = owner.supervisor;
         let gate = owner.gate;
-        let cancelled = owner.cancelled;
         let capture = manager::BuildCapture {
             worker: owner.worker,
             entry: Path::new(entry),
@@ -855,7 +865,7 @@ impl Project {
             binding,
             work: &work,
             deadline,
-            source: &pending.snapshot,
+            source,
             watch,
         };
         let mut active =
@@ -920,11 +930,8 @@ impl Project {
         DirBuilder::new().mode(0o700).create(&root)?;
         let directory = root_identity(&root)?;
         approval.watch = approval.watch.with_products(&root)?;
-        let additional = data.iter().try_fold(0u64, |total, (_, bytes)| {
-            total
-                .checked_add(bytes.len() as u64)
-                .context("retained product size overflow")
-        })?;
+        let mut sizes = data.iter().map(|(_, bytes)| bytes.len() as u64);
+        let additional = sizes.try_fold(0, retained_products::add_payload_bytes)?;
         let reserved = retained_products::reservation(&manifest)?;
         approval.watch.reserve_products(additional, reserved)?;
         let sealed = retained_products::seal(&root, &receipt, &data, self.limits.output_bytes)?;
@@ -963,18 +970,20 @@ impl Project {
         // The journal may be durable while the ledger still charges this
         // ticket after a crash. Neither live nor restored readers can see
         // the result until the original ledger confirms retirement.
-        self.reservations
+        let lease = self
+            .reservations
             .get(id)
-            .context("missing generation lease")?
-            .publish_worker(&retired, retention, || {
-                approval.check_authority().map_err(io::Error::other)?;
-                journal.publish_retired(publication, || {
-                    sealed
-                        .verify_after_grant(&root, &receipt, charge, || approval.check_authority())
-                        .map_err(io::Error::other)?;
-                    approval.check_control().map_err(io::Error::other)
-                })
-            })?;
+            .context("missing generation lease")?;
+        let publish = |candidate: &Receipt| {
+            approval.check_authority().map_err(io::Error::other)?;
+            journal.publish_retired(publication, || {
+                sealed
+                    .verify_after_grant(&root, candidate, charge, || approval.check_authority())
+                    .map_err(io::Error::other)?;
+                approval.check_control().map_err(io::Error::other)
+            })
+        };
+        let receipt = lease.publish_worker(&retired, retention, receipt, publish)?;
         self.finish_supervised(id, receipt, sealed.into_products())
     }
 

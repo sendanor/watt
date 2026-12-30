@@ -818,19 +818,22 @@ impl Reservation {
         Ok(())
     }
 
+    // Keep ownership of the receipt until both the journal callback and
+    // ledger settlement succeed. A failed publication must not expose it.
     pub(super) fn publish_worker(
         &self,
         retired: &super::generation_supervisor::Retired,
         retention: admission::Retention<'_>,
-        publish: impl FnOnce() -> std::io::Result<()>,
-    ) -> Result<()> {
+        receipt: super::Receipt,
+        publish: impl FnOnce(&super::Receipt) -> std::io::Result<()>,
+    ) -> Result<super::Receipt> {
         let ticket = retired.identity().binding.ticket;
         self.active_worker()?
             .with_retention(ticket, &self.claim, Some(retention), || {
-                publish()?;
+                publish(&receipt)?;
                 Ok(true)
             })?;
-        Ok(())
+        Ok(receipt)
     }
 
     // A non-instrumented gate must leave its own empty directory only.

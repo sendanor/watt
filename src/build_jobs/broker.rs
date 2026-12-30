@@ -726,14 +726,14 @@ impl Broker {
     }
 
     pub fn dispatch(&mut self, session: &Session, request: Request) -> Result<Response> {
-        self.dispatch_checked(session, request, |_| Ok(()))
+        self.dispatch_checked(session, request, &|_| Ok(()))
     }
 
     pub(super) fn dispatch_checked(
         &mut self,
         session: &Session,
         request: Request,
-        check: impl Fn(&Response) -> Result<()>,
+        check: &dyn Fn(&Response) -> Result<()>,
     ) -> Result<Response> {
         let auth = self.authorization(session)?;
         let project_id = auth.project.clone();

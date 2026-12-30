@@ -1118,7 +1118,7 @@ fn broker_requires_a_separate_install_grant_and_never_replaces_output() -> Resul
     assert!(fs::read_dir(&out)?.next().is_none());
     // A reply that cannot fit the transport must leave the destination free.
     let install = |broker: &mut Broker, budget: usize| {
-        broker.dispatch_checked(&writer, request(), |reply| {
+        broker.dispatch_checked(&writer, request(), &|reply| {
             assert!(matches!(reply, Response::Pull {job,artifact,destination}
                 if job=="first" && artifact.length==8 && destination=="out.wasm"));
             let encoded = serde_json::to_vec(reply)?;
@@ -3018,6 +3018,11 @@ fn check_flight_cancellation(fault: Option<SettlementFault>) -> Result<()> {
 
 #[test]
 fn recorded_start_keeps_only_retryable_tickets_pending() -> Result<()> {
+    check_recorded_start(false)?;
+    check_recorded_start(true)
+}
+
+fn check_recorded_start(cancel_before_write: bool) -> Result<()> {
     use crate::build_jobs::{
         generation_supervisor::VolumeWatch,
         journal::{Budget, JobBinding, Journal},
@@ -3082,6 +3087,42 @@ fn recorded_start_keeps_only_retryable_tickets_pending() -> Result<()> {
     assert!(lease.never_started());
     assert_eq!(pending.as_ref().unwrap().id, identity.job);
     queue.check_queued(&identity, lease)?;
+
+    if cancel_before_write {
+        assert!(queue.start_recorded_build(
+            submission(),
+            binding,
+            lease,
+            pending,
+            &available,
+            &watch
+        )?);
+        lease.before_spawn();
+        let admitted = pending.take().unwrap();
+        let active = fs::read(&ledger)?;
+        let recorded = fs::read(root.join("journal"))?;
+        assert_ne!(active, ticket);
+        assert_ne!(recorded, before);
+        let budget = identity.limits.input_bytes.min(policy.disk_bytes());
+        let error = admitted
+            .stage_source(
+                &watch,
+                &scratch,
+                budget,
+                Instant::now() + identity.limits.time,
+                &AtomicBool::new(true),
+            )
+            .unwrap_err();
+        assert!(error.is::<execute::Cancelled>());
+        assert!(!scratch.join("input").try_exists()?);
+        lease.check_worker(binding.ticket)?;
+        assert!(lease.settle_now().is_err());
+        drop(project);
+        assert!(scratch.is_dir());
+        assert_eq!(fs::read(&ledger)?, active);
+        assert_eq!(fs::read(root.join("journal"))?, recorded);
+        return Ok(());
+    }
 
     // An unsettled journal after the ledger has accepted the claim must
     // retain the ticket. Even dropping the project cannot sweep its roots.
