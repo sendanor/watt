@@ -1095,11 +1095,15 @@ fn compiler_source_lines() -> Result<()> {
             Host::CompileTypedReference,
         )?;
     }
+    // These GC and relaxed SIMD cases are denied at the execution boundary.
+    // The guest must still emit valid modules for offline consumers.
+    for wat in include_str!("references/disabled.txt").lines() {
+        run(wat, &build, 0, Host::Normal).unwrap_or_else(|e| panic!("{wat}: {e:#}"));
+    }
     for wat in include_str!("references/invalid.txt")
         .lines()
         .chain(include_str!("typed-references/invalid.txt").lines())
         .chain(include_str!("typed-references/invalid-branches.txt").lines())
-        .chain(include_str!("references/disabled.txt").lines())
         .chain([
             // Exercise the named direct argument diagnostic, including
             // the expected and the actual non-null reference families.
