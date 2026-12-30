@@ -1083,6 +1083,61 @@ fn wait_for_release(
     Ok(end)
 }
 
+// Only the self-gate can run a coverage image as its own compiler. The
+// operator's profile path fixes the private case root independently of
+// the request. The job profile directory must still stay empty.
+#[cfg(watt_selfgate_proof)]
+fn coverage_command(worker: &Tool, plan: &Plan, mut command: Command) -> Result<(Command, Root)> {
+    require(
+        id(&worker.pin.metadata()?) == id(&fs::metadata("/proc/self/exe")?),
+        "gate coverage worker differs from running image",
+    )?;
+    let mut base = plan.work.clone();
+    let has_parent = base.pop();
+    let raw = base.join("raw");
+    let path = base.join("worker-raw");
+    let pattern = "%m-%p.profraw";
+    require(
+        has_parent
+            && !base.as_os_str().as_encoded_bytes().contains(&b'%')
+            && plan.work == base.join("gate-work")
+            && plan.profiles == base.join("gate-profiles")
+            && std::env::var_os("LLVM_PROFILE_FILE").as_deref()
+                == Some(raw.join(pattern).as_os_str()),
+        "unexpected gate coverage layout",
+    )?;
+    let mount = fd_mount_id(&pin_path(&plan.work)?)?;
+    let pin = pin_path(&path)?;
+    let root = Root {
+        identity: id(&pin.metadata()?),
+        pin,
+        path,
+    };
+    let mut identities = std::collections::BTreeSet::from([plan.work_id, plan.profile_id]);
+    for dir in [base.as_path(), raw.as_path(), root.path.as_path()] {
+        require(
+            identities.insert(checked_private_root(dir)?) && fd_mount_id(&pin_path(dir)?)? == mount,
+            "gate coverage root overlaps or crosses mounts",
+        )?;
+    }
+    check_coverage_root(&root, true)?;
+    command.env("LLVM_PROFILE_FILE", root.path.join(pattern));
+    Ok((command, root))
+}
+
+#[cfg(watt_selfgate_proof)]
+fn check_coverage_root(root: &Root, fresh: bool) -> Result<()> {
+    require(
+        checked_private_root(&root.path)? == root.identity
+            && fd_mount_id(&pin_path(&root.path)?)? == fd_mount_id(&root.pin)?,
+        "gate coverage directory changed",
+    )?;
+    require(
+        !fresh || fs::read_dir(descriptor(&root.pin))?.next().is_none(),
+        "unexpected gate coverage producer",
+    )
+}
+
 /// Called only by the separately pinned cooperative gate binary. The
 /// operator supplies the independently provisioned compiler and digest.
 /// The protocol never contains an executable path. The manager's finite
@@ -1103,6 +1158,8 @@ pub fn serve_build(compiler: &Path, digest: [u8; 32], timeout: Duration) -> Resu
         let worker = Tool::open(compiler, digest)?;
         stage = "verify worker and materialized sources";
         let command = prepare_worker(&request, &worker, &check)?;
+        #[cfg(watt_selfgate_proof)]
+        let (command, coverage) = coverage_command(&worker, &request.plan, command)?;
         stage = "wait for authorization";
         let ready = Instant::now();
         channel.write_all(&[GATE_READY])?;
@@ -1115,7 +1172,11 @@ pub fn serve_build(compiler: &Path, digest: [u8; 32], timeout: Duration) -> Resu
                 "build gate worker deadline exceeded",
             )
         };
+        #[cfg(watt_selfgate_proof)]
+        check_coverage_root(&coverage, true)?;
         let captured = run(command, &request, &worker, &check)?;
+        #[cfg(watt_selfgate_proof)]
+        check_coverage_root(&coverage, false)?;
         stage = "send receipt";
         check()?;
         send(&mut channel, &bytes, captured)

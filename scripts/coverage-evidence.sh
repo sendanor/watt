@@ -168,7 +168,8 @@ coverage_evidence_finish() {
             set -- "$@" base-seal.json base-spec.json jit-cli-joint.profdata \
                 approved-extra-plan.json approved-extra-plan.sha256 four-profile-spec.json \
                 four-profile-review.log four-profile-status.json four-profile-final.json \
-                extra-operator/SHA256SUMS extra-threads/SHA256SUMS broker/SHA256SUMS rust-leaf/SHA256SUMS
+                extra-operator/SHA256SUMS extra-threads/SHA256SUMS broker/SHA256SUMS rust-leaf/SHA256SUMS \
+                ordinary-cli.json selfgate/SHA256SUMS
         fi
         sha256sum identity.txt source-files.nul source.sha256 watt.instrumented unit.instrumented \
             summary.profdata rust.lcov rust.txt tests.log outcome.txt "$@" > SHA256SUMS &&

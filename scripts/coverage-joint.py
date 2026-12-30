@@ -17,6 +17,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 SHARDS = runpy.run_path(str(HERE / "coverage-shards.py"))
 BROKER = runpy.run_path(str(HERE / "coverage-broker.py"))
+ORDINARY = runpy.run_path(str(HERE / "coverage-ordinary.py"))
 LEAF = runpy.run_path(str(HERE / "coverage-rust-leaf.py"))
 JIT = runpy.run_path(str(HERE / "coverage-jit.py"))
 spec = importlib.util.spec_from_file_location("profile_regions", HERE / "coverage-profile-regions.py")
@@ -154,7 +155,8 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
     require((work / "measured").read_text().splitlines() == expected
             and (work / "expected").read_text().splitlines() == sorted(identity["sources"]),
             "base measured source inventory differs")
-    for name in ("reviewed-inventory.json", "shard-receipts.json", "build-profile-receipts.json"):
+    for name in ("reviewed-inventory.json", "shard-receipts.json", "build-profile-receipts.json",
+                 "ordinary-cli.json"):
         require(digest(work / name) == digest(receipt / name), "copied ordinary receipt differs")
     reviewed = json.loads((receipt / "reviewed-inventory.json").read_text())
     require(digest(receipt / "reviewed-inventory.json") == inventory_sha
@@ -167,6 +169,7 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
             "missing ordinary target receipts")
     context = cargo_evidence(work, records, shards)
     cli = digest(receipt / "watt.instrumented")
+    ORDINARY["verify"](work, cli)
     unit = digest(receipt / "unit.instrumented")
     require(records["watt"]["binary_sha256"] == unit, "ordinary unit object differs")
     all_profiles = set()
@@ -219,11 +222,15 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
     producers = BROKER["verify"](broker, records["watt"], identity["tree"])
     require(producers == json.loads((broker / "producers.json").read_bytes()),
             "broker producer receipt differs")
+    gate = BROKER["verified_gate"](receipt, work, identity["tree"])
+    gate_manifest = manifest_tree(receipt / "selfgate")
+    require(manifest_tree(work / "selfgate") == gate_manifest, "self-gate evidence differs from original")
     LEAF["verify"](receipt / "rust-leaf", records["watt"], inventory_sha, sealed=True)
     leaf = manifest_tree(receipt / "rust-leaf")
     require(leaf == manifest_tree(work / "rust-leaf"), "Rust leaf evidence differs from original")
     return {**context, "profile_count": len(all_profiles), "inventory_sha256": inventory_sha, "shards": shards,
             "rust_leaf_manifest_sha256": leaf,
+            "selfgate_manifest_sha256": gate_manifest, "selfgate_profile_count": len(gate),
             "broker_manifest_sha256": manifest, "broker_profile_count": len(producers)}
 
 
@@ -285,7 +292,7 @@ def seal(root, work, receipt, sha, shards):
     files = ("identity.txt", "source-files.nul", "source.sha256", "ordinary.status", "jit.status",
              "jit.measured", "watt.instrumented", "unit.instrumented", "summary.profdata", "rust.lcov",
              "rust.txt", "tests.log", "reviewed-inventory.json", "shard-receipts.json",
-             "build-profile-receipts.json", "jit-cli-joint.profdata", "base-spec.json")
+             "ordinary-cli.json", "build-profile-receipts.json", "jit-cli-joint.profdata", "base-spec.json")
     json_new(receipt / "base-seal.json", {"run": identity, "ordinary": ordinary_receipt, "jit": jit_receipt,
         "files": {name: digest(receipt / name) for name in files}})
     print("Ordinary/JIT same-run base sealed; extra profile tests may begin.")
@@ -299,7 +306,7 @@ def verify_base(root, work, receipt, raw_seal=None):
     files = {"identity.txt", "source-files.nul", "source.sha256", "ordinary.status", "jit.status",
              "jit.measured", "watt.instrumented", "unit.instrumented", "summary.profdata", "rust.lcov",
              "rust.txt", "tests.log", "reviewed-inventory.json", "shard-receipts.json",
-             "build-profile-receipts.json", "jit-cli-joint.profdata", "base-spec.json"}
+             "ordinary-cli.json", "build-profile-receipts.json", "jit-cli-joint.profdata", "base-spec.json"}
     require(set(record["files"]) == files and all(digest(receipt / name) == sha
             for name, sha in record["files"].items()), "sealed base evidence changed")
     actual = source_identity(root, receipt)
@@ -481,6 +488,7 @@ def verify_publication(work, receipt, assessment_sha):
     })
     manifests = {"jit": base["jit"]["manifest_sha256"],
                  "broker": base["ordinary"]["broker_manifest_sha256"],
+                 "selfgate": base["ordinary"]["selfgate_manifest_sha256"],
                  "rust-leaf": base["ordinary"]["rust_leaf_manifest_sha256"],
                  "extra-operator": result["extra_manifests"]["operator"],
                  "extra-threads": result["extra_manifests"]["threads"]}

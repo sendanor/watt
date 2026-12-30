@@ -39,7 +39,7 @@ required-features = ["native-threads"]
 
 [lints.rust]
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(watt_coverage)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(watt_coverage)', 'cfg(watt_selfgate_proof)'] }
 
 [dependencies]
 anyhow = "=1.0.105"

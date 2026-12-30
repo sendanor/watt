@@ -218,6 +218,18 @@ def verify(root, unit, tree):
     return profiles(root, unit["discovery"], pids)
 
 
+def verified_gate(receipt, work, tree):
+    # Load lazily: the self-gate also uses this module's approval checks.
+    gate = runpy.run_path(str(HERE / "coverage-selfgate.py"))
+    paths = gate["verify"](receipt, work, tree)
+    require(len(paths) == len(set(paths)) == 4 and all(
+        path.resolve(strict=True) == path and path.is_file() and path.suffix == ".profraw"
+        and path.is_relative_to(receipt / "selfgate") for path in paths),
+        "unexpected self-gate merge inputs")
+    return {path: digest(path) for path in paths}
+
+
+
 def run(work, receipt):
     raw, plan, pins = approval(work)
     require((work / "broker-plan.json").read_bytes() == raw, "changed broker plan after preflight")
@@ -231,6 +243,7 @@ def run(work, receipt):
     # Only this child controller gets the private authority. Preserve the
     # existing host reservation while narrowing this launcher to one CPU.
     os.sched_setaffinity(0, {plan["cpu"]})
+    launch_env = os.environ.copy()
     os.environ.update(pins, BROKER_PROOF=str(binary), BROKER_PROOF_SHA256=unit["binary_sha256"],
                       WATT_BROKER_PROOF="1", WATT_BROKER_STORAGE=plan["storage"],
                       WATT_BROKER_FREE_FLOOR_BYTES=str(plan["free_floor_bytes"]))
@@ -253,6 +266,11 @@ def run(work, receipt):
     PROOF["save"](root / "SHA256SUMS", "".join(inventory).encode())
     shutil.copytree(root, kept, symlinks=True)
     require(verify(kept, unit, plan["tree"]) == records, "copied broker profiles differ")
+    # The CLI proof inherits the original operator approval and both
+    # leases, without broker unit-test authority or a coverage role.
+    subprocess.run([sys.executable, "-IB", HERE / "coverage-selfgate.py", "run", work, receipt],
+                   check=True, env=launch_env, pass_fds=(7, 9))
+    gate = verified_gate(receipt, work, plan["tree"])
     # Keep separate producer inventories. Pass LLVM exactly the approved
     # profiles, never an ambient recursive wildcard over worker scratch.
     shards = decode((receipt / "shard-receipts.json").read_bytes())
@@ -261,9 +279,11 @@ def run(work, receipt):
             "changed sharded inventory before broker merge")
     selected = [kept / "raw" / record["id"] for record in records.values()]
     SHARDS["phase"]("ordinary-merge")
-    subprocess.run(["llvm-profdata", "merge", "-failure-mode=any", "-sparse", *ordinary, *selected,
-                    "-o", work / "merged"], check=True, pass_fds=(9,))
+    subprocess.run(["llvm-profdata", "merge", "-failure-mode=any", "-sparse", *ordinary, *selected, *gate,
+                    "-o", work / "merged"], check=True, pass_fds=(7, 9))
     SHARDS["phase"]("ordinary-merged")
+    require(all(digest(path) == sha for path, sha in gate.items()),
+            "changed self-gate profiles during merge")
     require(profiles(kept, unit["discovery"], producer_records(kept, unit, str(binary))) == records,
             "changed broker profiles during merge")
 

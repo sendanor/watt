@@ -542,6 +542,9 @@ def test_target(work):
         selected = {k: json.loads(p.read_bytes(), object_pairs_hook=unique_pairs) for k, p in paths.items()}
     else:
         selected = {kind: registration}
+    if "WATT_COVERAGE_RUST_LEAF" in os.environ or (work / "broker-plan.json").exists():
+        # Reject a Cargo cache hit without this run's exact wrapper link.
+        runpy.run_path(str(Path(__file__).with_name("coverage-ordinary.py")))["verify"](work, cli_identity)
     for name, item in selected.items():
         path = Path(item["binary"])
         require(path.resolve(strict=True) == path and path.parent == target / "debug" / "deps"

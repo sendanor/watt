@@ -18,6 +18,22 @@ spec.loader.exec_module(joint)
 
 
 class Joint(unittest.TestCase):
+    def test_selfgate_cfg_is_exclusive_to_the_ordinary_cli_link(self):
+        target = Path("/source/target")
+        classify = joint.ORDINARY["cli_output"]
+        args = ["rustc", "--crate-name", "watt", "src/main.rs", "--crate-type", "bin",
+                "--emit=dep-info,link", "--out-dir", str(target / "debug/deps"),
+                "-C", "extra-filename=-1234abcd", "--check-cfg", "cfg(watt_selfgate_proof)"]
+        self.assertEqual(classify(args, target), target / "debug/deps/watt-1234abcd")
+        self.assertIsNone(classify(args + ["--test"], target))
+        for name in ("watt_native_profile", "watt_thread_pair", "build_script_build", "cli"):
+            self.assertIsNone(classify([*args[:2], name, *args[3:]], target))
+        for flags in (["--cfg", 'feature="test-jit-cache"'], ["--cfg=watt_selfgate_proof"],
+                      ["--test", "--cfg", "watt_selfgate_proof"], ["--emit=metadata"], ["@flags"]):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                classify(args + flags, target)
+
+
     def test_cargo_membership_includes_separate_rustdoc_decision(self):
         target = dict(name="watt", kind=["bin"], test=True, doctest=False)
         optional = {**target, "name": "pair", "required-features": ["threads"]}
@@ -257,13 +273,13 @@ def publication_fixture(work, receipt):
     """Populate only synthetic receipts for the shell lease/publication test."""
     spec, clean = Joint().mapping()
     scopes = {}
-    for name in ("jit", "extra-operator", "extra-threads", "broker", "rust-leaf"):
+    for name in ("jit", "extra-operator", "extra-threads", "broker", "rust-leaf", "selfgate"):
         stage = receipt / name
         stage.mkdir()
         (stage / "profile").write_bytes(b"data")
         (stage / "SHA256SUMS").write_text(joint.digest(stage / "profile") + "  profile\n")
         scopes[name] = joint.manifest_tree(stage)
-    for name in ("reviewed-inventory.json", "shard-receipts.json", "base-spec.json", "jit-cli-joint.profdata"):
+    for name in ("reviewed-inventory.json", "shard-receipts.json", "ordinary-cli.json", "base-spec.json", "jit-cli-joint.profdata"):
         (receipt / name).write_bytes(b"fixture")
     joint.json_new(receipt / "build-profile-receipts.json", [])
     (receipt / "jit.measured").write_text("src/host/test_jit_cache.rs\n")
@@ -272,6 +288,7 @@ def publication_fixture(work, receipt):
     files = {path.name: joint.digest(path) for path in receipt.iterdir() if path.is_file()}
     joint.json_new(receipt / "base-seal.json", {"run": joint.run_identity(work, receipt), "files": files,
                                                 "ordinary": {"broker_manifest_sha256": scopes["broker"],
+                                                             "selfgate_manifest_sha256": scopes["selfgate"],
                                                              "rust_leaf_manifest_sha256": scopes["rust-leaf"]},
                                                 "jit": {"manifest_sha256": scopes["jit"]}})
     joint.json_new(receipt / "approved-extra-plan.json", {})

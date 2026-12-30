@@ -147,6 +147,7 @@ if [ "$jit_gate" = 1 ]; then
         python3 -IB scripts/test-coverage-broker.py
         python3 -IB scripts/test-coverage-rust-leaf.py
         python3 -IB scripts/coverage-broker.py preflight "$work" "$coverage_evidence"
+        python3 -IB scripts/coverage-selfgate.py preflight "$work" "$coverage_evidence"
     fi
 fi
 if [ -n "${WATT_COVERAGE_SHARDS:-}" ]; then
@@ -178,10 +179,15 @@ coverage_tests() {
             # Build-script instrumentation is not suite execution. Keep its
             # raw records in a separate retained directory, never in the merge.
             mkdir -m 700 "$work/build-profiles" || return 2
+            wrapper=$RUSTC_WORKSPACE_WRAPPER
             if [ "$four_gate" = 1 ]; then
                 export WATT_COVERAGE_RUST_LEAF="$work"
+                # Isolate the ordinary CLI recipe in this Cargo fingerprint.
+                wrapper=$work/ordinary-rustc
+                cp scripts/coverage-ordinary.py "$wrapper" || return 2
+                chmod 500 "$wrapper" || return 2
             fi
-            env "$runner=$PWD/scripts/coverage-shards.py --register" \
+            env RUSTC_WORKSPACE_WRAPPER="$wrapper" "$runner=$PWD/scripts/coverage-shards.py --register" \
                 LLVM_PROFILE_FILE="$work/build-profiles/%m-%p.profraw" \
                 cargo test --locked -- --show-output ;;
     esac
@@ -221,6 +227,7 @@ fi
 test -f "$unit"
 if [ "$four_gate" = 1 ]; then
     unset WATT_COVERAGE_RUST_LEAF
+    cp "$work/ordinary-cli.json" "$coverage_evidence/ordinary-cli.json"
     python3 -IB scripts/coverage-rust-leaf.py "$work" "$coverage_evidence" >> "$work/tests.log"
     python3 -IB scripts/coverage-broker.py run "$work" "$coverage_evidence" >> "$work/tests.log"
 else
