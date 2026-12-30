@@ -56,8 +56,9 @@ This profile accepts only a saved pure module. It permits relaxed results
 even when an instruction has several valid outcomes. The
 [lane checks](../tests/unit/relaxed_simd.rs) exercise swizzle and Q15.
 The selected operation bypasses the ordinary module and result caches even
-when the module uses only stable instructions. Ordinary WATT source
-compilation still rejects relaxed instructions.
+when the module uses only stable instructions. Ordinary WATT builds can
+[emit relaxed instructions](../tests/relaxed-simd/README.md). Running the
+result still requires a separate operator grant.
 
 ## Memory64 operator profile
 

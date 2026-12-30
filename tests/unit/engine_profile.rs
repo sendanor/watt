@@ -53,7 +53,7 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
 
     // Existing controls hold GC, relaxed SIMD, memory64 and shared memory
     // outside the runtime. Neither a parse error nor a malformed
-    // binary counts as a rejection. Only the independent decoder opts in.
+    // binary counts as a rejection. All of these are valid build targets.
     let denied = include_str!("../references/disabled.txt").lines();
     let threads = [
         "(module (memory 1 1 shared))",
@@ -66,22 +66,31 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
         "(module (func try_table nop end))",
     ];
     for (source, build_only) in denied
-        .map(|s| (s, None))
+        .map(|s| {
+            (
+                s,
+                if s.contains("relaxed") {
+                    "WebAssembly relaxed SIMD is not supported by the Wasmtime runtime"
+                } else {
+                    "WebAssembly GC is not supported by the Wasmtime runtime"
+                },
+            )
+        })
         .chain(threads.map(|s| {
             (
                 s,
-                Some("WebAssembly threads must be enabled by a separate runtime profile"),
+                "WebAssembly threads must be enabled by a separate runtime profile",
             )
         }))
         .chain(exceptions.map(|s| {
             (
                 s,
-                Some("WebAssembly exception handling is not supported by the Wasmtime runtime"),
+                "WebAssembly exception handling is not supported by the Wasmtime runtime",
             )
         }))
         .chain([(
             "(module (memory i64 1))",
-            Some("WebAssembly memory64 is not supported by the Wasmtime runtime"),
+            "WebAssembly memory64 is not supported by the Wasmtime runtime",
         )])
     {
         let bytes = wat::parse_str(source)?;
@@ -94,16 +103,9 @@ fn check_engine_profile(engines: &[(&str, &wasmtime::Engine)]) -> anyhow::Result
             );
         }
         let error = crate::compiler::validate(&bytes).unwrap_err();
-        if let Some(expected) = build_only {
-            crate::compiler::validate_for_build(&bytes)?;
-            assert!(error.is::<crate::host::Rejection>(), "{error:#}");
-            assert_eq!(error.to_string(), expected);
-        } else {
-            assert_eq!(
-                error.to_string(),
-                "invalid WebAssembly or unsupported C0 feature"
-            );
-        }
+        crate::compiler::validate_for_build(&bytes)?;
+        assert!(error.is::<crate::host::Rejection>(), "{error:#}");
+        assert_eq!(error.to_string(), build_only);
     }
     Ok(())
 }

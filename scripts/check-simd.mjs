@@ -208,14 +208,16 @@ const invalid = [
   "v128.const i16x8 65536 1 2 3 4 5 6 7 drop",
   "v128.const i32x4 1 2 3 drop",
   "v128.const i4x32 0 drop",
-  `${a} ${b} i8x16.relaxed_swizzle drop`,
-  `${a} ${b} ${mask} f32x4.relaxed_madd drop`,
+  `${a} i32.const 0 i8x16.relaxed_swizzle drop`,
+  `${a} ${b} f32x4.relaxed_madd drop`,
   `${a} v128.unknown drop`,
 ].map(code => `(module (memory 1) (func ${code}))`)
 
 const cli = resolve(process.env.WATT || "target/debug/watt")
-assert.equal(process.argv.length, 4, "Supply C1 and C3 or --profile-only and C3")
+const relaxedOnly = process.argv[4] === "--relaxed-only"
+assert.equal(process.argv.length, relaxedOnly ? 5 : 4, "Supply C1 and C3 [--relaxed-only] or --profile-only and C3")
 const profileOnly = process.argv[2] === "--profile-only"
+assert.ok(!(profileOnly && relaxedOnly))
 const compilers = new Map([["C0", null]])
 if (!profileOnly) compilers.set("C1", new WebAssembly.Module(readFileSync(process.argv[2])))
 compilers.set("C3", new WebAssembly.Module(readFileSync(process.argv[3])))
@@ -225,17 +227,17 @@ delete env.WATT_TEST_CACHE_DIR
 const dir = mkdtempSync(join(tmpdir(), "watt-simd-"))
 const output = join(dir, "out.wasm")
 
-function reference(file, text, status = 0) {
+function reference(file, text, status = 0, flags = []) {
   writeFileSync(join(dir, file), text)
   if (!status) rmSync(join(dir, "ref.wasm"), { force: true })
-  const run = spawnSync("wat2wasm", [file, "-o", "ref.wasm"], { cwd: dir, timeout: 30000 })
+  const run = spawnSync("wat2wasm", [...flags, file, "-o", "ref.wasm"], { cwd: dir, timeout: 30000 })
   if (run.error) throw run.error
   assert.equal(run.status, status, file + " " + text.slice(0, 128) + "\n" + run.stderr)
   if (status) return assert.ok(run.stderr.length)
   return readFileSync(join(dir, "ref.wasm"))
 }
 
-function build(stage, file, status = 0) {
+function build(stage, file, status = 0, expectedError) {
   const args = ["build", file, "-o", "out.wasm"]
   // Check each stage independently. Rejection cases keep the previous bytes.
   if (!status) rmSync(output, { force: true })
@@ -262,6 +264,7 @@ function build(stage, file, status = 0) {
   const label = stage + " " + (status ? readFileSync(join(dir, file), "utf8") : file)
   assert.equal(actual, status, label + "\n" + diagnostic)
   if (status) assert.ok(diagnostic.trim(), label)
+  if (expectedError) assert.match(diagnostic, expectedError, label)
   return readFileSync(output)
 }
 
@@ -335,9 +338,55 @@ function checkMatrix() {
   console.log(`PASS ${probes.length} stable SIMD operations, flat and folded, vector types, imports, source links and ${invalid.length} rejections`)
 }
 
+// Compare emitted code without instantiating any relaxed target. WABT
+// supplies the opcode oracle independently of WATT's descriptor table.
+function checkRelaxed() {
+  const fixture = name => readFileSync(new URL("../tests/relaxed-simd/" + name + ".txt", import.meta.url), "utf8")
+  const flags = ["--enable-relaxed-simd"]
+  function validate(bytes) {
+    const run = spawnSync("wasm-validate", [...flags, "-"], { input: bytes, timeout: 10000 })
+    if (run.error) throw run.error
+    assert.equal(run.status, 0, run.stderr.toString())
+    assert.ok(WebAssembly.validate(bytes))
+  }
+  const flat = fixture("operators.wat")
+  const folded = flat.replace(/((?:local\.get \d )+)(\w+\.relaxed_\w+)/g,
+    (_, reads, op) => "(" + op + reads.replace(/(local\.get \d) /g, " ($1)") + ")")
+  assert.equal(folded.match(/\(\w+\.relaxed_/g).length, 20)
+  const core = fixture("core.wat")
+  const invalid = fixture("invalid").trim().split("\n")
+  for (const text of invalid) reference("bad.wat", text, 1, flags)
+  for (const [file, text] of [["flat.wat", flat], ["folded.wat", folded], ["vectors.wat", core]]) {
+    const expected = bodies(reference(file, text, 0, flags))
+    for (const stage of compilers.keys()) {
+      const bytes = build(stage, file)
+      validate(bytes)
+      assert.deepEqual(bodies(bytes), expected, stage + " " + file)
+    }
+  }
+  writeFileSync(join(dir, "linked.watt"), fixture("linked.watt"))
+  for (const stage of compilers.keys()) {
+    writeFileSync(join(dir, "vectors.wat"), core)
+    const good = build(stage, "linked.watt")
+    validate(good)
+    assert.ok(bodies(good).some(body => body.includes(Buffer.from([0xfd, 0x80, 2]))))
+    writeFileSync(join(dir, "vectors.wat"), core.replace("(local.get 1)", "(i32.const 0)"))
+    assert.deepEqual(build(stage, "linked.watt", 2), good)
+    for (const [index, text] of invalid.entries()) {
+      writeFileSync(join(dir, "bad.wat"), text)
+      // The pinned invalid control and its relaxed counterpart must get
+      // past parsing. Unknown opcodes are a failure for these two cases.
+      const typeError = index < 2 ? /type mismatch|TYPE_MISMATCH/ : undefined
+      assert.deepEqual(build(stage, "bad.wat", 2, typeError), good)
+    }
+  }
+  console.log("PASS 20 relaxed SIMD operations in flat and folded WAT, typed linking and operand rejection")
+}
+
 try {
-  checkProfile()
-  if (!profileOnly) checkMatrix()
+  if (!relaxedOnly) checkProfile()
+  if (!profileOnly && !relaxedOnly) checkMatrix()
+  if (!profileOnly) checkRelaxed()
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }

@@ -109,7 +109,7 @@ try {
     assert.equal(unknown.accepted, false);
     assert.equal(unknown.claims.length, 1);
     assert.equal(unknown.claims[0].status, "unknown");
-    assert.match(unknown.claims[0].reason, /unsupported C0 feature/);
+    assert.match(unknown.claims[0].reason, /relaxed SIMD/);
     assert.equal(unknown.claims[0].artifact_sha256, hash(relaxed));
     if (args[0] === "prove") {
       assert.deepEqual(json(empty), { scope:"wasm", entries:[] });

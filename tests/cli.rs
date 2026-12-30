@@ -362,8 +362,8 @@ fn invalid_features_and_cases_do_not_produce_output() {
         ("(func (test (args)))", "expected (test"),
         ("(func (result i32))", "invalid WebAssembly"),
         (
-            "(func (param v128 v128) (result v128) local.get 0 local.get 1 i8x16.relaxed_swizzle)",
-            "unsupported C0 feature",
+            "(func (param v128 i32) (result v128) local.get 0 local.get 1 i8x16.relaxed_swizzle)",
+            "type mismatch",
         ),
         (
             "(func (export \"f\")) (func (export \"f\"))",
@@ -1553,14 +1553,17 @@ fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
         assert_eq!(actual.as_slice(), widths, "{name}");
         assert_eq!(far, name == "access");
         if name == "linked" {
-            // The wide entry cannot extend the library's table profile.
+            // A valid wide table still belongs only in the entry module.
             p.put(
                 "value.watt",
                 r#"(module (table i64 1 funcref)
                 (func (export "value") (result i32) i32.const 42))"#,
             );
             let error = p.cli(&["build", "input.wat", "-o", "out.wasm"], 2);
-            assert!(error.contains("table64 remains unsupported"), "{error}");
+            assert!(
+                error.contains("source libraries support functions only"),
+                "{error}"
+            );
             assert_eq!(p.read("out.wasm"), bytes);
         }
         if name != "ceiling" {
@@ -1571,7 +1574,7 @@ fn memory64_c0_build_retains_wide_declarations_and_rejects_runtime_execution() {
 }
 
 #[test]
-fn memory64_c0_rejects_width_mismatches_and_table64_without_overwriting_output() {
+fn memory64_c0_rejects_width_mismatches_and_builds_wide_tables() {
     let p = Project::new("memory64-c0-rejections");
     p.put("keep.wasm", "original");
     let invalid = include_str!("memory64/invalid.txt");
@@ -1592,12 +1595,13 @@ fn memory64_c0_rejects_width_mismatches_and_table64_without_overwriting_output()
         "(module (memory i64 1) (table i64 1 funcref))",
     ] {
         p.put("input.wat", source);
-        let error = p.cli(&["build", "input.wat", "-o", "keep.wasm"], 2);
+        p.cli(&["build", "input.wat", "-o", "wide.wasm"], 0);
+        p.cli(&["check", "wide.wasm"], 0);
+        let error = p.cli(&["run", "wide.wasm"], 2);
         assert!(
-            error.contains("table64 remains unsupported"),
+            error.contains("table64 is not supported"),
             "{source}: {error}"
         );
-        assert_eq!(p.read("keep.wasm"), b"original", "{source}");
     }
 }
 
@@ -2417,7 +2421,7 @@ fn fixed_width_vectors_round_trip_through_scalar_entries() {
         ("i32x4.splat", "i64x2.splat"),
         ("align=1", "align=32"),
         ("i32x4 0 1 2 40", "i32x4 0 1 2"),
-        ("i32x4.add", "i8x16.relaxed_swizzle"),
+        ("i32x4.add", "i8x16.relaxed_laneselect"),
     ] {
         p.put("vectors.wat", &plain.replace(from, to));
         p.cli(&build, 2);
@@ -2431,6 +2435,54 @@ fn fixed_width_vectors_round_trip_through_scalar_entries() {
     let error = p.cli(&["profile", "relaxed.wasm", "--report", "saved.json"], 2);
     assert!(error.contains("relaxed SIMD"), "{error}");
     assert_eq!(p.read("saved.json"), b"preserve");
+}
+
+#[test]
+fn relaxed_vectors_compile_without_an_execution_grant() {
+    let p = Project::new("relaxed-build");
+    let core = include_str!("relaxed-simd/core.wat.txt");
+    let linked = include_str!("relaxed-simd/linked.watt.txt");
+    let all = include_str!("relaxed-simd/operators.wat.txt");
+    p.put("vectors.wat", core);
+    let build = ["build", "entry.watt", "-o", "out.wasm", "--no-cache"];
+    for source in [all, core, linked] {
+        p.put("entry.watt", source);
+        p.cli(&build, 0);
+        let bytes = p.read("out.wasm");
+        wasmparser::validate(&bytes).unwrap();
+        if source == all {
+            // In opcode order. The last instruction in each body has no
+            // immediates, including the low-byte aliases of const/shuffle.
+            let mut count = 0;
+            for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+                if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+                    assert!(bytes[body.range()].ends_with(&[0xfd, 0x80 + count, 2, 0x0b]));
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 20);
+        }
+    }
+    let linked_bytes = p.read("out.wasm");
+    for file in ["entry.watt", "out.wasm"] {
+        p.cli(&["check", file], 0);
+        let error = p.cli(&["run", file], 2);
+        assert!(error.contains("relaxed SIMD"), "{error}");
+    }
+    // A bad typed dependency must fail before replacing the product.
+    p.put(
+        "vectors.wat",
+        &core.replacen("(local.get 1)", "(i32.const 0)", 1),
+    );
+    let error = p.cli(&build, 2);
+    assert!(error.contains("TYPE_MISMATCH"), "{error}");
+    assert_eq!(p.read("out.wasm"), linked_bytes);
+    for invalid in include_str!("relaxed-simd/invalid.txt").lines() {
+        p.put("entry.watt", invalid);
+        let error = p.cli(&build, 2);
+        assert!(error.contains("type mismatch"), "{error}");
+        assert_eq!(p.read("out.wasm"), linked_bytes);
+    }
 }
 
 #[test]

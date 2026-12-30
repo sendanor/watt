@@ -63,18 +63,14 @@ fn operator_runs_allowed_sets_without_widening_ordinary_authority_or_caches() {
     p.put("cache/sentinel", "unchanged");
     for (source, allowed) in [(SWIZZLE, ["0\n", "1\n"]), (Q15, ["32767\n", "-32768\n"])] {
         let before = put(&p, source);
-        assert!(p
-            .cli(&["run", "raw.wasm"], 2)
-            .contains("unsupported C0 feature"));
+        assert!(p.cli(&["run", "raw.wasm"], 2).contains("relaxed SIMD"));
         assert!(p
             .cli(ARGS, 2)
             .contains("not authorized by the native host operator"));
         let result = operator(&p, ARGS, 0, &[]);
         assert!(allowed.contains(&result.as_str()), "{result}");
         assert_eq!(p.read("raw.wasm"), before);
-        assert!(p
-            .cli(&["run", "raw.wasm"], 2)
-            .contains("unsupported C0 feature"));
+        assert!(p.cli(&["run", "raw.wasm"], 2).contains("relaxed SIMD"));
     }
     for (source, expected) in [
         (SWIZZLE.replace("relaxed_swizzle", "swizzle"), "0\n"),
@@ -631,7 +627,9 @@ fn operator_memory64_refuses_combined_proposals_and_ungranted_routes_before_exec
         .contains("memory64 is not supported"));
     assert!(operator(&p, MEMORY64_ARGS, 2, &[]).contains("unsupported memory64 operator feature"));
     p.put("provider.wat", "(module (table i64 1 funcref))");
-    assert!(p.cli(&build, 2).contains("table64 remains unsupported"));
+    assert!(p
+        .cli(&build, 2)
+        .contains("source libraries support functions only"));
     assert_eq!(p.read("raw.wasm"), linked);
     for source in [
         "(module (memory i64 1) (tag $e))",
@@ -1173,7 +1171,7 @@ fn gc_requires_the_dedicated_pure_grant_and_is_never_inherited() {
     assert!(invoke("wrong_type", 2).contains("execution failed"));
     assert!(p
         .cli(&["run", "raw.wasm", "--invoke", "nullable"], 2)
-        .contains("unsupported C0 feature"));
+        .contains("GC is not supported"));
     for (profile, reason) in [
         ("relaxed-simd", "unsupported C0 feature"),
         ("exceptions", "unsupported C0 feature"),
@@ -1241,7 +1239,7 @@ fn gc_operator_enforces_combined_heap_capacity_fuel_and_fresh_stores() {
 }
 
 // The operator may compile a closed graph in memory for one pure run.
-// Ordinary execution and persistent build output have no such grant.
+// Persisting the module confers no such execution grant.
 #[cfg(target_os = "linux")]
 #[test]
 fn gc_operator_compiles_explicit_local_sources_with_checked_recursive_types() {
@@ -1314,10 +1312,12 @@ fn gc_operator_compiles_explicit_local_sources_with_checked_recursive_types() {
     p.put("ordinary.wat", scalar);
     assert_eq!(p.cli(&["run", "ordinary.wat"], 0), "42\n");
     assert!(p.cli(&run, 2).contains("gc is not authorized"));
-    assert!(!p
-        .cli(&["build", "tree.watt", "-o", "prior.wasm"], 2)
-        .is_empty());
     assert_eq!(p.read("prior.wasm"), b"existing product");
+    p.cli(&["build", "tree.watt", "-o", "prior.wasm"], 0);
+    p.cli(&["check", "prior.wasm"], 0);
+    assert!(p
+        .cli(&["run", "prior.wasm"], 2)
+        .contains("GC is not supported"));
     assert_eq!(p.read("tree.watt"), source.as_bytes());
     assert!(!p.0.join("cache").exists());
 }

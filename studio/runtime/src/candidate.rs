@@ -411,19 +411,28 @@ fn install(linker: &mut Linker<Workspace>, role: u32) -> Result<()> {
 
 // MEMORY64 switches offset decoding to u64 for the whole module. Keep u32
 // decoding for narrow-only products, including noncanonical LEB encodings.
-fn has_wide_memory(bytes: &[u8]) -> Result<bool> {
+fn has_wide_indices(bytes: &[u8]) -> Result<bool> {
     for section in Parser::new(0).parse_all(bytes) {
         match section? {
             Payload::ImportSection(imports) => {
                 for import in imports {
-                    if matches!(import?.ty, TypeRef::Memory(memory) if memory.memory64) {
-                        return Ok(true);
+                    match import?.ty {
+                        TypeRef::Memory(memory) if memory.memory64 => return Ok(true),
+                        TypeRef::Table(table) if table.table64 => return Ok(true),
+                        _ => {}
                     }
                 }
             }
             Payload::MemorySection(memories) => {
                 for memory in memories {
                     if memory?.memory64 {
+                        return Ok(true);
+                    }
+                }
+            }
+            Payload::TableSection(tables) => {
+                for table in tables {
+                    if table?.ty.table64 {
                         return Ok(true);
                     }
                 }
@@ -462,23 +471,22 @@ fn validate_product(bytes: &[u8]) -> Result<()> {
     if !Parser::is_core_wasm(bytes) {
         return Err(Error::new("Expected a core WebAssembly module"));
     }
-    let wide = has_wide_memory(bytes)?;
+    let wide = has_wide_indices(bytes)?;
     let mut features = WasmFeatures::WASM2
         | WasmFeatures::TAIL_CALL
         | WasmFeatures::EXTENDED_CONST
         | WasmFeatures::MULTI_MEMORY
         | WasmFeatures::FUNCTION_REFERENCES
         | WasmFeatures::EXCEPTIONS
-        | WasmFeatures::THREADS;
+        | WasmFeatures::THREADS
+        | WasmFeatures::GC
+        | WasmFeatures::RELAXED_SIMD;
     features.set(WasmFeatures::MEMORY64, wide);
     let types = Validator::new_with_features(features).validate_all(bytes)?;
     if !wide {
         return Ok(());
     }
     let types = types.as_ref();
-    if (0..types.table_count()).any(|i| types.table_at(i).table64) {
-        return Err(Error::new("Unsupported table64 in compiler product"));
-    }
     // wasmparser 0.228.0 checks atomic alignment and index but omits the
     // selected memory's offset bound. Only index validated bodies here.
     let mut parser = Parser::new(0);

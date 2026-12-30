@@ -515,13 +515,13 @@ fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() ->
         (func "#;
     for (body, bad, good) in [
         (
-            "block (result anyref) unreachable end drop",
-            "anyref",
+            "block (result (ref null (shared any))) unreachable end drop",
+            "(ref null (shared any))",
             "i32",
         ),
         (
-            "try_table (result v128 anyref) unreachable end drop drop",
-            "anyref",
+            "try_table (result v128 (ref null (shared any))) unreachable end drop drop",
+            "(ref null (shared any))",
             "i32",
         ),
         (
@@ -545,7 +545,7 @@ fn code_sites_distinguish_inline_types_synthesized_signatures_and_bad_lanes() ->
         if body.starts_with("try_table") {
             // A stale spelling without the second result must not direct a
             // diagnostic to the first result or to an unrelated signature.
-            let stale = raw.replace("v128 anyref", "v128");
+            let stale = raw.replace("v128 (ref null (shared any))", "v128");
             assert_eq!(source::binary_location(&stale, &bytes, at), None);
         }
         if bad == "4 drop" {
@@ -573,13 +573,14 @@ fn table64_rejection_preserves_message_and_binary_location() -> Result<()> {
         let bytes = wat::parse_str(input)?;
         let (_, expected) = memory_widths(&bytes)?;
         let expected = expected.context("expected table64 declaration offset")?;
-        let error = validate_for_build(&bytes).unwrap_err();
+        validate_for_build(&bytes)?;
+        let error = validate_with_profile(&bytes, ExecutionProfile::Memory64).unwrap_err();
         let validator = error
             .downcast_ref::<ValidationError>()
             .context("expected validator error")?;
         assert_eq!(
             validator.message,
-            "WebAssembly table64 remains unsupported by the C0 profile"
+            "WebAssembly table64 remains unsupported by the memory64 operator"
         );
         assert_eq!(validator.offset, expected);
         assert_eq!(
@@ -595,7 +596,7 @@ fn raw_type_members_distinguish_functions_from_heap_types() -> Result<()> {
     let bytes = wat::parse_str(
         "(module (type (func (param i32))) (rec (type (struct)) (type (array i32))) (type (func (result i64))))",
     )?;
-    assert!(validate_for_build(&bytes).is_err());
+    validate_for_build(&bytes)?;
     for item in Parser::new(0).parse_all(&bytes) {
         if let Payload::TypeSection(reader) = item? {
             assert_eq!(reader.count(), 3);
@@ -618,7 +619,7 @@ fn link_gc_fixture(entry: &str, library: &str) -> Result<Vec<u8>> {
         (PathBuf::from("lib.watt"), library),
     ]);
     let bytes = selected_gc_source("main.watt", &files)?;
-    assert!(validate_for_build(&bytes).is_err());
+    validate_for_build(&bytes)?;
     assert!(validate(&bytes).is_err());
     Ok(bytes)
 }
@@ -845,7 +846,7 @@ fn gc_source_operator_compiles_only_confined_valid_graphs() -> Result<()> {
         build_gc_source_in(root, Path::new("./app/main.watt"))?,
         bytes
     );
-    assert!(validate_for_build(&bytes).is_err());
+    validate_for_build(&bytes)?;
     assert_eq!(run_linked_gc_fixture(&bytes)?, 42);
 
     let invalid = tree.replace("(mut i32)", "i32");

@@ -1541,6 +1541,32 @@
     "\4eaIII2i64.atomic.rmw32.cmpxchg_u\00"
     "\00\00")
 
+  ;; Relaxed SIMD occupies [56100, 56708). Keep the compact SIMD header
+  ;; and store only the low byte of each 0x100..0x113 subopcode. All
+  ;; operands and results are vectors and there are no immediates.
+  (data (i32.const 56100)
+    "\00vv-v-i8x16.relaxed_swizzle\00"
+    "\01v--v-i32x4.relaxed_trunc_f32x4_s\00"
+    "\02v--v-i32x4.relaxed_trunc_f32x4_u\00"
+    "\03v--v-i32x4.relaxed_trunc_f64x2_s_zero\00"
+    "\04v--v-i32x4.relaxed_trunc_f64x2_u_zero\00"
+    "\05vvvv-f32x4.relaxed_madd\00"
+    "\06vvvv-f32x4.relaxed_nmadd\00"
+    "\07vvvv-f64x2.relaxed_madd\00"
+    "\08vvvv-f64x2.relaxed_nmadd\00"
+    "\09vvvv-i8x16.relaxed_laneselect\00"
+    "\0avvvv-i16x8.relaxed_laneselect\00"
+    "\0bvvvv-i32x4.relaxed_laneselect\00"
+    "\0cvvvv-i64x2.relaxed_laneselect\00"
+    "\0dvv-v-f32x4.relaxed_min\00"
+    "\0evv-v-f32x4.relaxed_max\00"
+    "\0fvv-v-f64x2.relaxed_min\00"
+    "\10vv-v-f64x2.relaxed_max\00"
+    "\11vv-v-i16x8.relaxed_q15mulr_s\00"
+    "\12vv-v-i16x8.relaxed_dot_i8x16_i7x16_s\00"
+    "\13vvvv-i32x4.relaxed_dot_i8x16_i7x16_add_s\00"
+    "\00\00")
+
   ;; Each table ends with two zeros. Test the first operand tag because
   ;; both 0x00 and 0xff are valid subopcodes.
   (func $prefixed-opcode (param $t i32) (param $p i32) (result i32) (local $word i32)
@@ -1735,13 +1761,17 @@
       (else (call $byte (i32.const 0))))
     local.get $p)
 
-  ;; Parse and emit one stable vector operation. Keep immediate state local
+  ;; Parse and emit one vector operation. Keep immediate state local
   ;; to this invocation while nested operand expressions compile recursively.
   (func $simd (param $t i32) (param $desc i32) (param $folded i32) (result i32)
     (local $p i32) (local $op i32) (local $align i32) (local $offset i64) (local $mem i32)
     (local $index i32)
     (local $lanes i32) (local $lane i32) (local $shuffle i32) (local $i i32) (local $ty i32)
     (local.set $op (i32.load8_u (local.get $desc)))
+    ;; Restore bit 8 before testing for v128.const or i8x16.shuffle.
+    ;; Otherwise 0x10c and 0x10d would consume unrelated immediates.
+    (if (i32.ge_u (local.get $desc) (i32.const 56100))
+      (then (local.set $op (i32.add (local.get $op) (i32.const 256)))))
     (local.set $p (call $next (local.get $t)))
     (local.set $align (i32.load8_u offset=5 (local.get $desc)))
     (local.set $mem (i32.ne (local.get $align) (i32.const 45)))
@@ -1823,6 +1853,8 @@
           (local.set $descriptor (call $prefixed-opcode (local.get $t) (i32.const 48064)))
           (if (local.get $descriptor) (then (return (local.get $descriptor))))
           (local.set $descriptor (call $prefixed-opcode (local.get $t) (i32.const 54200)))
+          (if (local.get $descriptor) (then (return (local.get $descriptor))))
+          (local.set $descriptor (call $prefixed-opcode (local.get $t) (i32.const 56100)))
           (if (local.get $descriptor) (then (return (local.get $descriptor))))
           ;; Preserve the location trailer understood by older source tools.
           (call $detail (i32.const 4720) (call $len (i32.const 4720)))
@@ -4828,7 +4860,7 @@
       (then
         (if (i32.eq (local.get $op) (i32.const 255))
           (then (return (call $hint-annotation (local.get $t) (local.get $folded)))))
-        (if (i32.ge_u (local.get $op) (i32.const 54200))
+        (if (call $range (local.get $op) (i32.const 54200) (i32.const 56021))
           (then (return (call $atomic (local.get $t) (local.get $op) (local.get $folded)))))
         (if (i32.ge_u (local.get $op) (i32.const 48064))
           (then (return (call $simd (local.get $t) (local.get $op) (local.get $folded)))))

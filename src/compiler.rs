@@ -111,7 +111,7 @@ pub(crate) fn validate_with_profile(bytes: &[u8], profile: ExecutionProfile) -> 
         let (wide, table64) = memory_widths(bytes)?;
         if let Some(offset) = table64 {
             return Err(ValidationError {
-                message: "WebAssembly table64 remains unsupported by the C0 profile".into(),
+                message: "WebAssembly table64 remains unsupported by the memory64 operator".into(),
                 offset,
             }
             .into());
@@ -143,21 +143,40 @@ pub(crate) fn validate_with_profile(bytes: &[u8], profile: ExecutionProfile) -> 
         // inherit any further proposals from ordinary artifact validation.
         if profile == ExecutionProfile::Deterministic {
             validate_for_build(bytes)?;
-            if memory_widths(bytes)?.0 {
+            let (wide, table64) = memory_widths(bytes)?;
+            if table64.is_some() {
+                bail!(crate::host::Rejection(
+                    "WebAssembly table64 is not supported by the Wasmtime runtime".into()
+                ));
+            }
+            if wide {
                 bail!(crate::host::Rejection(
                     "WebAssembly memory64 is not supported by the Wasmtime runtime".into()
                 ));
             }
-            // A fence needs no memory, and atomics can use unshared memory.
-            // Check the complete module without Threads before blaming EH.
-            let narrow = build_features() - WasmFeatures::MEMORY64 - WasmFeatures::THREADS;
-            if Validator::new_with_features(narrow)
-                .validate_all(bytes)
-                .is_err()
-            {
-                bail!(crate::host::Rejection(
-                    "WebAssembly threads must be enabled by a separate runtime profile".into()
-                ));
+            // Only diagnose a proposal that the validated artifact actually
+            // requires. For mixed modules report the first missing capability.
+            let narrow = build_features() - WasmFeatures::MEMORY64;
+            for (proposal, message) in [
+                (
+                    WasmFeatures::THREADS,
+                    "WebAssembly threads must be enabled by a separate runtime profile",
+                ),
+                (
+                    WasmFeatures::RELAXED_SIMD,
+                    "WebAssembly relaxed SIMD is not supported by the Wasmtime runtime",
+                ),
+                (
+                    WasmFeatures::GC,
+                    "WebAssembly GC is not supported by the Wasmtime runtime",
+                ),
+            ] {
+                if Validator::new_with_features(narrow - proposal)
+                    .validate_all(bytes)
+                    .is_err()
+                {
+                    bail!(crate::host::Rejection(message.into()));
+                }
             }
         } else {
             Validator::new_with_features(runtime_profile(profile) | WasmFeatures::EXCEPTIONS)
@@ -172,10 +191,9 @@ pub(crate) fn validate_with_profile(bytes: &[u8], profile: ExecutionProfile) -> 
     Ok(())
 }
 
-// TODO WATT-163: assess table64 as a distinct target before widening the table policy.
-// The pinned wasmparser MEMORY64 flag also admits table64. Detect the
-// actual memory declaration and keep imported and defined table64 outside
-// this build-only experiment. Offsets are binary locations for diagnostics.
+// TODO WATT-163: keep the table64 validation and execution records separate.
+// The pinned decoder uses one feature bit for both address spaces.
+// Keep the two declarations distinct for runtime and operator diagnostics.
 fn memory_widths(bytes: &[u8]) -> Result<(bool, Option<usize>)> {
     let mut wide = false;
     let mut table64 = None;
@@ -225,6 +243,8 @@ pub(crate) fn build_features() -> WasmFeatures {
         | WasmFeatures::EXCEPTIONS
         | WasmFeatures::MEMORY64
         | WasmFeatures::THREADS
+        | WasmFeatures::GC
+        | WasmFeatures::RELAXED_SIMD
 }
 
 pub(crate) fn validate_for_build(bytes: &[u8]) -> Result<()> {
@@ -283,38 +303,29 @@ fn validate_source(validator: &mut Validator, bytes: &[u8]) -> Result<wasmparser
         Ok(checked) => return Ok(checked),
         Err(error) => error,
     };
-    // Do not compose recursive GC source validation with memory64.
-    let error = if !validator.features().gc() {
-        match memory_widths(bytes) {
-            Ok((_, Some(offset))) => ValidationError {
-                message: "WebAssembly table64 remains unsupported by the C0 profile".into(),
-                offset,
-            },
-            Ok((true, None)) => {
-                // Only the entry can own memory. Keep the successful
-                // validator for canonical signatures across this graph.
-                *validator =
-                    Validator::new_with_features(*validator.features() | WasmFeatures::MEMORY64);
-                match validator.validate_all(bytes) {
-                    Ok(checked) => {
-                        check_atomic_offsets(bytes, &checked)
-                            .context("invalid WebAssembly or unsupported C0 feature")?;
-                        return Ok(checked);
-                    }
-                    Err(error) => error.into(),
-                }
+    // Only the ordinary build validator can opt into wider encodings.
+    // In particular, a private GC operator must retain its original mask.
+    let error = if *validator.features() == build_features() - WasmFeatures::MEMORY64
+        && matches!(memory_widths(bytes), Ok((true, _) | (_, Some(_))))
+    {
+        // This is the entry. No canonical signature has been published yet.
+        *validator = Validator::new_with_features(build_features());
+        match validator.validate_all(bytes) {
+            Ok(checked) => {
+                check_atomic_offsets(bytes, &checked)
+                    .context("invalid WebAssembly or unsupported C0 feature")?;
+                return Ok(checked);
             }
-            _ => original.into(),
+            Err(error) => error.into(),
         }
     } else {
-        original.into()
+        ValidationError::from(original)
     };
     Err(error).context("invalid WebAssembly or unsupported C0 feature")
 }
 
-// A library cannot own or import memory. In particular a wide entry
-// cannot grant table64 to its dependencies. Check their ordinary build
-// profile first in that case, then use the same canonical type context.
+// A library cannot own or import state. Check its own operand widths
+// before validating against a wide entry's canonical type context.
 // Never replace a validator after publishing its canonical IDs.
 fn validate_library(validator: &mut Validator, bytes: &[u8]) -> Result<wasmparser::types::Types> {
     if validator.features().contains(WasmFeatures::MEMORY64) {
@@ -2007,9 +2018,8 @@ mod gc_canonical_import_tests {
                 .collect::<Vec<_>>(),
             [3, 5]
         );
-        // Validate the raw assembled bytes with a test-only GC policy. The
-        // ordinary source build must still reject this profile.
-        assert!(validate_for_build(&source.wasm).is_err());
+        validate_for_build(&source.wasm)?;
+        assert!(validate(&source.wasm).is_err());
         let checked = Validator::new_with_features(
             runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC,
         )

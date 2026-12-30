@@ -654,7 +654,7 @@ mod tests {
         }
         let denied = crate::host::run(&bytes, "alias").unwrap_err();
         assert!(
-            format!("{denied:#}").contains("unsupported C0 feature"),
+            format!("{denied:#}").contains("GC is not supported"),
             "{denied:#}"
         );
 

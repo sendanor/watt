@@ -168,10 +168,16 @@ fn reference_storage_keeps_other_proposals_disabled() {
         wasmparser::validate(&bytes).unwrap();
         p.put("input.wat", source);
         std::fs::write(p.0.join("denied.wasm"), bytes).unwrap();
-        p.cli(&build, 2);
-        assert_eq!(p.read("saved.wasm"), prior);
-        let err = p.cli(&["run", "denied.wasm"], 2);
-        assert!(err.contains("unsupported C0 feature"), "{err}");
+        p.cli(&build, 0);
+        assert_ne!(p.read("saved.wasm"), prior);
+        p.cli(&["check", "saved.wasm"], 0);
+        for path in ["denied.wasm", "saved.wasm", "input.wat"] {
+            let err = p.cli(&["run", path], 2);
+            assert!(
+                err.contains("is not supported by the Wasmtime runtime"),
+                "{err}"
+            );
+        }
         profile("denied.wasm", 2);
         assert_eq!(p.read("saved.json"), saved);
     }
@@ -322,4 +328,91 @@ fn table_grants_apply_at_initialization_and_growth() {
     p.cli(&["check", "three.wat"], 0);
     let error = p.cli(&["run", "three.wat"], 2);
     assert!(error.contains("table"), "{error}");
+}
+
+#[test]
+fn gc_build_preserves_recursive_import_identity_and_effect_denials() {
+    let p = Project::new("gc-recursive-target");
+    let build = ["build", "main.wat", "--no-cache", "-o", "saved.wasm"];
+    let library = r#"(module
+        (rec (type $S (struct (field (mut i32)))) (type $F (func (result (ref $S)))))
+        (func (export "new") (type $F) i32.const 42 struct.new $S))"#;
+    let entry = r#"(module
+        (type $Other (array i32))
+        (rec (type $S (struct (field (mut i32)))) (type $F (func (result (ref $S)))))
+        (import-source "lib.wat" "new" (func $new (type $F)))
+        (import "device" "read" (func (param (ref null $S))))
+        (func $boot unreachable) (start $boot)
+        (func (export "main") (result i32) call $new struct.get $S 0))"#;
+    p.put("lib.wat", library);
+    p.put("main.wat", entry);
+    p.cli(&build, 0);
+    let bytes = p.read("saved.wasm");
+    wasmparser::validate(&bytes).unwrap();
+    let mut imports = Vec::new();
+    for item in wasmparser::Parser::new(0).parse_all(&bytes) {
+        if let wasmparser::Payload::ImportSection(section) = item.unwrap() {
+            for item in section {
+                let import = item.unwrap();
+                imports.push((import.module, import.name));
+            }
+        }
+    }
+    assert_eq!(imports, [("device", "read")]);
+    let denied = p.cli(&["run", "saved.wasm"], 2);
+    assert!(denied.contains("GC is not supported"), "{denied}");
+    p.put("main.wat", &entry.replace("(mut i32)", "i32"));
+    assert!(p.cli(&build, 2).contains("type"));
+    assert_eq!(p.read("saved.wasm"), bytes);
+
+    // Every declared effect bound must account for the whole linked graph.
+    p.put(
+        "lib.wat",
+        r#"(module (func (export "f") i32.const 1 ref.i31 drop))"#,
+    );
+    for source in [
+        r#"(module (import-source "lib.wat" "f" (func $f))
+            (func (export "main") (effects) call $f))"#,
+        r#"(module (global i31ref (ref.i31 (i32.const 1)))
+            (func (export "main") (effects)))"#,
+    ] {
+        p.put("main.wat", source);
+        let error = p.cli(&build, 2);
+        assert!(error.contains("GC_EFFECTS_UNSUPPORTED"), "{error}");
+        assert_eq!(p.read("saved.wasm"), bytes);
+    }
+}
+
+#[test]
+fn table64_build_keeps_memory32_atomic_bounds_and_checks_each_address() {
+    let p = Project::new("table64-addresses");
+    let source = r#"(module
+        (import "host" "table" (table $wide i64 1 4294967296 funcref))
+        (table $small 1 funcref) (memory 1)
+        (func i32.const 0 i32.atomic.load offset=4294967295 drop
+            i32.const 0 i64.const 0 i32.const 1 table.copy $small $wide))"#;
+    let build = ["build", "main.wat", "-o", "tables.wasm"];
+    p.put("main.wat", source);
+    p.cli(&build, 0);
+    let saved = p.read("tables.wasm");
+    p.cli(&["check", "tables.wasm"], 0);
+    for (from, to, reason) in [
+        (
+            "4294967295",
+            "4294967296",
+            "atomic offset out of range for memory32",
+        ),
+        ("i64.const 0", "i32.const 0", "type mismatch"),
+        ("i32.const 1", "i64.const 1", "type mismatch"),
+        ("i64 1 4294967296", "i64 2 1", "maximum"),
+    ] {
+        let invalid = source.replace(from, to);
+        p.put("main.wat", &invalid);
+        std::fs::write(p.0.join("raw.wasm"), wat::parse_str(&invalid).unwrap()).unwrap();
+        for args in [&build[..], &["check", "raw.wasm"]] {
+            let error = p.cli(args, 2);
+            assert!(error.contains(reason), "{invalid}: {error}");
+        }
+        assert_eq!(p.read("tables.wasm"), saved);
+    }
 }

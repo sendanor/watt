@@ -1082,19 +1082,12 @@ fn local_type_location(
 // Source locations follow the build profile, including exception references.
 // A suite still needs scalar values for every argument and result.
 fn unsupported_reference(ty: wasmparser::RefType) -> bool {
-    use wasmparser::RefType;
-    !ty.is_concrete_type_ref()
-        && !matches!(
-            ty,
-            RefType::FUNCREF
-                | RefType::FUNC
-                | RefType::EXTERNREF
-                | RefType::EXTERN
-                | RefType::EXNREF
-                | RefType::EXN
-                | RefType::NULLEXNREF
-                | RefType::NOEXN
-        )
+    // Shared abstract references belong to Shared-Everything Threads.
+    // Standard GC, including non-null and bottom types, needs no such grant.
+    matches!(
+        ty.heap_type(),
+        wasmparser::HeapType::Abstract { shared: true, .. }
+    )
 }
 
 // Parameter slots precede results in the binary and the source declaration.
@@ -1159,9 +1152,8 @@ fn signature_location<'a>(
         .iter()
         .filter(|f| matches!(f.head(), "type" | "rec"))
         .nth(site.group_ordinal);
-    // The ordinary C0 profile rejects at the explicit group header. A
-    // diagnostic addressing a decoded member belongs to that member, not
-    // a later standalone/synthesized type. This does not enable GC.
+    // A diagnostic addressing a decoded member belongs to its own
+    // declaration, even when the group also contains a function type.
     if site.group.is_explicit_rec_group() {
         let group = declared.filter(|f| f.head() == "rec")?;
         // The group header precedes every member. Consume the selected
@@ -1355,7 +1347,7 @@ fn resource_location(field: &Form<'_>, ty: wasmparser::TypeRef) -> usize {
                 _ => return field.start,
             }
         }
-        TypeRef::Table(table) if !table.table64 => {
+        TypeRef::Table(table) => {
             if unsupported_reference(table.element_type) {
                 1 + usize::from(table.maximum.is_some())
             } else if table.maximum.is_some_and(|max| max < table.initial) {
@@ -1696,8 +1688,8 @@ mod recursive_type_site_tests {
     {
         let wat = "(module (type $before (func (param i32)))
             (rec (type $node (struct)) (type $items (array i32)))
-            (type $after (func (param (ref null $node) anyref)))
-            (func $implicit (param (ref null $items) eqref)))";
+            (type $after (func (param (ref null $node) (ref null (shared any)))))
+            (func $implicit (param (ref null $items) (ref null (shared eq)))))";
         // Check the final representable index and both overflow paths
         // without allocating a multi-billion-member source buffer.
         assert_eq!(add_declared_types(0, u32::MAX as usize)?, u32::MAX);
@@ -1747,9 +1739,12 @@ mod recursive_type_site_tests {
                 }
                 assert_eq!(
                     binary_location(wat, &bytes, groups[2].0),
-                    wat.find("anyref")
+                    wat.find("(ref null (shared any))")
                 );
-                assert_eq!(binary_location(wat, &bytes, groups[3].0), wat.find("eqref"));
+                assert_eq!(
+                    binary_location(wat, &bytes, groups[3].0),
+                    wat.find("(ref null (shared eq))")
+                );
                 let site = type_section_item(reader, groups[3].0)
                     .context("missing synthesized type site")?;
                 assert_eq!(site.group_ordinal, 3);
@@ -1775,24 +1770,30 @@ mod recursive_type_site_tests {
         // to the first written operand or the owning tag. The memory import
         // consumes neither a function index nor a tag ordinal.
         for (fields, marker) in [
-            (r#"(import "m" "bad" (func (param anyref)))"#, "anyref"),
             (
-                r#"(import "m" "bad" (tag $bad (param anyref)))"#,
-                "(tag $bad",
-            ),
-            ("(tag $bad (param anyref))", "(tag $bad"),
-            (
-                "(tag $other (param i64)) (tag $bad (param anyref))",
-                "(tag $bad",
+                r#"(import "m" "bad" (func (param (ref null (shared any)))))"#,
+                "(ref null (shared any))",
             ),
             (
-                "(tag $bad (param anyref)) (func (param anyref))",
+                r#"(import "m" "bad" (tag $bad (param (ref null (shared any)))))"#,
                 "(tag $bad",
             ),
-            ("(func (param anyref)) (tag $bad (param anyref))", "anyref"),
+            ("(tag $bad (param (ref null (shared any))))", "(tag $bad"),
             (
-                "(func block (result i32 anyref) unreachable end drop drop)",
-                "anyref",
+                "(tag $other (param i64)) (tag $bad (param (ref null (shared any))))",
+                "(tag $bad",
+            ),
+            (
+                "(tag $bad (param (ref null (shared any)))) (func (param (ref null (shared any))))",
+                "(tag $bad",
+            ),
+            (
+                "(func (param (ref null (shared any)))) (tag $bad (param (ref null (shared any))))",
+                "(ref null (shared any))",
+            ),
+            (
+                "(func block (result i32 (ref null (shared any))) unreachable end drop drop)",
+                "(ref null (shared any))",
             ),
         ] {
             let text = format!(

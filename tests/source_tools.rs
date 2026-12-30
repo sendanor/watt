@@ -3627,44 +3627,44 @@ fn module_validation_locates_the_start_and_initializer_expressions() {
         ),
         (
             "(global $first i32 (i32.const 5))",
-            "(global $next anyref (ref.null any))",
-            "anyref",
-            "anyref (ref.null any)",
+            "(global $next (ref null (shared any)) (ref.null (shared any)))",
+            "(ref null (shared any))",
+            "(ref null (shared any)) (ref.null (shared any))",
             "i32 (i32.const 0)",
         ),
         (
             r#"(import "env" "read" (func $read))"#,
-            r#"(import "state" "size" (global $size anyref))"#,
-            "anyref",
-            "anyref",
+            r#"(import "state" "size" (global $size (ref null (shared any))))"#,
+            "(ref null (shared any))",
+            "(ref null (shared any))",
             "i32",
         ),
         (
             r#"(global $count (import "state" "count") i32)"#,
-            r#"(import "state" "next" (global $next (mut anyref)))"#,
-            "anyref",
-            "anyref",
+            r#"(import "state" "next" (global $next (mut (ref null (shared any)))))"#,
+            "(ref null (shared any))",
+            "(ref null (shared any))",
             "i64",
         ),
         (
             r#"(import "state" "count" (global i32))"#,
-            r#"(global $value (import "state" "value") anyref)"#,
-            "anyref",
-            "anyref",
+            r#"(global $value (import "state" "value") (ref null (shared any)))"#,
+            "(ref null (shared any))",
+            "(ref null (shared any))",
             "f64",
         ),
         (
             r#"(import "env" "read" (func $read))"#,
-            r#"(global $value (import "state" "value") (mut anyref))"#,
-            "anyref",
-            "anyref",
+            r#"(global $value (import "state" "value") (mut (ref null (shared any))))"#,
+            "(ref null (shared any))",
+            "(ref null (shared any))",
             "f32",
         ),
         (
             r#"(import "state" "count" (global i32))"#,
-            r#"(global $next (export "next") (mut anyref) (ref.null any))"#,
-            "anyref",
-            "anyref) (ref.null any)",
+            r#"(global $next (export "next") (mut (ref null (shared any))) (ref.null (shared any)))"#,
+            "(ref null (shared any))",
+            "(ref null (shared any))) (ref.null (shared any))",
             "i32) (i32.const 0)",
         ),
         (
@@ -3796,10 +3796,14 @@ fn memory_and_table_operand_errors_use_the_original_spelling() {
         ("(memory 65_537)", "65_537", "(memory 1)"),
         ("(memory 1 0x1_0001)", "0x1_0001", "(memory 1 0x1_0000)"),
         ("(memory i32 0x30 0x2)", "0x2", "(memory i32 2 3)"),
-        ("(table 1 anyref)", "anyref", "(table 1 externref)"),
         (
-            "(table $t i32 1 5 anyref)",
-            "anyref",
+            "(table 1 (ref null (shared any)))",
+            "(ref null (shared any))",
+            "(table 1 externref)",
+        ),
+        (
+            "(table $t i32 1 5 (ref null (shared any)))",
+            "(ref null (shared any))",
             "(table $t i32 1 5 externref)",
         ),
         ("(memory 1 shared)", "(memory", "(memory 1 2 shared)"),
@@ -3897,14 +3901,18 @@ fn rejected_local_types_follow_the_first_member_of_a_binary_run() {
     let query = ["query", "locals.wat"];
     let build = ["build", "locals.wat", "--no-cache", "-o", "locals.wasm"];
     for (before, bad, after) in [
-        ("(local ", "anyref", " i64)"),
+        ("(local ", "(ref null (shared any))", " i64)"),
         (
             "(local $first i32) (local i32 i32) (local $v ",
-            "anyref",
+            "(ref null (shared any))",
             ")",
         ),
-        ("(local i64 f32 ", "anyref", " anyref)"),
-        ("(local $a f32) (local ", "eqref", ")"),
+        (
+            "(local i64 f32 ",
+            "(ref null (shared any))",
+            " (ref null (shared any)))",
+        ),
+        ("(local $a f32) (local ", "(ref null (shared eq))", ")"),
     ] {
         let prefix = format!(
             "(module\r\n  (import \"env\" \"v128\" (func $prior)) (func (local i32))\r\n  \
@@ -3953,31 +3961,51 @@ fn unsupported_signature_types_point_to_the_original_operand() {
         (
             "",
             "(type $t (func (param f32 externref ",
-            "anyref",
+            "(ref null (shared any))",
             "))) (func $a (param i32))",
         ),
-        (repeated, "(type $t (func (result ", "anyref", ")))"),
-        (repeated, "(func $c (param $v ", "anyref", "))"),
-        (repeated, "(func $c (result ", "anyref", ") unreachable)"),
+        (
+            repeated,
+            "(type $t (func (result ",
+            "(ref null (shared any))",
+            ")))",
+        ),
+        (
+            repeated,
+            "(func $c (param $v ",
+            "(ref null (shared any))",
+            "))",
+        ),
+        (
+            repeated,
+            "(func $c (result ",
+            "(ref null (shared any))",
+            ") unreachable)",
+        ),
         // The first user of this synthesized type has no written parameter.
-        ("(func (type 0))", "(func (param ", "anyref", "))"),
+        (
+            "(func (type 0))",
+            "(func (param ",
+            "(ref null (shared any))",
+            "))",
+        ),
         // Only function imports count in the source function index.
         (
             r#"(import "m" "n" (global i32)) (func $a (import "env" "f"))"#,
             "(func $last (param i32 ",
-            "eqref",
+            "(ref null (shared eq))",
             "))",
         ),
         (
             import,
             r#"(import "m" "g" (func (param i32 "#,
-            "anyref",
+            "(ref null (shared any))",
             ")))",
         ),
         (
             import,
             r#"(func $c (import "m" "g") (result "#,
-            "anyref",
+            "(ref null (shared any))",
             "))",
         ),
     ] {
@@ -4015,7 +4043,7 @@ fn rejected_type_groups_do_not_point_to_an_unrelated_signature() {
     assert_eq!(parse(&p.cli(&query, 0))["diagnostics"], json!([]));
     p.put(
         "types.wat",
-        &format!("{prefix}(rec (type (func (param v128)))){suffix}"),
+        &format!("{prefix}(rec (type (func (param (ref null (shared any)))))){suffix}"),
     );
     let report = parse(&p.cli(&query, 0));
     let problem = &report["diagnostics"][0];
@@ -4045,18 +4073,33 @@ fn rejected_tags_and_type_forms_keep_their_own_source_location() {
     // Tags and functions may use one synthesized signature but appear in
     // opposite order in the binary. The first written use owns the error.
     for (before, rejected) in [
-        ("(func) ", "(tag (param anyref))"),
+        ("(func) ", "(tag (param (ref null (shared any))))"),
         ("(func) ", "(tag (param v128) (result i32))"),
         ("(tag) ", "(tag (result i32))"),
         (r#"(tag (import "m" "t")) (tag) "#, "(tag (result i32))"),
-        ("(tag (param i32)) ", "(tag (param anyref))"),
-        ("", "(tag (param anyref)) (func (param anyref))"),
-        ("(func (param ", "anyref)) (tag (param anyref))"),
-        (r#"(import "m" "t" "#, "(tag (param anyref)))"),
-        ("", r#"(tag (import "m" "t") (param anyref))"#),
-        ("(func) ", "(type (struct (field i32)))"),
-        ("(func) ", "(type (array i32))"),
-        ("", "(type (sub (func)))"),
+        (
+            "(tag (param i32)) ",
+            "(tag (param (ref null (shared any))))",
+        ),
+        (
+            "",
+            "(tag (param (ref null (shared any)))) (func (param (ref null (shared any))))",
+        ),
+        (
+            "(func (param ",
+            "(ref null (shared any)))) (tag (param (ref null (shared any))))",
+        ),
+        (
+            r#"(import "m" "t" "#,
+            "(tag (param (ref null (shared any)))))",
+        ),
+        (
+            "",
+            r#"(tag (import "m" "t") (param (ref null (shared any))))"#,
+        ),
+        ("(func) ", "(type (struct (field (ref null (shared any)))))"),
+        ("(func) ", "(type (array (ref null (shared any))))"),
+        ("", "(type (sub $T (func)))"),
     ] {
         let at = prefix.len() + before.len();
         let source = format!("{prefix}{before}{rejected})");
@@ -4082,11 +4125,11 @@ fn single_result_blocks_select_only_unsupported_operands() {
         "  (func ($k) drop (; 🌊 v128 ;) ",
     );
     for (body, ty) in [
-        ("block (result anyref) unreachable end", "anyref"),
-        ("(loop $again (result eqref) (unreachable))", "eqref"),
+        ("block (result (ref null (shared any))) unreachable end", "(ref null (shared any))"),
+        ("(loop $again (result (ref null (shared eq))) (unreachable))", "(ref null (shared eq))"),
         (
-            "(if (result anyref) (i32.const 1) (then unreachable) (else unreachable))",
-            "anyref",
+            "(if (result (ref null (shared any))) (i32.const 1) (then unreachable) (else unreachable))",
+            "(ref null (shared any))",
         ),
     ] {
         let valid = format!("{prefix}{} drop))", body.replace(ty, "i32"));
@@ -4168,6 +4211,16 @@ fn invalid_simd_lanes_select_the_written_index() {
     }
 }
 
+// These are valid operands only when Shared-Everything Threads is enabled.
+// Ordinary builds support GC references but never inherit that proposal.
+fn check_shared_reference_control(text: &str) {
+    use wasmparser::{Validator, WasmFeatures};
+    let features = WasmFeatures::default() | WasmFeatures::SHARED_EVERYTHING_THREADS;
+    Validator::new_with_features(features)
+        .validate_all(&wat::parse_str(text).unwrap())
+        .unwrap();
+}
+
 #[test]
 fn vector_results_do_not_hide_an_unsupported_synthesized_signature() {
     let p = Project::new("mixed-vector-signature");
@@ -4191,24 +4244,22 @@ fn vector_results_do_not_hide_an_unsupported_synthesized_signature() {
 
     // Both results share an implicit function type. A supported first result
     // must not hide the source location of the second, unsupported result.
-    for (mixed, operand, reason) in [
+    let reason = "shared reference types require the shared-everything-threads proposal";
+    for (mixed, operand) in [
         (
-            "(module (func try_table (result v128 anyref) unreachable end drop drop))",
-            "anyref",
-            "heap types not supported without the gc feature",
+            "(module (func try_table (result v128 (ref null (shared any))) unreachable end drop drop))",
+            "(ref null (shared any))",
         ),
         (
-            "(module (func try_table (result exnref anyref) unreachable end drop drop))",
-            "anyref",
-            "heap types not supported without the gc feature",
+            "(module (func try_table (result exnref (ref null (shared any))) unreachable end drop drop))",
+            "(ref null (shared any))",
         ),
         (
-            "(module (func try_table (result (ref func) (ref any)) unreachable end drop drop))",
-            "(ref any)",
-            "heap types not supported without the gc feature",
+            "(module (func try_table (result (ref func) (ref (shared any))) unreachable end drop drop))",
+            "(ref (shared any))",
         ),
     ] {
-        wasmparser::validate(&wat::parse_str(mixed).unwrap()).unwrap();
+        check_shared_reference_control(mixed);
         p.put("mixed.wat", mixed);
         let report = parse(&p.cli(&query, 0));
         let issue = &report["diagnostics"][0];
@@ -4245,10 +4296,18 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
     // The valid call shares a signature with $pair. Change only the use,
     // leaving the earlier declaration and all unrelated type uses intact.
     for (marker, expected, rejected) in [
-        ("call_indirect (param ", "i32", "anyref"),
-        ("call_indirect (param i32) (result i32 ", "i64", "anyref"),
-        ("block $exit (result i32 ", "i64", "eqref"),
-        ("(block (param i32) (result i64 ", "f64", "anyref"),
+        ("call_indirect (param ", "i32", "(ref null (shared any))"),
+        (
+            "call_indirect (param i32) (result i32 ",
+            "i64",
+            "(ref null (shared any))",
+        ),
+        ("block $exit (result i32 ", "i64", "(ref null (shared eq))"),
+        (
+            "(block (param i32) (result i64 ",
+            "f64",
+            "(ref null (shared any))",
+        ),
     ] {
         let start = source.find(marker).unwrap() + marker.len();
         let prefix = &source[..start];
@@ -4278,10 +4337,10 @@ fn indirect_calls_and_multivalue_blocks_select_the_written_type() {
     p.cli(&build, 0);
     let previous = p.read("multi.wasm");
     let invalid = tail
-        .replace("v128.const i32x4 0 0 0 0", "ref.null any")
-        .replace("param v128", "param anyref");
-    wasmparser::validate(&wat::parse_str(&invalid).unwrap()).unwrap();
-    let start = invalid.find("anyref").unwrap();
+        .replace("v128.const i32x4 0 0 0 0", "ref.null (shared any)")
+        .replace("param v128", "param (ref null (shared any))");
+    check_shared_reference_control(&invalid);
+    let start = invalid.find("(ref null (shared any))").unwrap();
     p.put("multi.wat", &invalid);
     let issue = &parse(&p.cli(&query, 0))["diagnostics"][0];
     assert_eq!(issue["code"], "INVALID_SOURCE");

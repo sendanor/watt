@@ -145,8 +145,26 @@ fn candidate_build_validates_atomic_products_without_preparing_them_for_executio
     }
     assert!(emit(target, 0, "cover").is_err());
     assert!(interpreted_module(&interpreter(), &bytes).is_err());
-    for bad in [
+    for product in [
+        "(module (table i64 1 funcref))",
+        r#"(module (import "device" "t" (table i64 0 4294967296 funcref)))"#,
         "(module (memory i64 1) (table i64 1 funcref))",
+        include_str!("../../../tests/gc/tree.wat.txt"),
+        include_str!("../../../tests/relaxed-simd/swizzle.wat.txt"),
+    ] {
+        let bytes = wat::parse_str(product).unwrap();
+        for (role, verb) in [(0, "build"), (0, "check"), (0, "bound"), (10, "build")] {
+            let frame = emit(product, role, verb).unwrap();
+            assert_eq!(&frame[4..4 + bytes.len()], bytes);
+        }
+    }
+    for bad in [
+        "(module (table i64 1 funcref) (func i32.const 0 table.get 0 drop))",
+        "(module (table i64 1 funcref) (memory 1) (func i32.const 0 i32.atomic.load offset=4294967296 drop))",
+        "(module (memory i64 1) (table i64 2 1 funcref))",
+        "(module (type $T (struct (field i32))) (func i64.const 0 struct.new $T drop))",
+        "(module (func (param v128 i32) local.get 0 local.get 1 i8x16.relaxed_swizzle drop))",
+        "(module (func (param (ref null (shared any)))))",
         "(module (memory 1 1 shared) (func i32.const 0 i32.atomic.load align=2 drop))",
         "(module (memory 1) (func i32.const 0 i32.atomic.load offset=4294967296 drop))",
     ] {
@@ -1703,7 +1721,7 @@ fn raw_memory64_preserves_width_growth_traps_and_the_shared_program_grant() {
 #[test]
 fn raw_table64_capability_never_truncates_indices_or_bypasses_table_grants() {
     // Wasmi couples memory64 and table64 in its raw validation flag. This
-    // existing interpreter behavior does not enable C0 or native table64.
+    // existing interpreter behavior does not enable native table64 execution.
     let source = include_str!("../../../tests/memory64/table64.wat.txt");
     assert_eq!(invoke(source, "", "main"), "42");
     assert!(invoke(source, "", "far").starts_with("Error:"));
