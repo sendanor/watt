@@ -7124,7 +7124,6 @@ test("Studio builds shared pages and atomic instructions but declines execution"
     assert.equal(new WebAssembly.Instance(new WebAssembly.Module(data)).exports.main(), 42);
     artifacts[name + ".wasm"] = encode(data);
   }
-  files["max.wat"] = "(module (memory i64 281474976710656 281474976710656 shared))";
   files["invalid.wat"] = files["both.wat"].replace("i32.atomic.store", "i32.atomic.store align=2");
   artifacts["local.wasm"] = encode(modules.compilerBytes);
   await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
@@ -7190,6 +7189,14 @@ test("Studio builds shared pages and atomic instructions but declines execution"
     assert.match(denied.output, /^Error: threads must be enabled for shared memories/);
     assert.deepEqual(snapshot(), saved);
   }
+});
+
+test("strip-custom accepts maximum shared memory64 on both compiler routes", async () => {
+  const owner = "thread-strip-maximum";
+  const files = { "max.wat": "(module (memory i64 281474976710656 281474976710656 shared))" };
+  const artifacts = { "local.wasm": encode(modules.compilerBytes) };
+  await commit(env.DB, owner, { revision: 0, directories: [], files, artifacts });
+  let revision = 1;
   const maximum = compile(modules.compiler, files, "max.wat");
   assert.equal(WebAssembly.validate(maximum), false);
   for (const prefix of ["", "--compiler local.wasm "]) {
