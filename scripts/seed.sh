@@ -5,5 +5,4 @@ set -eu
 cd "$(dirname "$0")/.."
 
 # The manifest audit alone does not run the offline distribution gate.
-# TODO WATT-049 Check extracted build inputs and distinguish links that need a full checkout before release.
 exec python3 -IB scripts/seed-package.py "$@"

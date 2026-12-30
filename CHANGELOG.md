@@ -1,5 +1,9 @@
 # WATT changelog
 
+## 30 December 2026 · Offline distribution
+
+- [x] **WATT-049 · Verify the offline distribution** (Verified) · `3d2f072b` · [Offline procedure](bootstrap/seed.md#verify-the-offline-distribution) · **DoD** Verify the lockfile, direct pins, local links and full-checkout references. Extract the archive into an empty directory and run all frozen tests without registry access. **Evidence** Independent QA verified the [packaging command](scripts/seed.sh) with pinned vendor and test inventories. The audit identified 168 full-checkout links to PLAN.md, BACKLOG.md, CHANGELOG.md, CONTRIBUTING.md, Studio and GitHub workflow files. The archive contained 15,442 entries including 14,823 vendor files from 217 locked dependencies. Packaging and extraction ran in a loopback-only network namespace. A second loopback-only namespace ran the clean frozen build and all 1,035 tests across 32 binaries (1,017 ordinary, 14 operator and 4 threads). All passed. Archive SHA-256 `83734ed2b5349672a6a0ac2f56522997f14e1266afeb3d2006d00ab4d142802c`. This verification applies only to that archive.
+
 ## 29 December 2026 · Independently verified deliveries
 
 These local deliveries passed independent review. The [original scopes](PLAN.md#original-acceptance-scopes) retain the original conditions and identify the applicable verification. The IDs below count individual deliveries only.
