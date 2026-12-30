@@ -447,6 +447,19 @@ pub(crate) fn profile_operator_memory64(
     Ok(report)
 }
 
+// The guest reads a little-endian frame count for each stack, followed by
+// its site indices. An unmapped frame occupies one slot with the sentinel.
+fn encode_frames(stacks: &[Stack]) -> Vec<u8> {
+    let mut frames = Vec::new();
+    for stack in stacks {
+        frames.extend((stack.len() as u32).to_le_bytes());
+        for frame in stack {
+            frames.extend(frame.map_or(u32::MAX, |id| id as u32).to_le_bytes());
+        }
+    }
+    frames
+}
+
 fn profile_wasm(
     bytes: &[u8],
     invocation: &mut Invocation,
@@ -613,13 +626,7 @@ fn profile_wasm(
         (None, Vec::new())
     };
     let timing = durations(plain, counted, sampling);
-    let mut frames = Vec::new();
-    for stack in &stacks {
-        frames.extend((stack.len() as u32).to_le_bytes());
-        for frame in stack {
-            frames.extend(frame.map_or(u32::MAX, |id| id as u32).to_le_bytes());
-        }
-    }
+    let frames = encode_frames(&stacks);
     let attribute = meter.get_typed_func::<(u32, u32, u32), u32>(&mut store, "attribute")?;
     memory.write(&mut store, 0, &frames)?;
     let dimensions = (frames.len() as u32, sites.len() as u32, stacks.len() as u32);
@@ -927,6 +934,22 @@ fn profile_sampling_preserves_deep_wasm_stack_frames() -> Result<()> {
         .call(&mut store, 80)?;
     assert_eq!(*store.data(), (64, true));
     Ok(())
+}
+
+#[test]
+fn frame_encoding_preserves_empty_stacks_and_unmapped_sites() {
+    assert!(encode_frames(&[]).is_empty());
+    let stacks = [vec![], vec![Some(0), None, Some(0x10203)]];
+    assert_eq!(
+        encode_frames(&stacks),
+        [
+            0, 0, 0, 0, // empty stack
+            3, 0, 0, 0, // three frames
+            0, 0, 0, 0, // site zero
+            255, 255, 255, 255, // unmapped
+            3, 2, 1, 0, // site 0x10203
+        ]
+    );
 }
 
 #[test]
