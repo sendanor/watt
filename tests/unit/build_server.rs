@@ -1013,10 +1013,21 @@ fn direct_listener_reports_disappearing_socket_and_releases_scratch() -> Result<
         let client = scope.spawn(move || -> Result<()> {
             let _supervisor = writer;
             let start = Instant::now();
-            while Connection::open(&c.socket, c.settings()).is_err() {
+            let conn = loop {
+                if let Ok(conn) = Connection::open(&c.socket, c.settings()) {
+                    break conn;
+                }
                 ensure!(start.elapsed() < c.settings().timeout, "listener not ready");
                 std::thread::sleep(Duration::from_millis(2));
-            }
+            };
+            // Opening only pins the socket. Wait for a real reply so unlink
+            // tests failure during polling rather than failure during bind.
+            let denied = conn
+                .send(Request::Status {
+                    job: "missing".into(),
+                })
+                .unwrap_err();
+            assert_eq!(denied.to_string(), "build operation declined");
             fs::remove_file(&c.socket)?;
             // Keep the supervisor alive until the tick has failed on its
             // own and the listener has returned its exclusive scratch.
