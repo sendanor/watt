@@ -229,6 +229,20 @@ impl<'a> Authority<'a> {
         this.check()?;
         Ok((this, config))
     }
+    fn connect_manager(
+        &self,
+        settings: &Settings,
+        ctl: manager::Tool,
+        launcher: manager::Tool,
+    ) -> Result<manager::Supervisor> {
+        self.check()?;
+        Ok(manager::Supervisor::connect(
+            manager::Trust::CooperativeUserManager,
+            ctl,
+            launcher,
+            Duration::from_millis(settings.control_ms),
+        )?)
+    }
     fn check(&self) -> Result<()> {
         let metadata = pin_path(self.path)?.metadata()?;
         ensure!(
@@ -369,34 +383,46 @@ impl Controller<'_> {
         broker: &mut Broker,
         session: &Session,
     ) -> Result<()> {
-        while connected(pipe)? {
+        let mut ready = connected(pipe)?;
+        while ready {
             self.authority.check()?;
             match self.tick(endpoint, broker, session, None) {
                 Ok(()) => {}
                 Err(error) if busy(&error) => {
-                    pause();
+                    ready = finish_turn(pipe, true)?;
                     continue;
                 }
                 Err(error) => return Err(error),
             }
-            if let Some((flight, mut worker)) = broker.begin_flight(session, &self.policy)? {
-                let pending = thread::scope(|scope| -> Result<_> {
-                    let control = pipe.try_clone()?;
-                    let task = thread::Builder::new()
-                        .spawn_scoped(scope, || self.attempt(&mut worker, &flight, control))?;
-                    self.supervise(pipe, endpoint, broker, session, &flight, task)
-                });
-                let queued = worker.pending.is_some();
-                broker.finish_flight(&flight, worker)?;
-                let (serving, outcome) = pending?;
-                if !continue_serving(serving, queued, &flight.cancelled, outcome)? {
-                    break;
-                }
-            }
-            pause();
+            let serving =
+                if let Some((flight, mut worker)) = broker.begin_flight(session, &self.policy)? {
+                    let pending = thread::scope(|scope| -> Result<_> {
+                        let control = pipe.try_clone()?;
+                        let task = thread::Builder::new()
+                            .spawn_scoped(scope, || self.attempt(&mut worker, &flight, control))?;
+                        self.supervise(pipe, endpoint, broker, session, &flight, task)
+                    });
+                    let queued = worker.pending.is_some();
+                    broker.finish_flight(&flight, worker)?;
+                    let (serving, outcome) = pending?;
+                    continue_serving(serving, queued, &flight.cancelled, outcome)?
+                } else {
+                    true
+                };
+            ready = finish_turn(pipe, serving)?;
         }
         Ok(())
     }
+}
+
+// A supervisor disconnect observed during a flight ends polling immediately.
+// Only a continuing service waits for the next turn and checks the pipe again.
+fn finish_turn(pipe: &mut File, serving: bool) -> Result<bool> {
+    if !serving {
+        return Ok(false);
+    }
+    pause();
+    connected(pipe)
 }
 
 // EOF is a request to stop, never evidence of a retired worker. Only
@@ -543,13 +569,7 @@ fn run_controller(
     let ctl = settings.systemctl.open()?;
     let launcher = settings.systemd_run.open()?;
     let manager = if config.grants.build {
-        authority.check()?;
-        Some(manager::Supervisor::connect(
-            manager::Trust::CooperativeUserManager,
-            ctl,
-            launcher,
-            Duration::from_millis(settings.control_ms),
-        )?)
+        Some(authority.connect_manager(settings, ctl, launcher)?)
     } else {
         None
     };

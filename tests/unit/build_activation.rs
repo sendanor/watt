@@ -501,7 +501,15 @@ fn check_controller_refusal() -> Result<()> {
             task,
         )?;
         assert!(!serving);
-        assert!(!outcome?);
+        let outcome = outcome?;
+        assert!(!outcome);
+        let resume = continue_serving(
+            serving,
+            detached.pending.is_some(),
+            &active.cancelled,
+            Ok(outcome),
+        )?;
+        assert!(!finish_turn(&mut pipe, resume)?);
         assert!(active.cancelled.load(Ordering::Acquire));
         let status = client.join().unwrap()?;
         assert_eq!(status["job"], next.job);
@@ -613,6 +621,76 @@ fn dispatch_needs_a_matching_sealed_worker_and_capped_controller() -> Result<()>
     assert_eq!(
         decline(&input, false)?,
         "durable service requires a capped controller"
+    );
+
+    // A read-only reopen skips the build-only input seal but must still
+    // verify the pinned compiler before accepting any stored products.
+    let mut read = input.clone();
+    read["durable"]["action"] = json!("open");
+    read["grants"]["build"] = json!(false);
+    read["grants"]["cancel"] = json!(false);
+    let reopen = |input: &Value| -> Result<manager::Tool> {
+        fs::write(&path, serde_json::to_vec(input)?)?;
+        let config = config(&path)?;
+        let settings = config.durable.as_ref().unwrap();
+        settings.limits(&config)?;
+        open_worker(&path, &config, settings, &compiler)
+    };
+    assert_eq!(reopen(&read)?.digest(), reviewed.digest());
+    read["compiler_sha256"] = json!("0".repeat(64));
+    assert_eq!(
+        reopen(&read)
+            .err()
+            .context("accepted a different compiler")?
+            .to_string(),
+        "supervisor tool digest changed"
+    );
+
+    // A plausible budget and path alone cannot establish a live cgroup.
+    let unit = root.0.join("unit");
+    File::create_new(&unit)?;
+    input["admission"]["host"]["cgroup_root"] = json!(root.0);
+    input["admission"]["host"]["service_unit"] = json!({
+        "path": unit, "cpu_quota_us": 50_000, "cpu_period_us": 100_000,
+        "memory_bytes": 64, "swap_bytes": 0, "tasks": 12, "volume_bytes": 64
+    });
+    assert_eq!(decline(&input, false)?, "expected worker cgroup directory");
+
+    // Exercise both the startup budget check and the independent connection
+    // guard. Neither denial may invoke the tools or contact a user manager.
+    for (field, name) in [("systemctl", "ctl"), ("systemd_run", "run")] {
+        let tool = root.0.join(name);
+        fs::write(&tool, name)?;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o500))?;
+        input["durable"][field]["sha256"] = json!(digest(&tool)?);
+    }
+    input["durable"]["control_ms"] = json!(0);
+    assert_eq!(
+        decline(&input, false)?,
+        "invalid supervised worker or journal budget"
+    );
+    let (authority, config) = Authority::open(&path)?;
+    let settings = config.durable.as_ref().unwrap();
+    let connect = || {
+        authority.connect_manager(
+            settings,
+            settings.systemctl.open()?,
+            settings.systemd_run.open()?,
+        )
+    };
+    let error = connect().err().context("unexpected manager connection")?;
+    assert_eq!(error.to_string(), "missing supervisor command deadline");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    fs::write(&path, b"{}")?;
+    assert_eq!(
+        connect()
+            .err()
+            .context("changed authority accepted")?
+            .to_string(),
+        "durable build authority changed"
     );
     assert_eq!(fs::read(ledger)?, prior);
     assert!(!root.0.join("service").try_exists()?);

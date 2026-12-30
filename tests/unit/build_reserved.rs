@@ -341,6 +341,25 @@ fn host_only_broker_pilot_binds_one_pool_and_requires_reviewed_compiler() -> Res
     let f = Fixture::new()?;
     let a = f.project("a")?;
     let b = f.project("b")?;
+    // A direct project may use its own storage but cannot accept a
+    // reserved submission without an operator-reviewed compiler binding.
+    let local = Project::with_compiler(
+        "direct".into(),
+        b.root.clone(),
+        b.storage.clone(),
+        b.output.clone(),
+        b.limits,
+        f.compiler.clone(),
+    )?;
+    local.check_submission_storage(None)?;
+    assert_eq!(
+        local
+            .check_submission_storage(Some(&f.policy(0)?))
+            .unwrap_err()
+            .to_string(),
+        "project has no reviewed sealed compiler"
+    );
+    drop(local);
     let invalid = Project::open_reserved(
         "bad".into(),
         b.root.clone(),

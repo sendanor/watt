@@ -855,6 +855,36 @@ fn exercise_role(prior: Option<Evidence>, role: Option<&str>) -> Result<()> {
                     cancelled: &cancelled,
                     check_grant_and_quota: &mut authorize,
                 };
+                if outcome == Status::Succeeded {
+                    // Neither temporary resource pressure nor a contended ledger
+                    // may consume this ticket or start a generation. Retry the
+                    // same queued job below with a fresh host observation.
+                    let ledger = config.admission.ledger.join("ledger");
+                    let ticket = fs::read(&ledger)?;
+                    let history = fs::read(journal_root.join("journal"))?;
+                    let mut busy = host.available(&budget, &config.scratch)?;
+                    busy.tasks = 0;
+                    assert!(!broker.run_supervised_build(&session, job, &busy, &mut run)?);
+                    let available = host.available(&budget, &config.scratch)?;
+                    let lock = File::open(config.admission.ledger.join("gate"))?;
+                    lock.try_lock()?;
+                    let error = broker
+                        .run_supervised_build(&session, job, &available, &mut run)
+                        .unwrap_err();
+                    drop(lock);
+                    let error = error.downcast_ref::<io::Error>().unwrap();
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    assert_eq!(error.to_string(), "admission transaction lock busy");
+                    assert_eq!(fs::read(&ledger)?, ticket);
+                    assert_eq!(fs::read(journal_root.join("journal"))?, history);
+                    assert!(matches!(
+                        broker.dispatch(&session, Request::Status { job: job.clone() })?,
+                        Response::Status {
+                            status: Status::Queued,
+                            ..
+                        }
+                    ));
+                }
                 ensure!(
                     broker.run_supervised_build(
                         &session,
