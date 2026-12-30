@@ -326,7 +326,7 @@ cp examples/source/main.wat target/main.wat
 "$watt" query target/main.wat --select '(select (export "main") (descendant (op i32.add)) (operand 1) (where (op i32.const) (value 2)))'
 ```
 
-In either shell, use `query FILE` to inspect symbols, signatures, exports, tests, documentation and editable fields. Omit the file to inspect the current source. Use `--symbol NAME` for a unique function or export. You can combine that filter with `--select`. Use `--format source` for the original text. The WATT guest examines a single parsed file. Use `check` to validate it before relying on its types.
+In either shell, use `query FILE` to inspect symbols, signatures, exports, tests, documentation and editable fields. Omit the file to inspect the current source. Use `--symbol NAME` for a unique function or export. You can combine that filter with `--select`. Use `--format source` for the original text. For an omitted inline signature, the query follows the function type by name or index, including a function inside `sub`. Each member of a [recursive group](../tests/references/recursive-signature.wat) has its own type index, including structs and arrays. The WATT guest examines a single parsed file. Use `check` to validate it before relying on its types.
 
 A standalone function export resolves the identifier after WAT string
 escapes are decoded. For example, `(export "velocity" (func $"speed"))`

@@ -145,7 +145,7 @@ impl<'a> ModuleIndex<'a> {
         let mut index = Self::default();
         let mut slot = 0;
         for field in &root.children {
-            let ty = match (field.head(), field.children.as_slice()) {
+            let declarations = match (field.head(), field.children.as_slice()) {
                 ("export", [_, name, target]) if target.head() == "func" => {
                     if let Some(key) = target
                         .children
@@ -156,15 +156,22 @@ impl<'a> ModuleIndex<'a> {
                     }
                     continue;
                 }
-                ("type", _) => field,
-                ("import-source", [_, _, _, ty, ..]) if ty.head() == "type" => ty,
+                ("type", _) => std::slice::from_ref(field),
+                ("import-source", [_, _, _, ty, ..]) => std::slice::from_ref(ty),
+                // Each direct member has a type index. The group has none.
+                ("rec", [_, members @ ..]) => members,
                 _ => continue,
             };
-            index.types.insert(Binding::Slot(slot), ty);
-            slot += 1;
-            if let Some(name) = Binding::parse(ty.identifier()) {
-                // A draft with duplicate names still describes the first declaration.
-                index.types.entry(name).or_insert(ty);
+            for ty in declarations {
+                if ty.head() != "type" {
+                    continue;
+                }
+                index.types.insert(Binding::Slot(slot), ty);
+                slot += 1;
+                if let Some(name) = Binding::parse(ty.identifier()) {
+                    // A draft with duplicate names still describes the first declaration.
+                    index.types.entry(name).or_insert(ty);
+                }
             }
         }
         index
@@ -414,10 +421,15 @@ impl<'a> Tree<'a> {
                 .and_then(|f| f.children.get(1))
                 .and_then(|id| module.types.get(&Binding::parse(id.text)?))
                 .and_then(|ty| ty.children.last())
-                .filter(|_| {
-                    !func
-                        .function_header()
-                        .any(|f| matches!(f.head(), "param" | "result"))
+                .and_then(|body| match body.head() {
+                    "sub" => body.children.last(),
+                    _ => Some(body),
+                })
+                .filter(|body| {
+                    body.head() == "func"
+                        && !func
+                            .function_header()
+                            .any(|f| matches!(f.head(), "param" | "result"))
                 })
                 .unwrap_or(func);
             for f in signature.function_header() {

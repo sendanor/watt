@@ -2058,6 +2058,22 @@ fn signature_slots(dir: &Scratch, run: &mut ToolCommand<'_>) -> Result<()> {
     let view: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(view["symbols"][0]["results"], serde_json::json!(["i32"]));
 
+    // Structural types take indices too, even though only a function
+    // declaration can supply an omitted signature to an editor query.
+    let grouped = include_str!("references/recursive-signature.wat");
+    fs::write(&file, grouped)?;
+    let view: serde_json::Value = serde_json::from_slice(&run(&["query", "example"], "", 0)?)?;
+    let symbols = &view["symbols"];
+    for i in [0, 1] {
+        assert_eq!(symbols[i]["params"], serde_json::json!([["", "i32"]]));
+        assert_eq!(symbols[i]["results"], serde_json::json!(["i32"]));
+    }
+    assert_eq!(symbols[2]["results"], serde_json::json!(["i64"]));
+    fs::write(&file, grouped.replace("(type 1)", "(type 0)"))?;
+    let view: serde_json::Value = serde_json::from_slice(&run(&["query", "example"], "", 0)?)?;
+    assert_eq!(view["symbols"][0]["params"], serde_json::json!([]));
+    assert_eq!(view["symbols"][0]["results"], serde_json::json!([]));
+
     // Only the function specialization reserves a slot. The block
     // executes in source order but keeps the snapshot's field IDs.
     let slots = r#"(module

@@ -575,6 +575,23 @@ fn module_bindings_preserve_export_order_and_distinguish_quoted_numbers() {
         assert_eq!(symbols[i]["results"], json!(["i32"]));
     }
 
+    let grouped = include_str!("references/recursive-signature.wat");
+    p.put("group.wat", grouped);
+    p.cli(&["check", "group.wat"], 0);
+    let view = parse(&p.cli(&["query", "group.wat"], 0));
+    assert_eq!(view["diagnostics"], json!([]));
+    for i in [0, 1] {
+        assert_eq!(view["symbols"][i]["params"], json!([["", "i32"]]));
+        assert_eq!(view["symbols"][i]["results"], json!(["i32"]));
+    }
+    assert_eq!(view["symbols"][2]["results"], json!(["i64"]));
+    p.put("group.wat", &grouped.replace("(type 1)", "(type 0)"));
+    p.cli(&["check", "group.wat"], 2);
+    let view = parse(&p.cli(&["query", "group.wat"], 0));
+    assert_eq!(view["diagnostics"][0]["code"], "INVALID_SOURCE");
+    assert_eq!(view["symbols"][0]["params"], json!([]));
+    assert_eq!(view["symbols"][0]["results"], json!([]));
+
     // A broken draft retains the first type and every matching declaration.
     let draft = source
         .replace("(type $wide", "(type $0")
