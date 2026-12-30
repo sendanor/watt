@@ -235,3 +235,9 @@ Undocumented command differences confuse users. Choose a full parity audit or ta
 ### WATT-052 · Repeated trailing slashes
 
 Repeated trailing slashes may exhaust the snapshot budget before the argument limit on a private install. This is a size estimate for an unusual spelling. Decide whether to retain the literal path or normalize redundant separators before dispatch. A change requires a decision on preserving the supplied spelling in messages. Compare [scope selection](bootstrap/library.watt) with [snapshot accounting](studio/site/worker/wasm.mjs). Check ordinary installation, the last fitting argument, usage failures and rollback if approved.
+
+### WATT-168 · Resume, isolate and diagnose acceptance tests
+
+A failed group can leave no reusable per-group receipts. [Dispatch](scripts/coverage-shards.py) offers all groups together, so queue priority cannot isolate a time-sensitive test. At `21ddb0b0` the worker audit exceeded its 250 ms budget. A separate control passed. The [deadline check](src/build_jobs/execute.rs) did not identify which step consumed the time.
+
+**If approved**, require independent verification of sealed, completed groups against their original source, environment, test inventory, objects and coverage maps. Require writer exit, reap and EOF evidence. Reject outstanding writers, changed inputs, incomplete evidence and incompatible counters. Compare exact case identities against an uninterrupted run. Preserve the [joint gate](scripts/coverage-joint.py) and all coverage thresholds. Verify that an exclusive group never overlaps other groups and that ordinary groups can still run concurrently. Record monotonic timings for the initial directory walks, write, synchronization and final allocation check on failure. Prove that a forced delay identifies the slow step and still fails under the original deadline. Keep diagnostic runs separate from acceptance.

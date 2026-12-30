@@ -1,5 +1,15 @@
 # WATT changelog
 
+## 30 December 2026 · GC, relaxed SIMD and table64
+
+- [x] **WATT-161 · Compile standard GC** · C0, C1 and C3 accepted recursive types, structs, arrays, i31 and casts. Link checks distinguish recursive groups and reject incompatible mutable fields. Test and benchmark wrappers preserve the imported function's recursive group.
+- [x] **WATT-162 · Compile relaxed SIMD sources** · Checked all 20 instructions, operand types, lane results, encodings and metadata. The saved-module operator still requires its own grant.
+- [x] **WATT-163 · Compile table64** · Verified wide table imports, exports, initialization, indirect calls, copies, growth and mixed widths. Narrow memory limits still apply independently.
+
+The [compiler audit](docs/compiler-capability-audit.md) separates target validation from execution. The focused corpus at `395be5b6` covered 66 inputs per compiler, including rejections with the previous output intact. C2 and C3 agreed byte for byte, including an independent WASI rebuild. Studio checks at `b688b1aa` covered the shell, private toolset index and MCP paths. These changes grant no new host execution rights.
+
+At `21ddb0b0`, `scripts/coverage.sh` passed 1,048 ordinary cases, 15 service roles, JIT and 29 additional tests. All 41,093 Rust lines, 3,626 functions and 15,002 executable WATT lines were covered. All additional profile mappings were covered. An earlier attempt timed out during the worker audit. The fresh run kept the 250 ms deadline and used its own profiles. The isolated `scripts/seed.sh` check passed 1,066 cases in 32 binaries. Archive SHA-256 `08dfbf32be33814470c93173f2d62f59446d40830e1a0eb759fab6286a81b8b8`.
+
 ## 30 December 2026 · Compiler and execution boundaries
 
 - [x] **WATT-157 · Separate C0 target validation from execution** · Verified at `f6e7f329` · **DoD** Pin the corpus. Accept valid shared memory and atomics in ordinary and typed build products, linked output, binary check and cache hits. Verify mixed widths, effect contracts, malformed neighbors and unchanged runtime denials. Coordinate typed fixtures with WATT-158.

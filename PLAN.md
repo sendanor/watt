@@ -24,9 +24,7 @@ Keep shared validator, compiler, host, measurement and Studio changes in separat
 
 Each checkbox covers one decision or testable outcome. A verified delivery has a revision in the [changelog](CHANGELOG.md). The original scopes below retain every acceptance condition and do not add more tasks. The [WATT-096 receipt](CHANGELOG.md) covers the original integrated production revision. Changed implementations need their own proof. Package verification and release authorization stay separate.
 
-- [ ] **WATT-161 · Compile standard GC** (Active) · [TODO](src/compiler.rs#L1903) · **DoD** Standard GC. The private operator grant covers a narrower scope. Emit standalone recursive structs, arrays, i31 and casts across C0/C1/C3. Verify imported signatures, recursion identity, mutability, malformed neighbors and execution denial.
-- [ ] **WATT-162 · Compile relaxed SIMD sources** (Active) · [TODO](src/compiler.rs#L87) · **DoD** Standard relaxed SIMD. Check all 20 instructions, operand types, lane results, encodings, metadata and malformed neighbors. The saved-module operator keeps its own grant.
-- [ ] **WATT-163 · Compile table64** (Active) · [TODO](src/compiler.rs#L194) · **DoD** Standard memory64 includes wide tables. Compare table imports, exports, initialization, indirect calls, copy, growth, limits and mixed widths. Keep execution permissions unchanged for each host.
+See the [verified compiler targets](CHANGELOG.md#30-december-2026--gc-relaxed-simd-and-table64) for WATT-161 through WATT-163.
 
 ## Recurring acceptance
 

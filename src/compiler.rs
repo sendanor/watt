@@ -84,7 +84,7 @@ fn runtime_profile(profile: ExecutionProfile) -> WasmFeatures {
                 | WasmFeatures::FUNCTION_REFERENCES
         }
         #[cfg(any(test, feature = "native-operator-profiles"))]
-        // TODO WATT-162: assess ordinary relaxed SIMD emission separately from this grant.
+        // Relaxed SIMD emission does not authorize execution.
         ExecutionProfile::RelaxedSimd => {
             (base - WasmFeatures::EXCEPTIONS) | WasmFeatures::RELAXED_SIMD
         }
@@ -191,7 +191,7 @@ pub(crate) fn validate_with_profile(bytes: &[u8], profile: ExecutionProfile) -> 
     Ok(())
 }
 
-// TODO WATT-163: keep the table64 validation and execution records separate.
+// A wide table is a build target with a separate execution policy.
 // The pinned decoder uses one feature bit for both address spaces.
 // Keep the two declarations distinct for runtime and operator diagnostics.
 fn memory_widths(bytes: &[u8]) -> Result<(bool, Option<usize>)> {
@@ -1900,7 +1900,7 @@ impl RawTypeLayout {
 }
 
 #[cfg(any(test, feature = "native-operator-profiles"))]
-// TODO WATT-161: scope general GC artifact validation separately from this private profile.
+// This private grant is separate from ordinary GC artifact validation.
 pub(crate) fn gc_operator_features() -> WasmFeatures {
     runtime_profile(ExecutionProfile::Deterministic) | WasmFeatures::GC
 }
