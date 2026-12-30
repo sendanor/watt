@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { WASI } from "node:wasi"
 import { defaultHostEnv } from "./default-host-env.mjs"
+import { checkLayoutTargets } from "./layout-targets.mjs"
 
 assert.equal(process.argv.length, 3, "Supply the prior compiler source")
 const cli = resolve(process.env.WATT || "target/debug/watt")
@@ -22,7 +23,7 @@ function build(source, output) {
   assert.equal(result.status, 0, result.stderr.toString())
   return new WebAssembly.Module(read(output))
 }
-function invoke(compiler, source, status, output) {
+function invoke(compiler, source, status, output, pages = 210) {
   put("entry.watt", source)
   const fd = openSync(join(work, "error.log"), "w")
   try {
@@ -32,7 +33,7 @@ function invoke(compiler, source, status, output) {
     })
     const instance = new WebAssembly.Instance(compiler, wasi.getImportObject())
     assert.equal(wasi.start(instance), status, read("error.log").toString())
-    assert.equal(instance.exports.memory.buffer.byteLength, 210 * 65536, "ordinary compiler must not allocate typed arenas")
+    assert.equal(instance.exports.memory.buffer.byteLength, pages * 65536, "unexpected compiler arena allocation")
     return read("error.log").toString()
   } finally { closeSync(fd) }
 }
@@ -135,17 +136,13 @@ try {
   const invalid = "(module (func $f (param i64)) (func i32.const 5 call $f))"
   assert.equal(invoke(old, invalid, 2, "old-output.wasm"), invoke(ordinary, invalid, 2, "new-output.wasm"))
   assert.deepEqual(read("new-output.wasm"), previous)
-  // The baseline rejects concrete references. Current C1 must still
-  // preserve the same scalar bytes on a genuinely unsupported proposal.
+  // The historical baseline rejects concrete references before emission.
   for (const source of readFileSync(new URL("../tests/typed-references/ordinary.txt", import.meta.url), "utf8").trim().split("\n")) {
     assert.match(invoke(old, source, 2, "old-output.wasm"), /near byte [0-9]+/)
     assert.deepEqual(read("old-output.wasm"), previous)
   }
-  for (const denied of readFileSync(new URL("../tests/references/disabled.txt", import.meta.url), "utf8").trim().split("\n")) {
-    assert.equal(invoke(old, denied, 2, "old-output.wasm"), invoke(ordinary, denied, 2, "new-output.wasm"))
-    assert.deepEqual(read("new-output.wasm"), previous)
-  }
-  console.log("PASS immutable canonical records, structural reuse/nullability, 8192 distinct+repeated identities, 15-bit stack, all65536 slots, scalar byte/diagnostic parity and unchanged GC/relaxed SIMD denials")
+  checkLayoutTargets({ cli, work, invoke, read, put, old, ordinary, output: "new-output.wasm" })
+  console.log("PASS immutable canonical records, structural reuse/nullability, 8192 distinct+repeated identities, 15-bit stack, all65536 slots, scalar byte/diagnostic parity and GC/relaxed SIMD builds with execution denied")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }
