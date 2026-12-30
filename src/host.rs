@@ -618,7 +618,7 @@ pub fn command(
 }
 
 // Cargo assembles only the trusted tools. Each command still gets a fresh
-// store and an exact compiler cache key. TODO WATT-158: encode Threads in the guest compiler.
+// store and an exact compiler cache key.
 fn bundled_source() -> &'static [u8] {
     include_bytes!(concat!(env!("OUT_DIR"), "/source.wasm"))
 }
@@ -835,7 +835,7 @@ pub(crate) fn typed_with_compiler(
         Vec::new()
     };
     let wasm = disk.get(&output)?.to_vec();
-    // TODO WATT-164: verify typed EH and memory64 products on cold and warm cache routes.
+    // Typed builds and cache hits must agree on EH and memory64 artifacts.
     // Even when extracting inline cases, this output is the production
     // module. The runner checks it again before any instantiation.
     match command {

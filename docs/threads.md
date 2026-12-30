@@ -1,14 +1,12 @@
 # WATT-064 threads and atomics design review
 
-**Compiler work in progress.** WATT-157–160 separate Threads artifact
-validation from execution. The candidate encodes shared memory and the
-67 atomic instructions. This does not grant execution, create a worker
-or enable a spawn ABI. The published profile below remains the baseline
-until the [compiler checks](compiler-capability-audit.md#required-corpus) pass.
-
+**Compiler checks passed at `f6e7f329`.** C0, C1 and C3 accept shared memory
+and all 67 Threads instructions. Building and validating an artifact
+does not authorize execution, create a worker or enable a spawn ABI.
+See the [compiler checks](compiler-capability-audit.md#required-corpus).
 
 **Fixed native pair approved, 29 December 2026.** The
-[shared profile](../bootstrap/compatibility.md) still excludes threads.
+[shared profile](../bootstrap/compatibility.md) excludes ordinary Threads execution.
 Only an explicitly launched, separately supervised native process with
 fixed shared memory is in scope. This leaves ordinary commands, the
 public service and its permissions unchanged. [WATT-153](../CHANGELOG.md)
@@ -25,21 +23,18 @@ The embedder creates and joins agents. A shared declaration alone must never
 start a worker. Shared-everything threads and a guest thread-spawn ABI are
 outside this review.
 
-**Open compiler work.** [WATT-157 through WATT-160](compiler-capability-audit.md) tracks source compilation and artifact validation independently of this execution review. The pair consumes a prebuilt module. Its acceptance supplies no evidence about the ordinary compiler accepting that source.
+**Compiler evidence.** [WATT-157 through WATT-160](compiler-capability-audit.md) tracks source compilation and artifact validation independently of this execution review. The pair consumes a prebuilt module. Its acceptance supplies no evidence about the ordinary compiler accepting that source.
 
 ## What the current hosts do
 
 **Validation.** [C0 execution](../src/compiler.rs#L75) uses wasmparser 0.217.1 with
 [WASM2](https://github.com/bytecodealliance/wasm-tools/blob/5d72003c4857150ed8176bcab12c050d8b135b27/crates/wasmparser/src/features.rs#L240-L247),
 tail calls, extended constants, multiple memories and
-[typed function references](wasm-features.md#typed-function-references). [Build validation](../src/compiler.rs#L199)
-also accepts standard exceptions and validates eligible memory64 modules.
-Both exclude `THREADS`. The
-[guest compiler](../bootstrap/compiler.watt#L4056) accepts up to 100 memory32
-or memory64 declarations per module, including imports. A memory index selects an
-allocation without granting permission to share it. Neither the
-[instruction encoder](../bootstrap/compiler.watt#L3808) nor the
-[measurement decoder](../bootstrap/measure.watt#L459) handles atomic instructions.
+[typed function references](wasm-features.md#typed-function-references). [Build validation](../src/compiler.rs#L230)
+also accepts standard exceptions, eligible memory64 modules and Threads.
+The [guest encoder](../bootstrap/compiler.watt#L1705) and
+[measurement decoder](../bootstrap/measure.watt#L486) handle atomic
+instructions. The execution profile still excludes `THREADS`.
 
 **Native execution.** [Cargo.toml](../Cargo.toml#L53) pins Wasmtime and
 `wasmtime-wasi` to 48.0.12 LTS with default features disabled. WATT requests
@@ -114,7 +109,7 @@ calling the guest. The pair takes a pinned Wasm binary. Its
 and its [Wasmtime configuration](../src/thread_pair/engine.rs#L159) also
 enables shared allocation. Neither permission transfers to the CLI.
 
-A future compiler profile may build and validate the standard module
+The compiler at `f6e7f329` can build and validate the standard module
 without enabling execution. Keep Studio and MCP on their shared server
 path. Two independent constraints apply to running the result there.
 
@@ -128,15 +123,12 @@ path. Two independent constraints apply to running the result there.
 The [WATTLE check](../scripts/check-thread-hosts.mjs#L29) and
 [Studio check](../studio/test.mjs#L7069) separate three cases from an
 ordinary scalar control. A module can declare shared storage, issue atomic
-instructions on private memory, or do both. The guest compiler rejects the
-source at the unsupported token. On saved binaries, the ordinary WATTLE
-and Studio hosts reject the unavailable feature before calling the guest.
-The checks retain the previous artifact and disk state.
+instructions on private memory, or do both. The guest compiler accepts these
+sources. WATTLE and Studio still refuse to run the resulting modules.
+Invalid inputs leave the prior artifact and disk state intact.
 
-Studio MCP accepts source paths. A rejected build through its run tool
-returns a sanitized error. This response does not demonstrate execution
-of a saved binary. The Studio shell exercises the interpreter on that
-binary. No request field selects the pair. The existing Studio native
+Studio MCP accepts source paths. A failed run grants no authority to
+execute a saved module. No request field selects the pair. The existing Studio native
 adapter remains limited to eligible memoryless jobs.
 
 ## Resource ownership and termination

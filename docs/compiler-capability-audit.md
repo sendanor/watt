@@ -1,6 +1,6 @@
 # Compiler capability audit
 
-**30 December 2026 · WATT-157 through WATT-160 · open.** This is a source review of `dd29455e`.
+**30 December 2026 · WATT-157 through WATT-160 · historical findings.** This is a source review of `dd29455e`.
 All project line numbers refer to that revision. Use
 `git show dd29455e:src/compiler.rs | nl -ba` for example. Dependency line
 numbers refer to the packages pinned by its lockfile. No new compiler or

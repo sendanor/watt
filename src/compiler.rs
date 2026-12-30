@@ -212,7 +212,7 @@ fn memory_widths(bytes: &[u8]) -> Result<(bool, Option<usize>)> {
     Ok((wide, table64))
 }
 
-// TODO WATT-157: validate Threads artifacts independently of execution authority.
+// Build targets may include Threads even when the host cannot run them.
 // This mask describes artifacts, never a grant to instantiate them. The
 // cache also binds these bits. MEMORY64 is conditional on a wide declaration
 // because it changes how the pinned decoder reads every memory offset.

@@ -1,11 +1,9 @@
 # MVP 3 compiler compatibility
 
-**Compiler work in progress.** WATT-157–160 separate Threads artifact
-validation from execution. The candidate encodes shared memory and the
-67 atomic instructions. This does not grant execution, create a worker
-or enable a spawn ABI. The published profile below remains the baseline
-until the [compiler checks](../docs/compiler-capability-audit.md#required-corpus) pass.
-
+**Compiler checks passed at `f6e7f329`.** C0, C1 and C3 accept shared memory
+and all 67 Threads instructions. Building and validating an artifact
+does not authorize execution, create a worker or enable a spawn ABI.
+See the [compiler checks](../docs/compiler-capability-audit.md#required-corpus).
 
 The Rust seed compiler (C0) and the self-hosted compiler (C3) pass the [MVP 3 roadmap checks](https://wattlang.site/docs/mvp) for the fixtures below. They agree on accepted and rejected inputs, imports, results, traps and test outcomes. The checks cover a specific WAT profile. They do not prove full WAT conformance.
 
@@ -71,7 +69,7 @@ The [tail-call check](../scripts/check-tail-calls.mjs) compares WABT, C0, C1 and
 
 The [SIMD check](../scripts/check-simd.mjs) compares the code and execution of all 236 fixed-width instructions with WABT in both forms. It checks end-of-memory traps and malformed inputs, including lane bounds and over-aligned accesses. The [acceptance procedure](../docs/wasm-features.md) describes the separate corpus checks.
 
-The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, threads, GC and components fall outside this shared source profile.
+The [guest limits](README.md#limits-and-host-boundary) bound input size, nesting and signature length. Relaxed SIMD, GC and components fall outside this shared source profile.
 
 The [private GC operator](../docs/gc-native-operator.md) can run a saved `.wasm` module or, on Linux with procfs, compile and run a local `.wat` or `.watt` graph in memory. It supports recursive groups, structs, arrays, i31 values and casts. The selected export must have type `() -> i32`. The operator publishes no build output. Ordinary C0, the shipping guest compiler, WATTLE and WATT Studio keep their existing GC refusals.
 

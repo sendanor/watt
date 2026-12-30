@@ -514,7 +514,7 @@ fn profile_wasm(
         "invalid profile size or iterations"
     );
     // Prebuilt profiles bypass the normal module cache. Apply the same
-    // execution gate before instantiation. TODO WATT-159: decode atomics independently in the driver.
+    // execution gate before instantiation.
     compiler::validate_with_profile(bytes, profile)?;
     preflight(bytes)
         .map_err(|error| host::Rejection(single_line(&error.to_string()).into_owned()))?;

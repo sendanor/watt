@@ -16,7 +16,7 @@ const [c1, c3] = files.map(file => readFileSync(file))
 assert.ok(!c1.equals(c3), "expected distinct C1 and C3 compilers")
 const compilers = [["C0", null], ["C1", new WebAssembly.Module(c1)], ["C3", new WebAssembly.Module(c3)]]
 
-// TODO WATT-165: give block parameters their enclosing control token as producer.
+// Block parameters inherit their enclosing control token.
 // A dropped ref.func must never refine the declared type of a block input.
 function block(body, type = "funcref", input = "local.get 0") {
   return `${input}
@@ -56,7 +56,7 @@ reference("reject-else", false, `local.get 0 local.get 1
       call_ref $T
     end`, "funcref i32")
 
-// TODO WATT-166: check tag payloads against the label prefix with directional subtyping.
+// Match the tag payload against the label prefix in the direction of delivery.
 // Label zero is the enclosing function. catch_ref delivers an additional
 // exception reference after the payload, outside the covariant prefix.
 for (const clause of ["catch", "catch_ref"]) {

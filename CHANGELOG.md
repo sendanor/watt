@@ -1,5 +1,31 @@
 # WATT changelog
 
+## 30 December 2026 · Compiler and execution boundaries
+
+- [x] **WATT-157 · Separate C0 target validation from execution** · Verified at `f6e7f329` · **DoD** Pin the corpus. Accept valid shared memory and atomics in ordinary and typed build products, linked output, binary check and cache hits. Verify mixed widths, effect contracts, malformed neighbors and unchanged runtime denials. Coordinate typed fixtures with WATT-158.
+- [x] **WATT-158 · Encode shared memory and atomic instructions in the guest** · Verified at `f6e7f329` · **DoD** Compare all 67 instructions in both syntaxes, imports, indices, source links, stack types, bounds, original diagnostics and independent binary validation across C0, C1 and C3. Preserve C2/C3 identity and independent WASI rebuilds.
+- [x] **WATT-159 · Decode Threads in tools without running targets** · Verified at `f6e7f329` · **DoD** Verify descriptor and instruction boundaries, following instructions, original bytes, metadata, checked and source-only tools and suite emission. Keep execution and unsupported transforms fail-closed.
+- [x] **WATT-160 · Verify compiler independence across user entry points** · Verified at `f6e7f329` · **DoD** After WATT-157 through WATT-159, prove CLI, WATTLE, Studio, both MCP adapters and service behavior on one revision. Preserve prior outputs on rejection, all runtime grants, scalar bytes and proof boundaries. WATT-064 remains evidence for supervised execution only.
+- [x] **WATT-164 · Verify typed EH and memory64 artifacts** · Verified at `f6e7f329` · **DoD** Existing ordinary build features. Use the WATT-157 target validator. For each feature force a typed dependency, compare fresh, cached, verified, stripped and bypass builds, reject stale or corrupt data and verify independent runtime refusals.
+- [x] **WATT-165 · Correct guest block parameter provenance** · Verified at `f6e7f329` · **DoD** Confirmed incorrect acceptance in C1/C3. Preserve the declared input type across block and both if arms. Check direct, typed and tail calls with and without a leading nop. Require three valid products and eight rejections retaining prior bytes on C0/C1/C3.
+- [x] **WATT-166 · Correct guest exception payload matching** · Verified at `f6e7f329` · **DoD** Confirmed incorrect rejection in C1/C3. Check catch and catch_ref payloads directionally against label prefixes. Preserve exact arity, exception suffix, diagnostics and link identity. Check all six cases against an independent validation reference.
+
+The [compiler audit](docs/compiler-capability-audit.md) records the original gaps.
+The [Threads checks](docs/threads.md#candidate-compiler-check) covered both
+syntaxes. Each compiler accepted eight pinned upstream modules and rejected
+nine invalid ones. The separate reference and exception cases passed 17/17
+per compiler. The independent WASI rebuild matched C2 and C3 (`cd3fc579`).
+Checks covered local Studio, WATTLE, MCP and the internal reserved Build and
+saved Test path. No site was deployed and no execution grants changed.
+
+Independent QA verified the integrated `scripts/coverage.sh` run at `f6e7f329`
+with 1,039 ordinary tests, 15 service producers and 29 additional tests.
+All 41,060 Rust lines, 3,625 functions and 14,272 executable WATT lines were
+covered. JIT, operator and threads added no uncovered lines, function shapes
+or regions. The clean `scripts/seed.sh` archive passed 1,057 tests across 32
+binaries (SHA-256 `f825395383a10751c1d2cdd9980693b2825ba136506f7accc18ebbf55e263d29`). These checks precede this bookkeeping
+change and do not constitute release approval.
+
 ## 30 December 2026 · Shared benchmark corpus
 
 - [x] **WATT-167 · Share the Circuit Lab and article corpus** (Verified, repository scope) · `639f0186` · **DoD** Use one [manifest](tests/benchmarks/manifest.json), [driver](tests/benchmarks/corpus.py) and set of oracles. Keep different CSV results, compiler generations, Blood modules and timing boundaries separate.
