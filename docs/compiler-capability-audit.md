@@ -39,6 +39,7 @@ execution. Split those two observations in its successor.
 | Typed function references and tail calls | **Supported subset.** Nullable widening, concrete calls, return calls, branch and type identity need distinct witnesses. Check block parameters below. | `bootstrap/compiler.watt:3803–3834,4537–4557`, `src/host.rs:69–91`. Studio's interpreter explicitly diagnoses typed references in `studio/runtime/src/lib.rs:876–895`. |
 | Exception handling | **Partial.** Plain build supports tags, try_table, throw and throw_ref. Typed output and scoped builds can still fail runtime validation. Check catch subtyping below. | `bootstrap/compiler.watt:4308–4316,4367–4391,5493–5524`, `src/compiler.rs:85–100,201–206`. The private EH profile does not inherit typed calls. A mixed target can be buildable without a permitted engine. |
 | Multiple memories and memory64 | **Partial.** Default zero, explicit indices, mixed widths, wide offsets, grow and copy exist. Guest inline data abbreviations and lexical borrows require memory32. Explicit i32 needs a differential probe. | `bootstrap/compiler.watt:4411–4418,4623–4645,4682–4702,4960–4990`, `bootstrap/compatibility.md:71`. C0 retries validation on a real wide declaration. Native ordinary execution remains narrower. |
+| Memory64 — table64 | **Excluded.** Track wide table indices separately from memory addresses under WATT-163. | A valid memory64 build provides no evidence for table64 or its execution. |
 | Tables and reference types | **Partial.** Multiple ordinary tables, funcref/externref, typed select, active/passive/declarative segments and bulk operations are in scope. Imported and defined table64 are explicitly blocked even with memory64. | `bootstrap/compatibility.md:54–58`, `bootstrap/compiler.watt:5032–5048`, `src/compiler.rs:110–129,157–193,219–254`. Compare Studio raw table64 controls in `studio/test-memory64.mjs:119–132`. A store's allocation limit is distinct from a declaration limit. |
 | Numeric, multivalue, extended constants, fixed SIMD, bulk, annotations | **Implemented within bounds.** Guest limits include 768 mantissa digits, exponent magnitude 4096 and 126 combined signature slots. Inline scalar cases constrain the test ABI. | `bootstrap/compiler.watt:1069–1166,1311–1315,1385–1392,5222–5324,5420–5447`, `bootstrap/compatibility.md:58–73,204–206`. Check imported immutable globals, integer add/sub/mul, custom sections, branch hints and ignored annotations independently of host features. |
 
@@ -203,3 +204,51 @@ Preserve existing scalar goldens. Link the original receipts and independent
 review to the matching PLAN item before closing it. An unknown cell on a
 claimed route keeps the item open. Coverage counts and prebuilt probes remain
 separate evidence.
+
+### Upstream pairs
+
+For each changed capability row, select a valid module and a negative
+case from [Core](https://github.com/WebAssembly/spec/tree/7296ef2a49f97948933a429d754ef3beb4a132ac/test/core)
+or [Threads](https://github.com/WebAssembly/threads/tree/cc535ada1aa21cfaa3cabf3ac73b89acef78a0a0/test/core).
+Pin the revision, path, source span and any extraction or wrapper. Verify
+the output independently and test the failing input at its expected stage.
+Keep the [WAST distinctions](https://github.com/WebAssembly/wabt/blob/main/docs/wast2json.md)
+between malformed syntax or bytes, invalid modules, unlinkable imports
+and traps. A module that traps when invoked can be a valid compilation.
+Do not instantiate a target to check its compilation. Record engine limits
+separately. Two tools using the same validator library count as one check.
+
+The following paths are relative to the pinned test/core directories.
+Extract the inner module from each assert_invalid and preserve its body.
+Wrap the isolated block function in a module. No invoke directives run.
+
+| Feature | Suite and file | Valid lines | Invalid lines and reason |
+| --- | --- | --- | --- |
+| Shared limits | Threads memory.wast | 10 | 12 missing maximum |
+| Atomic instructions | Threads threads/atomic.wast | 3–80 | 443–447 non-natural alignment |
+| Wide memory | Core memory64/memory64.wast | 9 | 49 minimum exceeds maximum |
+| Block input | Core block.wast | 275–281 | 497–500 unexpected result |
+| Typed call | Core call_ref.wast | 129–135 | 211–216 insufficiently refined reference |
+| Exception tags | Core exceptions/tag.wast | 3–9 | 19 nonempty result |
+| Exception result | Core exceptions/try_table.wast | 467–475 | 478 missing result |
+| Catch payload | Core exceptions/try_table.wast | 511–553 | 562–571 and 575–584 narrowing |
+
+Run raw WAT through C0 and the C1 and C3 guest compilers. Use build with
+no execution grant. Record typed WATT variants and dependency graphs
+separately. An upstream raw case alone cannot prove typed lowering.
+Keep the focused block provenance and catch widening regressions alongside
+these upstream controls. Threads covers the base atomic operations only.
+Shared-Everything Threads and Acquire-Release Atomics require separate decisions.
+
+For this selection use WABT 1.0.41 wasm-validate with
+`--enable-threads --enable-exceptions --enable-memory64 --enable-function-references --enable-multi-memory`.
+Use the upstream expectations and Node 24 WebAssembly.validate for typed
+exception results beyond that validator's reference support. Use WABT for
+the valid maximum memory64 declaration beyond V8's implementation limit.
+Always record the tool version, flags, rejected phase and preserved output.
+
+WABT 1.0.41 also accepts the invalid narrowing at line 562 when given
+its unchecked encoding and cannot parse the explicit exception heap type
+at line 575. The pinned negative assertions govern both. Node 24.24.0
+rejects the first encoding at the branch type check. A parser refusal on
+the second is insufficient evidence for the required type rejection.
