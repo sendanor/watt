@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { WASI } from "node:wasi"
 import { defaultHostEnv } from "./default-host-env.mjs"
+import { checkLayoutTargets } from "./layout-targets.mjs"
 
 const cli = resolve(process.env.WATT || "target/debug/watt")
 const original = readFileSync(new URL("../bootstrap/compiler.watt", import.meta.url), "utf8")
@@ -60,7 +61,7 @@ try {
   // The packed operand word uses three spare codes for non-null abstract references.
   const markers = new Map([[32768, 0], [32769, 129], [32770, 255]])
   const types = [1, 2, 123, 124, 128, 130, 251, 252, 253, 254, 256, 4095, 8447, 16383, 32767, ...markers.keys()]
-  for (const reserved of [129, 255, 32771])
+  for (const reserved of [129, 255, 32771, 40964, 41211, 41222, 41225, 41234, -1])
     assert.throws(() => api.__layout_push(0, reserved), WebAssembly.RuntimeError)
   for (const token of tokens) for (const type of types) {
     api.__layout_push(token, type)
@@ -80,6 +81,18 @@ try {
   assert.equal(api.__layout_pop(0), 32767)
   for (let i = 0; i < 65535; i++) assert.equal(api.__layout_pop(0), 127)
 
+  // GC widens the type without overwriting the producer. Reusing the
+  // same slot for a narrow value must clear the sidecar's high bit.
+  for (const id of [32772, 40963, 41212, 41221, 41226, 41233]) {
+    api.__layout_push(3145664, id)
+    const word = new DataView(api.memory.buffer).getUint32(4194304, true)
+    assert.equal(word & 32767, id & 32767)
+    assert.equal(api.__layout_site(word), 3145664)
+    assert.equal(api.__layout_pop(0), id)
+    api.__layout_push(1048576, 127)
+    assert.equal(api.__layout_pop(0), 127)
+  }
+
   invoke(ordinary, "(module (func (export \"main\") (result i32) i32.const 42))", 0)
   const previous = read("out.wasm")
   assert.equal(run(["run", "out.wasm"], 0), "42\n")
@@ -87,13 +100,7 @@ try {
   const diagnostic = invoke(ordinary, mismatch, 2)
   assert.ok(diagnostic.includes("$f argument 1 expected i64, got i32 near byte " + mismatch.indexOf("i32.const")), diagnostic)
   assert.deepEqual(read("out.wasm"), previous)
-  for (const source of readFileSync(new URL("../tests/references/disabled.txt", import.meta.url), "utf8").trim().split("\n")) {
-    invoke(ordinary, source, 0)
-    assert.ok(WebAssembly.validate(read("out.wasm")))
-    const product = read("out.wasm")
-    assert.ok(invoke(ordinary, "(module (func (param (ref (shared any)))))", 2).includes("near byte"))
-    assert.deepEqual(read("out.wasm"), product)
-  }
+  checkLayoutTargets({ cli, work, invoke, read, put, ordinary, output: "out.wasm" })
   const typed = readFileSync(new URL("../tests/typed-references/ordinary.txt", import.meta.url), "utf8").trim().split("\n")
   assert.equal(typed.length, 3)
   for (const [i, source] of typed.entries()) {
@@ -102,7 +109,7 @@ try {
     const api = new WebAssembly.Instance(new WebAssembly.Module(read("out.wasm"))).exports
     assert.equal(api.main(), [42, 42, 1][i])
   }
-  console.log("PASS 90 stack type/token pairs, 65536 operand slots, C1 scalar output, producer diagnostic, 3 typed calls/locals and GC/relaxed SIMD products")
+  console.log("PASS 90 stack type/token pairs, 65536 operand slots, C1 scalar output, producer diagnostic, 3 typed calls/locals and GC/relaxed SIMD builds with execution denied")
 } finally {
   rmSync(work, { recursive: true, force: true })
 }

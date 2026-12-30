@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { WASI } from "node:wasi"
 import { defaultHostEnv } from "./default-host-env.mjs"
+import { checkLayoutTargets } from "./layout-targets.mjs"
 
 assert.equal(process.argv.length, 3, "Supply the prior compiler source")
 const cli = resolve(process.env.WATT || "target/debug/watt")
@@ -78,11 +79,11 @@ try {
   for (let i = 0; i < cells.length; i++) assert.equal(api.__layout_get(cells[i] - 1, 0), 256 + i)
   for (const cell of [3276799, 3817600, 7599999, 7600128, 7799999, 8324288])
     assert.throws(() => api.__layout_store(cell, 256), WebAssembly.RuntimeError)
-  for (const id of [32768, 32769, 32770]) {
+  for (const id of [32768, 32769, 32770, 32772, 40963, 41212, 41221, 41226, 41233]) {
     api.__layout_store(a + 1, id)
     assert.equal(api.__layout_get(a, 0), id)
   }
-  for (const invalid of [255, 32771, -1])
+  for (const invalid of [255, 32771, 40964, 41211, 41222, 41225, 41234, -1])
     assert.throws(() => api.__layout_store(a + 1, invalid), WebAssembly.RuntimeError)
   // Two identical marker layouts do not imply equal concrete IDs.
   memory().set(scalar, a); memory().set(scalar, b)
@@ -134,21 +135,12 @@ try {
   const wrong = "(module (func $f (param i64)) (func i32.const 5 call $f))"
   assert.equal(invoke(old, wrong, 2, "old-output.wasm"), invoke(ordinary, wrong, 2, "new-output.wasm"))
   assert.deepEqual(read("new-output.wasm"), previous)
-  // The baseline rejects concrete references. Current C1 must still
-  // preserve the same scalar bytes on a genuinely unsupported proposal.
+  // The historical baseline rejects concrete references before emission.
   for (const source of readFileSync(new URL("../tests/typed-references/ordinary.txt", import.meta.url), "utf8").trim().split("\n")) {
     assert.match(invoke(old, source, 2, "old-output.wasm"), /near byte [0-9]+/)
     assert.deepEqual(read("old-output.wasm"), previous)
   }
-  const shared = "(module (func (param (ref null (shared any)))))"
-  assert.match(invoke(ordinary, shared, 2, "new-output.wasm"), /near byte [0-9]+/)
-  assert.deepEqual(read("new-output.wasm"), previous)
-  for (const source of readFileSync(new URL("../tests/references/disabled.txt", import.meta.url), "utf8").trim().split("\n")) {
-    assert.match(invoke(old, source, 2, "old-output.wasm"), /near byte [0-9]+/)
-    assert.deepEqual(read("old-output.wasm"), previous)
-    invoke(ordinary, source, 0, "new-output.wasm")
-    assert.ok(WebAssembly.validate(read("new-output.wasm")))
-  }
+  checkLayoutTargets({ cli, work, invoke, read, put, old, ordinary, output: "new-output.wasm" })
   console.log("PASS lazy signature sidecar, 6 range boundaries, canonical identity/copy/reuse, 126-value cap, emission denial and C1 scalar/indirect byte parity")
 } finally {
   rmSync(work, { recursive: true, force: true })
