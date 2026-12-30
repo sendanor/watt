@@ -1,0 +1,608 @@
+(module
+  ;; BLAKE3. Recreate this file with python3 gen-hashes.py.
+  ;; BLAKE3 specification, sections 2.2 through 2.5.
+  ;; The host owns bytes from 1 MiB to 10 MiB. The first MiB belongs to this module.
+  ;; The 32-byte digest is at offset 0. The initial words are at 64.
+  (memory (export "memory") 160 160)
+  (data (i32.const 64) "\67\e6\09\6a\85\ae\67\bb\72\f3\6e\3c\3a\f5\4f\a5\7f\52\0e\51\8c\68\05\9b\ab\d9\83\1f\19\cd\e0\5b")
+  (data (i32.const 1048576) "abc")
+
+  ;; Apply the digest fold used in Blood's bench/wasm suite.
+  (func $fold_digest (result i64)
+    (local $i i32) (local $h i64)
+    (local.set $h (i64.const 0xcbf29ce484222325))
+    (loop $next
+      (local.set $h (i64.mul
+        (i64.xor (local.get $h) (i64.load8_u (local.get $i)))
+        (i64.mul
+          (i64.xor (i64.const 0x100000001b3) (i64.extend_i32_u (local.get $i)))
+          (i64.const 0x100000001b3))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $next (i32.lt_u (local.get $i) (i32.const 32))))
+    (local.get $h))
+
+
+  ;; Read a chaining value and a message block before writing the 32-byte result.
+  ;; The bounded input needs only the low 32 bits of the chunk counter.
+  (func $compress
+    (param $cv i32) (param $msg i32) (param $index i32)
+    (param $size i32) (param $flags i32) (param $out i32)
+    (local $v0 i32) (local $v1 i32) (local $v2 i32) (local $v3 i32)
+    (local $v4 i32) (local $v5 i32) (local $v6 i32) (local $v7 i32)
+    (local $v8 i32) (local $v9 i32) (local $v10 i32) (local $v11 i32)
+    (local $v12 i32) (local $v13 i32) (local $v14 i32) (local $v15 i32)
+    (local $m0 i32) (local $m1 i32) (local $m2 i32) (local $m3 i32)
+    (local $m4 i32) (local $m5 i32) (local $m6 i32) (local $m7 i32)
+    (local $m8 i32) (local $m9 i32) (local $m10 i32) (local $m11 i32)
+    (local $m12 i32) (local $m13 i32) (local $m14 i32) (local $m15 i32)
+    local.get $cv i32.load offset=0 local.set $v0
+    local.get $cv i32.load offset=4 local.set $v1
+    local.get $cv i32.load offset=8 local.set $v2
+    local.get $cv i32.load offset=12 local.set $v3
+    local.get $cv i32.load offset=16 local.set $v4
+    local.get $cv i32.load offset=20 local.set $v5
+    local.get $cv i32.load offset=24 local.set $v6
+    local.get $cv i32.load offset=28 local.set $v7
+    i32.const 0x6a09e667 local.set $v8
+    i32.const 0xbb67ae85 local.set $v9
+    i32.const 0x3c6ef372 local.set $v10
+    i32.const 0xa54ff53a local.set $v11
+    local.get $index local.set $v12
+    i32.const 0 local.set $v13
+    local.get $size local.set $v14
+    local.get $flags local.set $v15
+    local.get $msg i32.load offset=0 local.set $m0
+    local.get $msg i32.load offset=4 local.set $m1
+    local.get $msg i32.load offset=8 local.set $m2
+    local.get $msg i32.load offset=12 local.set $m3
+    local.get $msg i32.load offset=16 local.set $m4
+    local.get $msg i32.load offset=20 local.set $m5
+    local.get $msg i32.load offset=24 local.set $m6
+    local.get $msg i32.load offset=28 local.set $m7
+    local.get $msg i32.load offset=32 local.set $m8
+    local.get $msg i32.load offset=36 local.set $m9
+    local.get $msg i32.load offset=40 local.set $m10
+    local.get $msg i32.load offset=44 local.set $m11
+    local.get $msg i32.load offset=48 local.set $m12
+    local.get $msg i32.load offset=52 local.set $m13
+    local.get $msg i32.load offset=56 local.set $m14
+    local.get $msg i32.load offset=60 local.set $m15
+    ;; Round 1, four columns followed by four diagonals.
+    local.get $v0 local.get $v4 i32.add local.get $m0 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v0 local.get $v4 i32.add local.get $m1 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    local.get $v1 local.get $v5 i32.add local.get $m2 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v1 local.get $v5 i32.add local.get $m3 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v2 local.get $v6 i32.add local.get $m4 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v2 local.get $v6 i32.add local.get $m5 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v3 local.get $v7 i32.add local.get $m6 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v3 local.get $v7 i32.add local.get $m7 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v0 local.get $v5 i32.add local.get $m8 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v0 local.get $v5 i32.add local.get $m9 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v1 local.get $v6 i32.add local.get $m10 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v1 local.get $v6 i32.add local.get $m11 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v2 local.get $v7 i32.add local.get $m12 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v2 local.get $v7 i32.add local.get $m13 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v3 local.get $v4 i32.add local.get $m14 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v3 local.get $v4 i32.add local.get $m15 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    ;; Round 2, four columns followed by four diagonals.
+    local.get $v0 local.get $v4 i32.add local.get $m2 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v0 local.get $v4 i32.add local.get $m6 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    local.get $v1 local.get $v5 i32.add local.get $m3 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v1 local.get $v5 i32.add local.get $m10 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v2 local.get $v6 i32.add local.get $m7 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v2 local.get $v6 i32.add local.get $m0 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v3 local.get $v7 i32.add local.get $m4 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v3 local.get $v7 i32.add local.get $m13 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v0 local.get $v5 i32.add local.get $m1 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v0 local.get $v5 i32.add local.get $m11 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v1 local.get $v6 i32.add local.get $m12 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v1 local.get $v6 i32.add local.get $m5 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v2 local.get $v7 i32.add local.get $m9 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v2 local.get $v7 i32.add local.get $m14 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v3 local.get $v4 i32.add local.get $m15 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v3 local.get $v4 i32.add local.get $m8 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    ;; Round 3, four columns followed by four diagonals.
+    local.get $v0 local.get $v4 i32.add local.get $m3 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v0 local.get $v4 i32.add local.get $m4 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    local.get $v1 local.get $v5 i32.add local.get $m10 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v1 local.get $v5 i32.add local.get $m12 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v2 local.get $v6 i32.add local.get $m13 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v2 local.get $v6 i32.add local.get $m2 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v3 local.get $v7 i32.add local.get $m7 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v3 local.get $v7 i32.add local.get $m14 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v0 local.get $v5 i32.add local.get $m6 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v0 local.get $v5 i32.add local.get $m5 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v1 local.get $v6 i32.add local.get $m9 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v1 local.get $v6 i32.add local.get $m0 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v2 local.get $v7 i32.add local.get $m11 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v2 local.get $v7 i32.add local.get $m15 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v3 local.get $v4 i32.add local.get $m8 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v3 local.get $v4 i32.add local.get $m1 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    ;; Round 4, four columns followed by four diagonals.
+    local.get $v0 local.get $v4 i32.add local.get $m10 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v0 local.get $v4 i32.add local.get $m7 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    local.get $v1 local.get $v5 i32.add local.get $m12 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v1 local.get $v5 i32.add local.get $m9 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v2 local.get $v6 i32.add local.get $m14 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v2 local.get $v6 i32.add local.get $m3 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v3 local.get $v7 i32.add local.get $m13 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v3 local.get $v7 i32.add local.get $m15 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v0 local.get $v5 i32.add local.get $m4 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v0 local.get $v5 i32.add local.get $m0 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v1 local.get $v6 i32.add local.get $m11 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v1 local.get $v6 i32.add local.get $m2 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v2 local.get $v7 i32.add local.get $m5 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v2 local.get $v7 i32.add local.get $m8 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v3 local.get $v4 i32.add local.get $m1 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v3 local.get $v4 i32.add local.get $m6 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    ;; Round 5, four columns followed by four diagonals.
+    local.get $v0 local.get $v4 i32.add local.get $m12 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v0 local.get $v4 i32.add local.get $m13 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    local.get $v1 local.get $v5 i32.add local.get $m9 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v1 local.get $v5 i32.add local.get $m11 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v2 local.get $v6 i32.add local.get $m15 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v2 local.get $v6 i32.add local.get $m10 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v3 local.get $v7 i32.add local.get $m14 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v3 local.get $v7 i32.add local.get $m8 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v0 local.get $v5 i32.add local.get $m7 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v0 local.get $v5 i32.add local.get $m2 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v1 local.get $v6 i32.add local.get $m5 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v1 local.get $v6 i32.add local.get $m3 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v2 local.get $v7 i32.add local.get $m0 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v2 local.get $v7 i32.add local.get $m1 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v3 local.get $v4 i32.add local.get $m6 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v3 local.get $v4 i32.add local.get $m4 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    ;; Round 6, four columns followed by four diagonals.
+    local.get $v0 local.get $v4 i32.add local.get $m9 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v0 local.get $v4 i32.add local.get $m14 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    local.get $v1 local.get $v5 i32.add local.get $m11 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v1 local.get $v5 i32.add local.get $m5 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v2 local.get $v6 i32.add local.get $m8 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v2 local.get $v6 i32.add local.get $m12 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v3 local.get $v7 i32.add local.get $m15 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v3 local.get $v7 i32.add local.get $m1 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v0 local.get $v5 i32.add local.get $m13 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v0 local.get $v5 i32.add local.get $m3 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v1 local.get $v6 i32.add local.get $m0 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v1 local.get $v6 i32.add local.get $m10 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v2 local.get $v7 i32.add local.get $m2 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v2 local.get $v7 i32.add local.get $m6 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v3 local.get $v4 i32.add local.get $m4 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v3 local.get $v4 i32.add local.get $m7 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    ;; Round 7, four columns followed by four diagonals.
+    local.get $v0 local.get $v4 i32.add local.get $m11 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v0 local.get $v4 i32.add local.get $m15 i32.add local.tee $v0
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v8 i32.add local.tee $v8
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    local.get $v1 local.get $v5 i32.add local.get $m5 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v1 local.get $v5 i32.add local.get $m0 i32.add local.tee $v1
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v9 i32.add local.tee $v9
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v2 local.get $v6 i32.add local.get $m1 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v2 local.get $v6 i32.add local.get $m9 i32.add local.tee $v2
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v10 i32.add local.tee $v10
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v3 local.get $v7 i32.add local.get $m8 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v3 local.get $v7 i32.add local.get $m6 i32.add local.tee $v3
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v11 i32.add local.tee $v11
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v0 local.get $v5 i32.add local.get $m14 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 16 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 12 i32.rotr local.set $v5
+    local.get $v0 local.get $v5 i32.add local.get $m10 i32.add local.tee $v0
+    local.get $v15 i32.xor i32.const 8 i32.rotr local.tee $v15
+    local.get $v10 i32.add local.tee $v10
+    local.get $v5 i32.xor i32.const 7 i32.rotr local.set $v5
+    local.get $v1 local.get $v6 i32.add local.get $m2 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 16 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 12 i32.rotr local.set $v6
+    local.get $v1 local.get $v6 i32.add local.get $m12 i32.add local.tee $v1
+    local.get $v12 i32.xor i32.const 8 i32.rotr local.tee $v12
+    local.get $v11 i32.add local.tee $v11
+    local.get $v6 i32.xor i32.const 7 i32.rotr local.set $v6
+    local.get $v2 local.get $v7 i32.add local.get $m3 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 16 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 12 i32.rotr local.set $v7
+    local.get $v2 local.get $v7 i32.add local.get $m4 i32.add local.tee $v2
+    local.get $v13 i32.xor i32.const 8 i32.rotr local.tee $v13
+    local.get $v8 i32.add local.tee $v8
+    local.get $v7 i32.xor i32.const 7 i32.rotr local.set $v7
+    local.get $v3 local.get $v4 i32.add local.get $m7 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 16 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 12 i32.rotr local.set $v4
+    local.get $v3 local.get $v4 i32.add local.get $m13 i32.add local.tee $v3
+    local.get $v14 i32.xor i32.const 8 i32.rotr local.tee $v14
+    local.get $v9 i32.add local.tee $v9
+    local.get $v4 i32.xor i32.const 7 i32.rotr local.set $v4
+    local.get $out local.get $v0 local.get $v8 i32.xor i32.store offset=0
+    local.get $out local.get $v1 local.get $v9 i32.xor i32.store offset=4
+    local.get $out local.get $v2 local.get $v10 i32.xor i32.store offset=8
+    local.get $out local.get $v3 local.get $v11 i32.xor i32.store offset=12
+    local.get $out local.get $v4 local.get $v12 i32.xor i32.store offset=16
+    local.get $out local.get $v5 local.get $v13 i32.xor i32.store offset=20
+    local.get $out local.get $v6 local.get $v14 i32.xor i32.store offset=24
+    local.get $out local.get $v7 local.get $v15 i32.xor i32.store offset=28
+  )
+
+  ;; Hash a subtree of any length. Its scratch at $out needs 32 bytes per
+  ;; level and one 32-byte result. The 9 MiB input budget allows 15 levels.
+  ;; Flags are CHUNK_START 1, CHUNK_END 2, PARENT 4 and ROOT 8.
+  (func $subtree
+    (param $ptr i32) (param $len i32) (param $index i32)
+    (param $root i32) (param $out i32)
+    (local $left i32) (local $start i32)
+    (if (i32.gt_u (local.get $len) (i32.const 1024))
+      (then
+        ;; The left child occupies the largest power of two below the length.
+        (local.set $left (i32.shl (i32.const 1)
+          (i32.sub (i32.const 31) (i32.clz (i32.sub (local.get $len) (i32.const 1))))))
+        (call $subtree (local.get $ptr) (local.get $left) (local.get $index)
+          (i32.const 0) (local.get $out))
+        (call $subtree (i32.add (local.get $ptr) (local.get $left))
+          (i32.sub (local.get $len) (local.get $left))
+          (i32.add (local.get $index) (i32.shr_u (local.get $left) (i32.const 10)))
+          (i32.const 0) (i32.add (local.get $out) (i32.const 32)))
+        (call $compress (i32.const 64) (local.get $out) (i32.const 0) (i32.const 64)
+          (i32.or (local.get $root) (i32.const 4)) (local.get $out))
+        return))
+    ;; A leaf always has at least one block, even for empty input.
+    (memory.copy (local.get $out) (i32.const 64) (i32.const 32))
+    (local.set $start (i32.const 1))
+    (block $final
+      (loop $next
+        (br_if $final (i32.le_u (local.get $len) (i32.const 64)))
+        (call $compress (local.get $out) (local.get $ptr) (local.get $index)
+          (i32.const 64) (local.get $start) (local.get $out))
+        (local.set $start (i32.const 0))
+        (local.set $ptr (i32.add (local.get $ptr) (i32.const 64)))
+        (local.set $len (i32.sub (local.get $len) (i32.const 64)))
+        (br $next)))
+    (if (i32.lt_u (local.get $len) (i32.const 64))
+      (then
+        (memory.fill (i32.const 128) (i32.const 0) (i32.const 64))
+        (memory.copy (i32.const 128) (local.get $ptr) (local.get $len))
+        (local.set $ptr (i32.const 128))))
+    (call $compress (local.get $out) (local.get $ptr) (local.get $index) (local.get $len)
+      (i32.or (local.get $root) (i32.or (local.get $start) (i32.const 2)))
+      (local.get $out)))
+
+  ;; Compute the BLAKE3 digest and return the benchmark checksum.
+  ;; @param ptr Byte offset in the host region, at or above 1048576.
+  ;; @param len Input length in bytes, up to 9 MiB. Invalid ranges trap.
+  ;; @returns {i64} The unsigned 64-bit checksum of the digest at offset 0.
+  (func $run (export "run") (param $ptr i32) (param $len i32) (result i64)
+    (test (args 1048576 0) (expect -5461497881742343336))
+    (test (args 1048576 3) (expect -615534029161245480))
+    (test (args 1048580 1024) (expect -5869658852787064336))
+    (test (args 1048580 2049) (expect -9109436155300816224))
+    (if (i32.or
+          (i32.lt_u (local.get $ptr) (i32.const 1048576))
+          (i32.gt_u (local.get $ptr) (i32.const 10485760)))
+      (then unreachable))
+    (if (i32.gt_u (local.get $len) (i32.sub (i32.const 10485760) (local.get $ptr)))
+      (then unreachable))
+    (call $subtree (local.get $ptr) (local.get $len)
+      (i32.const 0) (i32.const 8) (i32.const 256))
+    (memory.copy (i32.const 0) (i32.const 256) (i32.const 32))
+    (call $fold_digest))
+  ;; Fold every result in WebAssembly, including the seed and repetition index.
+  (func $bench_drive (export "bench") (param $p i32) (param $n i32)
+    (param $seed i32) (param $iters i32) (result i64)
+    (local $i i32) (local $h i64)
+    (block $done (loop $again
+      (br_if $done (i32.ge_u (local.get $i) (local.get $iters)))
+      (local.set $h (i64.xor (i64.mul (local.get $h) (i64.const 1099511628211))
+        (i64.xor (call $run (local.get $p) (local.get $n))
+          (i64.extend_i32_u (i32.xor (local.get $seed) (local.get $i))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $again)))
+    (local.get $h))
+)
