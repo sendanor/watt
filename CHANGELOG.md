@@ -1,5 +1,15 @@
 # WATT changelog
 
+## 31 December 2026 · Acceptance recovery and WATTLE startup
+
+- [x] **WATT-168 · Resume, isolate and diagnose acceptance tests** · [Ordinary group recovery](docs/native-profile-coverage.md#recovery-during-ordinary-dispatch) permits one reviewed continuation after a terminal test failure in the same run. It verifies source, environment, case lists, executables, coverage maps, writer exit, reap, output closure and profile identity. It rejects incomplete evidence, outstanding writers and changed inputs. Failed profiles stay separate.
+
+A controlled interruption retained 12 of 14 groups. The continuation matched all 16 case identities from the uninterrupted control. Injected delays identified synchronization and final allocation separately. Both failed under the original 250 ms worker limit. The full run at `b2c9bb71` executed every test afresh. Its 71 parallel groups finished before the 442 unit tests started.
+
+On eight slots, the ordinary groups took 425.4 seconds, down from 983.9 seconds at `20b7d145`. The longest WATTLE group fell from 626.5 to 202.2 seconds. Those times exclude compilation, reporting and offline verification. An earlier attempt missed coverage when the profiler collected no stacks. A deterministic encoding check now complements the timed CLI check. The next attempt exposed four CLI function mappings that differed from their unit counterparts. Moving the clock adjustment into a test adapter restored identical production mappings.
+
+Independent QA verified `scripts/coverage.sh` at `b2c9bb71` with 1,048 ordinary cases, 15 service roles, JIT and 29 additional cases. All 41,220 Rust lines, 3,640 functions and 15,002 executable WATT lines were covered. All additional profile mappings were covered. The isolated `scripts/seed.sh` run passed 1,066 cases in 32 binaries. Archive SHA-256 `3f3376eecd921cdc6b96a157d88679bb2533c5a05f9829c8a24184230e72eddf`.
+
 ## 30 December 2026 · GC, relaxed SIMD and table64
 
 - [x] **WATT-161 · Compile standard GC** · C0, C1 and C3 accepted recursive types, structs, arrays, i31 and casts. Link checks distinguish recursive groups and reject incompatible mutable fields. Test and benchmark wrappers preserve the imported function's recursive group.
