@@ -456,20 +456,17 @@ fn nonblocking_pipe(source: io::PipeReader) -> Result<File> {
 
 // Keep monotonic boundaries in memory. Reporting to a pipe or another
 // file here could block the lease or consume the remaining disk grant.
-struct AuditTiming {
+struct AuditTiming<'a> {
     start: Instant,
     previous: Instant,
     stopped: Option<Instant>,
     phase: &'static str,
     crossed_at: &'static str,
     elapsed_ns: Vec<(&'static str, u128)>,
-    #[cfg(test)]
-    delay_phase: Option<&'static str>,
-    #[cfg(test)]
-    offset: Duration,
+    clock: Option<&'a dyn Fn(&'static str, Instant) -> Instant>,
 }
 
-impl AuditTiming {
+impl AuditTiming<'_> {
     fn new() -> Self {
         let start = Instant::now();
         Self {
@@ -479,23 +476,15 @@ impl AuditTiming {
             phase: "prepare",
             crossed_at: "none",
             elapsed_ns: Vec::with_capacity(7),
-            #[cfg(test)]
-            delay_phase: None,
-            #[cfg(test)]
-            offset: Duration::ZERO,
+            clock: None,
         }
     }
 
-    fn now(&mut self) -> Instant {
+    fn now(&self) -> Instant {
         let now = self.stopped.unwrap_or_else(Instant::now);
-        #[cfg(test)]
-        let now = {
-            if self.delay_phase == Some(self.phase) {
-                self.offset = Duration::from_millis(250);
-            }
-            now + self.offset
-        };
-        now.max(self.previous)
+        self.clock
+            .map_or(now, |clock| clock(self.phase, now))
+            .max(self.previous)
     }
 
     fn enter(&mut self, phase: &'static str) {
@@ -531,24 +520,35 @@ pub(super) fn audit(
     profiles: &Path,
     record: &[u8],
 ) -> Result<()> {
-    audit_with_clock(
-        placement,
-        work,
-        profiles,
-        record,
-        #[cfg(test)]
-        None,
-    )
+    audit_using(placement, work, profiles, record, None)
 }
 
 // Tests can advance the monotonic clock at a real operation boundary.
-// No production caller can change the clock or the deadline.
+// Keep the clock adjustment entirely outside the production code.
+#[cfg(test)]
 pub(super) fn audit_with_clock(
     placement: &super::reserved::Placement,
     work: &Path,
     profiles: &Path,
     record: &[u8],
-    #[cfg(test)] delay_phase: Option<&'static str>,
+    delay_phase: Option<&'static str>,
+) -> Result<()> {
+    let offset = std::cell::Cell::new(Duration::ZERO);
+    let advance = |phase: &'static str, now: Instant| {
+        if delay_phase == Some(phase) {
+            offset.set(PIPE_GRACE);
+        }
+        now + offset.get()
+    };
+    audit_using(placement, work, profiles, record, Some(&advance))
+}
+
+fn audit_using(
+    placement: &super::reserved::Placement,
+    work: &Path,
+    profiles: &Path,
+    record: &[u8],
+    clock: Option<&dyn Fn(&'static str, Instant) -> Instant>,
 ) -> Result<()> {
     let pin = &placement.audit_dir;
     let meta = pin.metadata()?;
@@ -560,10 +560,7 @@ pub(super) fn audit_with_clock(
         "job audit directory changed"
     );
     let mut timing = AuditTiming::new();
-    #[cfg(test)]
-    {
-        timing.delay_phase = delay_phase;
-    }
+    timing.clock = clock;
     audit_pinned(pin, &placement.limit, work, profiles, record, &mut timing)
         .map_err(|error| timing.failure(error))
 }
@@ -574,7 +571,7 @@ fn audit_pinned(
     work: &Path,
     profiles: &Path,
     record: &[u8],
-    timing: &mut AuditTiming,
+    timing: &mut AuditTiming<'_>,
 ) -> Result<()> {
     let limits = Limits {
         used: AtomicU64::new(0),
@@ -613,7 +610,7 @@ fn write_audit(
     record: &[u8],
     monitor: ResourceMonitor<'_>,
     limits: &Limits<'_>,
-    timing: &mut AuditTiming,
+    timing: &mut AuditTiming<'_>,
 ) -> Result<()> {
     use std::io::Write;
     timing.enter("open");
