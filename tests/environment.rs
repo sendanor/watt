@@ -51,12 +51,12 @@ fn workspace(name: &str, directory: bool) -> Project {
     let p = empty_workspace(name, directory);
     for ((name, source), bytes) in BOOTSTRAP.into_iter().zip(bootstrap_modules()) {
         let module = format!("{name}.wasm");
-        // Fresh source, independent file bytes and a newly created disk on
-        // every call; the original disk-put path is still exercised.
+        // Host tools may be replaced during a test. Keep their files
+        // independent of both the fixture and the guest's disk.
         p.put(&format!("{name}.watt"), source);
-        std::fs::write(p.0.join(&module), bytes).unwrap();
-        p.cli(&["disk", "put", "dev", &module, &module], 0);
+        std::fs::write(p.0.join(module), bytes).unwrap();
     }
+    install_bootstrap(&p, directory);
     p
 }
 
@@ -7814,6 +7814,36 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
             );
             assert_eq!(p.read("dev"), before);
         }
+    }
+}
+
+fn install_bootstrap(p: &Project, directory: bool) {
+    let put_modules = || {
+        for (name, _) in BOOTSTRAP {
+            let module = format!("{name}.wasm");
+            p.cli(&["disk", "put", "dev", &module, &module], 0);
+        }
+    };
+    // Directory revisions can depend on inode metadata. Publish all files
+    // through the CLI on each new directory disk.
+    if directory {
+        put_modules();
+        return;
+    }
+
+    // Only the self-contained initial image is portable. Capture it before
+    // the first test can mutate its disk, under the same process-local
+    // source and CLI identities as bootstrap_modules(). Each copy goes into
+    // a separate CLI-created file, retaining its private permissions.
+    static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    let mut populated_here = false;
+    let image = IMAGE.get_or_init(|| {
+        put_modules();
+        populated_here = true;
+        p.read("dev")
+    });
+    if !populated_here {
+        std::fs::write(p.0.join("dev"), image).unwrap();
     }
 }
 
