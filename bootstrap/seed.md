@@ -175,6 +175,8 @@ Cargo runs one test executable at a time. For the ordinary `ai`, `cli`, `environ
 
 The ordinary `build_cache` target uses two test threads when `WATT_SEED_TEST_THREADS` is at least three and the inventory contains at least two cases for that target. Each case owns its cache. One case launches two writers, so a second case can bring the number of simultaneous CLI processes to three.
 
+The ordinary `lint_stdin` target runs at most two cases at once. It stays serial unless both the reservation and the case count allow a pair. Each case uses its own project, disk and CLI processes. Each shell invocation has its own stdin pipe and writer.
+
 For parallel tests the runner adds `--test-threads=N --show-output --color never` and checks the complete terminal success list as well as executed names and totals. Other invocations stay serial with no arguments.
 
 ### Prepare immutable dependency sources
@@ -219,15 +221,15 @@ Every extracted file must match the manifest before and after the tests. The scr
 Extract in an empty directory. Compare the `commit` in `SEED-MANIFEST.json` to the full Git commit from the audit. The manifest also records source and payload hashes, exact dependency pins, features and the frozen test inventory. The gate runs the following commands. For independent reproduction, use the same local-only network isolation, installed tools and fresh directories described above. Cargo's frozen flag alone cannot isolate subprocesses.
 
 ```sh
-cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 --config profile.dev.package.sha2.opt-level=3 build --frozen
-cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 --config profile.dev.package.sha2.opt-level=3 test --frozen
+cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 --config profile.dev.package.sha2.opt-level=3 --config profile.dev.package.regalloc2.opt-level=1 build --frozen
+cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 --config profile.dev.package.sha2.opt-level=3 --config profile.dev.package.regalloc2.opt-level=1 test --frozen
 # If SEED-MANIFEST.json lists native-operator-profiles:
-cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 --config profile.dev.package.sha2.opt-level=3 test --frozen --features native-operator-profiles --test native-operator-profile
+cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 --config profile.dev.package.sha2.opt-level=3 --config profile.dev.package.regalloc2.opt-level=1 test --frozen --features native-operator-profiles --test native-operator-profile
 # If SEED-MANIFEST.json lists native-threads:
-cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 --config profile.dev.package.sha2.opt-level=3 test --frozen --features native-threads --test native-thread-pair
+cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 --config profile.dev.package.sha2.opt-level=3 --config profile.dev.package.regalloc2.opt-level=1 test --frozen --features native-threads --test native-thread-pair
 ```
 
-WATTLE compiles guest modules in fresh processes. Build workers read and hash the full compiler file at each identity check. All four commands use optimization level 1 for `cranelift-codegen` and level 3 for `sha2` so they can share these dependencies within one clean run. Each digest is still computed from the current file. WATT keeps its normal development profile, debug assertions and overflow checks. Guest compilation settings stay unchanged, JIT caching stays disabled and the build starts with an empty target directory.
+WATTLE compiles guest modules in fresh processes. Build workers read and hash the full compiler file at each identity check. The four frozen commands share one build of the host dependencies. They use Rust optimization level 1 for `cranelift-codegen` and its register allocator `regalloc2`, and level 3 for `sha2`. Each digest is still computed from the current file. WATT keeps its normal development profile, debug assertions and overflow checks. Guest compilation settings stay unchanged, JIT caching stays disabled and the build starts with an empty target directory.
 
 Use a fresh Cargo home for an independent distribution proof. Run the [operator companion](../docs/relaxed-simd-profile.md) and [Linux thread pair](../docs/threads.md#explicit-native-pair) tests separately whenever the corresponding features appear in the manifest. Each of the four [named process tests](../tests/native-thread-pair/verify.rs) must pass exactly once with no filters or ignored cases. The ordinary CLI keeps its default permissions. These commands leave the private development JIT cache disabled.
 

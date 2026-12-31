@@ -462,12 +462,13 @@ def retained_work(target):
 
 
 def frozen_commands(features):
-    # WATTLE compiles guest modules on startup. Build workers also hash the
-    # full compiler at each identity check. Optimize both dependencies across
-    # the four commands without caching digests or changing WATT's debug checks.
+    # WATTLE pays for register allocation in each fresh guest compilation.
+    # Build workers hash the full compiler at every identity check. Keep these
+    # host dependency settings identical so all four commands share one build.
     base = ["cargo", "--config", "scripts/vendor.toml",
             "--config", "profile.dev.package.cranelift-codegen.opt-level=1",
-            "--config", "profile.dev.package.sha2.opt-level=3"]
+            "--config", "profile.dev.package.sha2.opt-level=3",
+            "--config", "profile.dev.package.regalloc2.opt-level=1"]
     commands = {"build": [*base, "build", "--frozen"],
                 "ordinary": [*base, "test", "--frozen"]}
     for name, feature, suite, _ in OPTIONAL_SUITES:
@@ -546,6 +547,10 @@ def test_settings(suites):
     # allow only one peer and leave room for the second writer.
     if limit >= 3 and len(ordinary.get("build_cache", ())) >= 2:
         parallel["build_cache"] = 2
+    # Each lint case owns its project, disk, child environment and stdin writer.
+    # Limit the concurrent WATTLE sessions to the measured pair.
+    if limit >= 2 and len(ordinary.get("lint_stdin", ())) >= 2:
+        parallel["lint_stdin"] = 2
     return {"affinity": sorted(os.sched_getaffinity(0)), "build_jobs": admitted("CARGO_BUILD_JOBS"),
             "seed_test_threads": limit, "parallel_targets": parallel}
 

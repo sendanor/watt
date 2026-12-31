@@ -58,7 +58,8 @@ class ManifestTests(unittest.TestCase):
     def test_optional_profiles_run_in_separate_frozen_invocations(self):
         base = ["cargo", "--config", "scripts/vendor.toml",
                 "--config", "profile.dev.package.cranelift-codegen.opt-level=1",
-                "--config", "profile.dev.package.sha2.opt-level=3"]
+                "--config", "profile.dev.package.sha2.opt-level=3",
+                "--config", "profile.dev.package.regalloc2.opt-level=1"]
         ordinary = {"build": [*base, "build", "--frozen"],
                     "ordinary": [*base, "test", "--frozen"]}
         self.assertEqual(seed.frozen_commands(["test-jit-cache"]), ordinary)
@@ -203,6 +204,24 @@ class ManifestTests(unittest.TestCase):
                     self.assertEqual(offline.target_args(plan, mode, "build_cache"), (1, []))
             single = {"ordinary": {"build_cache": ["only"]}}
             self.assertEqual(seed.test_settings(single)["parallel_targets"], {})
+
+    def test_lint_stdin_reserves_at_most_two_ordinary_sessions(self):
+        names = ["bounds", "order", "writes"]
+        suites = {mode: {"lint_stdin": names} for mode in ("ordinary", "operator", "threads")}
+        pair = (2, ["--test-threads=2", "--show-output", "--color", "never"])
+        with patch.object(seed.os, "sched_getaffinity", return_value=set(range(8))), \
+                patch.dict(seed.os.environ, {}, clear=True):
+            for limit in (1, 2, 3, 8):
+                seed.os.environ["WATT_SEED_TEST_THREADS"] = str(limit)
+                plan = seed.test_settings(suites) | {"suites": suites}
+                self.assertEqual(plan["parallel_targets"], {"lint_stdin": 2} if limit >= 2 else {})
+                self.assertEqual(offline.target_args(plan, "ordinary", "lint_stdin"),
+                                 pair if limit >= 2 else (1, []))
+                for mode in ("operator", "threads"):
+                    self.assertEqual(offline.target_args(plan, mode, "lint_stdin"), (1, []))
+            for count in (1, 2):
+                plan = seed.test_settings({"ordinary": {"lint_stdin": names[:count]}})
+                self.assertEqual(plan["parallel_targets"], {"lint_stdin": 2} if count == 2 else {})
 
     def test_only_reviewed_ordinary_binaries_may_use_test_threads(self):
         names = ["accept", "reject"]
