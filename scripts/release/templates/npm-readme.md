@@ -1,9 +1,11 @@
 # @sendanor/watt
 
 Install the WATT compiler and WebAssembly test runner with npm and Node.js
-20 or newer. The launcher supports Linux with glibc 2.39 or newer, macOS
-and Windows on x64 and arm64. Linux also needs the system GNU loader and
-native runtime libraries. Musl is unsupported.
+20 or newer. The package targets x64 and arm64 on Linux, macOS and Windows.
+Check the release evidence for the native hosts tested at your exact version.
+Package selection alone cannot verify native compatibility. Linux requires
+the GNU loader, glibc 2.39 or newer and the native runtime libraries.
+Musl is unsupported.
 
     npm install -g --include=optional @sendanor/watt
     watt --version
