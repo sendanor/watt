@@ -1,0 +1,227 @@
+name: WATT CLI release
+on:
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: watt-cli-release
+  cancel-in-progress: false
+
+env:
+  RELEASE_SOURCE: 21ddb0b0b820c73eca99c25a4d0060b24294cf54afb3c79be733be4a90b87ea7
+  RELEASE_VERSION: '0.1.0'
+  REVIEWED_CONTROL: ${{ vars.WATT_RELEASE_CONTROL }}
+  GIT_TERMINAL_PROMPT: '0'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  admit:
+    if: &approved >-
+      github.repository_id == '1503826702' && github.repository == 'sendanor/watt' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      vars.WATT_RELEASE_CONTROL == github.sha && github.ref_protected && github.event.repository.default_branch == 'main' &&
+      github.event.repository.private == false && github.event.repository.fork == false &&
+      github.workflow_ref == 'sendanor/watt/.github/workflows/release.yml@refs/heads/main' &&
+      github.actor == github.triggering_actor
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 8
+    steps:
+      - &lf
+        run: git config --global core.autocrlf false
+      - &control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/release
+      - &source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RELEASE_SOURCE }}
+          persist-credentials: false
+          path: source
+      - &python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+      - run: python scripts/release/control.py admit
+        env: &host
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+
+  build:
+    needs: admit
+    if: *approved
+    permissions: {contents: read}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - {platform: linux-x64, image: ubuntu-24.04}
+          - {platform: linux-arm64, image: ubuntu-24.04-arm}
+          - {platform: macos-x64, image: macos-15-intel}
+          - {platform: macos-arm64, image: macos-15}
+          - {platform: windows-x64, image: windows-2025}
+          - {platform: windows-arm64, image: windows-11-arm}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60
+    steps:
+      - *lf
+      - *control
+      - *source
+      - *python
+      - run: python scripts/release/control.py source
+        env: *host
+      - run: >-
+          python scripts/release/platform_build.py --platform ${{ matrix.platform }}
+          --runner ${{ matrix.image }} --source ${{ env.RELEASE_SOURCE }}
+        env: *host
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    needs: build
+    if: *approved
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    timeout-minutes: 12
+    outputs:
+      version: ${{ steps.seal.outputs.version }}
+      seal: ${{ steps.seal.outputs.seal }}
+      bundle: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - *lf
+      - *control
+      - *source
+      - *python
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - run: python scripts/release/control.py assemble
+        env: *host
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-*'
+          path: incoming
+      - run: python scripts/release/package_cli.py --version "$RELEASE_VERSION" --commit "$RELEASE_SOURCE"
+      - id: seal
+        run: python scripts/release/control.py seal
+        env: *host
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: distribution
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  draft:
+    needs: assemble
+    if: >-
+      github.repository_id == '1503826702' && github.repository == 'sendanor/watt' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      vars.WATT_RELEASE_CONTROL == github.sha && github.ref_protected && github.event.repository.default_branch == 'main' &&
+      github.event.repository.private == false && github.event.repository.fork == false &&
+      github.workflow_ref == 'sendanor/watt/.github/workflows/release.yml@refs/heads/main' &&
+      github.actor == github.triggering_actor &&
+      needs.assemble.outputs.version != '' && needs.assemble.outputs.bundle != '' &&
+      needs.assemble.outputs.seal != ''
+    runs-on: ubuntu-24.04
+    environment: github-release
+    permissions: {contents: write}
+    timeout-minutes: 12
+    steps:
+      - *lf
+      - *control
+      - *source
+      - *python
+      - &receipt
+        run: python scripts/release/control.py receipt
+        env:
+          APPROVED_VERSION: ${{ needs.assemble.outputs.version }}
+          ARTIFACT_ID: ${{ needs.assemble.outputs.bundle }}
+          EXPECTED: ${{ needs.assemble.outputs.seal }}
+      - &bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.assemble.outputs.bundle }}
+          path: dist
+      - &verify
+        id: verify
+        run: python scripts/release/control.py verify
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          EXPECTED: ${{ needs.assemble.outputs.seal }}
+          APPROVED_VERSION: ${{ needs.assemble.outputs.version }}
+          ARTIFACT_ID: ${{ needs.assemble.outputs.bundle }}
+      - run: python scripts/release/github_release.py draft --version "$RELEASE_VERSION" --commit "$RELEASE_SOURCE" --dist dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  npm:
+    needs: [assemble, draft]
+    if: >-
+      github.repository_id == '1503826702' && github.repository == 'sendanor/watt' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      vars.WATT_RELEASE_CONTROL == github.sha && github.ref_protected && github.event.repository.default_branch == 'main' &&
+      github.event.repository.private == false && github.event.repository.fork == false &&
+      github.workflow_ref == 'sendanor/watt/.github/workflows/release.yml@refs/heads/main' &&
+      github.actor == github.triggering_actor &&
+      needs.assemble.outputs.version != '' && needs.assemble.outputs.bundle != '' &&
+      needs.assemble.outputs.seal != '' &&
+      needs.assemble.outputs.version != '0.1.0'
+    runs-on: ubuntu-24.04
+    environment: npm-production
+    permissions: {id-token: write}
+    timeout-minutes: 10
+    steps:
+      - *lf
+      - *control
+      - *source
+      - *python
+      - *node
+      - *receipt
+      - *bundle
+      - *verify
+      - run: >-
+          python scripts/release/npm_release.py --version "$RELEASE_VERSION"
+          --tarball "dist/sendanor-watt-$RELEASE_VERSION.tgz" --sha256 "$REVIEWED_SHA"
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          REVIEWED_SHA: ${{ steps.verify.outputs.package }}
+
+  finalize:
+    needs: [assemble, draft, npm]
+    if: >-
+      github.repository_id == '1503826702' && github.repository == 'sendanor/watt' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      vars.WATT_RELEASE_CONTROL == github.sha && github.ref_protected && github.event.repository.default_branch == 'main' &&
+      github.event.repository.private == false && github.event.repository.fork == false &&
+      github.workflow_ref == 'sendanor/watt/.github/workflows/release.yml@refs/heads/main' &&
+      github.actor == github.triggering_actor &&
+      needs.assemble.outputs.version != '' && needs.assemble.outputs.bundle != '' &&
+      needs.assemble.outputs.seal != '' &&
+      !cancelled() && needs.assemble.result == 'success' && needs.draft.result == 'success' &&
+      ((needs.assemble.outputs.version == '0.1.0' && needs.npm.result == 'skipped') ||
+       (needs.assemble.outputs.version != '0.1.0' && needs.npm.result == 'success'))
+    runs-on: ubuntu-24.04
+    environment: github-release
+    permissions: {contents: write}
+    timeout-minutes: 12
+    steps:
+      - *lf
+      - *control
+      - *source
+      - *python
+      - *receipt
+      - *bundle
+      - *verify
+      - run: python scripts/release/github_release.py finalize --version "$RELEASE_VERSION" --commit "$RELEASE_SOURCE" --dist dist
+        env:
+          GH_TOKEN: ${{ github.token }}
