@@ -957,6 +957,38 @@ fn frame_encoding_preserves_empty_stacks_and_unmapped_sites() {
             3, 2, 1, 0, // site 0x10203
         ]
     );
+
+    // A real sampling run can finish before the first epoch. Exercise the
+    // native pprof writer with both outcomes independently of the clock.
+    let sites = [Site {
+        file: "sample.wat".into(),
+        name: "main".into(),
+        function: 0,
+        line: 1,
+        column: 1,
+        offset: 32,
+        hits: 1,
+        growth_pages: None,
+        exclusive: 1,
+        inclusive: 1,
+    }];
+    let digest = "0".repeat(64);
+    let counters = pprof::encode(&sites, &[], &digest, &[]);
+    let stacks = [vec![], vec![Some(0), None]];
+    let sampled = pprof::encode(&sites, &stacks, &digest, &[]);
+    // Profile.default_sample_type (field 14) indexes the string table.
+    assert!(counters.starts_with(&[0x70, 1]));
+    assert!(sampled.starts_with(&[0x70, 5]));
+    let label = b"\x32\x07samples";
+    assert!(!counters.windows(label.len()).any(|s| s == label));
+    assert!(sampled.windows(label.len()).any(|s| s == label));
+    // Two Sample messages with location IDs [1] and [2, 1]. Each records
+    // zero instructions, zero growth bytes and exactly one CPU sample.
+    let records = [
+        0x12, 8, 8, 1, 16, 0, 16, 0, 16, 1, // empty stack
+        0x12, 10, 8, 2, 8, 1, 16, 0, 16, 0, 16, 1, // site zero and an unmapped frame
+    ];
+    assert!(sampled.windows(records.len()).any(|s| s == records));
 }
 
 #[test]
