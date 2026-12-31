@@ -298,6 +298,63 @@ need repeat. A scope runner success is not a joint coverage PASS until
 the full final classifier, original ordinary/JIT statuses, reviewed
 inventory and independent QA all succeed.
 
+## Recovery during ordinary dispatch
+
+The four-profile gate checkpoints each ordinary group under its existing
+private run lease. The scheduler fills parallel slots with the longest
+measured groups first when the eight-slot partition matches. It waits for
+all ordinary peers and their receipt writers before admitting the complete
+`watt/0` unit suite. This protects the worker audit from competing test
+groups. The 250 ms worker limit remains in force. A failure reports
+monotonic nanoseconds for the completed preparation, work and profile
+walks, open, write, synchronization and final allocation steps. Compare
+`deadline_crossed` with the phase that observed the failure. Neither
+field identifies the cause of an operating system delay.
+
+Only a terminal ordinary libtest failure can qualify for **one** reviewed
+continuation. Preserve the first failure and investigate it. Use the same
+operator reservation, private checkout, invocation environment, affinity
+and immutable inputs. Reacquire the shared host lock before either command.
+The shell takes the original run lock on a new file descriptor and refuses
+a live holder. From the same checkout, use the absolute paths reported by
+the failed command.
+
+```sh
+scripts/coverage.sh --group-review "$work" "$receipt"
+sha256sum "$work/group-review.json"
+```
+
+The reviewer checks the original log, the case lists in `reuse` and
+`rerun`, and the excluded profiles. Check the source, compiler, host,
+boot clock, runtime, CLI, each test object and embedded map, raw identities
+and LLVM schemas. Match each reused group to its exact discovery and
+terminal output, producer trace, exit, reap and closed output stream.
+Check that the two sets partition the reviewed inventory exactly and
+that exclusive and parallel intervals do not overlap. Obtain independent
+approval of the exact review bytes before supplying the digest.
+
+```sh
+scripts/coverage.sh --group-resume "$work" "$receipt" "$approved_group_sha"
+```
+
+The continuation verifies those bytes and inputs again. It quarantines
+failed evidence and repeats only the unresolved groups, including the
+partition that creates disposable nested Cargo objects whose coverage
+maps no longer exist. The unit suite always runs fresh after a failure.
+Retain `tests.failed.log` and inspect the separate attempts in
+`group-records/`. The final manifest covers these records and the
+checkpoint files. Normal verification still requires the exact complete
+inventory and every coverage threshold. The ordinary/JIT seal and both
+later reviews below remain mandatory.
+
+Stop on a timeout without terminal proof, an incompatible object, changed
+environment, incomplete group checkpoint, rejected review or failed
+continuation. Do not edit the evidence to make it eligible or import
+profiles from another run. Diagnose the failure before a fresh campaign.
+This recovery mechanism does not resume a failed build, report or later
+feature scope. The separate `--resume` command below requires a successful
+ordinary/JIT seal.
+
 ## Mandatory shell workflow
 
 Run the existing `scripts/coverage.sh` only with the independently

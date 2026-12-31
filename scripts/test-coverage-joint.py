@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,43 @@ spec.loader.exec_module(joint)
 
 
 class Joint(unittest.TestCase):
+    def test_parallel_queue_fills_all_eight_slots_before_short_groups(self):
+        dispatch = joint.SHARDS["dispatch_order"]
+        times = joint.SHARDS["GROUP_MS"]
+        plans = {name: ([[str(i)] for i in range(len(weights))], None, None)
+                 for name, weights in times.items()}
+        original = json.dumps(plans)
+        partition = hashlib.sha256(json.dumps(plans["environment"][0]).encode()).hexdigest()
+        with patch.dict(os.environ, WATT_COVERAGE_GROUPS="1"), patch.dict(
+                dispatch.__globals__, ENVIRONMENT_PARTITION=partition):
+            order = dispatch(plans, 8)
+            self.assertCountEqual(order, [(k, i) for k, v in times.items() for i in range(len(v))])
+            self.assertEqual([k for k, _ in order[:8]], ["environment"] * 8)
+            self.assertEqual(json.dumps(plans), original)
+            weights = [times[k][i] for k, i in order]
+            self.assertEqual(weights, sorted(weights, reverse=True))
+            plans["environment"][0][0][0] += "_different"
+            self.assertEqual(dispatch(plans, 8), dispatch(plans, 7))
+
+    def test_group_publication_includes_all_attempts_and_initial_log(self):
+        with tempfile.TemporaryDirectory() as parent:
+            work, receipt = [Path(parent) / name for name in ("work", "receipt")]
+            files = {"1-cli-0.json": "a" * 64, "2-cli-0.json": "b" * 64}
+            for folder in (work, receipt):
+                folder.mkdir()
+                log = folder / "tests.failed.log"
+                log.write_text("first failure")
+                joint.json_new(folder / "group-review.json", {"log": joint.digest(log)})
+                joint.json_new(folder / "group-complete.json", {"records": files})
+            with patch.dict(joint.SHARDS["GROUPS"], verify_complete=lambda *a, **k: {"group-resume.json": "c" * 64}):
+                proof = joint.group_evidence(work, receipt, {})
+                for name, sha in files.items():
+                    self.assertEqual(proof["group-records/" + name], sha)
+                self.assertEqual(proof["tests.failed.log"], joint.digest(log))
+                log.write_text("partial")
+                with self.assertRaisesRegex(ValueError, "initial failure"):
+                    joint.group_evidence(work, receipt, {})
+
     def test_selfgate_cfg_is_exclusive_to_the_ordinary_cli_link(self):
         target = Path("/source/target")
         classify = joint.ORDINARY["cli_output"]
@@ -286,8 +324,14 @@ def publication_fixture(work, receipt):
     for mode in ("ordinary", "jit"):
         (receipt / (mode + ".status")).write_text("0\n")
     files = {path.name: joint.digest(path) for path in receipt.iterdir() if path.is_file()}
+    groups = {}
+    (receipt / "group-records").mkdir()
+    for name in ("group-base.json", "group-plan.json", "group-complete.json", "group-records/1-watt-0.json"):
+        joint.json_new(receipt / name, {})
+        groups[name] = joint.digest(receipt / name)
     joint.json_new(receipt / "base-seal.json", {"run": joint.run_identity(work, receipt), "files": files,
-                                                "ordinary": {"broker_manifest_sha256": scopes["broker"],
+                                                "ordinary": {"group_evidence": groups,
+                                                             "broker_manifest_sha256": scopes["broker"],
                                                              "service_manifest_sha256": scopes["service"],
                                                              "selfgate_manifest_sha256": scopes["selfgate"],
                                                              "rust_leaf_manifest_sha256": scopes["rust-leaf"]},

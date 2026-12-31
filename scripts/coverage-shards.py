@@ -21,6 +21,8 @@ import tomllib
 SHARDED = {"ai", "cli", "environment", "measure", "qa_regressions", "source_tools"}
 EXACT = runpy.run_path(str(Path(__file__).with_name("run-environment-exact.py")))
 OWNER = runpy.run_path(str(Path(__file__).with_name("coverage-owner.py")))
+DISPATCH = runpy.run_path(str(Path(__file__).with_name("coverage-dispatch.py")))
+GROUPS = runpy.run_path(str(Path(__file__).with_name("coverage-groups.py")))
 STOP = threading.Event()
 PROGRESS = threading.Lock()
 LOCK = 9
@@ -121,13 +123,15 @@ def bounded_finish(child):
     return output
 
 
-def watchdog(control, producer, timeout, command):
+def watchdog(control, producer, timeout, command, *, proof=False):
     # This separate process survives an abrupt runner death. The control
     # pipe has no other writer; EOF instructs it to terminate its own group.
     work_directory(os.environ["WATT_COVERAGE_RUN_ROOT"])
     os.set_blocking(control, False)
     env = os.environ.copy()
     env.pop("WATT_COVERAGE_RUN_ROOT", None)
+    if proof:
+        GROUPS["subreaper"]()
     child = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, start_new_session=True, pass_fds=(LOCK,))
     # The test cannot inherit this descriptor. Only the watchdog that
@@ -137,7 +141,8 @@ def watchdog(control, producer, timeout, command):
     except BrokenPipeError:
         STOP.set()
     finally:
-        os.close(producer)
+        if not proof:
+            os.close(producer)
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -152,16 +157,27 @@ def watchdog(control, producer, timeout, command):
             except ProcessLookupError:
                 pass
             print(bounded_finish(child), end="", flush=True)
+            if proof:
+                GROUPS["drain"]()
             return 124
         try:
             output, _ = child.communicate(timeout=0.25)
             print(output, end="", flush=True)
-            return child.returncode if child.returncode >= 0 else 128 - child.returncode
+            code = child.returncode if child.returncode >= 0 else 128 - child.returncode
+            if proof:
+                # communicate consumed EOF and waited for the exact leader.
+                # A child which closed both output and fd9 still belongs to
+                # this watchdog until the subreaper observes ECHILD.
+                terminal = dict(pid=child.pid, watchdog=os.getpid(), status=code,
+                                adopted=GROUPS["drain"](), reaped=True, eof=True)
+                os.write(producer, json.dumps(terminal).encode())
+                os.close(producer)
+            return code
         except subprocess.TimeoutExpired:
             continue
 
 
-def run(command, env, timeout):
+def run(command, env, timeout, *, proof=None):
     read, write = os.pipe()
     producer_read, producer_write = os.pipe()
     # Watchdog sees the original run root, not the group's scratch variable.
@@ -169,7 +185,8 @@ def run(command, env, timeout):
     # only for the run-root identity; other environment keys are inherited.
     watchdog_env = env | {"WATT_COVERAGE_RUN_ROOT": os.environ["WATT_TEST_SCRATCH"]}
     try:
-        child = subprocess.Popen([sys.executable, __file__, "--watchdog", str(read), str(producer_write),
+        child = subprocess.Popen([sys.executable, __file__, "--watch-group" if proof is not None else "--watchdog",
+                                  str(read), str(producer_write),
                                   str(timeout), *map(str, command)], env=watchdog_env, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, pass_fds=(LOCK, read, producer_write))
     except BaseException:
@@ -188,8 +205,15 @@ def run(command, env, timeout):
                 return 124, bounded_finish(child), None
             try:
                 output, _ = child.communicate(timeout=0.25)
-                pid = os.read(producer_read, 32)
-                require(re.fullmatch(rb"[1-9][0-9]*\n", pid), "missing watchdog producer PID")
+                pid, separator, terminal = os.read(producer_read, 1024).partition(b"\n")
+                if child.returncode == 124 and not terminal:
+                    return 124, output, None
+                require(separator and re.fullmatch(rb"[1-9][0-9]*", pid), "missing watchdog producer PID")
+                if proof is not None:
+                    proof.update(json.loads(terminal, object_pairs_hook=unique_pairs))
+                    GROUPS["writer"](proof, int(pid), child.returncode, child.pid)
+                else:
+                    require(not terminal, "unexpected watchdog data")
                 return child.returncode, output, int(pid)
             except subprocess.TimeoutExpired:
                 continue
@@ -339,6 +363,8 @@ def execution_env(work, parent):
     # A test may build its own workspace (including rustc target probes).
     # Instrument those crates normally under the group's existing profile.
     env = dict(parent)
+    if GROUPS["enabled"]():
+        env.pop("_", None)
     if "WATT_COVERAGE_RUST_LEAF" in env or (work / "broker-plan.json").exists():
         require(env.get("RUSTC_WORKSPACE_WRAPPER") == str(work / "ordinary-rustc")
                 and env.get("WATT_COVERAGE_WRAPPER") == "1"
@@ -483,6 +509,8 @@ def verify(work):
     build_records = [profile_record(p) for p in sorted(build.glob("*.profraw"))]
     write_json(work / "build-profile-receipts.json", build_records)
     print(f"Excluded Cargo build profiles: {len(build_records)}")
+    if GROUPS["enabled"]() or (work / "group-base.json").exists():
+        GROUPS["verify_complete"](work, receipts, globals())
     write_json(work / "shard-receipts.json", receipts)
     print(f"Verified exact complete coverage inventory: {len(receipts)} targets, "
           f"{sum(map(len, targets.values()))} cases, {len(profiles)} profiles")
@@ -582,8 +610,12 @@ def test_target(work):
         phase("ordinary-discover")
         plans = dict(zip(kinds, pool.map(discover, kinds)))
         preflight_cargo(callback=collect)
+        checkpoint = None
+        if GROUPS["enabled"]():
+            require(collect, "group seals require complete Cargo registration")
+            checkpoint = GROUPS["begin"](work, plans, cli, globals())
         phase("ordinary-dispatch")
-        dispatch(pool, work, plans, cli, cli_identity, slots)
+        dispatch(pool, work, plans, cli, cli_identity, slots, checkpoint)
         phase("ordinary-dispatched")
 
 
@@ -592,7 +624,8 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
     env = execution_env(work, os.environ) | {"TMPDIR": str(discovery), "WATT_TEST_SCRATCH": str(discovery),
                         "LLVM_PROFILE_FILE": str(discovery / "%m-%p.profraw")}
     require(runtime_sha256(env) == runtime, "Cargo discovery runtime changed")
-    status, listing, discovery_pid = run([binary, "--list", "--format", "terse"], env, 10)
+    proof = {} if GROUPS["enabled"]() else None
+    status, listing, discovery_pid = run([binary, "--list", "--format", "terse"], env, 10, proof=proof)
     require(status == 0 and EXACT["exact_names"](listing, names), "unexpected full libtest inventory")
     discoveries = [profile_record(p) for p in sorted(discovery.glob("*.profraw"))]
     require(len(discoveries) == 1, "unexpected discovery profile inventory")
@@ -600,6 +633,23 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
     schema = profile_schema(discovery / discovery_record["id"])
     require(profile_record(discovery / discovery_record["id"]) == discovery_record,
             "discovery profile changed during decoding")
+    receipt = {"binary": str(binary), "binary_sha256": identity, "cli_sha256": cli_identity, "names": names,
+               "runtime_sha256": runtime,
+               "discovery": {"directory": discovery.name, "profile": discovery_record, "schema_sha256": schema}}
+    if proof is not None:
+        receipt["discovery"].update(writer=proof, listing=listing,
+                                    raw_pins=GROUPS["raw_pins"](discovery, [discovery_record]))
+    return group_plan(work, kind, receipt, slots, os.environ)
+
+
+def group_plan(work, kind, receipt, slots, parent):
+    binary = Path(receipt["binary"])
+    identity = receipt["binary_sha256"]
+    runtime = receipt["runtime_sha256"]
+    cli_identity = receipt["cli_sha256"]
+    names = receipt["names"]
+    discovery_record = receipt["discovery"]["profile"]
+    schema = receipt["discovery"]["schema_sha256"]
     count = min(slots, len(names)) if kind in SHARDED else 1
     groups = [names[i::count] for i in range(count)]
     print(f"Coverage inventory: {kind} {len(names)} tests; groups={count}; "
@@ -614,7 +664,7 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
         # still hold its inherited run lease. The outer trap owns cleanup.
         scratch = tempfile.mkdtemp(prefix=f"group-{kind}-{index}-", dir=work)
         prefix = f"group-{kind}-{index}"
-        env = execution_env(work, os.environ) | {"TMPDIR": scratch, "WATT_TEST_SCRATCH": scratch,
+        env = execution_env(work, parent) | {"TMPDIR": scratch, "WATT_TEST_SCRATCH": scratch,
                             "LLVM_PROFILE_FILE": str(work / (prefix + "-%m-%p.profraw"))}
         command = [binary, "--show-output", "--format", "pretty"]
         if kind in SHARDED:
@@ -624,24 +674,36 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
             start = time.monotonic_ns()
             traced = OWNER["needed"](kind, selected)
             actual = OWNER["trace"](work, command) if traced else command
-            status, output, pid = run(actual, env, 600 * len(selected))
+            proof = {} if GROUPS["enabled"]() else None
+            if proof is not None and kind != "watt":
+                trace_folder, actual = GROUPS["trace"](work, (kind, index), command)
+            status, output, pid = run(actual, env, 600 * len(selected), proof=proof)
             end = time.monotonic_ns()
         except (OSError, ValueError) as error:
             STOP.set()
             return False, f"Could not start test group: {error}\n", None
         try:
+            if proof is not None and status != 0 and proof:
+                # A completed failing libtest may be retried only after an
+                # independent review. Cancellation or missing proof is fatal.
+                return False, output, {"writer": proof}
             require(status == 0 and group_pass(output, selected, len(names) - len(selected)),
                     "incomplete exact group verdict")
-            audit = {}
+            audit = {"writer": proof} if proof is not None else {}
             if traced:
                 pid, audit["owner"] = collect_owner(work, command, identity, discovery_record["module"],
                                                     schema, pid)
             records = [profile_record(p, prefix) for p in sorted(work.glob(prefix + "-*.profraw"))]
             if traced:
                 OWNER["verify"](work, audit["owner"]["profiles"], records)
+            elif proof is not None and kind != "watt":
+                pid, audit["lineage"] = GROUPS["lineage"](trace_folder, command, pid, records,
+                                                        OWNER["trace_bytes"])
             leader = leader_record(records, pid, discovery_record["module"])
             require(profile_schema(work / leader["id"]) == schema, "leader module schema differs from discovery")
             require(profile_record(work / leader["id"], prefix) == leader, "leader changed during decoding")
+            if proof is not None:
+                audit["raw_pins"] = GROUPS["raw_pins"](work, records)
             require(not STOP.is_set() and os.getppid() == PARENT, "cancelled during group checks")
             # One complete line per checked group while peers are running.
             # Only the later inventory verification can accept the run.
@@ -657,31 +719,45 @@ def list_target(work, binary, kind, names, slots, identity, cli_identity, runtim
                 print(f"Coverage rejection: {kind}/{index} leader={pid} status={status} reason={error}", flush=True)
             return False, output + f"Coverage profile rejected: {error}\n", None
 
-    receipt = {"binary": str(binary), "binary_sha256": identity, "cli_sha256": cli_identity, "names": names,
-               "runtime_sha256": runtime,
-               "discovery": {"directory": discovery.name, "profile": discovery_record, "schema_sha256": schema}}
     return groups, group, receipt
 
 
-# Rounded milliseconds from dispatch through profile verification in an
-# eight-slot ordinary run. These estimates only order already admitted jobs.
-# Recheck with a fresh sample when the expensive WATTLE cases change.
+# Eight-slot ordinary groups at 21ddb0b0, rounded milliseconds from
+# launch to profile verification. These weights only order admitted jobs
+# with the same partition. They never determine membership or deadlines.
 GROUP_MS = {
-    "agent": [1158], "ai": [26592, 33620, 27207, 33324, 59710, 40601, 12113, 27531],
-    "branch_hints": [7187], "build_cache": [83436],
-    "cli": [98275, 51537, 130507, 126390, 47798, 65493, 50796, 56269], "contracts": [10684],
-    "custom_sections": [785], "disk": [49780],
-    "environment": [372029, 510172, 318792, 318793, 470218, 500550, 428684, 415208],
-    "exceptions": [1449], "gc_reference": [401], "git": [20601], "git_changes": [6519],
-    "guest_coverage": [33508], "lint_stdin": [128732],
-    "measure": [8429, 2908, 8262, 22558, 4335, 2362, 7208, 2677], "measurement_abi": [189],
-    "memory_accounting": [251], "multi_memory": [2876], "proof": [3398],
-    "qa_regressions": [20654, 2148, 1987, 1738, 11621, 2532, 5527, 4097], "references": [5428],
-    "simd_endian_hints": [10029], "source_test_artifacts": [51620],
-    "source_tools": [18180, 28388, 37815, 18543, 48705, 10817, 23941, 8361], "test_cache": [1621],
-    "typed_references": [4847], "ux": [73197], "watt": [305213], "workspace": [617],
+    "agent": [1184],
+    "ai": [26893, 37801, 26056, 31260, 63280, 42308, 14903, 30580],
+    "branch_hints": [9351],
+    "build_cache": [271525],
+    "cli": [103952, 99856, 129337, 70553, 91258, 100436, 111083, 52377],
+    "contracts": [10556],
+    "custom_sections": [863],
+    "disk": [43043],
+    "environment": [482239, 558722, 414742, 336459, 466466, 529336, 401792, 463094],
+    "exceptions": [1384],
+    "gc_reference": [438],
+    "git": [20016],
+    "git_changes": [7111],
+    "guest_coverage": [35575],
+    "lint_stdin": [135620],
+    "measure": [8950, 3421, 9459, 26630, 4446, 2622, 8292, 2852],
+    "measurement_abi": [183],
+    "memory_accounting": [291],
+    "multi_memory": [3098],
+    "proof": [3380],
+    "qa_regressions": [22737, 2185, 1897, 1989, 13642, 2326, 5843, 3352],
+    "references": [5596],
+    "simd_endian_hints": [11030],
+    "source_test_artifacts": [53758],
+    "source_tools": [19651, 30053, 39710, 23608, 51962, 12355, 25532, 10181],
+    "test_cache": [1414],
+    "typed_references": [9931],
+    "ux": [72009],
+    "watt": [193203],
+    "workspace": [464],
 }
-ENVIRONMENT_PARTITION = "3363b1ca327df9d7cef7f91c7a1e774f9d2e9336cd6b4828daa5d51181472ebc"
+ENVIRONMENT_PARTITION = "8ffcd95fa5f94e829f90676df31e358f8d82d0dc878c89ca353438a906437ff0"
 
 
 def dispatch_order(plans, slots):
@@ -692,6 +768,11 @@ def dispatch_order(plans, slots):
         # Get an early result alongside seven expensive groups. Offer the
         # unit suite and first CLI group before the last environment group.
         longest = sorted(jobs, key=lambda job: -GROUP_MS[job[0]][job[1]])
+        if GROUPS["enabled"]():
+            # The exclusive unit suite has its own barrier. In this mode
+            # delaying the eighth long group left a 333 s queue on the
+            # reference run. Fill the parallel slots longest-first.
+            return longest
         env = [job for job in longest if job[0] == "environment"]
         first = [("measurement_abi", 0), *env[:-1], ("watt", 0), ("cli", 0), env[-1]]
         return first + [job for job in longest if job not in first]
@@ -712,7 +793,7 @@ def dispatch_order(plans, slots):
     return sorted(jobs, key=priority)
 
 
-def dispatch(pool, work, plans, cli, cli_identity, slots):
+def dispatch(pool, work, plans, cli, cli_identity, slots, checkpoint=None):
     def execute(job):
         kind, index = job
         groups, group, _ = plans[kind]
@@ -723,13 +804,18 @@ def dispatch(pool, work, plans, cli, cli_identity, slots):
             raise
 
     jobs = dispatch_order(plans, slots)
-    results = dict(zip(jobs, pool.map(execute, jobs)))
+    if checkpoint is None:
+        require(not GROUPS["enabled"](), "group checkpoint missing")
+        results = dict(zip(jobs, pool.map(execute, jobs)))
+    else:
+        results = DISPATCH["dispatch"](pool, jobs, execute, checkpoint.completed, checkpoint.save)
+        checkpoint.finish(results)
     for kind, (groups, _, _) in plans.items():
         for index, names in enumerate(groups):
             passed, output, record = results[kind, index]
             print(f"Coverage group: {kind}/{index} {'PASS' if passed else 'FAIL'}; cases={','.join(names)}")
             print(output, end="")
-            if record:
+            if passed and record:
                 print("Coverage leader PID:", record["leader_pid"], "profile:", record["leader_profile"])
                 print("Coverage profile IDs:", ",".join(p["id"] for p in record["profiles"]))
     require(not STOP.is_set() and all(passed for passed, _, _ in results.values()), "incomplete sharded test run")
@@ -751,8 +837,9 @@ def main():
     if sys.argv[1:] == ["--preflight-cargo"]:
         preflight_cargo()
         return 0
-    if len(sys.argv) >= 6 and sys.argv[1] == "--watchdog":
-        return watchdog(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])
+    if len(sys.argv) >= 6 and sys.argv[1] in ("--watchdog", "--watch-group"):
+        return watchdog(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:],
+                        proof=sys.argv[1] == "--watch-group")
     if len(sys.argv) == 3 and sys.argv[1] == "--verify-excluded":
         evidence = Path(sys.argv[2])
         require(evidence.is_absolute() and evidence.resolve() == evidence and evidence.is_dir(),
@@ -764,7 +851,10 @@ def main():
         require(actual == expected, "copied build profile identity changed")
         return 0
     work = work_directory()
-    if sys.argv[1:] == ["--prepare"]:
+    if sys.argv[1:] in (["--group-base"], ["--group-review"]) or (
+            len(sys.argv) == 3 and sys.argv[1] == "--group-resume"):
+        GROUPS["control"](work, sys.argv[1:], globals())
+    elif sys.argv[1:] == ["--prepare"]:
         prepare(work)
     elif sys.argv[1:] == ["--verify"]:
         verify(work)

@@ -149,6 +149,19 @@ def cargo_evidence(work, records, shards):
     return {"runtime_sha256": records["watt"]["runtime_sha256"], "cargo": targets}
 
 
+def group_evidence(work, receipt, records):
+    groups = SHARDS["GROUPS"]["verify_complete"](work, records, SHARDS, evidence=receipt)
+    complete = json.loads((receipt / "group-complete.json").read_bytes())
+    groups.update({"group-records/" + name: sha for name, sha in complete["records"].items()})
+    if "group-resume.json" in groups:
+        review = json.loads((receipt / "group-review.json").read_bytes())
+        name = "tests.failed.log"
+        require(all((d / name).resolve(strict=True) == d / name and digest(d / name) == review["log"]
+                    for d in (work, receipt)), "initial failure log changed")
+        groups[name] = review["log"]
+    return groups
+
+
 def ordinary(work, receipt, identity, inventory_sha, shards):
     file_status(receipt / "ordinary.status")
     expected = identity["scope_inventory"]["ordinary"]["mapped_sources"]
@@ -168,6 +181,7 @@ def ordinary(work, receipt, identity, inventory_sha, shards):
             and SHARDS["SHARDED"] | {"watt", "guest_coverage"} <= set(records),
             "missing ordinary target receipts")
     context = cargo_evidence(work, records, shards)
+    context["group_evidence"] = group_evidence(work, receipt, records)
     cli = digest(receipt / "watt.instrumented")
     ORDINARY["verify"](work, cli)
     unit = digest(receipt / "unit.instrumented")
@@ -481,6 +495,7 @@ def verify_publication(work, receipt, assessment_sha):
     # from the files observed by sha256sum after the lease handoff.
     approved = result["approved_plan_sha256"]
     expected = dict(base["files"])
+    expected.update(base["ordinary"]["group_evidence"])
     expected.update({
         "base-seal.json": result["base_seal_sha256"],
         "outcome.txt": hashlib.sha256(b"coverage_gate_exit=0\n").hexdigest(),

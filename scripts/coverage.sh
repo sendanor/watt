@@ -84,8 +84,23 @@ coverage_resume() {
     coverage_joint_finish
     exit 0
 }
+# Ordinary recovery is distinct from continuing a sealed ordinary/JIT run.
+# An operator cannot supply a new filter, target, tool or environment.
+group_action=
 case "${1:-}" in
     --resume|--finalize) coverage_resume "$@" ;;
+    --group-review|--group-resume)
+        [ "$four_gate" = 1 ] && [ "$#" -ge 3 ] || exit 2
+        group_action=$1
+        work=$2
+        coverage_evidence=$3
+        shift 3
+        case "$group_action:$#" in
+            --group-review:0) ;;
+            --group-resume:1) group_sha=$1; shift ;;
+            *) echo 'Expected --group-review WORK RECEIPT or --group-resume WORK RECEIPT SHA256.' >&2; exit 2 ;;
+        esac
+        ;;
 esac
 if [ "$four_gate" = 1 ]; then
     [ -z "${WATT_TEST_RUST_LEAF+x}${WATT_TEST_RUST_LEAF_SHA256+x}${WATT_COVERAGE_RUST_LEAF+x}" ] || {
@@ -113,8 +128,25 @@ if [ "$jit_gate" = 1 ]; then
 fi
 if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "$jit_gate" = 1 ]; then umask 077; fi
 . ./scripts/scratch.sh
-watt_testdir "$out/run.XXXXXXXX"
-work=$watt_tmp
+if [ -z "$group_action" ]; then
+    watt_testdir "$out/run.XXXXXXXX"
+    work=$watt_tmp
+else
+    case "$work" in "$out"/run.????????) ;; *) exit 2 ;; esac
+    [ "$coverage_evidence" = "$WATT_COVERAGE_EVIDENCE_DIR" ] &&
+        [ -d "$work" ] && [ ! -L "$work" ] &&
+        [ -f "$work/.watt-test-lock" ] && [ ! -L "$work/.watt-test-lock" ] &&
+        [ ! -L "$work/.watt-test-owner" ] &&
+        [ "$(cat "$work/.watt-test-owner")" = watt-sharded-retained-v1 ] || exit 2
+    exec 9<"$work/.watt-test-lock"
+    flock -n 9 || { echo 'Ordinary group writers still own the run.' >&2; exit 2; }
+    for seal in "$coverage_evidence"/ordinary.status "$coverage_evidence/base-seal.json" "$coverage_evidence/COMPLETE" "$work/group-resume.json" "$work/group-complete.json"; do
+        [ ! -e "$seal" ] && [ ! -L "$seal" ] || exit 2
+    done
+    coverage_commit=$(git rev-parse HEAD)
+    coverage_tree=$(git rev-parse 'HEAD^{tree}')
+    export TMPDIR="$work"
+fi
 # Retain failed or abandoned sharded evidence; generic scratch recovery
 # deliberately does not collect the distinct sharded marker. Only a successful
 # exact gate with no remaining lease holder can collect its own directory.
@@ -131,11 +163,13 @@ coverage_shard_cleanup() {
 }
 if [ -n "${WATT_COVERAGE_SHARDS:-}" ] || [ "$jit_gate" = 1 ]; then
     command -v flock >/dev/null || exit 2
-    printf '%s\n' watt-sharded-retained-v1 > "$work/.watt-test-owner"
+    if [ -z "$group_action" ]; then
+        printf '%s\n' watt-sharded-retained-v1 > "$work/.watt-test-owner"
+    fi
     trap 'coverage_shard_cleanup "$?"' EXIT
 fi
-coverage_evidence_begin "$@"
-if [ "$jit_gate" = 1 ]; then
+if [ -z "$group_action" ]; then coverage_evidence_begin "$@"; fi
+if [ "$jit_gate" = 1 ] && [ -z "$group_action" ]; then
     [ -n "$coverage_evidence" ] || { echo 'Private JIT coverage requires retained evidence.' >&2; exit 2; }
     python3 -IB scripts/test-coverage-jit.py
     python3 -IB scripts/test-coverage-jit-lifecycle.py
@@ -144,6 +178,8 @@ if [ "$jit_gate" = 1 ]; then
         python3 -IB scripts/test-coverage-profile-regions.py
         python3 -IB scripts/test-coverage-extra.py
         python3 -IB scripts/test-coverage-joint.py
+        python3 -IB scripts/test-coverage-dispatch.py
+        python3 -IB scripts/test-coverage-groups.py
         python3 -IB scripts/test-coverage-broker.py
         python3 -IB scripts/test-coverage-service.py
         python3 -IB scripts/test-coverage-rust-leaf.py
@@ -168,6 +204,15 @@ coverage_tests() {
                 echo 'Sharded coverage requires serial compiler and thread limits.' >&2; return 2;
             }
             case "$PWD" in *[[:space:]]*) echo 'Sharded coverage requires a checkout path without whitespace.' >&2; return 2;; esac
+            if [ -n "$group_action" ]; then
+                export WATT_COVERAGE_RUST_LEAF="$work"
+                if [ "$group_action" = --group-review ]; then
+                    python3 -IB scripts/coverage-shards.py --group-review
+                else
+                    python3 -IB scripts/coverage-shards.py --group-resume "$group_sha"
+                fi
+                return $?
+            fi
             python3 scripts/coverage-shards.py --prepare || return 2
             if [ "$four_gate" = 1 ]; then
                 python3 -IB scripts/coverage-joint.py cargo-targets "$work" "$coverage_evidence" || return 2
@@ -191,6 +236,7 @@ coverage_tests() {
                 wrapper=$work/ordinary-rustc
                 cp scripts/coverage-ordinary.py "$wrapper" || return 2
                 chmod 500 "$wrapper" || return 2
+                python3 -IB scripts/coverage-shards.py --group-base || return 2
             fi
             env RUSTC_WORKSPACE_WRAPPER="$wrapper" "$runner=$PWD/scripts/coverage-shards.py --register" \
                 LLVM_PROFILE_FILE="$work/build-profiles/%m-%p.profraw" \
@@ -198,13 +244,34 @@ coverage_tests() {
     esac
 }
 
-coverage_phase ordinary-cargo
-if ! WATT_COVERAGE_WRAPPER=1 RUSTC_WORKSPACE_WRAPPER="$PWD/scripts/coverage.sh" \
-    WATT_TEST_SCRATCH="$work" LLVM_PROFILE_FILE="$work/%m-%p.profraw" CARGO_TERM_COLOR=never \
-    coverage_tests "$@" > "$work/tests.log" 2>&1
-then
-    cat "$work/tests.log" >&2
+if [ "$four_gate" = 1 ]; then export WATT_COVERAGE_GROUPS=1; fi
+ordinary_tests() {
+    WATT_COVERAGE_WRAPPER=1 RUSTC_WORKSPACE_WRAPPER="$PWD/scripts/coverage.sh" \
+        WATT_TEST_SCRATCH="$work" LLVM_PROFILE_FILE="$work/%m-%p.profraw" CARGO_TERM_COLOR=never \
+        coverage_tests "$@"
+}
+if [ "$group_action" = --group-review ]; then
+    # Reviewing must never collect scratch, including on successful review.
+    trap - EXIT
+    ordinary_tests
+    exit 0
+fi
+if [ -n "$group_action" ]; then
+    log=$(mktemp "$work/resuming.XXXXXXXX")
+else
+    coverage_phase ordinary-cargo
+    log=$work/tests.log
+fi
+if ! ordinary_tests "$@" > "$log" 2>&1; then
+    cat "$log" >&2
+    echo "Ordinary coverage failed; work=$work receipt=$coverage_evidence log=$log" >&2
     exit 1
+fi
+if [ -n "$group_action" ]; then
+    # The initial log is part of the approval. Keep it alongside the
+    # complete reconstructed output, never splice a failed log into a pass.
+    ln "$work/tests.log" "$work/tests.failed.log"
+    mv "$log" "$work/tests.log"
 fi
 coverage_phase ordinary-verify
 grep '^test result:' "$work/tests.log"
@@ -231,7 +298,12 @@ else
 fi
 test -f "$unit"
 if [ "$four_gate" = 1 ]; then
-    unset WATT_COVERAGE_RUST_LEAF
+    unset WATT_COVERAGE_RUST_LEAF WATT_COVERAGE_GROUPS
+    cp -a "$work/group-records" "$coverage_evidence/"
+    cp "$work"/group-*.json "$coverage_evidence/"
+    if [ -n "$group_action" ]; then
+        cp "$work/tests.failed.log" "$coverage_evidence/"
+    fi
     cp "$work/ordinary-cli.json" "$coverage_evidence/ordinary-cli.json"
     python3 -IB scripts/coverage-rust-leaf.py "$work" "$coverage_evidence" >> "$work/tests.log"
     python3 -IB scripts/coverage-broker.py run "$work" "$coverage_evidence" >> "$work/tests.log"

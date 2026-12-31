@@ -165,6 +165,8 @@ coverage_evidence_finish() {
             # A pending or failed extra gate must never become COMPLETE.
             [ "$joint_status" = 0 ] && [ -f four-profile-final.json ] &&
                 [ -f base-seal.json ] && [ -f four-profile-spec.json ] || exit 1
+            set -- "$@" group-*.json group-records/*.json
+            if [ -e group-resume.json ]; then set -- "$@" tests.failed.log; fi
             set -- "$@" base-seal.json base-spec.json jit-cli-joint.profdata \
                 approved-extra-plan.json approved-extra-plan.sha256 four-profile-spec.json \
                 four-profile-review.log four-profile-status.json four-profile-final.json \
