@@ -462,7 +462,11 @@ def retained_work(target):
 
 
 def frozen_commands(features):
-    base = ["cargo", "--config", "scripts/vendor.toml"]
+    # Each fresh WATTLE process compiles guest modules. Optimize only the
+    # compiler dependency, consistently across the four commands sharing this
+    # empty target. Keep WATT's debug checks and the guest engine policy.
+    base = ["cargo", "--config", "scripts/vendor.toml",
+            "--config", "profile.dev.package.cranelift-codegen.opt-level=1"]
     commands = {"build": [*base, "build", "--frozen"],
                 "ordinary": [*base, "test", "--frozen"]}
     for name, feature, suite, _ in OPTIONAL_SUITES:

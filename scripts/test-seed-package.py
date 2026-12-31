@@ -56,7 +56,8 @@ class ManifestTests(unittest.TestCase):
                 seed.check_test_targets({"features": features, "test": targets})
 
     def test_optional_profiles_run_in_separate_frozen_invocations(self):
-        base = ["cargo", "--config", "scripts/vendor.toml"]
+        base = ["cargo", "--config", "scripts/vendor.toml",
+                "--config", "profile.dev.package.cranelift-codegen.opt-level=1"]
         ordinary = {"build": [*base, "build", "--frozen"],
                     "ordinary": [*base, "test", "--frozen"]}
         self.assertEqual(seed.frozen_commands(["test-jit-cache"]), ordinary)

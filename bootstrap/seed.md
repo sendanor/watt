@@ -215,13 +215,15 @@ Every extracted file must match the manifest before and after the tests. The scr
 Extract in an empty directory. Compare the `commit` in `SEED-MANIFEST.json` to the full Git commit from the audit. The manifest also records source and payload hashes, exact dependency pins, features and the frozen test inventory. The gate runs the following commands. For independent reproduction, use the same local-only network isolation, installed tools and fresh directories described above. Cargo's frozen flag alone cannot isolate subprocesses.
 
 ```sh
-cargo --config scripts/vendor.toml build --frozen
-cargo --config scripts/vendor.toml test --frozen
+cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 build --frozen
+cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 test --frozen
 # If SEED-MANIFEST.json lists native-operator-profiles:
-cargo --config scripts/vendor.toml test --frozen --features native-operator-profiles --test native-operator-profile
+cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 test --frozen --features native-operator-profiles --test native-operator-profile
 # If SEED-MANIFEST.json lists native-threads:
-cargo --config scripts/vendor.toml test --frozen --features native-threads --test native-thread-pair
+cargo --config scripts/vendor.toml --config profile.dev.package.cranelift-codegen.opt-level=1 test --frozen --features native-threads --test native-thread-pair
 ```
+
+WATTLE starts fresh processes that compile guest modules repeatedly. The four commands build `cranelift-codegen` at optimization level 1 so they can share the same dependency build within this one clean run. WATT keeps its normal development profile, debug assertions and overflow checks. The override does not change guest compilation settings, enable JIT caching or reuse any earlier build.
 
 Use a fresh Cargo home for an independent distribution proof. Run the [operator companion](../docs/relaxed-simd-profile.md) and [Linux thread pair](../docs/threads.md#explicit-native-pair) tests separately whenever the corresponding features appear in the manifest. Each of the four [named process tests](../tests/native-thread-pair/verify.rs) must pass exactly once with no filters or ignored cases. The ordinary CLI keeps its default permissions. These commands leave the private development JIT cache disabled.
 
