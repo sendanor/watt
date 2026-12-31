@@ -1006,16 +1006,66 @@ fn worker_diagnostic_only_uses_the_pinned_profile_directory_and_disk_grant() -> 
     let record = br#"{"event":"worker_failure"}"#;
     let audit = |p: &Placement| crate::build_jobs::execute::audit(p, &work, profiles, record);
     let path = profiles.join("worker-error.json");
-    assert!(audit(&placement).is_err());
+    let denied = audit(&placement).unwrap_err();
+    assert!(denied.to_string().contains("failed at work_walk"));
+    assert!(denied
+        .root_cause()
+        .to_string()
+        .contains("allocated disk exceeds"));
     assert!(!path.try_exists()?);
     placement.limit.disk = 1 << 20;
+    // Both delays are detected during the final check. Only the
+    // monotonic boundaries distinguish sync from the last disk walk.
+    for slow in ["sync", "final_allocation"] {
+        let delayed = crate::build_jobs::execute::audit_with_clock(
+            &placement,
+            &work,
+            profiles,
+            record,
+            Some(slow),
+        )
+        .unwrap_err();
+        assert_eq!(delayed.root_cause().to_string(), "WATT job timed out");
+        let report = delayed.to_string();
+        assert!(report.contains(&format!(
+            "failed at final_allocation (budget_ms=250, deadline_crossed={slow},"
+        )));
+        let mut fields = report.as_str();
+        for phase in [
+            "prepare",
+            "work_walk",
+            "profiles_walk",
+            "open",
+            "write",
+            "sync",
+            "final_allocation",
+        ] {
+            let marker = format!("(\"{phase}\", ");
+            let (_, value) = fields.split_once(&marker).expect("missing audit phase");
+            let (ns, rest) = value.split_once(')').expect("missing phase duration");
+            let elapsed = ns.parse::<u128>().expect("nanoseconds");
+            if phase == slow {
+                assert!(elapsed >= 250_000_000);
+            }
+            fields = rest;
+        }
+        assert!(!path.try_exists()?);
+    }
     audit(&placement)?;
     assert_eq!(fs::read(&path)?, record);
     assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
-    assert!(audit(&placement).is_err());
+    let conflict = audit(&placement).unwrap_err();
+    assert!(conflict.to_string().contains("failed at open"));
+    assert_eq!(
+        conflict.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
     fs::rename(profiles, fixture.root.0.join("saved-audit"))?;
     DirBuilder::new().mode(0o700).create(profiles)?;
-    assert!(audit(&placement).is_err());
+    assert_eq!(
+        audit(&placement).unwrap_err().to_string(),
+        "job audit directory changed"
+    );
     assert!(!path.try_exists()?);
     Ok(())
 }

@@ -316,9 +316,14 @@ struct Limits<'a> {
 }
 
 impl Limits<'_> {
+    fn check_deadline(&self, now: Instant) -> Result<()> {
+        ensure!(now < self.deadline, "WATT job timed out");
+        Ok(())
+    }
+
     fn check(&self) -> Result<()> {
         ensure!(!self.cancelled.load(Ordering::Acquire), Cancelled);
-        ensure!(Instant::now() < self.deadline, "WATT job timed out");
+        self.check_deadline(Instant::now())?;
         ensure!(
             self.used.load(Ordering::Relaxed) <= self.limit,
             "WATT job output exceeds {} bytes",
@@ -449,6 +454,74 @@ fn nonblocking_pipe(source: io::PipeReader) -> Result<File> {
     Ok(file)
 }
 
+// Keep monotonic boundaries in memory. Reporting to a pipe or another
+// file here could block the lease or consume the remaining disk grant.
+struct AuditTiming {
+    start: Instant,
+    previous: Instant,
+    stopped: Option<Instant>,
+    phase: &'static str,
+    crossed_at: &'static str,
+    elapsed_ns: Vec<(&'static str, u128)>,
+    #[cfg(test)]
+    delay_phase: Option<&'static str>,
+    #[cfg(test)]
+    offset: Duration,
+}
+
+impl AuditTiming {
+    fn new() -> Self {
+        let start = Instant::now();
+        Self {
+            start,
+            previous: start,
+            stopped: None,
+            phase: "prepare",
+            crossed_at: "none",
+            elapsed_ns: Vec::with_capacity(7),
+            #[cfg(test)]
+            delay_phase: None,
+            #[cfg(test)]
+            offset: Duration::ZERO,
+        }
+    }
+
+    fn now(&mut self) -> Instant {
+        let now = self.stopped.unwrap_or_else(Instant::now);
+        #[cfg(test)]
+        let now = {
+            if self.delay_phase == Some(self.phase) {
+                self.offset = Duration::from_millis(250);
+            }
+            now + self.offset
+        };
+        now.max(self.previous)
+    }
+
+    fn enter(&mut self, phase: &'static str) {
+        let now = self.now();
+        if self.crossed_at == "none" && now.duration_since(self.start) >= PIPE_GRACE {
+            self.crossed_at = self.phase;
+        }
+        self.elapsed_ns
+            .push((self.phase, now.duration_since(self.previous).as_nanos()));
+        self.previous = now;
+        self.phase = phase;
+    }
+
+    fn failure(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let failed = self.phase;
+        self.enter("failed");
+        let context = format!(
+            "worker audit failed at {failed} (budget_ms={}, deadline_crossed={}, elapsed_ns={:?})",
+            PIPE_GRACE.as_millis(),
+            self.crossed_at,
+            self.elapsed_ns
+        );
+        error.context(context)
+    }
+}
+
 // A closed or backlogged diagnostic pipe must never keep a lease alive.
 // Retain a host-only record in the original job directory when its disk
 // grant allows it. This file is neither a result nor an LLVM profile.
@@ -457,6 +530,25 @@ pub(super) fn audit(
     work: &Path,
     profiles: &Path,
     record: &[u8],
+) -> Result<()> {
+    audit_with_clock(
+        placement,
+        work,
+        profiles,
+        record,
+        #[cfg(test)]
+        None,
+    )
+}
+
+// Tests can advance the monotonic clock at a real operation boundary.
+// No production caller can change the clock or the deadline.
+pub(super) fn audit_with_clock(
+    placement: &super::reserved::Placement,
+    work: &Path,
+    profiles: &Path,
+    record: &[u8],
+    #[cfg(test)] delay_phase: Option<&'static str>,
 ) -> Result<()> {
     let pin = &placement.audit_dir;
     let meta = pin.metadata()?;
@@ -467,10 +559,27 @@ pub(super) fn audit(
             && (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
         "job audit directory changed"
     );
+    let mut timing = AuditTiming::new();
+    #[cfg(test)]
+    {
+        timing.delay_phase = delay_phase;
+    }
+    audit_pinned(pin, &placement.limit, work, profiles, record, &mut timing)
+        .map_err(|error| timing.failure(error))
+}
+
+fn audit_pinned(
+    pin: &File,
+    budget: &Resources,
+    work: &Path,
+    profiles: &Path,
+    record: &[u8],
+    timing: &mut AuditTiming,
+) -> Result<()> {
     let limits = Limits {
         used: AtomicU64::new(0),
-        limit: placement.limit.disk,
-        deadline: Instant::now() + PIPE_GRACE,
+        limit: budget.disk,
+        deadline: timing.start + PIPE_GRACE,
         cancelled: &AtomicBool::new(false),
     };
     let mut used = record.len() as u64;
@@ -480,17 +589,20 @@ pub(super) fn audit(
         mount: fd_mount_id(pin)?,
     };
     let input = WatchedTree::new(work)?;
-    tree_blocks(&input, &mut used, placement.limit.disk, &limits)?;
-    tree_blocks(&output, &mut used, placement.limit.disk, &limits)?;
+    timing.enter("work_walk");
+    tree_blocks(&input, &mut used, budget.disk, &limits)?;
+    timing.enter("profiles_walk");
+    tree_blocks(&output, &mut used, budget.disk, &limits)?;
     write_audit(
         pin,
         record,
         ResourceMonitor {
             work: input,
             profiles: output,
-            budget: &placement.limit,
+            budget,
         },
         &limits,
+        timing,
     )
 }
 
@@ -501,8 +613,10 @@ fn write_audit(
     record: &[u8],
     monitor: ResourceMonitor<'_>,
     limits: &Limits<'_>,
+    timing: &mut AuditTiming,
 ) -> Result<()> {
     use std::io::Write;
+    timing.enter("open");
     let path = descriptor(pin).join("worker-error.json");
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -510,11 +624,19 @@ fn write_audit(
         .mode(0o600)
         .open(&path)?;
     let mut write = || -> Result<()> {
+        timing.enter("write");
         file.write_all(record)?;
+        timing.enter("sync");
         file.sync_data()?;
-        monitor.disk(limits)
+        timing.enter("final_allocation");
+        limits.check_deadline(timing.previous)?;
+        monitor.disk(limits)?;
+        // The last metadata read itself can run past the deadline.
+        limits.check_deadline(timing.now())
     };
     if let Err(error) = write() {
+        // A slow unlink must not be charged to the failed operation.
+        timing.stopped = Some(Instant::now());
         let _ = fs::remove_file(path);
         return Err(error);
     }
@@ -1265,7 +1387,8 @@ mod tests {
         let original = root.0.join("original");
         fs::rename(&work, &original)?;
         fs::DirBuilder::new().mode(0o700).create(&work)?;
-        let error = write_audit(&pin, record, monitor, &limits).unwrap_err();
+        let error =
+            write_audit(&pin, record, monitor, &limits, &mut AuditTiming::new()).unwrap_err();
         assert_eq!(
             error.to_string(),
             "WATT job directory changed during sampling"
@@ -1273,9 +1396,16 @@ mod tests {
         assert!(!file.try_exists()?);
         fs::remove_dir(&work)?;
         fs::rename(&original, &work)?;
-        write_audit(&pin, record, watch()?, &limits)?;
+        write_audit(&pin, record, watch()?, &limits, &mut AuditTiming::new())?;
         assert_eq!(fs::read(&file)?, record.as_slice());
-        let conflict = write_audit(&pin, b"replacement", watch()?, &limits).unwrap_err();
+        let conflict = write_audit(
+            &pin,
+            b"replacement",
+            watch()?,
+            &limits,
+            &mut AuditTiming::new(),
+        )
+        .unwrap_err();
         assert_eq!(
             conflict.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::AlreadyExists
