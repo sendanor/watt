@@ -57,7 +57,8 @@ class ManifestTests(unittest.TestCase):
 
     def test_optional_profiles_run_in_separate_frozen_invocations(self):
         base = ["cargo", "--config", "scripts/vendor.toml",
-                "--config", "profile.dev.package.cranelift-codegen.opt-level=1"]
+                "--config", "profile.dev.package.cranelift-codegen.opt-level=1",
+                "--config", "profile.dev.package.sha2.opt-level=3"]
         ordinary = {"build": [*base, "build", "--frozen"],
                     "ordinary": [*base, "test", "--frozen"]}
         self.assertEqual(seed.frozen_commands(["test-jit-cache"]), ordinary)
@@ -184,6 +185,24 @@ class ManifestTests(unittest.TestCase):
             self.assertTrue(all(path.parent == Path(work) and not any(path.iterdir()) for path in directories))
             with self.assertRaises(FileExistsError):
                 seed.isolated_environment(Path(work))
+
+    def test_build_cache_allows_one_peer_with_room_for_both_writers(self):
+        names = [f"case_{index:02}" for index in range(14)]
+        suites = {"ordinary": {"build_cache": names, "watt": names},
+                  "threads": {"build_cache": names}, "operator": {"build_cache": names}}
+        with patch.object(seed.os, "sched_getaffinity", return_value=set(range(8))), \
+                patch.dict(seed.os.environ, {}, clear=True):
+            for limit in (1, 2, 3, 8):
+                seed.os.environ["WATT_SEED_TEST_THREADS"] = str(limit)
+                plan = seed.test_settings(suites) | {"suites": suites}
+                self.assertEqual(plan["parallel_targets"], {"build_cache": 2} if limit >= 3 else {})
+                expected = (2, ["--test-threads=2", "--show-output", "--color", "never"])
+                self.assertEqual(offline.target_args(plan, "ordinary", "build_cache"),
+                                 expected if limit >= 3 else (1, []))
+                for mode in ("threads", "operator"):
+                    self.assertEqual(offline.target_args(plan, mode, "build_cache"), (1, []))
+            single = {"ordinary": {"build_cache": ["only"]}}
+            self.assertEqual(seed.test_settings(single)["parallel_targets"], {})
 
     def test_only_reviewed_ordinary_binaries_may_use_test_threads(self):
         names = ["accept", "reject"]

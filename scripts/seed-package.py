@@ -462,11 +462,12 @@ def retained_work(target):
 
 
 def frozen_commands(features):
-    # Each fresh WATTLE process compiles guest modules. Optimize only the
-    # compiler dependency, consistently across the four commands sharing this
-    # empty target. Keep WATT's debug checks and the guest engine policy.
+    # WATTLE compiles guest modules on startup. Build workers also hash the
+    # full compiler at each identity check. Optimize both dependencies across
+    # the four commands without caching digests or changing WATT's debug checks.
     base = ["cargo", "--config", "scripts/vendor.toml",
-            "--config", "profile.dev.package.cranelift-codegen.opt-level=1"]
+            "--config", "profile.dev.package.cranelift-codegen.opt-level=1",
+            "--config", "profile.dev.package.sha2.opt-level=3"]
     commands = {"build": [*base, "build", "--frozen"],
                 "ordinary": [*base, "test", "--frozen"]}
     for name, feature, suite, _ in OPTIONAL_SUITES:
@@ -538,11 +539,15 @@ def admitted(key):
 
 def test_settings(suites):
     limit = admitted("WATT_SEED_TEST_THREADS")
+    ordinary = suites["ordinary"]
+    parallel = {name: min(limit, len(names)) for name, names in ordinary.items()
+                if name in PARALLEL_TARGETS and min(limit, len(names)) > 1}
+    # Each build_cache case owns its store. One launches two writers, so
+    # allow only one peer and leave room for the second writer.
+    if limit >= 3 and len(ordinary.get("build_cache", ())) >= 2:
+        parallel["build_cache"] = 2
     return {"affinity": sorted(os.sched_getaffinity(0)), "build_jobs": admitted("CARGO_BUILD_JOBS"),
-            "seed_test_threads": limit,
-            "parallel_targets": {name: min(limit, len(names))
-                                 for name, names in suites["ordinary"].items()
-                                 if name in PARALLEL_TARGETS and min(limit, len(names)) > 1}}
+            "seed_test_threads": limit, "parallel_targets": parallel}
 
 
 def isolated_environment(root):
