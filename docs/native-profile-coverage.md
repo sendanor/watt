@@ -298,6 +298,29 @@ need repeat. A scope runner success is not a joint coverage PASS until
 the full final classifier, original ordinary/JIT statuses, reviewed
 inventory and independent QA all succeed.
 
+## Ordinary test setup
+
+In the sharded four-profile gate, Cargo builds the ordinary suite with
+`profile.dev.package.cranelift-codegen.opt-level=1` alongside the existing
+SHA-256 dependency override. This changes how Rust builds the guest
+compiler backend. It preserves WATT instrumentation, debug assertions,
+overflow checks and the guest execution settings. The JIT, operator,
+threads and clean offline builds keep their separate recipes.
+
+The extra compilation cost is paid on a cold dependency build. In one
+instrumented comparison, six WATTLE invocations took 14.545 seconds at
+the original level and 4.881 seconds at level one. The commands covered
+two missing inputs, two invalid sources, a build and a run. Their output,
+exit status and disk contents matched. These times exclude building the
+CLI and preparing the disks. Compare build and execution time separately
+when evaluating the full gate.
+
+Each environment test receives private host files and a new disk.
+Repeated image fixtures in one test process copy the initial bytes
+captured after installing all five modules. Directory disks still install
+every module through the CLI because their revisions can depend on file
+metadata. The fixture never saves a guest execution result.
+
 ## Recovery during ordinary dispatch
 
 The four-profile gate checkpoints each ordinary group under its existing

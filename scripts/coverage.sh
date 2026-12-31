@@ -232,7 +232,11 @@ coverage_tests() {
                 # Isolate the ordinary CLI recipe in this Cargo fingerprint.
                 # Use the same SHA-256 dependency profile as the measured
                 # controller. The gate deadline includes verifying both images.
-                set -- --config profile.dev.package.sha2.opt-level=3
+                # Repeated cold WATTLE launches spend most of their time
+                # compiling guests. Optimize only the dependency that does
+                # that work. Keep WATT unoptimized and retain debug checks.
+                set -- --config profile.dev.package.sha2.opt-level=3 \
+                    --config profile.dev.package.cranelift-codegen.opt-level=1
                 wrapper=$work/ordinary-rustc
                 cp scripts/coverage-ordinary.py "$wrapper" || return 2
                 chmod 500 "$wrapper" || return 2
