@@ -1,24 +1,32 @@
 # @sendanor/watt
 
-The WATT compiler and WebAssembly test runner for Linux x86-64 only.
-Requires glibc 2.39 or newer, the GNU loader at
-`/lib64/ld-linux-x86-64.so.2`, libgcc_s, /bin/sh, uname, getconf and readlink -f.
-Musl, macOS, Windows and ARM are unsupported. npm declares platform
-package constraints. The launcher checks the glibc version before running the bundled
-binary. No lifecycle scripts, external binaries to fetch or npm dependencies.
+Install the WATT compiler and WebAssembly test runner with npm and Node.js
+20 or newer. The launcher supports Linux with glibc 2.39 or newer, macOS
+and Windows on x64 and arm64. Linux also needs the system GNU loader and
+native runtime libraries. Musl is unsupported.
 
-Install globally and check the version.
-
-    npm install -g @sendanor/watt
+    npm install -g --include=optional @sendanor/watt
     watt --version
 
-Or use npm exec.
+For a project install, run these commands in the project directory.
 
-    npm exec --package=@sendanor/watt -- watt --version
+    npm install --include=optional @sendanor/watt
+    npm exec -- watt --version
 
-Try a trusted local example in a fresh directory.
+npm selects one exact-version optional dependency containing the native
+executable. Install the main package even if you are reading this page
+on a platform package. Keep the standard npm directory layout and use a
+trusted installation directory. The launcher checks both package manifests,
+the executable digest and the architecture on each invocation. It does
+not fetch binaries, run install scripts or search for a system watt.
+Reinstall with optional dependencies enabled if the selected package is missing.
 
-    printf '%s\n' '(module (func (export "main") (result i32) (test (args) (expect 42)) i32.const 42))' > answer.watt
+Try a trusted local example in a fresh directory. Save this as answer.watt.
+
+    (module (func (export "main") (result i32) (test (args) (expect 42)) i32.const 42))
+
+With a global install, run the following commands.
+
     watt test answer.watt
     watt build answer.watt -o answer.wasm
     watt run answer.wasm --invoke main

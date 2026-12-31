@@ -191,10 +191,10 @@ jobs:
       - *verify
       - run: >-
           python scripts/release/npm_release.py --version "$RELEASE_VERSION"
-          --tarball "dist/sendanor-watt-$RELEASE_VERSION.tgz" --sha256 "$REVIEWED_SHA"
+          --dist dist --seal "$REVIEWED_SEAL"
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          REVIEWED_SHA: ${{ steps.verify.outputs.package }}
+          REVIEWED_SEAL: ${{ steps.verify.outputs.seal }}
 
   finalize:
     needs: [assemble, draft, npm]

@@ -9,7 +9,8 @@ import subprocess
 import tomllib
 
 from platform_build import PLATFORMS, metadata
-from npm_release import BOOTSTRAP, OWNER_SHA, registry_get
+from npm_release import BOOTSTRAP, OWNER_SHA, registry_get, unique
+from npm_platforms import PACKAGE, packages, verify_packages
 
 REPO = "sendanor/watt"
 VERSION = "0.1.0"
@@ -22,6 +23,10 @@ OFFLINE = "08dfbf32be33814470c93173f2d62f59446d40830e1a0eb759fab6286a81b8b8"
 MAIN = "refs/heads/main"
 TAG = "refs/tags/v" + VERSION
 NPM = f"sendanor-watt-{VERSION}.tgz"
+BOOTSTRAP_NOTE = (
+    "The npm package uses the original 0.1.0 Linux x64 build from this "
+    "source, produced independently of the release matrix."
+)
 
 
 def require(ok, message):
@@ -92,7 +97,7 @@ def provenance():
 
 
 def verify(folder, expected):
-    names = {f"watt-{VERSION}-{p}.tar.gz" for p in PLATFORMS} | {NPM}
+    names = {f"watt-{VERSION}-{p}.tar.gz" for p in PLATFORMS} | set(packages(VERSION).values())
     require(not folder.is_symlink() and {p.name for p in folder.iterdir()} ==
             names | {"MANIFEST.json","SHA256SUMS"}, "unexpected distribution")
     for p in folder.iterdir():
@@ -105,13 +110,19 @@ def verify(folder, expected):
     values = {**hashes, "MANIFEST.json":sha(manifest)}
     require(sums.read_bytes() == "".join(f"{values[k]}  {k}\n" for k in sorted(values)).encode(),
             "checksum mismatch")
-    info = json.loads(manifest.read_bytes())
-    require(info["provenance"] == provenance() and info["assets"] == hashes and info["source"] == SOURCE and info["version"] == VERSION
-            and set(info["builds"]) == set(PLATFORMS), "manifest mismatch")
+    info = json.loads(manifest.read_bytes(), object_pairs_hook=unique)
+    fields = dict(provenance=provenance(), assets=hashes, source=SOURCE,
+                  version=VERSION, builds=info["builds"])
+    if VERSION == BOOTSTRAP:
+        fields["note"] = BOOTSTRAP_NOTE
+    require(info == fields and set(info["builds"]) == set(PLATFORMS), "manifest mismatch")
     for name,row in info["builds"].items():
         require(re.fullmatch("[a-f0-9]{64}",row["sha256"]) and
                 row == dict(metadata(name,SOURCE),sha256=row["sha256"]), "wrong native receipt")
-    return hashes[NPM]
+    if VERSION != BOOTSTRAP:
+        verify_packages(folder, VERSION, SOURCE,
+                        {key: row["sha256"] for key, row in info["builds"].items()})
+    return hashes[packages(VERSION)[PACKAGE]]
 
 
 if __name__ == "__main__":

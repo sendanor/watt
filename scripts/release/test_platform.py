@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import platform_build as build
+from test_platform_packages import elf_stub
 
 COMMIT = "a" * 64
 PASSES = "PASS test_choose (1)\nPASS test_choose#2 (1)\nPASS test_main (1)\n"
@@ -21,7 +22,7 @@ def stub(platform):
     if system == "macos":
         header = b"\xcf\xfa\xed\xfe" + (b"\x0c" if arm else b"\x07") + b"\0\0\x01"
     else:
-        header = b"\x7fELF\x02\x01".ljust(18, b"\0") + (b"\xb7" if arm else b">")
+        return elf_stub(platform)
     return header.ljust(64, b"\0")
 
 

@@ -1,55 +1,80 @@
 # npm release boundary
 
-The only package is `@sendanor/watt` for Linux x64 with glibc 2.39 or newer.
-Its CLI requires no install scripts. Keep release jobs disabled until an owner
-has configured and verified both the npm and GitHub sides.
+This candidate is inactive. The [release controls](README.md) still select
+`@sendanor/watt@0.1.0`, the separately approved Linux x64 package. Its
+SHA-256 is `958bde4745935f6a8e281190ede3ad3c9459b9df972c42d654e22b9f7a368081`.
+The workflow checks those exact public bytes and skips the OIDC job.
+Never repack this version. Tests use `0.1.1` as a fixture only.
 
-## Owner bootstrap
+## Later releases
 
-Check scope ownership, publish rights and version availability directly with
-npm. Stop on any unexpected package or version. The approved 0.1.0 tarball
-has SHA-256 `958bde4745935f6a8e281190ede3ad3c9459b9df972c42d654e22b9f7a368081`.
-Use the reviewed owner handoff for a separately authorized first release.
-The workflow only verifies that version. It cannot register a new name.
-See [npm/cli #8544](https://github.com/npm/cli/issues/8544).
+The main package provides the `watt` command for Node.js 20 or newer.
+Its six optional dependencies each pin the exact same version. npm selects
+the applicable native package when optional dependencies are enabled.
 
-An owner with 2FA may choose a direct public first release or
-[npm staged publishing](https://docs.npmjs.com/staged-publishing/).
-Staging requires npm 11.15.0 or later and Node 22.14.0 or later.
-For a new name, staging immediately exposes a public `0.0.0-stage`
-placeholder. Treat even this step as a publication decision. The owner
-should download and compare the staged tarball before approving it with
-2FA. Neither a placeholder nor an unapproved upload satisfies this gate.
-Use the exact reviewed tarball and disable lifecycle scripts throughout.
-Never send owner credentials to Actions.
+| System | x64 | arm64 | ABI |
+| --- | --- | --- | --- |
+| Linux | `@sendanor/watt-linux-x64` | `@sendanor/watt-linux-arm64` | GNU glibc 2.39+ |
+| macOS | `@sendanor/watt-darwin-x64` | `@sendanor/watt-darwin-arm64` | Darwin |
+| Windows | `@sendanor/watt-win32-x64` | `@sendanor/watt-win32-arm64` | MSVC |
 
-## Subsequent versions
+After an approved release, substitute its exact version for VERSION in
+a trusted npm project.
 
-1. Protect `main` and the GitHub environment `npm-production`, restrict
-   deployments to that branch and require an independent reviewer.
-2. On the existing npm package, configure a [GitHub trusted publisher](https://docs.npmjs.com/trusted-publishers/)
-   for owner `sendanor`, repository `watt`, workflow filename `release.yml`
-   and environment `npm-production`. Authorize direct `npm publish` only
-   if that is the intended policy. A stage-only trust cannot run this job.
-   Require 2FA and disallow token publishing. Configure trust just before
-   the next release. npm requires its first successful publication within
-   two days or the owner must recreate the connection. A read-only rerun
-   cannot validate trust.
-3. Use a fresh GitHub-hosted Linux x64 runner with `id-token: write` only
-   in the protected publishing job. Use [Node 24.24.0 with bundled npm 11.21.3](https://nodejs.org/dist/index.json).
-   Leave registry setup, npm configuration variables and authentication
-   secrets unset. The job must verify the approved manifest and artifact
-   digest before invoking the helper. npm checks the signed environment
-   claim against the configured trust.
-4. The helper publishes the reviewed tarball from a clean directory with
-   explicit public access, provenance, ignored scripts and zero fetch retries.
-   Only the official registry is allowed. Provenance identifies the dispatch
-   commit. Compare the package's `wattSource.commit` with the approved
-   source separately. Missing trust, a registry error, a conflicting version
-   or a different digest stops the release. On an uncertain result, inspect
-   the registry before rerunning. The helper accepts an existing version
-   only if both SHA-512 integrity and downloaded bytes match. It never
-   moves tags or republishes on that path.
+    npm install --ignore-scripts --include=optional @sendanor/watt@VERSION
+    npm exec --offline -- watt --version
 
-Run `python3 -B scripts/release/test_npm.py` with Python 3.11 or newer for
-offline policy checks. All registry reads and process launches are mocked.
+Keep the standard nested or sibling npm layout. The launcher checks the
+Node platform and CPU, Linux runtime glibc, pinned manifests, file types,
+binary SHA-256 and executable architecture. It starts the selected program
+directly with the original arguments. A missing dependency, unsupported
+platform or integrity error stops execution. There is no binary download,
+install hook, system watt fallback or emulation selection. The packer checks
+the Linux GNU interpreter and rejects glibc symbol requirements above
+2.39. Musl is unsupported. npm installation alone does not establish
+runtime compatibility.
+
+## Owner checklist before activation
+
+1. Check scope ownership, rights, 2FA, names and version availability.
+   Stop on conflicts. Any first public release requires separate owner
+   approval. Use the reviewed owner handoff for the original package.
+   Each native name also needs its own owner bootstrap with an approved
+   stable tarball. Never bootstrap by dispatching the workflow. Even
+   [staging](https://docs.npmjs.com/staged-publishing/) a new name can
+   create a public placeholder. A placeholder cannot satisfy the gate.
+2. Compare the public registry metadata and downloaded bytes with each
+   approved tarball. Record each native package's first stable version
+   and SHA-512 SRI in `NATIVE_BOOTSTRAPS` in [npm_release.py](npm_release.py)
+   through a separate review. The empty mapping blocks later releases.
+   Retain the original launcher's separate bootstrap pin.
+3. Configure [trusted publishing](https://docs.npmjs.com/trusted-publishers/)
+   for **each** package, with repository `sendanor/watt`, workflow
+   `release.yml` and protected environment `npm-production`. Require
+   independent approval on protected default branch `main`. Review the
+   first-use window before activation. A read-only rerun cannot exercise
+   trust. Allow direct publishing only with owner approval. Disable token
+   publishing and keep credentials and npm configuration out of Actions.
+4. Review the exact release tuple, same-run artifact, draft, all seven
+   tarballs and the six native smoke receipts. The protected Linux job
+   uses Node 24.24.0, npm 11.21.3 and OIDC. It checks all names before
+   writing, confirms every native package before publishing the launcher
+   and checks public bytes against SHA-512 integrity and the local assets.
+   Compare provenance for the workflow commit and `wattSource.commit`
+   for the source separately. Inspect any interruption before a retry.
+   Preserve the original tarballs. Existing identical versions are read
+   back, conflicting bytes stop the release.
+
+## Offline review
+
+Run the following from the repository root with Python 3.11+, PyYAML,
+Node and npm.
+
+    python3 -B -m unittest discover -s scripts/release -p 'test_*.py'
+
+The tests use offline npm packing, synthetic ELF, Mach-O and PE images,
+mocked child launches and simulated registry responses. They cover six
+selections, wrong or missing packages, ABI and integrity failures, and
+publication ordering. **UNTESTED by this matrix** are real native execution
+on the six hosted runners, registry installation, live OIDC trust and
+publication. Require separate platform evidence before claiming support.

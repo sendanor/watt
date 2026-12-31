@@ -100,6 +100,30 @@ class ReleaseTests(unittest.TestCase):
         self.row["assets"][0]["size"] += 1
         self.stopped("finalize")
 
+    def test_future_draft_and_finalization_require_every_npm_tarball(self):
+        version = "0.1.1"
+        for path in self.dist.iterdir():
+            path.rename(self.dist / path.name.replace(VERSION, version))
+        self.ref["ref"] = "refs/tags/v" + version
+        assets = {name: filename.encode() for name,filename in gh.packages(version).items()}
+        for name,filename in gh.packages(version).items():
+            (self.dist / filename).write_bytes(assets[name])
+        with patch(__name__ + ".TAG", "v" + version), patch.object(gh, "check_registry") as registry:
+            registry.side_effect = ValueError("unapproved bootstrap")
+            self.assertRaises(ValueError, gh.publish, "draft", version, PIN, self.dist)
+            self.assertFalse(self.writes)
+            registry.side_effect = None
+            gh.publish("draft", version, PIN, self.dist)
+            registry.assert_called_with(version, assets)
+            self.assertEqual(len(self.row["assets"]), 15)
+            registry.side_effect = ValueError("partial publication")
+            self.assertRaises(ValueError, gh.publish, "finalize", version, PIN, self.dist)
+            registry.assert_called_with(version, assets, complete=True)
+            self.assertTrue(self.row["draft"])
+            registry.side_effect = None
+            gh.publish("finalize", version, PIN, self.dist)
+            self.assertFalse(self.row["draft"])
+
     def test_ref_repository_and_files(self):
         self.stopped("finalize")
         for obj, key, wrong in ((self.repo, "id", 1), (self.repo, "private", True),

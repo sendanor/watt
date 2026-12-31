@@ -10,6 +10,9 @@ from pathlib import Path
 import re
 import sys
 
+from npm_platforms import packages
+from npm_release import BOOTSTRAP, check_registry, unique
+
 REPO = "sendanor/watt"
 ROOT = "/repos/" + REPO
 BOT = "github-actions[bot]"
@@ -48,7 +51,7 @@ def request(host, path, method="GET", body=None):
                 f"{method} {host}{path} returned HTTP {response.status}")
         data = response.read(16 * 1024 * 1024 + 1)
         require(len(data) <= 16 * 1024 * 1024, "oversized API response")
-        return json.loads(data)
+        return json.loads(data, object_pairs_hook=unique)
     finally:
         conn.close()
 
@@ -82,7 +85,7 @@ def read_assets(dist, version):
     # Manifest validation is a separate required workflow step. Enforce the
     # upload boundary again here, including hidden files and linked entries.
     package = f"sendanor-watt-{version}.tgz"
-    names = {package, "SHA256SUMS", "MANIFEST.json"}
+    names = {"SHA256SUMS", "MANIFEST.json", *packages(version).values()}
     names.update(f"watt-{version}-{system}-{cpu}.tar.gz"
                  for system in ("linux", "macos", "windows") for cpu in ("x64", "arm64"))
     require(not dist.is_symlink() and {p.name for p in dist.iterdir()} == names,
@@ -129,6 +132,7 @@ def publish(action, version, commit, dist):
             "expected stable version")
     require(re.fullmatch("[0-9a-f]{64}", commit), "expected full SHA-256 commit")
     assets, package = read_assets(dist, version)
+    npm_assets = {k: assets[v] for k, v in packages(version).items()}
     tag = "v" + version
     metadata = dict(tag_name=tag, name="WATT CLI " + version,
                     prerelease=False, body=(
@@ -137,6 +141,8 @@ def publish(action, version, commit, dist):
                         "GitHub's automatic source archives also contain 105 files under "
                         "`studio/` governed by FSL-1.1-MIT."))
     verify_ref(tag, commit)
+    if version != BOOTSTRAP and action == "draft":
+        check_registry(version, npm_assets)
     rid = find_release(tag)
     if rid is None:
         require(action == "draft", "no release to finalize")
@@ -159,14 +165,17 @@ def publish(action, version, commit, dist):
 
     draft = inspect()
     if action == "finalize":
-        registry = request(REGISTRY, "/@sendanor%2fwatt")
-        require(registry["name"] == "@sendanor/watt", "wrong registry package")
-        npm = registry["versions"][version]
-        digest = base64.b64encode(hashlib.sha512(assets[package]).digest()).decode()
-        require(npm["name"] == "@sendanor/watt" and npm["version"] == version
-                and npm["dist"]["integrity"] == "sha512-" + digest
-                and npm["dist"]["tarball"] == f"https://{REGISTRY}/@sendanor/watt/-/watt-{version}.tgz",
-                "public npm package does not match")
+        if version == BOOTSTRAP:
+            registry = request(REGISTRY, "/@sendanor%2fwatt")
+            require(registry["name"] == "@sendanor/watt", "wrong registry package")
+            npm = registry["versions"][version]
+            digest = base64.b64encode(hashlib.sha512(assets[package]).digest()).decode()
+            require(npm["name"] == "@sendanor/watt" and npm["version"] == version
+                    and npm["dist"]["integrity"] == "sha512-" + digest
+                    and npm["dist"]["tarball"] == f"https://{REGISTRY}/@sendanor/watt/-/watt-{version}.tgz",
+                    "public npm package does not match")
+        else:
+            check_registry(version, npm_assets, complete=True)
         if draft:
             # Release edits and Git refs are not atomic. The protected environment,
             # tag rules and single writer remain necessary throughout this call.

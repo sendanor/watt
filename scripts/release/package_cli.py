@@ -5,14 +5,13 @@ import gzip
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import re
-import subprocess
 import tarfile
 import tempfile
 
-from control import provenance
+from control import BOOTSTRAP_NOTE, provenance
+from npm_platforms import pack_packages
 from platform_build import PLATFORMS, executable, validate_receipt
 
 
@@ -67,42 +66,6 @@ def cli_archive(path, binary_name, binary, texts, receipt):
             archive.addfile(entry, io.BytesIO(data))
 
 
-def pack_npm(path, version, source, binary, texts):
-    files = {"bin/watt": read(TEMPLATES / "launcher.sh"), "native/watt": binary,
-             **texts, "README.md": read(TEMPLATES / "npm-readme.md")}
-    files["package.json"] = encode({
-        "name": "@sendanor/watt", "version": version, "license": "MIT",
-        "description": "WATT CLI for Linux x86-64 with glibc 2.39 or newer",
-        "repository": {"type": "git", "url": "git+https://github.com/sendanor/watt.git"},
-        "os": ["linux"], "cpu": ["x64"], "libc": ["glibc"],
-        "bin": {"watt": "bin/watt"}, "files": list(files),
-        "wattSource": {"repository": "https://github.com/sendanor/watt",
-                       "commit": source, "nativeSha256": digest(binary)},
-    })
-    with tempfile.TemporaryDirectory() as tmp:
-        package = Path(tmp) / "pkg"
-        for name, data in files.items():
-            item = package / name
-            item.parent.mkdir(parents=True, exist_ok=True)
-            item.write_bytes(data)
-            item.chmod(0o755 if name in ("bin/watt", "native/watt") else 0o644)
-        subprocess.run(["npm", "pack", "--offline", "--ignore-scripts", "--silent"],
-                       cwd=package, env={"PATH": os.environ["PATH"], "HOME": tmp},
-                       check=True)
-        data = read(package / path.name)
-        # Inspect the packer's own output without extracting anything.
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-            pending = {"package/" + name: content for name, content in files.items()}
-            for item in archive:
-                mode = 0o755 if item.name in ("package/bin/watt", "package/native/watt") else 0o644
-                if (not item.isfile() or item.name not in pending or item.mode != mode
-                        or archive.extractfile(item).read() != pending.pop(item.name)):
-                    raise ValueError("Unexpected npm entry")
-            if pending:
-                raise ValueError("Incomplete npm package")
-        path.write_bytes(data)
-
-
 def assemble(version, source, incoming, dist):
     number = r"(?:0|[1-9][0-9]{0,8})"
     if not re.fullmatch(rf"{number}\.{number}\.{number}", version):
@@ -115,6 +78,7 @@ def assemble(version, source, incoming, dist):
         raise ValueError("Expected exactly the release matrix")
     texts = licenses(version)
     builds = {}
+    binaries = {}
     manifest = {"provenance": provenance(), "version": version, "source": source, "builds": builds}
     with tempfile.TemporaryDirectory(dir=dist.parent) as tmp:
         stage = Path(tmp) / "release"
@@ -124,10 +88,7 @@ def assemble(version, source, incoming, dist):
             if source != BOOTSTRAP_SOURCE:
                 raise ValueError("Unexpected bootstrap source")
             npm.write_bytes(read(Path("bootstrap.tgz"), BOOTSTRAP_SHA))
-            manifest["note"] = (
-                "The npm package uses the original 0.1.0 Linux x64 build from this "
-                "source, produced independently of the release matrix."
-            )
+            manifest["note"] = BOOTSTRAP_NOTE
         for platform in sorted(PLATFORMS):
             folder = incoming / platform
             name = executable(platform)
@@ -138,8 +99,9 @@ def assemble(version, source, incoming, dist):
             builds[platform] = receipt
             cli_archive(stage / f"watt-{version}-{platform}.tar.gz",
                         name, binary, texts, receipt)
-            if platform == "linux-x64" and version != "0.1.0":
-                pack_npm(npm, version, source, binary, texts)
+            binaries[platform] = binary
+        if version != "0.1.0":
+            pack_packages(stage, version, source, binaries, texts)
         hashes = {path.name: digest(read(path)) for path in stage.iterdir()}
         manifest["assets"] = hashes.copy()
         metadata = encode(manifest)

@@ -78,6 +78,9 @@ def policy(doc):
                                 "python scripts/release/control.py verify"], "privileged commands")
             check(runs[-1].startswith("python scripts/release/" + (
                 "npm_release.py " if key == "npm" else "github_release.py " + key + " ")), "writer")
+    writer = jobs["npm"]["steps"][-1]
+    check(writer["env"]["REVIEWED_SEAL"] == "${{ steps.verify.outputs.seal }}" and
+          '--dist dist --seal "$REVIEWED_SEAL"' in writer["run"], "npm distribution pin")
     check(jobs["draft"]["needs"] == "assemble" and jobs["npm"]["needs"] == ["assemble","draft"]
           and jobs["finalize"]["needs"] == ["assemble","draft","npm"], "release order")
 
@@ -91,6 +94,7 @@ class Control(unittest.TestCase):
         for old,new in (("workflow_dispatch:", "pull_request:"),("contents: read","contents: write"),
                         ("id-token: write","contents: write"),("persist-credentials: false","persist-credentials: true"),
                         ("refs/heads/main","refs/heads/develop"),(gate.SOURCE,CONTROL),
+                        ("steps.verify.outputs.seal","steps.verify.outputs.package"),
                         (PINS["actions/checkout"],"main"),("ubuntu-24.04","self-hosted")):
             with self.subTest(change=new), self.assertRaises(ValueError):
                 policy(parse(text.replace(old,new)))

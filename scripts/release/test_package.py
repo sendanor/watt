@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import control
+from npm_platforms import NAMES, packages
 import package_cli as cli
 import platform_build as build
 from test_platform import stub
@@ -46,7 +48,7 @@ class Package(unittest.TestCase):
         self.assemble()
         root = Path("dist")
         manifest = json.loads((root / "MANIFEST.json").read_bytes())
-        self.assertEqual(len(manifest["assets"]), 7)
+        self.assertEqual(len(manifest["assets"]), 13)
         self.assertEqual(len(manifest["builds"]), 6)
         for platform in build.PLATFORMS:
             prefix = f"watt-{self.version}-{platform}"
@@ -56,11 +58,24 @@ class Package(unittest.TestCase):
                 self.assertEqual(archive.extractfile(binary).read(), stub(platform))
                 self.assertEqual(set(archive.getnames()), {
                     binary, f"{prefix}/LICENSE", f"{prefix}/{cli.NOTICE}", f"{prefix}/build.json"})
+            with tarfile.open(root / packages(self.version)[NAMES[platform]]) as archive:
+                self.assertEqual(archive.extractfile("package/native/" + build.executable(platform)).read(),
+                                 stub(platform))
         with tarfile.open(root / "sendanor-watt-0.1.1.tgz") as archive:
-            self.assertEqual(archive.extractfile("package/native/watt").read(), stub("linux-x64"))
+            self.assertNotIn("package/native/watt", archive.getnames())
             package = json.load(archive.extractfile("package/package.json"))
             self.assertEqual(package["wattSource"]["commit"], self.source)
             self.assertNotIn("scripts", package)
+            self.assertEqual(package["optionalDependencies"], {k:self.version for k in NAMES.values()})
+        with patch.multiple(control, VERSION=self.version, SOURCE=self.source):
+            seal = control.sha(root / "SHA256SUMS")
+            self.assertEqual(control.verify(root, seal), manifest["assets"]["sendanor-watt-0.1.1.tgz"])
+            for name in packages(self.version).values():
+                path = root / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"!")
+                self.assertRaises(ValueError, control.verify, root, seal)
+                path.write_bytes(original)
         expected = dict(manifest["assets"])
         expected["MANIFEST.json"] = cli.digest((root / "MANIFEST.json").read_bytes())
         self.assertEqual((root / "SHA256SUMS").read_text().splitlines(),
@@ -70,6 +85,27 @@ class Package(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be new"):
             self.assemble()
 
+        # Re-sealing an unexpected field or swapped pair cannot authorize it.
+        def reseal():
+            (root / "MANIFEST.json").write_bytes(cli.encode(manifest))
+            files = sorted(path for path in root.iterdir() if path.name != "SHA256SUMS")
+            (root / "SHA256SUMS").write_bytes("".join(
+                f"{control.sha(path)}  {path.name}\n" for path in files).encode())
+            return control.sha(root / "SHA256SUMS")
+
+        with patch.multiple(control, VERSION=self.version, SOURCE=self.source):
+            manifest["unexpected"] = True
+            with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+                control.verify(root, reseal())
+            del manifest["unexpected"]
+            left, right = list(packages(self.version).values())[:2]
+            first, second = (root / left).read_bytes(), (root / right).read_bytes()
+            for name, blob in ((left, second), (right, first)):
+                (root / name).write_bytes(blob)
+                manifest["assets"][name] = cli.digest(blob)
+            with self.assertRaisesRegex(ValueError, "wrong npm content"):
+                control.verify(root, reseal())
+
     def test_bootstrap(self):
         self.version, self.source = "0.1.0", cli.BOOTSTRAP_SOURCE
         self.prepare()
@@ -78,7 +114,7 @@ class Package(unittest.TestCase):
             self.assemble()
         self.assertFalse(Path("dist").exists())
         with patch.object(cli, "BOOTSTRAP_SHA", cli.digest(b"fixture")), patch.object(
-                cli, "pack_npm", side_effect=AssertionError):
+                cli, "pack_packages", side_effect=AssertionError):
             self.assemble()
         self.assertEqual(Path("dist/sendanor-watt-0.1.0.tgz").read_bytes(), b"fixture")
         self.assertIn("independently", json.loads(Path("dist/MANIFEST.json").read_bytes())["note"])
