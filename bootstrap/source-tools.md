@@ -396,7 +396,7 @@ To apply an edit with the native CLI, use the unchanged example and save this pa
 
 ```json
 {
-  "revision": "613e1a5729d54d8e009ee8ad3774e04a58adaf1e0b9ff86e52fe0c924b4eb19b",
+  "revision": "bd17f143f3e5a8a547e6f7b86006af873d599cf67b9aa9fa85be3990b86faf86",
   "edits": [
     {"id": "main/code/const/1", "old": "2", "value": "3"}
   ]
@@ -521,7 +521,7 @@ node scripts/check-watt.cjs
 
 The [script](../scripts/check-watt.cjs) reads the working copies of all tracked `.watt` and `.wat` files. It checks formatting, compilation, strict lint and documentation, then runs `query` and `review`. It compares the parsed JSON from both implementations of `query`, `review`, `doc` and `lint` for each tracked file, checks both formatters and linters and runs the WATT style checker in strict mode on every bootstrap program. It also builds a local index of the compiler, shell, file tools and source tools. Set `WATT` to select another CLI binary.
 
-The script runs inline tests and pairs external suites with their passing targets. It requires every measured example to cover all executable lines in its entry file. Typed examples run without line probes. Run `scripts/compat.sh` for the [native binding fixture](../examples/compat/bindings.watt), which needs a host import. Use `scripts/coverage.sh` for the full compiler, shell and file tools under their hosts. See the [offline checks](seed.md#verify-and-rebuild) for prerequisites.
+The script runs inline tests and pairs external suites with their passing targets. It requires every measured example to cover all executable lines in its entry file. This includes the selected typed examples. The guest compiler produces a separate instrumented module for them. Run `scripts/compat.sh` for the [native binding fixture](../examples/compat/bindings.watt), which needs a host import. Use `scripts/coverage.sh` for the full compiler, shell and file tools under their hosts. See the [offline checks](seed.md#verify-and-rebuild) for prerequisites.
 
 ## Evaluate a line
 

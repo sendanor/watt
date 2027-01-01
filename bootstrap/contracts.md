@@ -1,6 +1,8 @@
 # Contracts and generated tests
 
-Use the Rust CLI for these [MVP 6](https://wattlang.site/docs/mvp) features. You can also run a generated suite against a compatible module built by the WATT compiler. The guest compiler still reads the [shared profile](compatibility.md).
+Use the native Rust CLI to compile [MVP 6](https://wattlang.site/docs/mvp) contracts, effect bounds and generated tests. The guest compiler accepts the [shared profile](compatibility.md), including ordinary tests, expected traps and line coverage.
+
+Compilation and replay are separate. The native CLI and local WATTLE can run a saved percentage suite against a compatible Wasm target built by the guest compiler. Studio’s Wasmi runner rejects suites carrying generated sample metadata or effect bounds. A matching export signature alone does not guarantee that a host can run the pair.
 
 ## Check a second implementation
 
