@@ -134,7 +134,7 @@ MCP clients can pass a `compiler` source path to `build`, `run` and `test` to tr
 
 ## Source library
 
-Open **Library** to search paths and source text. Choose a project or folder in the first menu. **Copy file** copies the preview. The folder button shows the number of files it copies, including nested directories and files hidden by a search. **Copy WATT toolchain** installs all six bootstrap sources. The measurement driver always runs from the trusted bundle.
+Open **Library** to search paths and source text. Choose a project or folder in the first menu. **Copy file** copies the preview. The folder button shows the number of files it copies, including nested directories and files hidden by a search. **Copy WATT toolchain** installs all seven bootstrap sources. The measurement driver always runs from the trusted bundle.
 
 Try the same operations in the terminal. The `watt` prefix is optional in Studio.
 

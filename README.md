@@ -17,7 +17,7 @@ Open the [Playground](https://wattlang.site/playground) and select **Compile & r
 
 Change `i32.mul` to `i32.add` and run again. The function returns 10. The test still expects 25, so it fails.
 
-The Playground runs one file at a time with a pinned compiler. Build locally for the latest features and multi-file projects.
+This example uses one file and a pinned guest compiler. Some Playground demos also include a `control.watt` library. Build locally for general multi-file projects and the latest features.
 
 For a persistent workspace, [open WATT Studio](https://studio.wattlang.site/) and sign in with ChatGPT. Edit files, run tests and download Wasm, or [connect an MCP agent](studio/README.md#connect-an-agent). Use your optional OpenAI API key to [chat with the Assistant](studio/README.md#assistant) or [explain, generate and optimize code from the terminal](studio/README.md#optional-openai-settings).
 
@@ -36,7 +36,7 @@ Expect `PASS test_square (1)`. The 1 means the test passed.
 
 After [owner review](.github/ci/README.md#before-the-first-tag), a new protected lightweight tag such as `v0.1.1` on a reviewed commit from `develop` triggers [six native builds, tests and CLI package checks](.github/ci/README.md#automatic-develop-tag-tests). All six jobs use the tagged commit even as development continues. Ordinary develop commits and pull requests do not start these builds. Successful jobs retain [verified CLI packages for seven days](.github/ci/README.md#artifact-policy). Signed-in GitHub readers can download them. A subsequent fast-forward of protected `main` to that exact tag commit [checks the original six packages](.github/ci/README.md#promotion-to-main) without rebuilding or publishing them.
 
-For native Windows x64 and ARM64, open **Actions → Verify Windows on develop → Run workflow** and select `develop`. The [Windows check](.github/workflows/windows-native.yml) includes CLI smoke tests. The separate [macOS and Windows check](.github/workflows/validate-platforms.yml) tests the CLI, command output, virtual disks and WATTLE shell. Both workflows run only on request for the current `develop` commit. [Check the result against the live branch](.github/ci/README.md#read-a-result) before using it.
+With repository write access, you can start a manual check for native Windows x64 and ARM64. Open **Actions → Verify Windows on develop → Run workflow** and select `develop`. The [Windows check](.github/workflows/windows-native.yml) includes CLI smoke tests. The separate [macOS and Windows check](.github/workflows/validate-platforms.yml) tests the CLI, command output, virtual disks and WATTLE shell. Both workflows run only on request for the current `develop` commit. [Check the result against the live branch](.github/ci/README.md#read-a-result) before using it.
 
 For suites larger than 1,024 tests, set the host budget, for example `WATT_TEST_CASES=4608 target/debug/watt test main.watt`. See [compiler limits](bootstrap/README.md#limits-and-host-boundary).
 
@@ -54,16 +54,13 @@ The [typed function reference profile](bootstrap/compatibility.md#typed-function
 
 Build [GC](tests/gc/tree.wat.txt), [relaxed SIMD](tests/relaxed-simd/README.md) and [wide table](tests/memory64/README.md#table64-build-targets) modules as portable artifacts. For example, run `target/debug/watt build tests/gc/tree.wat.txt -o tree.wasm` to compile the tree fixture without instantiating it. A receiving host still checks its own execution policy.
 
-On Linux with procfs, an authorized operator can compile and run a local `.wat` or `.watt` program with WebAssembly GC in one command. See the [recursive struct and array example](docs/gc-native-operator.md#try-a-source-program-on-linux). The private companion also runs saved `.wasm` modules. Ordinary `watt`, WATTLE and WATT Studio keep GC execution disabled.
+On Linux with procfs, an authorized operator can compile a local `.wat` or `.watt` program in the C0 GC profile and run an import-free module’s `() -> i32` export in one command. See the [recursive struct and array example](docs/gc-native-operator.md#try-a-source-program-on-linux). The private companion also runs saved `.wasm` modules. Ordinary `watt`, WATTLE and WATT Studio keep GC execution disabled.
 
 The [native C0 compiler](bootstrap/seed.md#c0-profile) and the [guest compiler](bootstrap/compatibility.md) preserve explicit custom sections in ordinary WAT and remap [branch hints](tests/branch-hints.md) when linking. Other well-formed WAT annotations act as whitespace. Use [`build --strip-custom`](docs/cli.md#omit-custom-sections-from-one-build) to omit all custom sections from one validated production module.
 
-The native and self-hosted compilers can build [standard exception handlers](bootstrap/compatibility.md#exception-handling) for an external engine. Try `target/debug/watt build tests/exceptions.wat.txt -o target/exceptions.wasm`. For a local pure call or direct WASIp1 command, use the [operator-authorized exception profile](docs/relaxed-simd-profile.md#standard-exception-operator-profile-watt-066). Ordinary execution, WATTLE and Studio decline these modules. On Linux, the separate [native thread pair](docs/threads.md#explicit-native-pair) can run two selected exports against one fixed shared memory.
+The native and self-hosted compilers can build [standard exception handlers](bootstrap/compatibility.md#exception-handling) for an external engine. Try `target/debug/watt build tests/exceptions.wat.txt -o target/exceptions.wasm`. For a local pure call or a prebuilt WASI Preview 1 command, use the [operator-authorized exception profile](docs/relaxed-simd-profile.md#standard-exception-operator-profile-watt-066). Ordinary execution, WATTLE and Studio decline these modules. On Linux, the separate [native thread pair](docs/threads.md#explicit-native-pair) can run two selected exports against one fixed shared memory.
 
-The [Threads compiler candidate](docs/threads.md#candidate-compiler-check)
-adds shared memory and atomic instructions to the build target. Building
-a module gives it no execution rights. The ordinary runtime still declines
-these modules. The compatibility checks are in progress.
+C0, C1 and C3 can compile [shared memory and atomic instructions](docs/threads.md#candidate-compiler-check). Building a module grants no execution rights. The ordinary runtime still declines these modules.
 
 ## Use the CLI written in WATT
 
@@ -96,9 +93,11 @@ Run `scripts/wattle.sh issue-123 ../watt-123` to [create or reopen a worktree an
 
 To [develop the compiler in WATTLE](docs/develop-toolchain.md), try `watt --compiler next.wasm test main.watt` or activate a private toolset in Studio Settings. For parallel development, [create a separate Git worktree, WATTLE disk and MCP connection per ticket](docs/develop-toolchain.md#compare-two-tickets).
 
-Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. The Rust CLI still provides additional commands such as `patch`, `prove` and `verify`. See [command support](studio/PORTABILITY.md).
+Type `help` in either shell for an overview, `help run` or `run -h` for one command and `watt --version` for the CLI version. Help works without running the command. Both shells support `patch`. Use the native Rust CLI for `prove` and `verify`. See [command support](studio/PORTABILITY.md).
 
 ### Check a file in either shell
+
+Use Studio’s starter `main.watt`. In a new local shell session on the disk created above, run `cd demo` first.
 
 ```sh
 watt fmt main.watt --check
@@ -119,7 +118,7 @@ Check several files in one native CLI process with `watt lint --batch --strict -
 
 Find repeated scalar code offline in the native CLI, WATTLE and Studio with `watt lint --duplicates first.watt second.watt --json`. Include shared libraries and their dependencies to compare calls through `import-source`. The [offline report](docs/architecture-review.md#find-repeated-code-offline) distinguishes exact copies from candidates that differ in constants.
 
-To compare decisions across modules, [preview an architecture review](docs/architecture-review.md#review-a-selected-architecture) with `watt review --architecture ui.watt command.watt --json` in the native CLI, WATTLE or Studio. Check the selected disk paths and destination before approving a model call. Ordinary `watt review FILE` stays offline.
+To compare decisions across modules, [preview an architecture review](docs/architecture-review.md#review-a-selected-architecture) with `watt review --architecture ui.watt command.watt --json` in the native CLI, WATTLE or Studio. Configure the provider first. The local CLI needs an authorized MCP server. The virtual shell also needs `--allow-ai mcp --ai-command architecture`. In Studio, use your profile settings. Check the selected disk paths and destination before approving a model call. Ordinary `watt review FILE` stays offline.
 
 Still writing a module that calls missing functions? Use `watt lint main.watt --style --source-only` or `watt doc main.watt --format tasks --source-only` to review that file in isolation. Run `watt check main.watt` to validate the complete program.
 
@@ -141,7 +140,7 @@ To write a custom editor, start with [edit.watt](examples/source/edit.watt) and 
 
 Try `expand main.watt` in the virtual shell or Studio to inspect private macro calls and pipelines. The command checks nested source imports and prints only the selected module. Add `--json` for the [source map](bootstrap/source-tools.md#inspect-expansion). Use `expand main.watt --unfused` to keep filtering, mapping and reduction separate when a stage has side effects or can trap.
 
-Use [`review main.watt`](bootstrap/source-tools.md#review-test-changes) to see the tests, contracts, coverage minimum and benchmarks without running the program. The local MCP server and Studio also offer `query` and `review` to agents with read access.
+Use [`review main.watt`](bootstrap/source-tools.md#review-test-changes) to inspect test declarations, coverage requirements and benchmarks without running the program. The native CLI can also review contracts. Both MCP servers allow `query` and `review` with read access. Studio’s read-only connections also allow sandboxed builds, tests and runs. The local MCP server requires a separate execution grant.
 
 Run `index` in either shell to list saved sources and their SHA-256 digests. For a [checked index](bootstrap/agent.md#index-saved-sources), name the files and every imported source. Try `index main.watt math.watt --json`. The report includes full source text, symbols and test rules. It stays local to the workspace and needs no model key.
 
@@ -155,7 +154,7 @@ Run [`watt lint FILE --simd-hints`](bootstrap/source-tools.md#review-simd-opport
 
 In Studio, open **Library** and select **watt/examples/link/**. Copy the folder and run `main.watt`. It imports a function from a sibling directory and returns 8.
 
-The CLI bundles the same [public catalog](https://studio.wattlang.site/library.json) for offline use. From the repository root, try the following in a fresh directory.
+The CLI bundles the source library from its build for offline use. The [live Studio catalog](https://studio.wattlang.site/library.json) can correspond to a different revision. From the repository root, try the following in a fresh directory.
 
 ```sh
 watt="$PWD/target/debug/watt"
@@ -173,6 +172,7 @@ Try a [WASI command](bootstrap/mvp2.md#run-a-wasi-command) in either shell from 
 
 ```sh
 library install watt/examples/hello-wasi.wat
+cd /home
 build watt/examples/hello-wasi.wat hello.wasm
 run --wasi hello.wasm
 ```
@@ -228,7 +228,7 @@ src=examples/square/square.watt
 "$watt" test target/tests.wasm --target examples/square/b.wat
 ```
 
-Both runs pass. The [JSON report](bootstrap/seed.md#build-c0) records the inputs, expected values, source locations and hashes of both modules.
+Both runs pass. The [JSON report](bootstrap/seed.md#build-c0) records the inputs, expected values, source locations and hashes of the suite and original implementation.
 
 In [Studio](https://studio.wattlang.site/) or the [virtual shell](bootstrap/mvp2.md), produce both files and run the tests in one command. With a tested `main.watt`, try the following.
 
@@ -237,7 +237,7 @@ test main.watt app.wasm tests.wasm report.json
 test tests.wasm --target app.wasm
 ```
 
-The first command compiles the source once. The second runs the saved suite without compiling anything. To save only the suite, use `test --emit-wasm main.watt -o tests.wasm`.
+The first command compiles the source once. The second runs the saved Wasm pair without recompiling the source. To save only the suite, use `test --emit-wasm main.watt -o tests.wasm`.
 
 You can also keep tests in their own file. From `/home` in either shell, copy the [addition example](examples/agent) and run its two tests.
 
@@ -265,7 +265,7 @@ Give a case a name so you can recognize it in the output. This test passes only 
 (test $zero (args 8 0) (expect (trap integer-divide-by-zero)))
 ```
 
-Try the [complete example](examples/contracts/numbers.watt) in Studio. From `/home`, run `library install watt/examples/contracts/numbers.watt`, then `test /home/watt/examples/contracts/numbers.watt`. Look for `PASS test_div@zero`. Change the second argument to `1` and save. The division now returns normally and the test fails.
+Try the [complete example](examples/contracts/numbers.watt) in Studio. It uses ordinary tests with expected values and traps. It has no `requires` or `ensures` clauses. From `/home`, run `library install watt/examples/contracts/numbers.watt`, then `test /home/watt/examples/contracts/numbers.watt`. Look for `PASS test_div@zero`. Change the second argument to `1` and save. The division now returns normally and the test fails.
 
 ## See which lines ran
 
@@ -277,7 +277,9 @@ To require full coverage, put `;; @coverage lines >= 100%` on its own line in th
 
 ## Catch a faulty implementation
 
-The [percentage tests](examples/contracts/percentage-tests.watt) generate inputs from seed 42 and compute the expected answers independently. Run the same suite twice.
+Use the native Rust compiler (C0) for `requires`, `ensures`, `effects` and `property` declarations. The self-hosted WATT compiler supports ordinary tests and line coverage but cannot compile these declarations.
+
+The [percentage tests](examples/contracts/percentage-tests.watt) generate inputs from seed 42 and compute the expected answers independently. Run the same suite twice with the native CLI.
 
 ```sh
 watt=target/debug/watt
@@ -300,11 +302,11 @@ spec=examples/proof/identity-spec.watt
 "$watt" build "$src" --claims "$spec" --require-verified --certificate target/identity.cert -o target/identity.wasm
 ```
 
-Look for `wasm identity proved`. The [offline proof guide](bootstrap/proof.md) shows how adding one invalidates the certificate and gives a counterexample. The initial checker covers a small, stateless i32 subset.
+Look for `wasm identity proved`. The [offline proof guide](bootstrap/proof.md) shows how adding one invalidates the certificate and gives a counterexample. The native checker covers a small, stateless i32 subset. An unsupported or open claim is `unknown`. A checked counterexample can disprove a claim. A verified build requires a certificate for the final Wasm.
 
 ## Measure a function
 
-Run the [square benchmark](examples/measure/square.watt), then profile a [loop that grows memory](examples/measure/profile.watt).
+Run the [square benchmark](examples/measure/square.watt), then profile a [function that grows memory by one page](examples/measure/profile.watt) before starting a million-iteration loop.
 
 ```sh
 target/debug/watt bench examples/measure/square.watt --report target/bench.json
@@ -315,11 +317,11 @@ The native CLI, local WATTLE and Studio built from this checkout accept [one pro
 
 Use `watt profile app.wasm --json` to inspect a compiled binary by instruction offset. For source lines, profile the original WATT file. See [profiling budgets](bootstrap/measure.md#profile-typed-source-and-binaries).
 
-The benchmark checks 42² and 43² before timing batches of varied inputs. The profile shows which lines ran a million times and where memory grew by one page. With Go’s pprof installed, run `go tool pprof -top -lines target/profile.pb`. The [measurement guide](bootstrap/measure.md) shows how to compare implementations and inspect memory growth.
+For each benchmark case, WATT checks the fixture (42² or 43²) before timing that case’s batches of varied inputs. The profile shows which lines ran a million times and where memory grew by one page. With Go’s pprof installed, run `go tool pprof -top -lines target/profile.pb`. The [measurement guide](bootstrap/measure.md) shows how to compare implementations and inspect memory growth.
 
 The native CLI also measures [fixed numeric tuples](bootstrap/measure.md#repeat-a-fixed-input-in-the-native-cli). Try `target/debug/watt bench tests/measurement-args.wat.txt --suite tests/measurement-bench.wat.txt --iterations 2 --samples 1 --json` to see the two signed inputs and the exact 64-bit sums.
 
-In Studio or the virtual shell, run `library install watt/examples/measure` from `/home`, then `bench /home/watt/examples/measure/square.watt --json`. You can [save and replay a Wasm harness](bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell) with the same workload in either shell. Studio reports missing timings when its clock stays still. [Compare runs or recheck a limit](bootstrap/measure.md#recheck-or-compare-in-either-shell) with `bench --baseline` or `bench --recheck`. Run `profile main.watt --no-sampling --json` on a closed program exporting a zero-argument `main` returning i32. Both shells show [instruction counts and memory growth](bootstrap/measure.md#portable-instruction-counters). Terminal rows show hits, sampled costs and pages added per instruction. The JSON report identifies the original and instrumented binaries by SHA-256. Add `--report counts.json` to save a successful run or `--root DIR` to restrict source lookup. Add [`--pprof counts.pb`](bootstrap/measure.md#export-a-counter-profile) for a binary profile. Source profiles show [file, line and byte column](bootstrap/measure.md#guest-source-map) for mapped instructions, including generated bounds checks. The local virtual shell samples CPU stacks by default. Both shells time the original and instrumented runs when the clock advances. Studio samples direct and indirect calls at interpreter pauses when the clock advances. See [sampling limits](bootstrap/measure.md#studio-stack-sampling). The WATT measurement module can [add counters to a private Wasm copy](bootstrap/measure.md#portable-instruction-counters) and [encode pprof reports](bootstrap/measure.md#portable-pprof-encoder).
+In Studio or the virtual shell, run `library install watt/examples/measure` from `/home`, then `bench /home/watt/examples/measure/square.watt --json`. You can [save and replay a Wasm harness](bootstrap/measure.md#save-a-harness-in-studio-or-the-virtual-shell) with the same workload in either shell. If the clock does not advance, Studio reports missing timings for v1 benchmarks and any requested time limit fails. It rejects fixed or mixed v2 measurements with a stalled sample. [Compare runs or recheck a limit](bootstrap/measure.md#recheck-or-compare-in-either-shell) with `bench --baseline` or `bench --recheck`. Run `profile main.watt --no-sampling --json` on a closed program exporting a zero-argument `main` returning i32. Both shells show [instruction counts and memory growth](bootstrap/measure.md#portable-instruction-counters). Omit `--json` for terminal rows showing hits and pages added per instruction. Omit `--no-sampling` to request stack samples. Check `cpu.samples` before interpreting sampled costs. The JSON report identifies the original and instrumented binaries by SHA-256. Add `--report counts.json` to save a successful run or `--root DIR` to restrict source lookup. Add [`--pprof counts.pb`](bootstrap/measure.md#export-a-counter-profile) for a binary profile. Source profiles show [file, line and byte column](bootstrap/measure.md#guest-source-map) for mapped instructions, including generated bounds checks. The local virtual shell samples CPU stacks by default. Both shells time the original and instrumented runs when the clock advances. Studio samples direct and indirect calls at interpreter pauses when the clock advances. See [sampling limits](bootstrap/measure.md#studio-stack-sampling). The WATT measurement module can [add counters to a private Wasm copy](bootstrap/measure.md#portable-instruction-counters) and [encode pprof reports](bootstrap/measure.md#portable-pprof-encoder).
 
 ## Read and edit source
 
@@ -353,7 +355,7 @@ Review the selected files before confirming. Studio runs the tests and shows a d
 
 The default is one request. To let the model correct a rejected draft, use `watt optimize main.watt --iterations 2 --session work.json`. Read [how to resume](bootstrap/ai.md#retry-a-rejected-draft) before increasing the limit. Each model call can incur charges.
 
-The [virtual shell](bootstrap/ai.md#preview-a-tested-program) supports the same commands. You can inspect the exact request locally with `echo` and no API key.
+The [virtual shell](bootstrap/ai.md#preview-a-tested-program) supports the same commands. To inspect a request without a key, start the local shell with `--allow-ai echo --ai-command generate` or `--allow-ai echo --ai-command optimize`.
 
 ## Preview an agent edit offline
 
@@ -373,11 +375,11 @@ The host can [set provider deadlines, response sizes and output budgets](bootstr
 Give an MCP client access to a [private WATT workspace](bootstrap/mcp.md). The host can [configure timeouts, message sizes and session limits](bootstrap/mcp.md#configure-the-local-mcp-host). With Node.js 24 and a local build, create a new disk and start a read-only server over standard input and output.
 
 ```sh
-scripts/workspace.sh --dir my-disk
-node scripts/mcp/server.cjs --disk my-disk
+scripts/workspace.sh --dir mcp-disk
+node scripts/mcp/server.cjs --disk mcp-disk
 ```
 
-Add `--write` for reviewed edits or `--execute` for builds, tests and pure runs. These tools need no model API key.
+Add `--write` to allow a client to preview and apply checked edits. The client controls approval. Grant `--execute` separately for builds, tests and pure runs. These tools need no model API key.
 
 ## Ask about unfinished code
 
@@ -390,7 +392,7 @@ target/debug/watt run --shell --disk my-disk --allow-ai echo --ai-command explai
   watt.wasm -- explain src/main.watt --lines 2-5 --question "Where does add come from?"
 ```
 
-With [explanations enabled on your MCP server](bootstrap/mcp.md#explain-code-without-compiling-it), ask about selected lines on its disk. The command works even when the file cannot compile.
+For the native CLI, [enable explanations on a loopback HTTP MCP server](bootstrap/mcp.md#explain-code-without-compiling-it) and configure `WATT_MCP_PORT` and `WATT_MCP_TOKEN` on the host. Ask about selected lines on the server’s disk. The command works even when the file cannot compile.
 
 ```sh
 target/debug/watt explain src/main.watt --lines 2-5 --question "Where does add come from?"
