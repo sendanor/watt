@@ -1,10 +1,16 @@
 name: WATT develop tag tests
+run-name: Native checks for ${{ github.ref }}
 
 on:
   push:
     tags: ['v0.1.[1-9]', 'v0.1.[1-9][0-9]+']
 
 permissions: {}
+
+# Serialize the manual Windows and automatic tag workflows for the same commit.
+concurrency:
+  group: watt-native-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   native:
@@ -88,9 +94,49 @@ jobs:
           architecture: ${{ matrix.arch }}
           package-manager-cache: false
       - name: Run native suites and smoke on the tagged develop commit
+        id: package
         env:
+          ARTIFACT_POLICY: ${{ vars.WATT_CI_ARTIFACT_POLICY }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CI_PLATFORM: ${{ matrix.platform }}
           CI_IMAGE: ${{ matrix.image }}
           CI_MATRIX_SIZE: ${{ strategy.job-total }}
         run: python -IBS source/.github/ci/tag_test.py
+      - name: Store only this run's verified ZIP
+        id: upload
+        if: >-
+          vars.WATT_CI_ARTIFACT_POLICY == 'public-cli-1d-v1' &&
+          steps.package.outputs.retain == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: verified/watt-ci-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}.zip
+          archive: false
+          overwrite: false
+          include-hidden-files: false
+          if-no-files-found: error
+          retention-days: 1
+      # Promotion reads this exact identity from the successful attempt's job steps.
+      - name: Bind artifact ${{ steps.upload.outputs.artifact-id }} sha256 ${{ steps.upload.outputs.artifact-digest }}
+        if: >-
+          vars.WATT_CI_ARTIFACT_POLICY == 'public-cli-1d-v1' &&
+          steps.package.outputs.retain == 'true'
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.package.outputs.sha256 }}
+          ACTUAL: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$ACTUAL" = "$EXPECTED"
+          test "$ARTIFACT_URL" = "https://github.com/sendanor/watt/actions/runs/$GITHUB_RUN_ID/artifacts/$ARTIFACT_ID"
+          printf 'Verified [artifact %s](%s) SHA-256 `%s`\n' "$ARTIFACT_ID" "$ARTIFACT_URL" "$ACTUAL" >> "$GITHUB_STEP_SUMMARY"
+
+          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/develop "$GITHUB_REF")
+          branch="$GITHUB_SHA"$'\trefs/heads/develop'
+          tag="$GITHUB_SHA"$'\t'"$GITHUB_REF"
+          if [[ "$head" != "$branch"$'\n'"$tag" && "$head" != "$tag"$'\n'"$branch" ]]; then
+            echo "::error::STALE or moved tag after artifact upload at $GITHUB_SHA"
+            exit 1
+          fi

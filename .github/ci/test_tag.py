@@ -11,20 +11,26 @@ from unittest.mock import patch
 import zipfile
 
 import yaml
+import windows_native as win
 
 import ci
-import tag_package as tag
+import tag_package as package
+import tag_test as tag
+import test_tag_test as event
 import test_ci as fixtures
 
 SOURCE = fixtures.SOURCE
-REF = fixtures.REF
+REF = event.REF
 
 
 class TagPolicy(unittest.TestCase):
     def test_upload_policy(self):
         doc = yaml.load(fixtures.FLOW, Loader=fixtures.Unique)
         steps = doc["jobs"]["native"]["steps"]
-        self.assertEqual(steps[5], {
+        gate = ("vars.WATT_CI_ARTIFACT_POLICY == 'public-cli-1d-v1' && "
+                "steps.package.outputs.retain == 'true'")
+        self.assertEqual(steps[6]["if"], gate)
+        self.assertEqual(steps[5], {"if": gate,
             "name": "Store only this run's verified ZIP",
             "id": "upload", "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             "with": {"path": "verified/watt-ci-${{ github.ref_name }}-${{ github.run_id }}-"
@@ -33,13 +39,26 @@ class TagPolicy(unittest.TestCase):
                      "if-no-files-found": "error", "retention-days": "1"}})
 
 
-class Tagged(fixtures.NativeFixture):
+class Retained(event.TagFixture):
+    def setUp(self):
+        super().setUp()
+        os.environ["ARTIFACT_POLICY"] = package.POLICY
+
+    def assert_no_product(self):
+        self.assertFalse(Path("verified").exists())
+        self.assertFalse(Path("outputs").exists())
+        summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+        if summary.exists():
+            self.assertNotIn("CASES_PASSED_AT_SHA", summary.read_text())
+
+
+class Tagged(Retained):
     def test_no_branch_or_external_events(self):
         for ref in ("refs/heads/develop", "refs/heads/main", "refs/heads/v0.1.12", "refs/pull/1/merge"):
             event = dict(self.event, ref=ref)
             Path("event.json").write_text(json.dumps(event))
             with patch.dict(os.environ, GITHUB_REF=ref, GITHUB_REF_TYPE="branch",
-                            GITHUB_REF_NAME=ref.split("/")[-1], CI_APPROVAL=f"{ref}@{SOURCE}:123:writer",
+                            GITHUB_REF_NAME=ref.split("/")[-1],
                             GITHUB_WORKFLOW_REF=f"sendanor/watt/{ci.WORKFLOW}@{ref}"), self.assertRaises(ValueError):
                 tag.main()
         Path("event.json").write_text(json.dumps(self.event))
@@ -53,28 +72,29 @@ class Tagged(fixtures.NativeFixture):
         for key in ci.native.PLATFORMS:
             with self.subTest(key=key):
                 self.select(key)
+                Path("python.exe").write_bytes(fixtures.stub(key))
                 self.lookups = 0
                 os.environ["GITHUB_OUTPUT"] = key + ".output"
                 tag.main()
-                self.assertEqual(self.calls, list(ci.SUITES))
+                self.assertEqual(self.calls, [*ci.SUITES, *(win.EXTRA if key in win.MACHINES else ())])
                 self.assertEqual(self.lookups, 2)
                 path, = Path("verified").iterdir()
-                self.assertEqual(path.name, f"watt-ci-v0.1.12-42-1-{key}.zip")
-                self.assertEqual(Path(key + ".output").read_text(), f"sha256={ci.native.digest(path)}\n")
+                self.assertEqual(path.name, f"watt-ci-v0.1.1-42-1-{key}.zip")
+                self.assertEqual(Path(key + ".output").read_text(), f"sha256={ci.native.digest(path)}\nretain=true\n")
                 with zipfile.ZipFile(path) as z:
-                    name = f"watt-0.1.12-{key}.tar.gz"
+                    name = f"watt-0.1.1-{key}.tar.gz"
                     self.assertEqual(z.namelist(), [name, "receipt.json", "SHA256SUMS"])
                     raw = z.read("receipt.json")
                     body = z.read(name)
                     sums = z.read("SHA256SUMS")
                 self.assertEqual(sums, f"{ci.digest(raw)}  receipt.json\n{ci.digest(body)}  {name}\n".encode())
                 receipt = json.loads(raw)
-                self.assertEqual(receipt["kind"], "watt-tag-package-v1")
+                self.assertEqual(receipt["kind"], "watt-tested-package-v1")
                 self.assertEqual(receipt["workflow_sha256"], ci.digest(fixtures.FLOW.encode()))
                 self.assertEqual(receipt["ref"], REF)
                 self.assertEqual(receipt["archive_sha256"], ci.digest(body))
                 self.assertIn(ci.digest(raw), Path(key + ".md").read_text())
-                self.assertEqual(receipt["build"]["sha256"], ci.digest(fixtures.stub(key)))
+                self.assertEqual(receipt["binary"]["sha256"], ci.digest(fixtures.stub(key)))
                 self.assertEqual(receipt["smoke"], "passed")
                 with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as t:
                     members = [ci.native.executable(key), "LICENSE", "THIRD-PARTY-NOTICES.txt", "build.json"]
@@ -91,7 +111,7 @@ class Tagged(fixtures.NativeFixture):
                 tag.main()
         for key, bad in dict(GITHUB_REF_NAME="v0.1.13", GITHUB_REF_TYPE="branch",
                              GITHUB_ACTOR_ID="7", GITHUB_REF_PROTECTED="false",
-                             CI_APPROVAL="", GITHUB_EVENT_NAME="pull_request_target", GITHUB_RUN_ATTEMPT="2",
+                             GITHUB_ACTOR="", GITHUB_EVENT_NAME="pull_request_target", GITHUB_RUN_ATTEMPT="2",
                              GITHUB_WORKFLOW_REF="other", GITHUB_WORKFLOW_SHA="c" * 64).items():
             with patch.dict(os.environ, {key: bad}), self.subTest(key=key), self.assertRaises(ValueError):
                 tag.main()
@@ -121,7 +141,7 @@ class Tagged(fixtures.NativeFixture):
         self.assertFalse(self.calls)
 
     def test_reject_incomplete_or_extended_archive(self):
-        real = tag.package.cli_archive
+        real = package.package.cli_archive
         for change in (lambda b: b[:-8], lambda b: b + b"x", lambda b: b + gzip.compress(b""),
                        lambda b: gzip.compress(gzip.decompress(b) + bytes(512), mtime=0),
                        lambda b: b[:-8] + bytes(8)):
@@ -130,22 +150,105 @@ class Tagged(fixtures.NativeFixture):
                 path.write_bytes(change(path.read_bytes()))
 
             self.select("linux-x64")
-            with patch.object(tag.package, "cli_archive", broken), self.assertRaisesRegex(
+            with patch.object(package.package, "cli_archive", broken), self.assertRaisesRegex(
                     ValueError, "archive|gzip"):
                 tag.main()
             self.assertFalse(Path("verified").exists())
             self.assertFalse(Path("outputs").exists())
 
     def test_no_upload_on_failure(self):
-        for failure in ("main", "annotated", "moved", "binary", "swap", "receipt", "staged",
+        for failure in ("old", "annotated", "moved", "binary", "swap", "receipt", "staged",
                         "smoke", "smoke-binary", "missing", "ambiguous", "renamed", *ci.SUITES):
             self.lookups = 0
             self.fault = failure
             with self.subTest(failure=failure), self.assertRaises(ValueError):
                 tag.main()
-            self.assertFalse(Path("verified").exists())
-            self.assertFalse(Path("outputs").exists())
-            self.assertFalse(Path(os.environ["GITHUB_STEP_SUMMARY"]).exists())
+            self.assert_no_product()
+
+
+class NativeCI(Retained):
+    def test_six_manifests(self):
+        for key in ci.native.PLATFORMS:
+            with self.subTest(key=key):
+                self.select(key)
+                Path("python.exe").write_bytes(fixtures.stub(key))
+                tag.main()
+                self.assertEqual(self.calls, [*ci.SUITES, *(win.EXTRA if key in win.MACHINES else ())])
+                text = Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text("utf8")
+                raw = text.split("```json\n")[1].split("```")[0].encode()
+                self.assertIn(ci.digest(raw), text)
+                doc = json.loads(raw)
+                self.assertEqual(doc["kind"], "watt-tested-package-v1")
+                system, arch = key.split("-")
+                host = dict(linux="linux", windows="win32", macos="darwin")[system]
+                self.assertEqual(doc["node"], dict(version="24.24.0", platform=host, arch=arch))
+                self.assertEqual(doc["workflow_sha"], SOURCE)
+                self.assertEqual(doc["binary"]["target"], self.target)
+                self.assertEqual(doc["binary"]["sha256"], ci.digest(fixtures.stub(key)))
+                self.assertEqual(doc["smoke"], "passed")
+                self.assertEqual(set(doc["suites"]), set(ci.SUITES))
+                for suite, result in doc["suites"].items():
+                    self.assertEqual(result["harness_sha256"], ci.digest(fixtures.stub(key) + suite.encode()))
+                self.assertEqual(doc["archive"], f"watt-{self.version}-{key}.tar.gz")
+                self.assertRegex(doc["archive_sha256"], r"^[0-9a-f]{64}$")
+                Path("verified").rename(key)
+                self.assertNotIn("seal", doc)
+
+    def test_reject_node_before_install(self):
+        with patch.object(ci, "install") as install:
+            for failure in ("node-version", "node-arch", "node-platform", "node-exit"):
+                self.fault = failure
+                with self.subTest(failure=failure), self.assertRaises(ValueError):
+                    tag.main()
+                install.assert_not_called()
+                self.assert_no_product()
+
+    def test_reject_redirected_executable(self):
+        work = Path.cwd()
+        binary = work / "watt"
+        binary.write_bytes(fixtures.stub(self.key))
+        hashes = ci.check_cli(work, binary, self.key)
+        alias = work / "watt-0"
+        alias.hardlink_to(binary)
+        self.assertEqual(ci.check_cli(work, alias, self.key), hashes)
+        if os.name == "posix":
+            link = work / "redirect"
+            link.symlink_to(binary)
+            with self.assertRaises(ValueError):
+                ci.check_cli(work, link, self.key)
+
+    def test_no_receipt_for_bad_inputs(self):
+        for failure in ("arch", "binary", "smoke-binary", "changed-harness", "missing", "ambiguous", "stale",
+                        "empty", "filter", "smoke", "renamed", "duplicate",
+                        "FAILED", "ignored", "truncated", *ci.SUITES):
+            self.fault = failure
+            self.calls = []
+            with self.subTest(failure=failure), self.assertRaises(ValueError):
+                tag.main()
+            if failure in ci.SUITES:
+                self.assertEqual(tuple(self.calls), ci.SUITES)
+            self.assert_no_product()
+        Path("source/Cargo.lock").write_text("[[package]]\nname=\"watt\"\nversion=\"0.1.1\"\n")
+        with self.assertRaises(ValueError):
+            tag.main()
+
+    def test_reject_context_before_build(self):
+        for key, bad in dict(GITHUB_REPOSITORY="another/watt", GITHUB_EVENT_NAME="pull_request",
+                             GITHUB_REF="refs/heads/main", GITHUB_WORKFLOW_SHA="c" * 64,
+                             GITHUB_TRIGGERING_ACTOR="other", GITHUB_RUN_ATTEMPT="2", CI_MATRIX_SIZE="5",
+                             RUNNER_ENVIRONMENT="self-hosted", RUNNER_ARCH="ARM64").items():
+            with patch.dict(os.environ, {key: bad}), self.subTest(key=key), self.assertRaises(ValueError):
+                tag.main()
+        with self.assertRaises(ValueError):
+            Path("event.json").write_text(json.dumps(dict(self.event, inputs={})))
+            tag.main()
+        for key, bad in (("after", "a" * 64), ("deleted", True), ("forced", True),
+                         ("fork", True), ("private", None), ("id", 1), ("visibility", "private")):
+            target = self.event if key in self.event else self.event["repository"]
+            with patch.dict(target, {key: bad}), self.subTest(key=key), self.assertRaises(ValueError):
+                Path("event.json").write_text(json.dumps(self.event))
+                tag.main()
+        self.assertFalse(self.calls)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,8 @@
-"""Build a test artifact for one independently authorized native tag."""
+"""Prepare one deterministic CLI package from the just-tested executable."""
 
 import io
 import os
 from pathlib import Path
-import re
 import shutil
 import sys
 import tarfile
@@ -17,39 +16,20 @@ import package_cli as package
 from platform_build import SOURCE, require
 import platform_build as native
 
-MAIN = "refs/heads/main"
-REMOTE = "https://github.com/sendanor/watt.git"
+POLICY = "public-cli-1d-v1"
+KIND = "watt-tested-package-v1"
+LIMIT = 64 * 1024 * 1024
 
 
-def admit_tag():
-    env = os.environ
-    job, event = ci.admit()
-    ref = job["ref"]
-    require(event["created"] is True and event["before"] == "0" * 64, "expected a new protected tag")
-    actor, uid = env["GITHUB_ACTOR"], env["GITHUB_ACTOR_ID"]
-    sender = event["sender"]
-    require(sender["type"] == "User" and sender["login"] == actor
-            and type(sender["id"]) is int and str(sender["id"]) == uid
-            and re.fullmatch("[1-9][0-9]*", uid)
-            and re.fullmatch("[a-zA-Z0-9-]+", actor), "unexpected tag creator")
-    source = job["workflow_sha"]
-    require(env["CI_APPROVAL"] == f"{ref}@{source}:{uid}:{actor}", "missing exact owner approval")
-    data = native.metadata(env["CI_PLATFORM"], source)
-    require(ref == "refs/tags/v" + data["version"], "tag and Cargo version mismatch")
+def licenses(version):
     crate = tomllib.loads(package.read(SOURCE / "Cargo.toml").decode("utf-8"))["package"]
     require(crate.get("license") == "MIT" and "license-file" not in crate,
             "expected the reviewed MIT package declaration")
-    job.update(creator=actor, creator_id=uid, source_ref=MAIN)
-    return job, data
+    return package.licenses(version)
 
 
-def check_refs(job):
-    # --refs returns the tag object itself. It must equal the actual HEAD
-    # commit, so even an annotated tag peeling to that commit is rejected.
-    ref = job["ref"]
-    lines = native.run("git", "ls-remote", "--refs", "--exit-code", REMOTE, MAIN, ref)[0].splitlines()
-    expected = [job["workflow_sha"] + "\t" + name for name in (MAIN, ref)]
-    require(sorted(lines) == sorted(expected), "main or lightweight tag changed")
+def filename(version, run_id, key):
+    return f"watt-ci-v{version}-{run_id}-1-{key}.zip"
 
 
 def verified_tar(snapshot, stem, binary_name, expected):
@@ -62,12 +42,15 @@ def verified_tar(snapshot, stem, binary_name, expected):
             entry.mode = 0o755 if name == binary_name else 0o644
             entry.size = len(body)
             archive.addfile(entry, io.BytesIO(body))
+    require(len(reference.getbuffer()) <= LIMIT, "oversize uncompressed CLI archive")
     stream = zlib.decompressobj(wbits=31)
     try:
         raw = stream.decompress(snapshot, len(reference.getbuffer()) + 1)
     except zlib.error as exc:
         raise ValueError("invalid gzip stream") from exc
-    require(snapshot[:8] == b"\x1f\x8b\x08" + bytes(5) and stream.eof
+    # The pinned GzipFile writer uses mtime=0, maximum compression and
+    # OS=unknown on all six systems. It writes no platform or filename.
+    require(snapshot[:10] == b"\x1f\x8b\x08" + bytes(5) + b"\x02\xff" and stream.eof
             and not stream.unused_data and not stream.unconsumed_tail
             and raw == reference.getvalue(), "incomplete or noncanonical archive")
     return raw
@@ -124,37 +107,44 @@ def bundle(name, archive, receipt):
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as z:
         for key, data in files.items():
-            z.writestr(key, data)
+            # No current date, platform defaults, extra fields or permissions
+            # from the runner. Only the receipt contains run-specific data.
+            info = zipfile.ZipInfo(key, (1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            z.writestr(info, data, compress_type=zipfile.ZIP_STORED)
     with zipfile.ZipFile(output) as z:
         require(z.namelist() == list(files) and all(z.read(k) == v for k, v in files.items()),
                 "invalid artifact payload")
     return output.getvalue()
 
 
-def main():
-    job, data = admit_tag()
-    check_refs(job)
-    texts = package.licenses(data["version"])
-    with ci.tested_cli(job, data) as (work, binary, manifest):
-        name, archive, files = packed_cli(work, binary, manifest["build"], texts)
-        receipt = dict(kind="watt-tag-package-v1", **manifest, smoke="passed", archive=name,
-                       archive_sha256=ci.digest(archive), members_sha256=files,
-                       tag_driver_sha256=native.digest(SOURCE / ".github/ci/tag_package.py"),
-                       packer_sha256=native.digest(SOURCE / "scripts/release/package_cli.py"))
+def prepare(record, work, binary, build):
+    name, archive, members = packed_cli(work, binary, build, licenses(build["version"]))
+    record.update(archive=name, archive_sha256=ci.digest(archive), members_sha256=members,
+                  binary=build, smoke="passed", packed_smoke="passed",
+                  package_driver_sha256=native.digest(Path(__file__)),
+                  packer_sha256=native.digest(SOURCE / "scripts/release/package_cli.py"))
+    return archive
 
-    body = bundle(name, archive, receipt)
-    check_refs(job)
+
+def finish(record, archive):
+    require(record["status"] == "CASES_PASSED_AT_SHA"
+            and record["archive_sha256"] == ci.digest(archive), "incomplete package")
+    require(len(ci.encode(record)) <= 128 * 1024, "oversize run receipt")
+    body = bundle(record["archive"], archive, record)
+    require(len(body) <= LIMIT, "oversize CI artifact")
+    if record["retention"] != POLICY:
+        print("Package checked locally. Artifact retention is disabled. Promotion is unavailable.")
+        return
+
     out = Path("verified")
     out.mkdir()
-    path = out / (f"watt-ci-v{data['version']}-{job['run_id']}-{job['attempt']}-{data['platform']}.zip")
+    path = out / filename(record["version"], record["run_id"], record["platform"])
     with path.open("xb") as stream:
         stream.write(body)
     sha = ci.digest(body)
     package.read(path, sha)
-    ci.report(receipt)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as result:
         print(f"sha256={sha}", file=result)
-
-
-if __name__ == "__main__":
-    main()
+        print("retain=true", file=result)

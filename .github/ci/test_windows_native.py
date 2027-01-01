@@ -45,8 +45,8 @@ def dispatch(key="windows-x64", workflow=dev.WINDOWS):
 class Policy(unittest.TestCase):
     def test_exact_workflows(self):
         for path, job_name, pin in [
-            (dev.WINDOWS, "verify", "9bdb69f4c8857a51415fac6bf177d8011df2da99ad99304338433d375f6b14ac"),
-            (dev.PLATFORMS, "validate", "281c31bdbb35f8c86d24f5e5f509035c255a0c091b366f6a935c589cd34def09"),
+            (dev.WINDOWS, "verify", "8cd44a324ec5a1d73249cb1f6fc91bdfb60ae3dd9e4e9772b42f5c13dbb58386"),
+            (dev.PLATFORMS, "validate", "f73511211c770854c27a2488eabeaf620462681ca341f66b8fe6b0b2259bbf14"),
         ]:
             raw = (dev.ROOT / path).read_bytes()
             doc = yaml.load(raw, Loader=Unique)
@@ -61,6 +61,8 @@ class Policy(unittest.TestCase):
             self.assertIn("github.workflow_sha == github.sha", job["if"])
             self.assertIn(f"sendanor/watt/{path}@refs/heads/develop", job["if"])
             self.assertIn("ls-remote", job["steps"][0]["run"])
+            automatic = yaml.load((dev.ROOT / ci.WORKFLOW).read_bytes(), Loader=Unique)
+            self.assertEqual(doc["concurrency"], automatic["concurrency"])
             if path == dev.WINDOWS:
                 self.assertEqual(job["strategy"]["matrix"]["include"], [
                     dict(platform=k, image=ci.native.PLATFORMS[k][0], arch=k.split("-")[1])

@@ -34,7 +34,7 @@ target/debug/watt test examples/square/square.watt
 
 Expect `PASS test_square (1)`. The 1 means the test passed.
 
-A new protected version tag such as `v0.1.1` at the reviewed `develop` tip automatically [builds and tests six native platforms](.github/ci/README.md#automatic-develop-tag-tests). The owner must first verify the tag rules. Ordinary commits and pull requests do not start these builds. Packaging and publication have separate controls.
+After [owner review](.github/ci/README.md#before-the-first-tag), a new protected lightweight tag such as `v0.1.1` at the `develop` tip triggers [six native builds, tests and CLI package checks](.github/ci/README.md#automatic-develop-tag-tests). Ordinary develop commits and pull requests do not start these builds. Retaining packages requires [explicit approval for public downloads](.github/ci/README.md#artifact-policy). A subsequent fast-forward to protected `main` [checks the original six packages](.github/ci/README.md#promotion-to-main) without rebuilding or publishing them.
 
 For native Windows x64 and ARM64, open **Actions → Verify Windows on develop → Run workflow** and select `develop`. The [Windows check](.github/workflows/windows-native.yml) includes CLI smoke tests. The separate [macOS and Windows check](.github/workflows/validate-platforms.yml) tests the CLI, command output, virtual disks and WATTLE shell. Both workflows run only on request for the current `develop` commit. [Check the result against the live branch](.github/ci/README.md#read-a-result) before using it.
 

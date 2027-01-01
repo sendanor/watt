@@ -1,4 +1,4 @@
-"""Build the event revision of a new protected development tag, without packaging."""
+"""Build the event revision of a new protected development tag, without publishing."""
 
 import json
 import os
@@ -13,16 +13,17 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci
 import develop
+import tag_package
 import windows_native
 from ci import REPO, SOURCE, require
 
-WORKFLOW = ".github/workflows/tag-test.yml"
+WORKFLOW = ci.WORKFLOW
 TAG = re.compile(r"refs/tags/v0[.]1[.][1-9][0-9]*")
 RULES = f"https://api.github.com/repos/{REPO}/rulesets"
 
 
 def admit():
-    job, event = ci.admit_push(WORKFLOW)
+    job, event = ci.admit()
     require(event["created"] is True and event["before"] == "0" * 64
             and event["repository"]["default_branch"] == "develop", "expected a new develop tag")
     sender = event["sender"]
@@ -31,7 +32,9 @@ def admit():
             and sender["login"] == os.environ["GITHUB_ACTOR"]
             and re.fullmatch("[a-zA-Z0-9-]+", sender["login"]), "unexpected tag creator")
     key = os.environ["CI_PLATFORM"]
-    job.update(kind="watt-develop-tag-tests-v1", status="HOLD", source=job["workflow_sha"],
+    policy = os.environ.get("ARTIFACT_POLICY", "")
+    job.update(kind=tag_package.KIND, status="HOLD", source=job["workflow_sha"],
+               retention=tag_package.POLICY if policy == tag_package.POLICY else "disabled",
                platform=key, build=dict(platform=key), image=os.environ["CI_IMAGE"],
                creator=sender["login"], creator_id=sender["id"])
     return job
@@ -94,12 +97,15 @@ def protection(actor_id):
     return dict(creation=sorted(creation), immutable=sorted(immutable))
 
 
-def live(ref):
+def live(ref, *, main=False):
     require(TAG.fullmatch(ref), "invalid development tag")
     # Compare both raw refs from one advertisement. Never resolve a replacement source.
+    names = [develop.BRANCH, ref]
+    if main:
+        names.append("refs/heads/main")
     lines = subprocess.run(
         ["git", "-c", "credential.helper=", "-c", "http.extraHeader=", "-c", "http.followRedirects=false",
-         "ls-remote", "--refs", "--exit-code", develop.REMOTE, develop.BRANCH, ref],
+         "ls-remote", "--refs", "--exit-code", develop.REMOTE, *names],
         stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).stdout.decode("ascii").splitlines()
     result = {}
@@ -108,8 +114,11 @@ def live(ref):
         require(re.fullmatch("[0-9a-f]{64}", sha) and sha != "0"*64 and name not in result,
                 "invalid live ref")
         result[name] = sha
-    require(set(result) == {develop.BRANCH, ref}, "missing or unexpected live ref")
-    return dict(develop=result[develop.BRANCH], tag=result[ref], utc_ns=time.time_ns())
+    require(set(result) == set(names), "missing or unexpected live ref")
+    pair = dict(develop=result[develop.BRANCH], tag=result[ref], utc_ns=time.time_ns())
+    if main:
+        pair["main"] = result["refs/heads/main"]
+    return pair
 
 
 def observe(record, point):
@@ -135,10 +144,15 @@ def main():
     def verify(record, point):
         if point == "before":
             check_version(record["ref"])
+            tag_package.licenses(record["ref"].removeprefix("refs/tags/v"))
             record["rulesets"] = protection(record["creator_id"])
         observe(record, point)
 
-    develop.validate(job, WORKFLOW, windows_native.execute, verify)
+    def build(record):
+        return windows_native.execute(record, tag_package.prepare)
+
+    archive = develop.validate(job, WORKFLOW, build, verify)
+    tag_package.finish(job, archive)
 
 
 if __name__ == "__main__":

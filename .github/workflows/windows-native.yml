@@ -4,6 +4,11 @@ on:
 
 permissions: {}
 
+# Serialize the manual Windows and automatic tag workflows for the same commit.
+concurrency:
+  group: watt-native-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     name: Native verification on ${{ matrix.platform }}

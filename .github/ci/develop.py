@@ -124,7 +124,7 @@ def validate(record, workflow, execute, observe):
                       rust_pin_sha256=ci.native.digest(SOURCE / "rust-toolchain.toml"))
         observe(record, "before")
         try:
-            execute(record)
+            result = execute(record)
         finally:
             # Even a failing test must not hide a changed ref. Network errors
             # or a dirty tree leave the job in HOLD, never a successful run.
@@ -133,6 +133,7 @@ def validate(record, workflow, execute, observe):
             finally:
                 observe(record, "after")
         record["status"] = "CASES_PASSED_AT_SHA"
+        return result
     finally:
         ci.report(record)
 

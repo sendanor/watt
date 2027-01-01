@@ -36,59 +36,96 @@ def read(path):
         return json.load(reply)
 
 
-def check(run_id):
-    require(re.fullmatch("[1-9][0-9]*", run_id), "expected a run ID")
-    run = read(run_id)
+UPLOAD = "Store only this run's verified ZIP"
+BIND = re.compile(r"Bind artifact ([1-9][0-9]*) sha256 ([a-f0-9]{64})")
+
+
+def completed(run_id, run, jobs, *, promotion=False):
+    """Check attempt 1 from the attempt-specific jobs endpoint, never the latest jobs URL."""
     branch = run["head_branch"]
-    tagged = run["path"] == tag_test.WORKFLOW
+    path = run["path"]
+    tagged = path == tag_test.WORKFLOW
+    ref = f"refs/tags/{branch}"
     if tagged:
-        ref = f"refs/tags/{branch}"
-        require(run["event"] == "push" and tag_test.TAG.fullmatch(ref), "wrong tag push")
+        require(run["event"] == "push" and tag_test.TAG.fullmatch(ref)
+                and run["display_title"] == f"Native checks for {ref}", "wrong tag push")
         title = "WATT develop tag tests"
         matrix = {f"Build and test on {k}": row[0] for k, row in native.PLATFORMS.items()}
     else:
-        require(run["event"] == "workflow_dispatch" and branch == "develop"
-                and run["path"] in EXPECTED, "wrong manual run")
-        title, matrix = EXPECTED[run["path"]]
+        require(not promotion and run["event"] == "workflow_dispatch"
+                and branch == "develop" and path in EXPECTED, "wrong manual run")
+        title, matrix = EXPECTED[path]
     require(run["name"] == title, "obsolete workflow")
     source = run["head_sha"]
     tree = run["head_commit"]["tree_id"]
     url = f"https://github.com/{REPO}/actions/runs/{run_id}"
-    require(run["id"] == int(run_id) and run["html_url"] == url
-            and run["head_commit"]["id"] == source and run["run_attempt"] == 1
-            and all(re.fullmatch("[0-9a-f]{64}", s) and s != "0"*64 for s in (source, tree))
-            and not run["pull_requests"], "wrong run")
+    require(type(run["id"]) is int and run["id"] == int(run_id) and run["html_url"] == url
+            and run["head_commit"]["id"] == source and type(run["run_attempt"]) is int
+            and run["run_attempt"] == 1 and run["pull_requests"] == []
+            and all(re.fullmatch("[0-9a-f]{64}", s) and s != "0"*64 for s in (source, tree)), "wrong run")
     for repo in (run["repository"], run["head_repository"]):
-        require(repo["id"] == REPO_ID and repo["full_name"] == REPO and repo["private"] is False
-                and repo["fork"] is False, "wrong repository")
+        require(type(repo["id"]) is int and repo["id"] == REPO_ID and repo["full_name"] == REPO
+                and repo["private"] is False and repo["fork"] is False, "wrong repository")
     actor, trigger = run["actor"], run["triggering_actor"]
     require(actor["type"] == trigger["type"] == "User" and actor["login"] == trigger["login"]
-            and type(actor["id"]) is int and actor["id"] > 0 and actor["id"] == trigger["id"],
-            "inconsistent run actor")
-    print(f"{url}  event commit {source}  tree {tree}")
+            and re.fullmatch("[a-zA-Z0-9-]+", actor["login"])
+            and type(actor["id"]) is int and type(trigger["id"]) is int
+            and actor["id"] > 0 and actor["id"] == trigger["id"], "inconsistent run actor")
+    rows = jobs["jobs"]
+    require(run["status"] == "completed" and run["conclusion"] == "success"
+            and type(jobs["total_count"]) is int and jobs["total_count"] == len(rows) == len(matrix)
+            and len({j["id"] for j in rows}) == len(matrix)
+            and {j["name"] for j in rows} == set(matrix), "incomplete run")
+    bound = {}
+    for job in rows:
+        # Some API versions omit run_attempt on the attempt-specific endpoint.
+        attempt = job.get("run_attempt", 1) if tagged else job["run_attempt"]
+        steps = job["steps"]
+        names = [s["name"] for s in steps]
+        require(type(job["id"]) is int and job["id"] > 0 and type(job["run_id"]) is int
+                and job["run_id"] == run["id"] and type(attempt) is int and attempt == 1
+                and job["head_sha"] == source and job["head_branch"] == branch
+                and job["labels"] == [matrix[job["name"]]] and job["status"] == "completed"
+                and job["conclusion"] == "success" and names.count(TEST_STEP[path]) == 1
+                and all(s["status"] == "completed" for s in steps), "incomplete or different job")
+        skipped = set()
+        if tagged:
+            upload, = [i for i, name in enumerate(names) if name == UPLOAD]
+            bind, = [i for i, name in enumerate(names) if name.startswith("Bind artifact ")]
+            require(names.index(TEST_STEP[path]) < upload < bind, "wrong package step order")
+            if not promotion and steps[upload]["conclusion"] == steps[bind]["conclusion"] == "skipped":
+                skipped = {upload, bind}
+            else:
+                match = BIND.fullmatch(names[bind])
+                require(match, "missing immutable artifact binding")
+                key = job["name"].removeprefix("Build and test on ")
+                bound[key] = (int(match[1]), match[2])
+        require(all(i in skipped or s["conclusion"] == "success"
+                    for i, s in enumerate(steps)), "incomplete job steps")
+    require((not bound or len(bound) == len(matrix)) and len({x[0] for x in bound.values()}) == len(bound),
+            "mixed or duplicate artifacts")
+    return bound
+
+
+def check(run_id):
+    require(re.fullmatch("[1-9][0-9]*", run_id), "expected a run ID")
+    run = read(run_id)
     jobs = read(f"{run_id}/attempts/1/jobs")
+    source = run["head_sha"]
+    tagged = run["path"] == tag_test.WORKFLOW
+    print(f"Run {run_id}  event commit {source}  tree {run['head_commit']['tree_id']}")
+    bound = completed(run_id, run, jobs)
     if tagged:
-        pair = tag_test.live(ref)
+        pair = tag_test.live(f"refs/tags/{run['head_branch']}")
         head = pair["develop"]
+        require(pair["tag"] == source, "tag moved or is not lightweight")
+        if not bound:
+            print("Tests only. No retained packages for promotion.")
     else:
         head = dev.live_head()
     if head != source:
         raise ValueError(f"STALE: run {source}, develop {head}")
-    if tagged:
-        require(pair["tag"] == source, "tag moved or is not lightweight")
-    require(run["status"] == "completed" and run["conclusion"] == "success"
-            and jobs["total_count"] == len(jobs["jobs"]) == len(matrix)
-            and len({j["id"] for j in jobs["jobs"]}) == len(matrix)
-            and {j["name"] for j in jobs["jobs"]} == set(matrix), "incomplete run")
-    for job in jobs["jobs"]:
-        require(job["run_id"] == run["id"] and job["run_attempt"] == 1
-                and job["head_sha"] == source and job["head_branch"] == branch
-                and job["labels"] == [matrix[job["name"]]] and job["status"] == "completed"
-                and job["conclusion"] == "success" and job["steps"]
-                and sum(s["name"] == TEST_STEP[run["path"]] for s in job["steps"]) == 1
-                and all(s["status"] == "completed" and s["conclusion"] == "success"
-                        for s in job["steps"]), "incomplete or different job")
-    print(f"CURRENT at check: {head}. Verify all {len(matrix)} job receipts separately.")
+    print(f"CURRENT at check: {head}. Verify all {len(jobs['jobs'])} job receipts separately.")
 
 
 if __name__ == "__main__":

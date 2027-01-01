@@ -46,7 +46,7 @@ def machine(key):
     return native.value
 
 
-def tests(key, work, record):
+def tests(key, work, record, package=None):
     native = ci.native
     data = native.metadata(key, record["source"])
     target = data["target"]
@@ -100,15 +100,22 @@ def tests(key, work, record):
     native.smoke(cli, data["version"], work)
     record["smoke_ns"] = time.monotonic_ns() - started
     require(ci.check_cli(work, cli, key) == cli_sha, "CLI changed after smoke")
+    require(not failures, f"failed or incomplete suites: {failures}")
+    # Package only this invocation's tested CLI, while it and all harnesses
+    # are still present. Manual Windows diagnostics never request a package.
+    product = None
+    if package is not None:
+        product = package(record, work, cli, dict(data, sha256=cli_sha))
+        require(ci.check_cli(work, cli, key) == cli_sha, "CLI changed during packaging")
     for group in (record["suites"], record["additional"]):
         for info in group.values():
             if "harness" in info:
                 require(native.digest(deps / info["harness"]) == info["harness_sha256"],
                         "harness changed")
-    require(not failures, f"failed or incomplete suites: {failures}")
+    return product
 
 
-def execute(record):
+def execute(record, package=None):
     key = record["platform"]
     ci.native.check_host(key, record["image"])
     record.update(driver_sha256=ci.native.digest(Path(__file__)),
@@ -128,7 +135,7 @@ def execute(record):
         work = Path(tmp)
         env.update(CARGO_HOME=str(work / "cargo"), CARGO_BUILD_JOBS="2", RUST_TEST_THREADS="1",
                    RAYON_NUM_THREADS="1", WATT_TEST_SCRATCH=str(work / "tests"))
-        tests(key, work, record)
+        return tests(key, work, record, package)
 
 
 def main():

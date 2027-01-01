@@ -44,7 +44,7 @@ def public(path):
 class Policy(unittest.TestCase):
     def test_exact_workflow(self):
         doc = yaml.load(FLOW, Loader=fixtures.Unique)
-        self.assertEqual(ci.digest(FLOW), "f18c02d2e29feb8ee4ab9a26be7ed25391f3310d77c09fcd53240c6c486f0d60")
+        self.assertEqual(ci.digest(FLOW), "03b78084cb1edba27817e8c59a9b6b8c478b877ecfa185c3108bc01ab9f3d4d4")
         self.assertEqual(doc["on"], {"push": {"tags": ["v0.1.[1-9]", "v0.1.[1-9][0-9]+"]}})
         self.assertEqual(doc["permissions"], {})
         self.assertEqual(list(doc["jobs"]), ["native"])
@@ -55,13 +55,13 @@ class Policy(unittest.TestCase):
         self.assertEqual(JOB["concurrency"]["cancel-in-progress"], "false")
         self.assertIn("github.ref_name", JOB["concurrency"]["group"])
         self.assertIn("matrix.platform", JOB["concurrency"]["group"])
-        first, checkout, python, node, last = JOB["steps"]
+        first, checkout, python, node, last, upload, bind = JOB["steps"]
         self.assertEqual(checkout["with"], {"ref": "${{ github.sha }}", "path": "source",
                                              "persist-credentials": "false"})
         for step in (checkout, python, node):
             self.assertRegex(step["uses"], r"^actions/(checkout|setup-python|setup-node)@[0-9a-f]{40}$")
         self.assertEqual(last["run"], "python -IBS source/.github/ci/tag_test.py")
-        for text in (b"secret", b"vars.", b"main", b"upload-artifact", b"write", b"self-hosted", b"publish"):
+        for text in (b"secret", b"WATT_CI_PACKAGE_APPROVAL", b"refs/heads/main", b": write", b"self-hosted", b"publish"):
             self.assertNotIn(text, FLOW)
 
     def test_actual_pre_checkout_script(self):
@@ -119,7 +119,7 @@ git() {
                 tag.check_version("refs/tags/v0.1.0")
 
 
-class Native(fixtures.NativeFixture):
+class TagFixture(fixtures.NativeFixture):
     def setUp(self):
         super().setUp()
         self.version = "0.1.1"
@@ -131,7 +131,7 @@ class Native(fixtures.NativeFixture):
         self.event.update(ref=REF)
         self.event["repository"]["default_branch"] = "develop"
         Path("event.json").write_text(json.dumps(self.event))
-        del os.environ["CI_APPROVAL"]
+        os.environ["ARTIFACT_POLICY"] = ""
         os.environ.update(GITHUB_REF=REF, GITHUB_REF_NAME="v0.1.1",
                           GITHUB_WORKFLOW_REF=f"{ci.REPO}/{tag.WORKFLOW}@{REF}")
         self.enterContext(patch.object(tag, "public_rules", public))
@@ -139,6 +139,7 @@ class Native(fixtures.NativeFixture):
         self.enterContext(patch.object(win, "machine", side_effect=win.MACHINES.__getitem__))
         self.enterContext(patch.object(sys, "executable", str(Path("python.exe").resolve())))
         self.smoked = []
+        self.packed_smoke = []
 
     def command(self, args, **kwargs):
         if args[0] == "git":
@@ -149,6 +150,9 @@ class Native(fixtures.NativeFixture):
             refs = f"{oid}\t{REF}\n{OTHER if old else SHA}\t{dev.BRANCH}\n"
             return subprocess.CompletedProcess(args, 0, refs.encode(), b"")
         if isinstance(args[0], Path):
+            if args[0].parent.name == "smoke":
+                self.packed_smoke.append(args[1])
+                return super().command(args, **kwargs)
             self.assertEqual(args[0], self.cli)
             self.smoked.append(args[1])
             if args[1] == "--version":
@@ -179,6 +183,8 @@ class Native(fixtures.NativeFixture):
             return result
         return super().command(args, **kwargs)
 
+
+class Native(TagFixture):
     def test_all_six_native_paths(self):
         for key in ci.native.PLATFORMS:
             with self.subTest(key=key):
@@ -186,9 +192,11 @@ class Native(fixtures.NativeFixture):
                 Path("python.exe").write_bytes(fixtures.stub(key))
                 self.lookups = 0
                 self.smoked.clear()
+                self.packed_smoke.clear()
                 tag.main()
                 self.assertEqual(self.lookups, 2)
                 self.assertEqual(len(self.smoked), 7)
+                self.assertEqual(self.packed_smoke, self.smoked)
                 text = Path(key + ".md").read_text()
                 raw = text.split("```json\n")[1].split("```")[0]
                 self.assertIn(ci.digest(raw.encode()), text)
@@ -203,6 +211,8 @@ class Native(fixtures.NativeFixture):
                 count = dict(linux=231, macos=224, windows=220)[key.split("-")[0]]
                 self.assertEqual(sum(r["passed"] for r in record["suites"].values()), count)
                 self.assertEqual(sum(r["passed"] for r in record["additional"].values()), 12 if key in win.MACHINES else 0)
+                self.assertEqual(record["retention"], "disabled")
+                self.assertEqual(record["packed_smoke"], "passed")
                 self.assertFalse(Path("verified").exists())
                 self.assertFalse(Path("outputs").exists())
 
@@ -251,11 +261,13 @@ class Review(unittest.TestCase):
         status = dict(status="completed", conclusion="success")
         common = dict(head_sha=SHA, head_branch="v0.1.1", run_attempt=1, **status)
         run = dict(id=42, html_url="https://github.com/sendanor/watt/actions/runs/42",
-                   event="push", name="WATT develop tag tests", path=tag.WORKFLOW, pull_requests=[],
+                   event="push", name="WATT develop tag tests", display_title=f"Native checks for {REF}", path=tag.WORKFLOW, pull_requests=[],
                    repository=repo, head_repository=repo, actor=actor, triggering_actor=actor,
                    head_commit=dict(id=SHA, tree_id=OTHER), **common)
-        step = dict(name=JOB["steps"][-1]["name"], **status)
-        jobs = [dict(id=i, name=f"Build and test on {k}", run_id=42, steps=[step], labels=[v[0]], **common)
+        step = dict(name=review.TEST_STEP[tag.WORKFLOW], **status)
+        upload = dict(name=review.UPLOAD, **status)
+        jobs = [dict(id=i, name=f"Build and test on {k}", run_id=42, steps=[step, upload, dict(
+                    name=f"Bind artifact {i} sha256 {SHA}", **status)], labels=[v[0]], **common)
                 for i, (k, v) in enumerate(ci.native.PLATFORMS.items(), 1)]
 
         def check(data=run, rows=jobs, head=SHA, oid=SHA):
@@ -264,12 +276,17 @@ class Review(unittest.TestCase):
                 review.check("42")
 
         check()
+        without = [j | dict(steps=[step] + [s | {"conclusion": "skipped"} for s in j["steps"][1:]])
+                   for j in jobs]
+        check(rows=without)
+        with self.assertRaises(ValueError):
+            check(rows=[without[0], *jobs[1:]])
         with self.assertRaisesRegex(ValueError, "STALE"):
             check(head=OTHER)
         with self.assertRaises(ValueError):
             check(oid=OTHER)
         for diff in (dict(head_branch="develop"), dict(event="workflow_dispatch"), dict(run_attempt=2),
-                     dict(path=ci.WORKFLOW), dict(head_branch="v0.1.0")):
+                     dict(path=".github/workflows/ci.yml"), dict(head_branch="v0.1.0")):
             with self.assertRaises(ValueError):
                 check(data=run | diff)
         for rows in (jobs[:-1], [jobs[0] | dict(steps=[]), *jobs[1:]], [*jobs[:-1], jobs[0]]):

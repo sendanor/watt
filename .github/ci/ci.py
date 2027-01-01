@@ -1,6 +1,5 @@
 """Shared native build and test support for the owner-tag workflow."""
 
-from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -9,7 +8,6 @@ import platform
 import re
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/release"))
 import platform_build as native
@@ -17,7 +15,7 @@ from platform_build import SOURCE, require
 
 REPO = "sendanor/watt"
 REPO_ID = 1503826702
-WORKFLOW = ".github/workflows/ci.yml"
+WORKFLOW = ".github/workflows/tag-test.yml"
 PYTHON = "3.14.11"
 NODE = "24.24.0"
 SUITES = ("cli", "ux", "disk", "environment")
@@ -45,11 +43,6 @@ INVENTORY = {
 
 
 def admit():
-    return admit_push(WORKFLOW)
-
-
-def admit_push(workflow):
-    """The caller supplies its own constant workflow path, never event data."""
     env = os.environ
     ref = env["GITHUB_REF"]
     require(re.fullmatch(r"refs/tags/v0\.1\.[1-9][0-9]*", ref), "invalid or reserved tag")
@@ -60,7 +53,7 @@ def admit_push(workflow):
                     GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID=str(REPO_ID),
                     GITHUB_REF_NAME=ref.removeprefix("refs/tags/"), GITHUB_REF_TYPE="tag",
                     GITHUB_REF_PROTECTED="true", GITHUB_WORKFLOW_SHA=source,
-                    GITHUB_WORKFLOW_REF=f"{REPO}/{workflow}@{ref}", CI_MATRIX_SIZE="6")
+                    GITHUB_WORKFLOW_REF=f"{REPO}/{WORKFLOW}@{ref}", CI_MATRIX_SIZE="6")
     require(all(env.get(k) == v for k, v in expected.items()), "unexpected CI context")
     require(env["GITHUB_ACTOR"] and env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"],
             "unexpected rerun actor")
@@ -81,12 +74,6 @@ def admit_push(workflow):
                run_id=run, attempt=attempt, os=env["RUNNER_OS"], arch=env["RUNNER_ARCH"],
                python=PYTHON)
     return job, event
-
-
-def check_source(commit):
-    require(native.run("git", "rev-parse", "HEAD")[0].strip() == commit
-            and not native.run("git", "status", "--porcelain", "--ignored")[0],
-            "expected the clean push commit")
 
 
 def check_node(key):
@@ -127,16 +114,6 @@ def harnesses(deps, suite, key):
             if re.fullmatch(rf"{suite}-[0-9a-f]{{16}}{suffix}", p.name)]
 
 
-def harness_sha(deps, suite, key):
-    items = harnesses(deps, suite, key)
-    require(len(items) == 1, f"missing or ambiguous {suite} harness")
-    path = items[0]
-    require(not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1,
-            f"invalid {suite} harness")
-    native.check_architecture(path, key)
-    return native.digest(path)
-
-
 def check_cli(work, compiled, key):
     # Cargo can hard-link the CLI into deps. Neither the final name nor a
     # parent under the private target may redirect the executable elsewhere.
@@ -145,81 +122,6 @@ def check_cli(work, compiled, key):
             "unexpected CLI path")
     native.check_architecture(compiled, key)
     return native.digest(compiled)
-
-
-def test_suites(cargo, flags, key, deps):
-    # Separate invocations bind each libtest summary to a specific target.
-    # Run every target even on failure and share only this job's fresh build.
-    passed = {}
-    system = key.split("-")[0]
-    for suite in SUITES:
-        require(not harnesses(deps, suite, key), f"pre-existing {suite} harness")
-        count, expected = INVENTORY[system][suite]
-        args = [*cargo, "test", "--locked", "--release", "--no-fail-fast", "--test", suite, *flags]
-        print(f"Testing {suite}", flush=True)
-        result = subprocess.run(args, cwd=SOURCE, stdout=subprocess.PIPE)
-        output = result.stdout.decode("utf8", "replace")
-        print(output, flush=True)
-        lines = [line for line in output.splitlines() if line]
-        if result.returncode or len(lines) != count + 2 or lines[0] != f"running {count} tests":
-            continue
-        summary = (f"test result: ok. {count} passed; 0 failed; 0 ignored; "
-                   "0 measured; 0 filtered out;")
-        rows = [re.fullmatch(r"test ([a-zA-Z0-9_:]+) \.\.\. ok", line) for line in lines[1:-1]]
-        if not all(rows) or not re.fullmatch(re.escape(summary) + r" finished in [0-9]+\.[0-9]+s", lines[-1]):
-            continue
-        names = sorted(row[1] for row in rows)
-        actual = digest(("\n".join(names) + "\n").encode())
-        if len(set(names)) == count and actual == expected:
-            passed[suite] = dict(passed=count, names_sha256=actual,
-                                 harness_sha256=harness_sha(deps, suite, key),
-                                 stdout_sha256=digest(result.stdout))
-    missing = sorted(set(SUITES) - passed.keys())
-    require(not missing, f"failed or incomplete suites: {missing}")
-    return passed
-
-
-@contextmanager
-def tested_cli(job, data):
-    """Keep the original CLI and fresh harnesses alive until all checks finish."""
-    commit = job["workflow_sha"]
-    check_source(commit)
-    key = os.environ["CI_PLATFORM"]
-    for k in list(os.environ):
-        if k.startswith(("CARGO_", "WATT_", "RUSTC_", "RUSTDOC_")) or k in {
-            "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS", "LLVM_PROFILE_FILE", "NODE_OPTIONS", "NODE_PATH"
-        }:
-            del os.environ[k]
-
-    node = check_node(key)
-    # Short absolute paths keep Unix socket fixtures within sockaddr_un.
-    with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp:
-        work = Path(tmp)
-        os.environ.update(CARGO_HOME=str(work / "cargo"), CARGO_BUILD_JOBS="2",
-                          RUST_TEST_THREADS="1", RAYON_NUM_THREADS="1",
-                          WATT_TEST_SCRATCH=str(work / "tests"))
-        target = data["target"]
-        cargo, rustc = install(target)
-        flags = ["--target", target, "--target-dir", work / "target"]
-        subprocess.run([*cargo, "build", "--locked", "--release", "--bin", "watt", *flags],
-                       check=True, cwd=SOURCE)
-        compiled = work / "target" / target / "release" / native.executable(key)
-        build = dict(data, sha256=check_cli(work, compiled, key))
-        deps = compiled.parent / "deps"
-        cases = test_suites(cargo, flags, key, deps)
-        require(check_cli(work, compiled, key) == build["sha256"], "CLI changed during tests")
-        manifest = dict(**job, build=build, tests=cases, node=node,
-                        rustc=rustc, profile="release", locked=True,
-                        toolchain_sha256=native.digest(SOURCE / "rust-toolchain.toml"),
-                        workflow_sha256=native.digest(SOURCE / WORKFLOW),
-                        driver_sha256=native.digest(SOURCE / ".github/ci/ci.py"),
-                        platform_build_sha256=native.digest(SOURCE / "scripts/release/platform_build.py"))
-        yield work, compiled, manifest
-        require(check_cli(work, compiled, key) == build["sha256"], "CLI changed after tests")
-        for suite, result in cases.items():
-            require(harness_sha(deps, suite, key) == result["harness_sha256"],
-                    f"changed {suite} harness")
-        check_source(commit)
 
 
 def report(manifest):
