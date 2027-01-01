@@ -8,7 +8,7 @@ permissions: {}
 
 jobs:
   native:
-    name: Build, test and check package on ${{ matrix.platform }}
+    name: Build and test on ${{ matrix.platform }}
     if: >-
       github.server_url == 'https://github.com' &&
       github.repository == 'sendanor/watt' && github.repository_id == '1503826702' &&
@@ -63,7 +63,7 @@ jobs:
           node-version: '24.24.0'
           architecture: ${{ matrix.arch }}
           package-manager-cache: false
-      - name: Build the native CLI, run all four suites and verify the packed CLI
+      - name: Build the native CLI, run all four suites and smoke-test the binary
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CI_PLATFORM: ${{ matrix.platform }}

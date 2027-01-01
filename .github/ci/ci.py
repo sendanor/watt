@@ -1,19 +1,18 @@
-"""Build, test and inspect a native CI package on a fresh hosted runner."""
+"""Build and test the native CLI without creating a distribution."""
 
-import io
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
-import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/release"))
-import package_cli as package
+from package_cli import licenses
 import platform_build as native
 from platform_build import SOURCE, require
 
@@ -47,33 +46,35 @@ INVENTORY = {
 }
 
 
-def admit():
+def admit(workflow=WORKFLOW, ref=REF, ref_type="branch"):
     env = os.environ
     source = env["GITHUB_SHA"]
-    require(re.fullmatch("[0-9a-f]{64}", source), "expected a full SHA-256 commit")
+    require(re.fullmatch("[0-9a-f]{64}", source) and source != "0" * 64, "expected a full SHA-256 commit")
     expected = dict(GITHUB_ACTIONS="true", GITHUB_RUN_ATTEMPT="1",
                     GITHUB_SERVER_URL="https://github.com", GITHUB_EVENT_NAME="push",
                     GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID=str(REPO_ID),
-                    GITHUB_REF=REF, GITHUB_REF_TYPE="branch", GITHUB_WORKFLOW_SHA=source,
-                    GITHUB_WORKFLOW_REF=f"{REPO}/{WORKFLOW}@{REF}", CI_MATRIX_SIZE="6")
+                    GITHUB_REF=ref, GITHUB_REF_TYPE=ref_type, GITHUB_WORKFLOW_SHA=source,
+                    GITHUB_WORKFLOW_REF=f"{REPO}/{workflow}@{ref}", CI_MATRIX_SIZE="6")
     require(all(env.get(k) == v for k, v in expected.items()), "unexpected CI context")
     require(env["GITHUB_ACTOR"] and env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"],
             "unexpected rerun actor")
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
     repo = event["repository"]
-    require(repo["id"] == REPO_ID and repo["full_name"] == REPO and repo["visibility"] == "public"
+    require(type(repo["id"]) is int and repo["id"] == REPO_ID
+            and repo["full_name"] == REPO and repo["visibility"] == "public"
             and repo["private"] is False and repo["fork"] is False
-            and event["ref"] == REF and event["after"] == source
+            and "inputs" not in event and event["ref"] == ref and event["after"] == source
             and event["deleted"] is False and event["forced"] is False, "unexpected push")
     run, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
     require(all(re.fullmatch("[1-9][0-9]*", s) for s in (run, attempt)), "invalid run identity")
     native.check_host(env["CI_PLATFORM"], env["CI_IMAGE"])
     require(platform.python_version() == PYTHON, "wrong Python version")
-    return dict(repository=REPO, repository_id=REPO_ID, ref=REF, event="push",
-                workflow=env["GITHUB_WORKFLOW_REF"], workflow_sha=source,
-                run=f"https://github.com/{REPO}/actions/runs/{run}/attempts/{attempt}",
-                run_id=run, attempt=attempt, os=env["RUNNER_OS"], arch=env["RUNNER_ARCH"],
-                python=PYTHON)
+    job = dict(repository=REPO, repository_id=REPO_ID, ref=ref, event="push",
+               workflow=env["GITHUB_WORKFLOW_REF"], workflow_sha=source,
+               run=f"https://github.com/{REPO}/actions/runs/{run}/attempts/{attempt}",
+               run_id=run, attempt=attempt, os=env["RUNNER_OS"], arch=env["RUNNER_ARCH"],
+               python=PYTHON)
+    return job, event
 
 
 def check_source(commit):
@@ -103,12 +104,51 @@ def install(target):
     return prefix + ["cargo"], info
 
 
-def test_suites(cargo, flags, system):
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def encode(value):
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+
+
+def harnesses(deps, suite, key):
+    # Each invocation builds just one test target in a previously empty target
+    # directory. Bind the actual executable as well as the inventory of names.
+    require(deps.is_dir() and not deps.is_symlink(), "invalid Cargo dependency directory")
+    suffix = re.escape(Path(native.executable(key)).suffix)
+    return [p for p in deps.glob(f"{suite}-*")
+            if re.fullmatch(rf"{suite}-[0-9a-f]{{16}}{suffix}", p.name)]
+
+
+def harness_sha(deps, suite, key):
+    items = harnesses(deps, suite, key)
+    require(len(items) == 1, f"missing or ambiguous {suite} harness")
+    path = items[0]
+    require(not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1,
+            f"invalid {suite} harness")
+    native.check_architecture(path, key)
+    return native.digest(path)
+
+
+def check_cli(work, compiled, key):
+    # Cargo can hard-link the CLI into deps. Neither the final name nor a
+    # parent under the private target may redirect the executable elsewhere.
+    require(compiled.is_file() and not compiled.is_symlink()
+            and compiled.resolve() == work.resolve() / compiled.relative_to(work),
+            "unexpected CLI path")
+    native.check_architecture(compiled, key)
+    return native.digest(compiled)
+
+
+def test_suites(cargo, flags, key, deps):
     # Separate invocations bind each libtest summary to a specific target.
     # Run every target even on failure and share only this job's fresh build.
     passed = {}
+    system = key.split("-")[0]
     for suite in SUITES:
-        count, digest = INVENTORY[system][suite]
+        require(not harnesses(deps, suite, key), f"pre-existing {suite} harness")
+        count, expected = INVENTORY[system][suite]
         args = [*cargo, "test", "--locked", "--release", "--no-fail-fast", "--test", suite, *flags]
         print(f"Testing {suite}", flush=True)
         result = subprocess.run(args, cwd=SOURCE, stdout=subprocess.PIPE)
@@ -123,59 +163,22 @@ def test_suites(cargo, flags, system):
         if not all(rows) or not re.fullmatch(re.escape(summary) + r" finished in [0-9]+\.[0-9]+s", lines[-1]):
             continue
         names = sorted(row[1] for row in rows)
-        actual = package.digest(("\n".join(names) + "\n").encode())
-        if len(set(names)) == count and actual == digest:
-            passed[suite] = dict(passed=count, names_sha256=actual)
+        actual = digest(("\n".join(names) + "\n").encode())
+        if len(set(names)) == count and actual == expected:
+            passed[suite] = dict(passed=count, names_sha256=actual,
+                                 harness_sha256=harness_sha(deps, suite, key),
+                                 stdout_sha256=digest(result.stdout))
     missing = sorted(set(SUITES) - passed.keys())
     require(not missing, f"failed or incomplete suites: {missing}")
     return passed
 
 
-def check_package(work, data, binary, texts):
-    name = binary.name
-    receipt = dict(data, sha256=native.digest(binary))
-    (binary.parent / "build.json").write_bytes(native.encode(receipt))
-    native.validate_receipt(binary.parent, data["platform"], data["source"])
-    payload = package.read(binary, receipt["sha256"])
-    stem = "watt-ci-" + data["platform"]
-    path = work / (stem + ".tar.gz")
-    package.cli_archive(path, name, payload, texts, receipt)
-    snapshot = package.read(path)
-    archive_sha = package.digest(snapshot)
-    identity = path.stat()
-
-    # Read the packed executable back as data. Never extract paths from a tar.
-    smoke = work / "smoke"
-    smoke.mkdir()
-    packed = smoke / name
-    expected = {name: payload, **texts, "build.json": package.encode(receipt)}
-    with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:gz") as archive:
-        for member, (key, content) in zip(archive, expected.items(), strict=True):
-            require(member.name == f"{stem}/{key}" and member.isfile()
-                    and member.mode == (0o755 if key == name else 0o644)
-                    and member.size == len(content), "unexpected archive entry")
-            actual = archive.extractfile(member).read()
-            require(actual == content, "incorrect archive bytes")
-            if key == name:
-                packed.write_bytes(actual)
-    packed.chmod(0o755)
-    native.check_architecture(packed, data["platform"])
-    native.smoke(packed, data["version"], smoke)
-    package.read(packed, receipt["sha256"])
-    package.read(path, archive_sha)
-    require(os.path.samestat(identity, path.stat()), "replaced archive")
-    require(native.validate_receipt(binary.parent, data["platform"], data["source"]) == receipt,
-            "staged CLI or receipt changed")
-    return dict(build=receipt, archive=path.name, archive_sha256=archive_sha, smoke="passed")
-
-
-def main():
-    job = admit()
+@contextmanager
+def tested_cli(job, workflow, data):
+    """Keep the original CLI and fresh harnesses alive until all checks finish."""
     commit = job["workflow_sha"]
     check_source(commit)
     key = os.environ["CI_PLATFORM"]
-    data = native.metadata(key, commit)
-    texts = package.licenses(data["version"])
     for k in list(os.environ):
         if k.startswith(("CARGO_", "WATT_", "RUSTC_", "RUSTDOC_")) or k in {
             "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS", "LLVM_PROFILE_FILE", "NODE_OPTIONS", "NODE_PATH"
@@ -195,27 +198,43 @@ def main():
         subprocess.run([*cargo, "build", "--locked", "--release", "--bin", "watt", *flags],
                        check=True, cwd=SOURCE)
         compiled = work / "target" / target / "release" / native.executable(key)
-        native.check_architecture(compiled, key)
-        binary = work / "cli" / compiled.name
-        binary.parent.mkdir()
-        built_sha = native.digest(compiled)
-        shutil.copyfile(compiled, binary)
-        cases = test_suites(cargo, flags, key.split("-")[0])
-        require(native.digest(compiled) == built_sha == native.digest(binary), "CLI changed during tests")
-        product = check_package(work, data, binary, texts)
-        require(native.digest(compiled) == product["build"]["sha256"] == built_sha,
-                "binary differs from the original build")
-        check_source(commit)
-        manifest = dict(kind="watt-native-ci-v2", **job, **product, tests=cases, node=node,
+        build = dict(data, sha256=check_cli(work, compiled, key))
+        deps = compiled.parent / "deps"
+        cases = test_suites(cargo, flags, key, deps)
+        require(check_cli(work, compiled, key) == build["sha256"], "CLI changed during tests")
+        manifest = dict(**job, build=build, tests=cases, node=node,
                         rustc=rustc, profile="release", locked=True,
                         toolchain_sha256=native.digest(SOURCE / "rust-toolchain.toml"),
-                        workflow_sha256=native.digest(SOURCE / WORKFLOW))
-    # No package leaves the job. Emit the receipt only after all checks.
-    encoded = package.encode(manifest)
+                        workflow_sha256=native.digest(SOURCE / workflow),
+                        driver_sha256=native.digest(SOURCE / ".github/ci/ci.py"),
+                        platform_build_sha256=native.digest(SOURCE / "scripts/release/platform_build.py"))
+        yield work, compiled, manifest
+        require(check_cli(work, compiled, key) == build["sha256"], "CLI changed after tests")
+        for suite, result in cases.items():
+            require(harness_sha(deps, suite, key) == result["harness_sha256"],
+                    f"changed {suite} harness")
+        check_source(commit)
+
+
+def report(manifest):
+    encoded = encode(manifest)
+    key = manifest["build"]["platform"]
     print(encoded.decode(), flush=True)
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf8") as summary:
-        summary.write(f"### Native CI · {key}\n\nReceipt SHA-256 `{package.digest(encoded)}`\n\n"
+        summary.write(f"### Native CI · {key}\n\nReceipt SHA-256 `{digest(encoded)}`\n\n"
                       f"```json\n{encoded.decode()}```\n")
+
+
+def main():
+    job, _ = admit()
+    data = native.metadata(os.environ["CI_PLATFORM"], job["workflow_sha"])
+    # Preserve the lock and notices check independently of distribution.
+    licenses(data["version"])
+    with tested_cli(job, WORKFLOW, data) as (work, binary, manifest):
+        smoke = work / "smoke"
+        smoke.mkdir()
+        native.smoke(binary.resolve(), data["version"], smoke)
+    report(dict(kind="watt-native-test-v1", **manifest, smoke="passed"))
 
 
 if __name__ == "__main__":

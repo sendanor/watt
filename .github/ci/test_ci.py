@@ -75,7 +75,7 @@ class Workflow(unittest.TestCase):
             {"uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
              "with": {"node-version": "24.24.0", "architecture": "${{ matrix.arch }}",
                       "package-manager-cache": "false"}},
-            dict(name="Build the native CLI, run all four suites and verify the packed CLI",
+            dict(name="Build the native CLI, run all four suites and smoke-test the binary",
                  env=dict(runner, CI_PLATFORM="${{ matrix.platform }}", CI_IMAGE="${{ matrix.image }}",
                           CI_MATRIX_SIZE="${{ strategy.job-total }}"),
                  run="python -I -B -X utf8 source/.github/ci/ci.py"),
@@ -120,10 +120,11 @@ def fixture_names(suite, system):
     return sorted(names)
 
 
-class NativeCI(unittest.TestCase):
+class NativeFixture(unittest.TestCase):
     def setUp(self):
         self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
-        for name in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "LICENSE", ci.WORKFLOW):
+        for name in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "LICENSE", ci.WORKFLOW,
+                     ".github/ci/ci.py", "scripts/release/platform_build.py"):
             dest = Path("source", name)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, dest)
@@ -152,6 +153,8 @@ class NativeCI(unittest.TestCase):
         self.enterContext(patch.object(subprocess, "run", self.command))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.fault = ""
+        self.version = "0.1.0"
+        self.tagged = False
 
     def select(self, key):
         self.key = key
@@ -180,16 +183,20 @@ class NativeCI(unittest.TestCase):
                       "node-platform": "24.24.0 darwin x64"}.get(self.fault, f"24.24.0 {host} {arch}")
             return reply(output + "\n", 1 if self.fault == "node-exit" else 0)
         if args[0] != "rustup":
-            self.assertEqual(args[0].parent.name, "smoke")
+            self.assertEqual(args[0].parent.name, "smoke" if self.tagged else "release")
             if args[1] == "--version":
                 work = args[0].parents[1]
+                if self.fault == "smoke-binary":
+                    args[0].write_bytes(b"changed")
+                if self.fault == "changed-harness":
+                    next((args[0].parent / "deps").glob("cli-*")).write_bytes(b"changed")
                 if self.fault == "swap":
                     next(work.glob("*.tar.gz")).write_bytes(b"replacement")
                 if self.fault == "receipt":
                     (work / "cli" / "build.json").write_bytes(b"replaced")
                 if self.fault == "staged":
                     (work / "cli" / args[0].name).write_bytes(b"changed")
-                return reply("watt 0.1.0")
+                return reply(f"watt {self.version}")
             if args[1] == "test":
                 return reply(PASSES if self.fault != "smoke" else "")
             if args[2] == "bad.wat":
@@ -219,11 +226,19 @@ class NativeCI(unittest.TestCase):
             self.assertTrue(kwargs["check"])
             self.assertEqual(args[7:9], ["--bin", "watt"])
             path.parent.mkdir(parents=True)
+            (path.parent / "deps").mkdir()
+            if self.fault == "stale":
+                (path.parent / "deps" / ("cli-" + "0" * 16 + path.suffix)).write_bytes(stub(self.key))
             path.write_bytes(stub("windows-arm64" if self.fault == "arch" else self.key))
             return reply()
         self.assertEqual(args[7:9], ["--no-fail-fast", "--test"])
         suite = args[9]
         self.calls.append(suite)
+        harness = path.parent / "deps" / (suite + "-" + "1" * 16 + path.suffix)
+        if self.fault != "missing":
+            harness.write_bytes(stub(self.key) + suite.encode())
+        if self.fault == "ambiguous":
+            harness.with_name(suite + "-" + "2" * 16 + path.suffix).write_bytes(stub(self.key))
         names = fixture_names(suite, self.key.split("-")[0])
         if self.fault == "binary":
             path.write_bytes(b"changed")
@@ -241,26 +256,32 @@ class NativeCI(unittest.TestCase):
         result = f"test result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out; finished in 0.41s\n\n"
         return reply((lines + result).encode(), 1 if self.fault == suite else 0)
 
+
+class NativeCI(NativeFixture):
     def test_six_manifests(self):
         for key in native.PLATFORMS:
             with self.subTest(key=key):
                 self.select(key)
-                ci.main()
+                with patch("package_cli.cli_archive", side_effect=AssertionError("archive in develop")):
+                    ci.main()
                 self.assertEqual(self.calls, ["cli", "ux", "disk", "environment"])
                 text = Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text("utf8")
                 raw = text.split("```json\n")[1].split("```")[0].encode()
-                self.assertIn(ci.package.digest(raw), text)
+                self.assertIn(ci.digest(raw), text)
                 doc = json.loads(raw)
-                self.assertEqual(doc["kind"], "watt-native-ci-v2")
+                self.assertEqual(doc["kind"], "watt-native-test-v1")
                 system, arch = key.split("-")
                 host = dict(linux="linux", windows="win32", macos="darwin")[system]
                 self.assertEqual(doc["node"], dict(version="24.24.0", platform=host, arch=arch))
                 self.assertEqual(doc["workflow_sha"], SOURCE)
                 self.assertEqual(doc["build"]["target"], self.target)
-                self.assertEqual(doc["build"]["sha256"], ci.package.digest(stub(key)))
+                self.assertEqual(doc["build"]["sha256"], ci.digest(stub(key)))
                 self.assertEqual(doc["smoke"], "passed")
                 self.assertEqual(set(doc["tests"]), set(ci.SUITES))
-                self.assertRegex(doc["archive_sha256"], "^[a-f0-9]{64}$")
+                for suite, result in doc["tests"].items():
+                    self.assertEqual(result["harness_sha256"], ci.digest(stub(key) + suite.encode()))
+                self.assertNotIn("archive", doc)
+                self.assertNotIn("archive_sha256", doc)
                 self.assertNotIn("seal", doc)
 
     def test_reject_node_before_install(self):
@@ -272,8 +293,23 @@ class NativeCI(unittest.TestCase):
                 install.assert_not_called()
                 self.assertFalse(Path(os.environ["GITHUB_STEP_SUMMARY"]).exists())
 
+    def test_reject_redirected_executable(self):
+        work = Path.cwd()
+        binary = work / "watt"
+        binary.write_bytes(stub(self.key))
+        hashes = ci.check_cli(work, binary, self.key)
+        alias = work / "watt-0"
+        alias.hardlink_to(binary)
+        self.assertEqual(ci.check_cli(work, alias, self.key), hashes)
+        if os.name == "posix":
+            link = work / "redirect"
+            link.symlink_to(binary)
+            with self.assertRaises(ValueError):
+                ci.check_cli(work, link, self.key)
+
     def test_no_receipt_for_bad_inputs(self):
-        for failure in ("arch", "binary", "swap", "receipt", "staged", "empty", "filter", "smoke", "renamed", "duplicate",
+        for failure in ("arch", "binary", "smoke-binary", "changed-harness", "missing", "ambiguous", "stale",
+                        "empty", "filter", "smoke", "renamed", "duplicate",
                         "FAILED", "ignored", "truncated", *ci.SUITES):
             self.fault = failure
             self.calls = []
@@ -293,6 +329,9 @@ class NativeCI(unittest.TestCase):
                              RUNNER_ENVIRONMENT="self-hosted", RUNNER_ARCH="ARM64").items():
             with patch.dict(os.environ, {key: bad}), self.subTest(key=key), self.assertRaises(ValueError):
                 ci.main()
+        with self.assertRaises(ValueError):
+            Path("event.json").write_text(json.dumps(dict(self.event, inputs={})))
+            ci.main()
         for key, bad in (("after", "a" * 64), ("deleted", True), ("forced", True),
                          ("fork", True), ("private", None), ("id", 1), ("visibility", "private")):
             target = self.event if key in self.event else self.event["repository"]
