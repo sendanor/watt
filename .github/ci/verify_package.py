@@ -98,7 +98,11 @@ def suites(rows, inventory, key, *, full):
     return expected
 
 
-def verify(body, key, run, snapshot, rulesets):
+def verify(body, key, run, snapshot, rulesets, *, capacity=None, window=None):
+    require(type(run["run_attempt"]) is int and
+            ((run["run_attempt"] == 1 and capacity is window is None) or
+             (run["run_attempt"] == 2 and capacity and window)), "missing or unexpected retry history")
+    attempt = str(package.job_attempt(run, key))
     source, actor = run["head_sha"], run["actor"]
     data = native.metadata(key, source)
     name = f"watt-{data['version']}-{key}.tar.gz"
@@ -123,6 +127,12 @@ def verify(body, key, run, snapshot, rulesets):
     # Each invocation is sequential. UTC snapshots bracket the monotonic
     # durations, including the final smoke check and packaging work.
     require(0 < after - before <= 90 * 60 * 10**9, "invalid native job interval")
+    if window:
+        # REST step timestamps have whole-second resolution, unlike the job receipt.
+        from check_develop import instant
+        require(instant(window["started_at"]) * 10**9 <= before
+                and after < (instant(window["completed_at"]) + 1) * 10**9,
+                "receipt outside its successful native step")
     commands = [row["build"]]
     for group, inventory in (("suites", ci.SUITES), ("additional", extra)):
         commands.extend(row[group][name] for name in inventory)
@@ -148,7 +158,7 @@ def verify(body, key, run, snapshot, rulesets):
         source=source, workflow_sha=source, ref=ref, event="push", kind=package.KIND,
         workflow=f"{ci.REPO}/{ci.WORKFLOW}@{ref}", creator=actor["login"], creator_id=actor["id"],
         retention=package.POLICY, rulesets=rulesets, status="CASES_PASSED_AT_SHA",
-        run_id=str(run["id"]), run=run["html_url"]+"/attempts/1", attempt="1",
+        run_id=str(run["id"]), run=run["html_url"]+"/attempts/"+attempt, attempt=attempt,
         # The original job's ZIP digest binds its ancestry check. Snapshot tips
         # may differ across jobs and must never select a build or promotion.
         ancestry=dict(ref=tag_test.DEVELOP_SNAPSHOT, tip=sha(row["ancestry"]["tip"]), ancestor=source),
@@ -163,6 +173,8 @@ def verify(body, key, run, snapshot, rulesets):
         additional=suites(row["additional"], extra, key, full=False),
         smoke="passed", packed_smoke="passed", smoke_ns=positive(row["smoke_ns"]),
         archive=name, archive_sha256=ci.digest(archive), members_sha256=cli_bytes(archive, name, binary))
+    if attempt == "2":
+        expected["capacity"] = capacity
     fields(row, expected)
     return dict(archive=name, archive_sha256=expected["archive_sha256"], cli_sha256=cli,
                 receipt_sha256=ci.digest(ci.encode(row)),

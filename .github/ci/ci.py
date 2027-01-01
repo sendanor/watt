@@ -16,6 +16,8 @@ from platform_build import SOURCE, require
 REPO = "sendanor/watt"
 REPO_ID = 1503826702
 WORKFLOW = ".github/workflows/tag-test.yml"
+RETRY_PLATFORM = "macos-arm64"
+OWNER = ("thejhh", 905840)
 PYTHON = "3.14.11"
 NODE = "24.24.0"
 SUITES = ("cli", "ux", "disk", "environment")
@@ -48,7 +50,11 @@ def admit():
     require(re.fullmatch(r"refs/tags/v0\.1\.[1-9][0-9]*", ref), "invalid or reserved tag")
     source = env["GITHUB_SHA"]
     require(re.fullmatch("[0-9a-f]{64}", source) and source != "0" * 64, "expected a full SHA-256 commit")
-    expected = dict(GITHUB_ACTIONS="true", GITHUB_RUN_ATTEMPT="1",
+    if env["GITHUB_RUN_ATTEMPT"] != "1":
+        require(env["GITHUB_RUN_ATTEMPT"] == "2" and env["CI_PLATFORM"] == RETRY_PLATFORM
+                and env["GITHUB_ACTOR"] == OWNER[0] and env["GITHUB_ACTOR_ID"] == str(OWNER[1]),
+                "unexpected retry scope")
+    expected = dict(GITHUB_ACTIONS="true",
                     GITHUB_SERVER_URL="https://github.com", GITHUB_EVENT_NAME="push",
                     GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID=str(REPO_ID),
                     GITHUB_REF_NAME=ref.removeprefix("refs/tags/"), GITHUB_REF_TYPE="tag",

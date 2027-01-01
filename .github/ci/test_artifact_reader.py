@@ -120,9 +120,30 @@ class Transport(unittest.TestCase):
         self.assertEqual(reader.Reader(TOKEN).rulesets(), [{"id": 7}])
         sleep.assert_called_once_with(1)
 
+    def test_only_the_job_check_and_complete_annotations(self):
+        requests = self.serve(Reply(200, b'{"id":7}'), Reply(200, b'[]'))
+        self.assertEqual(self.reader.capacity_check(7), ({"id": 7}, []))
+        self.assertEqual(self.connect.call_args_list, [call("api.github.com", timeout=30)] * 2)
+        for request, suffix in zip(requests, ("", "/annotations?per_page=100")):
+            args = request.request.call_args
+            self.assertEqual(args.args, ("GET", "/repos/sendanor/watt/check-runs/7" + suffix))
+            self.assertEqual(args.kwargs["headers"]["Authorization"], "Bearer " + TOKEN)
+        for bad in (False, True, 0, -1, 2**63, 1.0, "7", "../7", URL, "?page=2"):
+            with self.assertRaises(ValueError):
+                self.reader.capacity_check(bad)
+        self.assertEqual(self.connect.call_count, 2)
+        for bad in (Reply(302, b"", ("Location", URL)), Reply(200, b"[]", ("Link", URL)),
+                    Reply(403, TOKEN.encode()), Reply(200, b'{"a":1,"a":2}')):
+            self.serve(Reply(200, b"{}"), bad)
+            with self.assertRaisesRegex(ValueError, "^Cannot read capacity evidence$") as exc:
+                self.reader.capacity_check(7)
+            self.assertIsNone(exc.exception.__context__)
+            self.assertEqual(self.connect.call_count, 2)
+
     def test_api_paths_and_headers(self):
         for path in ("workflows/tag-test.yml/runs?event=push&head_sha=" + "a"*64 + "&per_page=100",
-                     "runs/123/attempts/1/jobs?per_page=100", "runs/123/artifacts?per_page=100"):
+                     "runs/123/attempts/1/jobs?per_page=100", "runs/123/artifacts?per_page=100",
+                     "runs/123/attempts/2/jobs?per_page=100", "runs/123/jobs?filter=all&per_page=100"):
             reply = Reply(200, b'{"value":1.5}', ("Transfer-Encoding", "chunked"))
             stream, = self.serve(reply)
             self.assertEqual(self.reader.get(path), {"value": 1.5})

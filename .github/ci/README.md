@@ -47,11 +47,12 @@ Neither stage publishes anything to a registry or a release.
 After explicit authorization, the owner creates **one new lightweight tag**
 pointing directly to the reviewed commit. Record its full SHA and tree.
 The [tag workflow](https://github.com/sendanor/watt/actions/workflows/tag-test.yml)
-requires a new tag, matching actor and sender, attempt 1 and identical event
-and workflow SHAs. Each runner checks the raw tag against that SHA before
+requires a new tag, matching actor and sender and identical event and
+workflow SHAs. Each runner checks the raw tag against that SHA before
 checkout, before building, after tests and packaging, and after upload.
-Missing, moved or annotated tags, version mismatches, retries and incomplete
-results block verification.
+Missing, moved or annotated tags, version mismatches and incomplete results
+block verification. Only the [capacity exception](#one-unassigned-mac) can
+admit a second attempt.
 
 Each runner first checks the [repository ruleset list](https://docs.github.com/en/rest/repos/rules#get-all-repository-rulesets)
 and [individual rulesets](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)
@@ -100,7 +101,8 @@ of the source in both workflows. No repository variable, custom token or
 per-run input is needed. A different or absent policy blocks the job.
 A skipped upload or missing binding blocks validation.
 
-Each successful job retains one ZIP named `watt-ci-vVERSION-RUN_ID-1-PLATFORM.zip`.
+Each successful job retains one ZIP named `watt-ci-vVERSION-RUN_ID-ATTEMPT-PLATFORM.zip`.
+The attempt is `1` for every original success. Only the replacement Mac can use `2`.
 It contains a deterministic CLI tarball, a separate `receipt.json` and
 `SHA256SUMS` for both. The tarball contains only the executable, `LICENSE`,
 `THIRD-PARTY-NOTICES.txt` and `build.json`. The [packer](tag_package.py)
@@ -126,13 +128,44 @@ The main receipt independently records all six sizes and `total_zip_bytes`.
 Do not start a build to estimate storage.
 
 A failed job, deletion, expiry or incomplete evidence blocks promotion.
-Never move or recreate a tag, replay a run, substitute a new build or combine
+Never move or recreate a tag, replay the whole run, substitute a new build or combine
 runs. Preserve the failure, resolve the cause and obtain owner approval for
 the next unused patch version after a new review. If seven days cannot cover
 review, defer tagging and review a new retention policy first.
 Longer retention increases exposure and storage. For restricted distribution
 require separate approval of private immutable storage, retrieval controls
 and original ID and digest preservation.
+
+## One unassigned Mac
+
+This procedure applies only to tags whose own workflow already includes this
+check. **Do not retry v0.1.3.** Its original workflow accepts only attempt 1.
+GitHub [reuses the original event SHA and ref](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+Ordinary development can continue.
+
+1. Keep the failed first attempt and its exact tag, run ID and evidence.
+   The other five jobs must have succeeded with five distinct, unexpired ZIP
+   IDs and matching digests. Only `Build and test on macos-arm64` on
+   `macos-15` may have been cancelled. Confirm zero steps, both runner IDs
+   zero, both runner names empty, a 900-second wait and GitHub's two notices
+   for failure to acquire a hosted runner and ARM Mac capacity. Any executed
+   step, unclear history, other failure or expired upload ends this procedure.
+2. Only the original owner `thejhh` (ID `905840`) may request attempt 2.
+   In that same Actions run select **Re-run job** for that individual Mac
+   only. Never select all jobs or all failed jobs. There is no automatic
+   retry and no third attempt. A failed admission consumes the opportunity.
+3. Before any native command, [the verifier](capacity.py) checks the owner
+   and triggering actor, both attempts, the original GitHub Actions check and
+   its annotations, and the five uploads. It requires six original jobs,
+   one new job matching the current check ID and exactly those seven jobs
+   across all attempts. Inconsistent or unavailable API data means HOLD,
+   even if the UI offers a retry. The Mac receipt binds the cancelled and
+   replacement job IDs and the digest of the original evidence.
+4. [Check the result](#read-a-result) again. Match the five attempt-1 ZIPs
+   and the Mac attempt-2 ZIP to their own steps, IDs and SHA-256 digests.
+   Retention still starts at each original upload. Never combine separate
+   runs. If verification fails, preserve both attempts and obtain a fresh
+   review and owner decision on the next unused version.
 
 ## Promotion to main
 
@@ -151,8 +184,10 @@ against the main push SHA before and after review. It never uses a later
 `develop` tip. Missing protection, stale refs and ambiguous evidence fail.
 
 Exactly one tag-workflow run must match the source, with the original
-actor, attempt 1, all six expected hosted jobs and successful upload and
-binding steps. It must have completed before the main push. The reviewer
+actor, six successful hosted jobs and successful upload and binding steps.
+All six must be from attempt 1 or match the exact five-plus-one history above.
+In the latter case each receipt must also fit its corresponding native step.
+The run must have completed before the main push. The reviewer
 rereads the run, jobs, tag rules and six artifact identities before recording
 a result. It checks each original ID, run, name, size, expiry and SHA-256,
 then [validates the bytes](verify_package.py) in memory, including native
@@ -224,8 +259,11 @@ that evidence. The two tag observations and the ancestor must match the
 event SHA. Earlier receipts without this check cannot qualify. The receipts
 are unsigned and carry no release authority.
 
-Both workflows start with no permissions. The six native jobs have only
-`contents: read`. Only the main verifier also needs `actions: read` to
+Both workflows start with no permissions. Only the native and main verification
+jobs use `contents: read`, `actions: read` for
+[job history](https://docs.github.com/en/rest/actions/workflow-jobs) and
+`checks: read` for [provider annotations](https://docs.github.com/en/rest/checks/runs).
+Only the main verifier uses the Actions permission to
 [retrieve the original packages](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact).
 Checkout discards credentials. The [reader](artifact_reader.py) sends the
 built-in read-only job token only to GitHub's repository API. It permits

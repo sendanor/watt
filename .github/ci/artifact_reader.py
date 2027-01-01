@@ -63,6 +63,7 @@ def _request(host, target, headers, status, limit):
                 locations = reply.headers.get_all("Location", [])
                 _check(len(locations) == 1)
                 return locations[0]
+            _check("Link" not in reply.headers)
             return _body(reply, limit)
 
 
@@ -163,6 +164,17 @@ class Reader:
             pass
         raise ValueError("Cannot read Actions metadata")
 
+    def capacity_check(self, number):
+        """Only read the job's own GitHub check and its complete annotation list."""
+        try:
+            _check(type(number) is int and 0 < number < 2**63)
+            path = f"/repos/sendanor/watt/check-runs/{number}"
+            return tuple(_json(_request(_API, path + suffix, self._headers, 200, _METADATA_LIMIT))
+                         for suffix in ("", "/annotations?per_page=100"))
+        except Exception:
+            pass
+        raise ValueError("Cannot read capacity evidence")
+
     def download(self, id, size):
         try:
             _check(type(id) is int and id > 0 and type(size) is int and 0 < size <= _ARTIFACT_LIMIT)
@@ -180,3 +192,12 @@ class Reader:
             # Raise outside the handler to discard even the original exception context.
             pass
         raise ValueError("Cannot download Actions artifact")
+
+
+class PublicReader(Reader):
+    """Local read-only diagnosis. Never a fallback for an authenticated request."""
+
+    def __init__(self):
+        self._headers = {"Accept": "application/vnd.github+json",
+                         "X-GitHub-Api-Version": "2026-03-10", "Cache-Control": "no-cache"}
+        self._retries = self._wait = 0

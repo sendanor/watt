@@ -48,7 +48,7 @@ class Workflow(unittest.TestCase):
                                               "cancel-in-progress": "false"})
         self.assertEqual(set(job), {"concurrency", "name", "if", "permissions", "strategy", "runs-on",
                                     "timeout-minutes", "env", "steps"})
-        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "checks": "read"})
         self.assertEqual(job["runs-on"], "${{ matrix.image }}")
         self.assertEqual(job["timeout-minutes"], "90")
         self.assertEqual(job["env"], {"GIT_TERMINAL_PROMPT": "0"})
@@ -69,11 +69,12 @@ class Workflow(unittest.TestCase):
             "toJSON(github.event.deleted) == 'false'", "toJSON(github.event.forced) == 'false'",
             "github.event.after == github.sha", "github.workflow_sha == github.sha",
             "github.workflow_ref == format('sendanor/watt/.github/workflows/tag-test.yml@{0}', github.ref)",
-            "github.actor == github.triggering_actor", "github.run_attempt == '1'",
+            "github.actor == github.triggering_actor",
+            "(github.run_attempt == '1' || (github.run_attempt == '2'", "github.actor_id == '905840'))",
             "github.event.sender.type == 'User'", "github.event.sender.login == github.actor",
             "format('{0}', github.event.sender.id) == github.actor_id",
         ])
-        runner = {"RUNNER_ENVIRONMENT": "${{ runner.environment }}"}
+        runner = {"RUNNER_ENVIRONMENT": "${{ runner.environment }}", "CI_CHECK_ID": "${{ job.check_run_id }}"}
         self.assertEqual(len(job["steps"]), 8)
         self.assertEqual(text.count("github.token"), 1)
         self.assertEqual(job["steps"][1:6], [
@@ -100,7 +101,7 @@ class Workflow(unittest.TestCase):
 
         # Pin the complete reviewed shell bodies, conditions and upload policy.
         self.assertEqual(ci.digest(text.encode()),
-                         "294eb2cb8286fe09104d3d27c5aa480fa20ed4c78b5db4ef436f38171039f7f0")
+                         "3d87a578ee0e45d778f990d6032ace12c82abd1ed3d0a15f42364615ff22f311")
 
     def test_policy_and_mutations(self):
         self.check_policy(FLOW)

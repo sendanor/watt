@@ -46,11 +46,11 @@ def public(number=None):
 class Policy(unittest.TestCase):
     def test_exact_workflow(self):
         doc = yaml.load(FLOW, Loader=fixtures.Unique)
-        self.assertEqual(ci.digest(FLOW), "294eb2cb8286fe09104d3d27c5aa480fa20ed4c78b5db4ef436f38171039f7f0")
+        self.assertEqual(ci.digest(FLOW), "3d87a578ee0e45d778f990d6032ace12c82abd1ed3d0a15f42364615ff22f311")
         self.assertEqual(doc["on"], {"push": {"tags": ["v0.1.[1-9]", "v0.1.[1-9][0-9]+"]}})
         self.assertEqual(doc["permissions"], {})
         self.assertEqual(list(doc["jobs"]), ["native"])
-        self.assertEqual(JOB["permissions"], {"contents": "read"})
+        self.assertEqual(JOB["permissions"], {"contents": "read", "actions": "read", "checks": "read"})
         self.assertEqual(JOB["env"], {"GIT_TERMINAL_PROMPT": "0"})
         self.assertEqual(JOB["strategy"], {"fail-fast": "false", "matrix": {"include": [
             dict(platform=k, image=row[0], arch=k.split("-")[1]) for k, row in ci.native.PLATFORMS.items()]}})
@@ -84,7 +84,7 @@ git() {
 '''
         def run(name="v0.1.1", **changes):
             ref = "refs/tags/" + name
-            env = dict(PATH="", RUNNER_ENVIRONMENT="github-hosted", GITHUB_REF=ref,
+            env = dict(PATH="", RUNNER_ENVIRONMENT="github-hosted", GITHUB_REF=ref, GITHUB_RUN_ATTEMPT="1",
                        GITHUB_REF_NAME=name, GITHUB_REF_TYPE="tag", GITHUB_REF_PROTECTED="true",
                        GITHUB_ACTOR_ID="123", GITHUB_SHA=SHA, GITHUB_WORKFLOW_SHA=SHA,
                        GITHUB_WORKFLOW_REF=f"{ci.REPO}/{tag.WORKFLOW}@{ref}", TAG=SHA, BRANCH=SHA)
@@ -92,6 +92,11 @@ git() {
                                   env=env | changes, capture_output=True).returncode
         for n in (1, 9, 10, 111):
             self.assertEqual(run(f"v0.1.{n}"), 0)
+        retry = dict(GITHUB_RUN_ATTEMPT="2", GITHUB_ACTOR="thejhh", GITHUB_TRIGGERING_ACTOR="thejhh",
+                     GITHUB_ACTOR_ID="905840", CI_PLATFORM="macos-arm64")
+        self.assertEqual(run(**retry), 0)
+        for key in retry:
+            self.assertNotEqual(run(**(retry | {key: "3"})), 0)
         for tag_name in ("v0.1.0", "v0.1.01", "v0.1.1a", "v0.1.1/2", "V0.1.1", "v0.1.1-rc", "develop"):
             self.assertNotEqual(run(tag_name), 0)
         self.assertEqual(run(BRANCH=OTHER), 0)
@@ -481,8 +486,9 @@ class Review(unittest.TestCase):
                       head_repository_id=ci.REPO_ID, head_sha=SHA, head_branch="v0.1.1"))
                  for i, key in enumerate(ci.native.PLATFORMS, 1)]
 
-        def check(data=run, rows=jobs, oid=SHA):
-            answers = [data, dict(total_count=len(rows), jobs=rows), workflow, dict(total_count=len(items), artifacts=items)]
+        def check(data=run, rows=jobs, oid=SHA, final=run):
+            answers = [data, dict(total_count=len(rows), jobs=rows), workflow,
+                       dict(total_count=len(items), artifacts=items), final]
             with (patch.object(review, "read", side_effect=answers),
                   patch.object(dev, "live_head", side_effect=AssertionError("unexpected branch lookup")),
                   patch.object(tag, "live", return_value=dict(tag=oid))):
@@ -517,6 +523,10 @@ class Review(unittest.TestCase):
             check(rows=[without[0], *jobs[1:]])
         with self.assertRaises(ValueError):
             check(oid=OTHER)
+        for change in (dict(run_attempt=2), dict(status="in_progress"), dict(updated_at="2027-01-01T11:00:01Z"),
+                       dict(head_commit=dict(id=SHA, tree_id=SHA))):
+            with self.assertRaises(ValueError):
+                check(final=run | change)
         for diff in (dict(head_branch="develop"), dict(event="workflow_dispatch"), dict(run_attempt=2),
                      dict(path=".github/workflows/ci.yml"), dict(head_branch="v0.1.0"),
                      dict(name=workflow["name"]), dict(display_title="old"), dict(workflow_id=87)):

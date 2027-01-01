@@ -66,10 +66,12 @@ def observe(record):
     return refs
 
 
-def package_index(reader, run, bound):
-    index = reader.get(f"runs/{run['id']}/artifacts?per_page=100")
+def package_index(reader, run, bound, items=None):
+    if items is None:
+        index = reader.get(f"runs/{run['id']}/artifacts?per_page=100")
+        items = check_develop.uploaded(run, bound, index)
     result = {}
-    for key, item in check_develop.uploaded(run, bound, index).items():
+    for key, item in items.items():
         number, digest = bound[key]
         require(item["url"] == f"{API}/artifacts/{number}"
                 and item["archive_download_url"] == f"{API}/artifacts/{number}/zip", "different artifact URL")
@@ -92,16 +94,25 @@ def selection(reader, record):
     # Use the push timestamp, not the timestamp of a delayed verification job.
     require(instant(run["created_at"]) <= instant(run["updated_at"]) < record["pushed_at"] <= time.time(),
             "tag run must complete before the main push")
-    jobs = reader.get(f"runs/{run_id}/attempts/1/jobs?per_page=100")
-    bound = check_develop.completed(str(run_id), run, jobs, promotion=True, workflow=workflow)
-    for job in jobs["jobs"]:
+    if run["run_attempt"] == 2:
+        import capacity
+        decision = capacity.review(reader, run, workflow)
+        rows, rules = decision["jobs"], decision["rulesets"]
+        artifacts = package_index(reader, run, decision["bound"], decision["items"])
+    else:
+        jobs = reader.get(f"runs/{run_id}/attempts/1/jobs?per_page=100")
+        bound = check_develop.completed(str(run_id), run, jobs, promotion=True, workflow=workflow)
+        rows, rules = jobs["jobs"], tag_test.protection(run["actor"]["id"], reader)
+        artifacts = package_index(reader, run, bound)
+    for job in rows:
         require(instant(run["created_at"]) <= instant(job["started_at"]) <= instant(job["completed_at"])
                 <= instant(run["updated_at"]), "native job outside the run")
-    evidence = dict(id=run_id, url=run["html_url"], workflow_id=workflow["id"], attempt=1,
+    evidence = dict(id=run_id, url=run["html_url"], workflow_id=workflow["id"], attempt=run["run_attempt"],
                     actor=run["actor"]["login"], actor_id=run["actor"]["id"], completed_by=run["updated_at"],
-                    jobs={j["name"]: j["id"] for j in jobs["jobs"]},
-                    rulesets=tag_test.protection(run["actor"]["id"], reader),
-                    artifacts=package_index(reader, run, bound))
+                    jobs={j["name"]: j["id"] for j in rows}, rulesets=rules, artifacts=artifacts)
+    if run["run_attempt"] == 2:
+        evidence.update(capacity=decision["capacity"], job_attempts={j["name"]: j["run_attempt"] for j in rows},
+                        native_steps={j["name"].removeprefix("Build and test on "): j["steps"][6] for j in rows})
     evidence["total_zip_bytes"] = sum(row["size"] for row in evidence["artifacts"].values())
     return run, evidence
 
@@ -124,7 +135,9 @@ def verify(record, reader):
     for key, item in evidence["artifacts"].items():
         body = reader.download(item["id"], item["size"])
         require(len(body) == item["size"] and ci.digest(body) == item["sha256"], "modified download")
-        results[key] = verify_package.verify(body, key, run, snapshot, evidence["rulesets"])
+        results[key] = verify_package.verify(body, key, run, snapshot, evidence["rulesets"],
+                                             capacity=evidence.get("capacity"),
+                                             window=evidence.get("native_steps", {}).get(key))
     require(selection(reader, record)[1] == evidence, "tag run, approvals or artifacts changed during review")
     require(develop.identity(source) == snapshot, "changed checkout")
     record.update(original=evidence, checked=results, after=observe(record),

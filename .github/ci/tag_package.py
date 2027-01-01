@@ -29,8 +29,13 @@ def licenses(version):
     return package.licenses(version)
 
 
-def filename(version, run_id, key):
-    return f"watt-ci-v{version}-{run_id}-1-{key}.zip"
+def job_attempt(run, key):
+    """Only call after validating the run's attempt history."""
+    return 2 if run["run_attempt"] == 2 and key == ci.RETRY_PLATFORM else 1
+
+
+def filename(version, run_id, key, attempt=1):
+    return f"watt-ci-v{version}-{run_id}-{attempt}-{key}.zip"
 
 
 def verified_tar(snapshot, stem, binary_name, expected):
@@ -139,7 +144,7 @@ def finish(record, archive):
 
     out = Path("verified")
     out.mkdir()
-    path = out / filename(record["version"], record["run_id"], record["platform"])
+    path = out / filename(record["version"], record["run_id"], record["platform"], record["attempt"])
     with path.open("xb") as stream:
         stream.write(body)
     sha = ci.digest(body)

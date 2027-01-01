@@ -93,19 +93,33 @@ def protection(actor_id, reader):
 
 
 def proof(job, rules):
-    """Bind the two public IDs to this exact event, attempt, actor and matrix job."""
+    """Only public IDs and digests cross into the credential-free build step."""
     digest = ci.digest(ci.encode([job, rules]))
-    return f"{digest}:{rules['creation'][0]}:{rules['immutable'][0]}"
+    value = f"{digest}:{rules['creation'][0]}:{rules['immutable'][0]}"
+    if job["attempt"] == "2":
+        prior = job["capacity"]
+        value += f":{prior['original_job']}:{prior['job']}:{prior['history_sha256']}"
+    return value
 
 
 def check_rules():
     # This process exits before native work. Remove the job token even from
-    # host checks and never pass API data other than the two verified IDs.
+    # host checks. Do not retain the token in any receipt.
     reader = artifact_reader.Reader(os.environ.pop("RULES_READER"))
     job = admit()
     try:
         check_version(job["ref"])
-        rules = protection(job["creator_id"], reader)
+        if job["attempt"] == "2":
+            import capacity
+            tree = develop.git("rev-parse", "--verify", "HEAD^{tree}").strip().decode("ascii")
+            current = (job["run_id"], os.environ["GITHUB_RUN_NUMBER"], os.environ["CI_CHECK_ID"],
+                       job["ref"], job["source"], tree)
+            run = reader.get("runs/" + job["run_id"])
+            decision = capacity.review(reader, run, reader.get("workflows/tag-test.yml"), starting=current)
+            job["capacity"] = decision["capacity"]
+            rules = decision["rulesets"]
+        else:
+            rules = protection(job["creator_id"], reader)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf8") as output:
             output.write(f"evidence={proof(job, rules)}\n")
     except Exception:
@@ -114,11 +128,19 @@ def check_rules():
 
 
 def checked_rules(job, value):
+    evidence = value
+    if job["attempt"] == "2":
+        value, original, current, history = value.rsplit(":", 3)
+        require(all(re.fullmatch("[1-9][0-9]{0,18}", n) and int(n) < 2**63 for n in (original, current))
+                and original != current == os.environ["CI_CHECK_ID"]
+                and re.fullmatch("[a-f0-9]{64}", history) and history != "0"*64,
+                "missing capacity evidence")
+        job["capacity"] = dict(original_job=int(original), job=int(current), history_sha256=history)
     match = re.fullmatch(r"[a-f0-9]{64}:([1-9][0-9]{0,18}):([1-9][0-9]{0,18})", value)
     require(match, "missing or malformed ruleset evidence")
     create, protect = map(int, match.groups())
     rules = dict(creation=[create], immutable=[protect])
-    require(create != protect and max(create, protect) < 2**63 and proof(job, rules) == value,
+    require(create != protect and max(create, protect) < 2**63 and proof(job, rules) == evidence,
             "wrong ruleset evidence for this job")
     return rules
 

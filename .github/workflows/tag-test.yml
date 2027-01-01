@@ -29,7 +29,8 @@ jobs:
       toJSON(github.event.deleted) == 'false' && toJSON(github.event.forced) == 'false' &&
       github.event.after == github.sha && github.workflow_sha == github.sha &&
       github.workflow_ref == format('sendanor/watt/.github/workflows/tag-test.yml@{0}', github.ref) &&
-      github.actor == github.triggering_actor && github.run_attempt == '1' &&
+      github.actor == github.triggering_actor &&
+      (github.run_attempt == '1' || (github.run_attempt == '2' && github.actor_id == '905840')) &&
       github.event.sender.type == 'User' && github.event.sender.login == github.actor &&
       format('{0}', github.event.sender.id) == github.actor_id
     concurrency:
@@ -37,6 +38,8 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      actions: read
+      checks: read
     strategy:
       fail-fast: false
       matrix:
@@ -55,9 +58,18 @@ jobs:
       - name: Verify the protected lightweight tag before checkout
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CI_PLATFORM: ${{ matrix.platform }}
         shell: bash
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          # A job-level if runs before matrix expansion. Stop wrong reruns here.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            test "$GITHUB_RUN_ATTEMPT" = 2
+            test "$CI_PLATFORM" = macos-arm64
+            test "$GITHUB_ACTOR_ID" = 905840
+            test "$GITHUB_ACTOR" = thejhh
+            test "$GITHUB_TRIGGERING_ACTOR" = "$GITHUB_ACTOR"
+          fi
           [[ "$GITHUB_REF" =~ ^refs/tags/v0[.]1[.][1-9][0-9]*$ ]]
           test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
           test "$GITHUB_REF_TYPE" = tag
@@ -98,6 +110,7 @@ jobs:
         timeout-minutes: 4
         env:
           RULES_READER: ${{ github.token }}
+          CI_CHECK_ID: ${{ job.check_run_id }}
           ARTIFACT_POLICY: public-cli-7d-v1
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CI_PLATFORM: ${{ matrix.platform }}
@@ -108,6 +121,7 @@ jobs:
         id: package
         env:
           RULES_EVIDENCE: ${{ steps.rules.outputs.evidence }}
+          CI_CHECK_ID: ${{ job.check_run_id }}
           ARTIFACT_POLICY: public-cli-7d-v1
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CI_PLATFORM: ${{ matrix.platform }}

@@ -64,7 +64,7 @@ class Policy(unittest.TestCase):
             self.assertEqual(flow["permissions"], {})
             self.assertEqual(list(flow["jobs"]), ["verify"])
             job = flow["jobs"]["verify"]
-            self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+            self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "checks": "read"})
             self.assertEqual(job["runs-on"], "ubuntu-24.04")
             self.assertEqual(job["steps"][1]["with"], {
                 "ref": "${{ github.sha }}", "path": "source", "fetch-depth": "0", "persist-credentials": "false"})
@@ -73,7 +73,7 @@ class Policy(unittest.TestCase):
             for forbidden in ("secrets.", "id-token:", "upload-artifact", "workflow_dispatch", "actions: write",
                               "environment:", "workflow_run:", "release.yml", "cargo ", "npm "):
                 self.assertNotIn(forbidden, text)
-            self.assertEqual(ci.digest(text.encode()), "5ae4d3a5f6aefa900e323bd1ddc934b34fe01dad2522504d47b576e3823fa577")
+            self.assertEqual(ci.digest(text.encode()), "aac873afad83e93f0dfab7c8ef80f89f3e1eeee615ea3384c5f65002a68604bd")
         policy(FLOW)
         for old, new in (("push:", "pull_request:"), ("[main]", "[main, develop]"), ("github.sha", "github.ref"),
                          ("contents: read", "contents: write"), ("actions: read", "actions: write"),
@@ -156,12 +156,14 @@ git() {
                     promote.admit(env, event)
 
 
-class Transfer(unittest.TestCase):
+class TransferFixture:
+    producer = test_tag_test.TagFixture
+
     @classmethod
     def setUpClass(cls):
         # Exercise the production tag driver and packer once. The existing
         # fixture intercepts git, toolchains, builds and native commands.
-        fixture = test_tag_test.TagFixture()
+        fixture = cls.fixture = cls.producer()
         cls.addClassCleanup(fixture.doCleanups)
         fixture.setUp()
         Path("source", promote.WORKFLOW).write_text(FLOW)
@@ -243,6 +245,8 @@ class Transfer(unittest.TestCase):
         promote.verify(record, self)
         return record
 
+
+class Transfer(TransferFixture, unittest.TestCase):
     def test_entry(self):
         Path("main.json").write_bytes(ci.encode(self.event))
         with (patch.dict(os.environ, self.env), patch.object(sys, "argv", ["promote.py"]),
