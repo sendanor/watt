@@ -2809,11 +2809,38 @@ fn guest_benchmark_harness_roundtrips_with_the_native_runner() {
     assert!(!p.0.join("dev/files/a.wasm").exists());
 }
 
+// These tests need valid timings even for a single call. A bare multiply or
+// identity can finish within one Windows clock tick. Average 1024 copies of
+// the actual result in Wasm instead of changing the batch or the clock.
+// The signed sum fits in i64 and divides exactly, even for i32::MIN.
+fn timed_scalar_target(source: &str, expression: &str) -> String {
+    let fields = source.strip_prefix("(module").unwrap();
+    assert_eq!(fields.matches(expression).count(), 1);
+    let fields = fields.replace(expression, &format!("(call $mean {expression})"));
+    format!(
+        r#"(module
+  (func $mean (param $value i32) (result i32)
+    (local $sum i64) (local $count i32)
+    (loop $add
+      (local.set $sum (i64.add (local.get $sum) (i64.extend_i32_s (local.get $value))))
+      (local.set $count (i32.add (local.get $count) (i32.const 1)))
+      (br_if $add (i32.lt_u (local.get $count) (i32.const 1024))))
+    (i32.wrap_i64 (i64.shr_s (local.get $sum) (i64.const 10)))){fields}"#
+    )
+}
+
+fn timed_square() -> String {
+    timed_scalar_target(
+        include_str!("../examples/measure/square.watt"),
+        "(i32.mul (local.get $x) (local.get $x))",
+    )
+}
+
 #[test]
 fn watt_benchmark_driver_runs_in_both_disk_formats() {
     for directory in [true, false] {
         let p = workspace("measure", directory);
-        let source = include_str!("../examples/measure/square.watt");
+        let source = &timed_square();
         let suite = include_str!("../examples/measure/square-bench.watt");
         put(&p, "pkg/square.watt", source);
         put(&p, "pkg/spec.watt", suite);
@@ -2936,11 +2963,7 @@ fn watt_benchmark_driver_runs_in_both_disk_formats() {
 fn watt_saved_measurements_recheck_and_replay_only_verified_inputs() {
     use serde_json::{json, Value};
     let p = workspace("policy", true);
-    put(
-        &p,
-        "pkg/a.watt",
-        include_str!("../examples/measure/square.watt"),
-    );
+    put(&p, "pkg/a.watt", &timed_square());
     put(
         &p,
         "pkg/b.watt",
@@ -3049,6 +3072,8 @@ fn watt_saved_measurements_recheck_and_replay_only_verified_inputs() {
     );
     assert_eq!(read("checked.json"), saved);
     let same = run(&[&args[..], &["--baseline", "old.json"]].concat());
+    assert_eq!(same["target_sha256"], report["target_sha256"]);
+    assert_eq!(same["workload_sha256"], report["workload_sha256"]);
     assert_eq!(same["changes"], json!([]));
     if report["environment"]["cpu"].is_string() {
         assert_eq!(same["comparisons"][0]["cases"][0]["case"], "small");
@@ -3056,6 +3081,8 @@ fn watt_saved_measurements_recheck_and_replay_only_verified_inputs() {
     report["environment"]["cpu"] = Value::Null;
     put(&p, "unknown.json", &report.to_string());
     let unknown = run(&[&args[..], &["--baseline", "unknown.json"]].concat());
+    assert_eq!(unknown["target_sha256"], same["target_sha256"]);
+    assert_eq!(unknown["workload_sha256"], same["workload_sha256"]);
     assert_eq!(
         unknown["comparisons"][0]["reason"],
         "ENVIRONMENT_CHANGED_OR_UNKNOWN"
@@ -7709,10 +7736,13 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
             command(
                 &p,
                 "mixed",
-                r#"(module
-                  (func (export "id") (param i32) (result i32) local.get 0)
-                  (func (export "sum") (param i32 i32) (result i64)
-                    (i64.add (i64.extend_i32_s (local.get 0)) (i64.extend_i32_s (local.get 1)))))"#,
+                &timed_scalar_target(
+                    r#"(module
+  (func (export "id") (param $x i32) (result i32) (local.get $x))
+  (func (export "sum") (param i32 i32) (result i64)
+    (i64.add (i64.extend_i32_s (local.get 0)) (i64.extend_i32_s (local.get 1)))))"#,
+                    "(local.get $x)",
+                ),
             );
             p.put(
                 "mixed-suite.watt",
@@ -7758,6 +7788,7 @@ fn watt_benchmark_v2_runs_saved_modules_and_rolls_back_failed_reports() {
             assert_eq!(cases.len(), 2);
             assert!(cases[0].get("results").is_none());
             assert_eq!(cases[0]["checksum"], -30_784);
+            assert_eq!(cases[0]["samples_ns_per_op"].as_array().unwrap().len(), 2);
             assert_eq!(cases[1]["results"], json!(vec![["0x0000000000000029"]; 4]));
             let before = p.read("dev");
             let err = shell_benchmark_budget(&p, "31", &mixed, 2);
