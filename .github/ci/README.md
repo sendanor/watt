@@ -9,9 +9,9 @@ Only the public `sendanor/watt` repository (ID 1503826702) qualifies.
 A develop push, pull request or manual dispatch cannot start this workflow.
 
 Each of the [six native jobs](#platform-checks) builds once, tests its own
-CLI, packages those same bytes and tests the packaged CLI. Uploads are
-disabled by default. A subsequent [promotion check](#promotion-to-main)
-can verify the original packages without compiling or executing them.
+CLI, packages those same bytes, tests the packaged CLI and retains one
+verified ZIP for seven days. A subsequent [promotion check](#promotion-to-main)
+verifies the original packages without compiling or executing them.
 Neither stage publishes anything to a registry or a release.
 
 ### Before the first tag
@@ -33,7 +33,7 @@ Neither stage publishes anything to a registry or a release.
    independently. GitHub [uses the workflow at the event revision](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows).
    A workflow cannot prevent its own replacement. Check the version in
    `Cargo.toml`, the root `watt` entry in `Cargo.lock` and the WATTLE shell.
-4. To retain packages for promotion, review [visibility and retention](#artifact-policy)
+4. Review [visibility and retention](#artifact-policy)
    **before** tagging. Verify that protected `main` permits an authorized,
    independently reviewed fast-forward from its current commit. Restrict
    updates to the designated maintainer, prevent force pushes and deletion,
@@ -41,6 +41,22 @@ Neither stage publishes anything to a registry or a release.
    squash or rebase commit, stop. Keep branch protections in place.
 5. Check existing runs. Use the tag run alone for a version undergoing
    promotion. Avoid a manual Windows run for the same change.
+
+### Coordinate one stable revision
+
+Before authorizing the tag, agree with the owner on a bounded window
+for one stable public `develop` tip. Drain pending updates and verify that
+the public SHA and tree match the reviewed local revision. With separate
+owner approval, pause outgoing develop synchronization only. Local work
+can continue on other branches. Keep the public tip stable while jobs
+queue, run and upload, through the final result check and, if explicitly
+approved, through the main verification. End the window on completion,
+failure or the agreed deadline. Resume normal synchronization and check
+the tip again. The workflows cannot pause synchronization themselves.
+
+If the tip moves, record the actual tested SHA as historical. A retained
+package stays bound to its original digest. It grants no result for a
+different commit. Do not tag if the required stability cannot be arranged.
 
 ### Verify a tagged revision
 
@@ -63,16 +79,12 @@ a later duplicate request. Check the queue before choosing a single path.
 Treat uploaded files as public. [Signed-in readers](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
 can download individual packages even if a different job fails. Review
 license scope, [storage costs](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
-and access first. Only after explicit approval may the owner set the non-secret
-repository variable `WATT_CI_ARTIFACT_POLICY` to `public-cli-1d-v1`. This is a
-standing visibility decision. It selects no source, run or actor. Keep it
-unchanged through promotion. The old `WATT_CI_PACKAGE_APPROVAL` has no effect.
+and access before tagging. The reviewed policy `public-cli-7d-v1` is part
+of the source in both workflows. No repository variable, custom token or
+per-run input is needed. A different or absent policy blocks the job.
+A skipped upload or missing binding blocks validation.
 
-Without the exact policy, jobs still verify their packages locally. They
-skip both upload and binding. There is no promotion path for such a run.
-Enabling retention later cannot recover those packages.
-
-Each job can retain one ZIP named `watt-ci-vVERSION-RUN_ID-1-PLATFORM.zip`.
+Each successful job retains one ZIP named `watt-ci-vVERSION-RUN_ID-1-PLATFORM.zip`.
 It contains a deterministic CLI tarball, a separate `receipt.json` and
 `SHA256SUMS` for both. The tarball contains only the executable, `LICENSE`,
 `THIRD-PARTY-NOTICES.txt` and `build.json`. The [packer](tag_package.py)
@@ -85,16 +97,23 @@ compares GitHub's artifact URL and SHA-256 with the expected run and local
 bytes, recording the immutable artifact ID and digest in the job steps.
 
 The MIT-licensed WATT CLI contains third-party code under licenses listed in
-its notices. If every dependency must be MIT-only, keep uploads disabled.
+its notices. If every dependency must be MIT-only, do not tag.
 The packages exclude Studio, npm packages, source trees and credentials.
 Public Git tags still expose the repository snapshot, including separately
 licensed Studio sources, independently of Actions uploads.
 
-Retention is **one day**. Finish review before the earliest expiry across
-all six uploads. The checker also enforces 24 hours from each creation time.
-Deletion, expiry or incomplete evidence blocks promotion. Never move or
-recreate a tag, replay a run, substitute a new build or combine runs. If a
-day is insufficient, defer tagging and review a new retention policy first.
+Retention is **seven days**. Finish review before the earliest expiry
+across all six uploads. The main checker enforces the earlier of the service
+expiry and 604,800 seconds after each upload. Record each ZIP size in bytes
+and the combined total from the first real [result check](#read-a-result).
+The main receipt independently records all six sizes and `total_zip_bytes`.
+Do not start a build to estimate storage.
+
+A failed job, deletion, expiry or incomplete evidence blocks promotion.
+Never move or recreate a tag, replay a run, substitute a new build or combine
+runs. Preserve the failure, resolve the cause and obtain owner approval for
+the next unused patch version after a new review. If seven days cannot cover
+review, defer tagging and review a new retention policy first.
 Longer retention increases exposure and storage. For restricted distribution
 require separate approval of private immutable storage, retrieval controls
 and original ID and digest preservation.
@@ -250,9 +269,9 @@ python3 -IBS .github/ci/check_develop.py RUN_ID
 
 [The checker](check_develop.py) reads GitHub’s run and job metadata and the
 live public develop ref. For a development tag it also requires the exact live
-lightweight tag and all six native jobs. Only matching upload and binding
-skips across all six jobs qualify for a tests-only result. The checker cannot
-approve a main promotion. It reports the event commit and tree, exits unsuccessfully
+lightweight tag and all six native jobs. It matches the six uploaded ZIP
+IDs and digests to the successful jobs and reports per-platform and combined
+byte counts. It cannot approve a main promotion. It reports the event commit and tree, exits unsuccessfully
 on a mismatch, and never starts a run. A current ref is a point-in-time
 observation. It cannot detect a change that was reverted between checks.
 Verify every original job summary and its SHA-256 digest independently.

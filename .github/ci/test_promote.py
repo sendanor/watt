@@ -73,12 +73,12 @@ class Policy(unittest.TestCase):
             for forbidden in ("secrets.", "id-token:", "upload-artifact", "workflow_dispatch", "actions: write",
                               "environment:", "workflow_run:", "release.yml", "cargo ", "npm "):
                 self.assertNotIn(forbidden, text)
-            self.assertEqual(ci.digest(text.encode()), "7b2b757b8679c59705eaab9c6ef38a776ab843ff4f3a959dad1173be05a80a22")
+            self.assertEqual(ci.digest(text.encode()), "26e8a885e67f368a47437a98ca068fdf01d3702ecdf950a0cbb2722eb6b9da7e")
         policy(FLOW)
         for old, new in (("push:", "pull_request:"), ("[main]", "[main, develop]"), ("github.sha", "github.ref"),
                          ("contents: read", "contents: write"), ("actions: read", "actions: write"),
                          ("ubuntu-24.04", "self-hosted"), ("GITHUB_REF_PROTECTED", "OTHER"),
-                         ("github.token", "secrets.TOKEN"), ("false", "true"), ("public-cli-1d-v1", "other")):
+                         ("github.token", "secrets.TOKEN"), ("false", "true"), ("public-cli-7d-v1", "public-cli-1d-v1")):
             self.assertIn(old, FLOW)
             with self.subTest(old=old), self.assertRaises((ValueError, AssertionError)):
                 policy(FLOW.replace(old, new, 1))
@@ -134,7 +134,7 @@ git() {
                              GITHUB_REF_TYPE="tag", GITHUB_REF_PROTECTED="false", GITHUB_RUN_ATTEMPT="2",
                              GITHUB_SHA=TREE, GITHUB_WORKFLOW_SHA=TREE, GITHUB_WORKFLOW_REF="other",
                              GITHUB_TRIGGERING_ACTOR="other", GITHUB_EVENT_NAME="workflow_dispatch",
-                             ARTIFACT_POLICY="PUBLIC-CLI-1D-V1").items():
+                             ARTIFACT_POLICY="PUBLIC-CLI-7D-V1").items():
             with self.subTest(key=key), self.assertRaises(ValueError):
                 promote.admit(env | {key: bad}, event)
         for target, diff in ((event, dict(before=COMMIT, after=PREVIOUS, inputs={}, ref=REF, deleted=True,
@@ -194,7 +194,7 @@ class Transfer(unittest.TestCase):
             self.artifacts.append(dict(id=number, name=tag_package.filename("0.1.1", 42, key),
                                        digest="sha256:"+digest, url=url, archive_download_url=url+"/zip",
                                        size_in_bytes=len(body), expired=False, created_at=instant(-60),
-                                       expires_at=instant(86400-60), workflow_run=dict(
+                                       expires_at=instant(7*86400-60), workflow_run=dict(
                                            id=42, repository_id=ci.REPO_ID, head_repository_id=ci.REPO_ID,
                                            head_sha=COMMIT, head_branch="v0.1.1")))
         self.data = {"workflows/tag-test.yml": dict(path=ci.WORKFLOW, state="active", id=88),
@@ -235,6 +235,7 @@ class Transfer(unittest.TestCase):
         self.assertIn(ci.digest(payload), summary)
         result = json.loads(payload)
         self.assertIs(result["publication"], False)
+        self.assertEqual(result["original"]["total_zip_bytes"], sum(map(len, self.bodies.values())))
         self.assertEqual(result["status"], "VERIFIED_FOR_REVIEW_ONLY")
         self.assertEqual(set(result["checked"]), set(ci.native.PLATFORMS))
         self.assertEqual([x["tests"] for x in result["checked"].values()], [231, 231, 224, 224, 232, 232])
@@ -292,6 +293,21 @@ class Transfer(unittest.TestCase):
             seq.append(last)
         self.blobs[10] = b"x"+self.blobs[10][1:]
         with self.assertRaisesRegex(ValueError, "modified download"):
+            self.verify()
+
+    def test_seven_day_window(self):
+        for item in self.artifacts:
+            item["expires_at"] = instant(8*86400)
+        deadline = NOW - 60 + 7*86400
+        self.now.return_value = deadline - 1
+        self.verify()
+        for when in (deadline, deadline + 1):
+            self.now.return_value = when
+            with self.assertRaisesRegex(ValueError, "expired"):
+                self.verify()
+        self.now.return_value = NOW + 100
+        self.artifacts[0]["expires_at"] = instant(100)
+        with self.assertRaisesRegex(ValueError, "expired"):
             self.verify()
 
     def test_reread(self):

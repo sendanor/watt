@@ -32,9 +32,9 @@ def admit():
             and sender["login"] == os.environ["GITHUB_ACTOR"]
             and re.fullmatch("[a-zA-Z0-9-]+", sender["login"]), "unexpected tag creator")
     key = os.environ["CI_PLATFORM"]
-    policy = os.environ.get("ARTIFACT_POLICY", "")
+    require(os.environ.get("ARTIFACT_POLICY") == tag_package.POLICY, "unreviewed artifact policy")
     job.update(kind=tag_package.KIND, status="HOLD", source=job["workflow_sha"],
-               retention=tag_package.POLICY if policy == tag_package.POLICY else "disabled",
+               retention=tag_package.POLICY,
                platform=key, build=dict(platform=key), image=os.environ["CI_IMAGE"],
                creator=sender["login"], creator_id=sender["id"])
     return job

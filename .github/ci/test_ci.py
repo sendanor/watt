@@ -84,7 +84,7 @@ class Workflow(unittest.TestCase):
              "with": {"node-version": "24.24.0", "architecture": "${{ matrix.arch }}",
                       "package-manager-cache": "false"}},
             dict(name="Run native suites and smoke on the tagged develop commit", id="package",
-                 env=dict(runner, ARTIFACT_POLICY="${{ vars.WATT_CI_ARTIFACT_POLICY }}",
+                 env=dict(runner, ARTIFACT_POLICY="public-cli-7d-v1",
                           CI_PLATFORM="${{ matrix.platform }}", CI_IMAGE="${{ matrix.image }}",
                           CI_MATRIX_SIZE="${{ strategy.job-total }}"),
                  run="python -IBS source/.github/ci/tag_test.py"),
@@ -92,7 +92,7 @@ class Workflow(unittest.TestCase):
 
         # Pin the complete reviewed shell bodies, conditions and upload policy.
         self.assertEqual(ci.digest(text.encode()),
-                         "03b78084cb1edba27817e8c59a9b6b8c478b877ecfa185c3108bc01ab9f3d4d4")
+                         "a1a748b30be181427e8652ef97db5ae3e8e4333e6221f208de2040798c4da205")
 
     def test_policy_and_mutations(self):
         self.check_policy(FLOW)
@@ -103,8 +103,8 @@ class Workflow(unittest.TestCase):
             ("github.ref_type == 'tag'", "github.ref_type == 'branch'"),
             ("GITHUB_REF_PROTECTED", "GITHUB_REF"), ("github.ref_name", "github.actor"),
             ("cancel-in-progress: false", "cancel-in-progress: true"), ("github.workflow_sha", "github.sha"),
-            ("github.actor_id", "github.event.sender.id"), ("WATT_CI_ARTIFACT_POLICY", "OTHER"),
-            ("overwrite: false", "overwrite: true"), ("retention-days: 1", "retention-days: 3"),
+            ("github.actor_id", "github.event.sender.id"), ("public-cli-7d-v1", "public-cli-1d-v1"),
+            ("overwrite: false", "overwrite: true"), ("retention-days: 7", "retention-days: 8"),
             ("archive: false", "archive: true"), ("tag-test.yml@{0}", "tag-test.yml@refs/heads/develop"),
             ("permissions: {}", "permissions: write-all"),
             ("contents: read", "contents: read\n      id-token: write"),

@@ -42,7 +42,7 @@ jobs:
         shell: bash
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          ARTIFACT_POLICY: ${{ vars.WATT_CI_ARTIFACT_POLICY }}
+          ARTIFACT_POLICY: public-cli-7d-v1
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$GITHUB_REF_PROTECTED" = true
@@ -50,7 +50,7 @@ jobs:
           test "$GITHUB_WORKFLOW_REF" = sendanor/watt/.github/workflows/ci.yml@refs/heads/main
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
-          test "$ARTIFACT_POLICY" = public-cli-1d-v1
+          test "$ARTIFACT_POLICY" = public-cli-7d-v1
           head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/develop refs/heads/main)
           develop="$GITHUB_SHA"$'\trefs/heads/develop'
           main="$GITHUB_SHA"$'\trefs/heads/main'
@@ -73,6 +73,6 @@ jobs:
       - name: Verify tested bytes and record eligibility only
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          ARTIFACT_POLICY: ${{ vars.WATT_CI_ARTIFACT_POLICY }}
+          ARTIFACT_POLICY: public-cli-7d-v1
           ACTIONS_READER: ${{ github.token }}
         run: python -IBS source/.github/ci/promote.py

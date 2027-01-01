@@ -27,16 +27,16 @@ class TagPolicy(unittest.TestCase):
     def test_upload_policy(self):
         doc = yaml.load(fixtures.FLOW, Loader=fixtures.Unique)
         steps = doc["jobs"]["native"]["steps"]
-        gate = ("vars.WATT_CI_ARTIFACT_POLICY == 'public-cli-1d-v1' && "
-                "steps.package.outputs.retain == 'true'")
-        self.assertEqual(steps[6]["if"], gate)
+        gate = "success() && steps.package.outputs.retain == 'true'"
+        self.assertNotIn("if", steps[6])
+        self.assertNotIn("vars.", fixtures.FLOW)
         self.assertEqual(steps[5], {"if": gate,
             "name": "Store only this run's verified ZIP",
             "id": "upload", "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             "with": {"path": "verified/watt-ci-${{ github.ref_name }}-${{ github.run_id }}-"
                              "${{ github.run_attempt }}-${{ matrix.platform }}.zip",
                      "archive": "false", "overwrite": "false", "include-hidden-files": "false",
-                     "if-no-files-found": "error", "retention-days": "1"}})
+                     "if-no-files-found": "error", "retention-days": "7"}})
 
 
 class Retained(event.TagFixture):
@@ -89,6 +89,8 @@ class Tagged(Retained):
                     sums = z.read("SHA256SUMS")
                 self.assertEqual(sums, f"{ci.digest(raw)}  receipt.json\n{ci.digest(body)}  {name}\n".encode())
                 receipt = json.loads(raw)
+                self.assertIn(f"{path.stat().st_size} bytes", Path(key + ".md").read_text())
+                self.assertEqual(receipt["retention"], "public-cli-7d-v1")
                 self.assertEqual(receipt["kind"], "watt-tested-package-v1")
                 self.assertEqual(receipt["workflow_sha256"], ci.digest(fixtures.FLOW.encode()))
                 self.assertEqual(receipt["ref"], REF)

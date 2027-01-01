@@ -16,7 +16,8 @@ import package_cli as package
 from platform_build import SOURCE, require
 import platform_build as native
 
-POLICY = "public-cli-1d-v1"
+POLICY = "public-cli-7d-v1"
+RETENTION_SECONDS = 7 * 86400
 KIND = "watt-tested-package-v1"
 LIMIT = 64 * 1024 * 1024
 
@@ -134,9 +135,7 @@ def finish(record, archive):
     require(len(ci.encode(record)) <= 128 * 1024, "oversize run receipt")
     body = bundle(record["archive"], archive, record)
     require(len(body) <= LIMIT, "oversize CI artifact")
-    if record["retention"] != POLICY:
-        print("Package checked locally. Artifact retention is disabled. Promotion is unavailable.")
-        return
+    require(record["retention"] == POLICY, "unexpected artifact visibility or retention")
 
     out = Path("verified")
     out.mkdir()
@@ -145,6 +144,8 @@ def finish(record, archive):
         stream.write(body)
     sha = ci.digest(body)
     package.read(path, sha)
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
+        print(f"\nVerified ZIP for {record['platform']} · {len(body)} bytes · retention 7 days", file=summary)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as result:
         print(f"sha256={sha}", file=result)
         print("retain=true", file=result)

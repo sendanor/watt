@@ -1,6 +1,5 @@
 """Read-only validation of one fast-forward to the exact tested development tag."""
 
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -13,6 +12,7 @@ import tomllib
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_reader
 import check_develop
+from check_develop import instant
 import ci
 import develop
 import tag_package
@@ -25,12 +25,6 @@ MAIN = "refs/heads/main"
 WORKFLOW = ".github/workflows/ci.yml"
 PRODUCER = "tag-test.yml"
 API = f"https://api.github.com/repos/{REPO}/actions"
-
-
-def instant(value):
-    require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", value),
-            "missing UTC timestamp")
-    return datetime.fromisoformat(value).timestamp()
 
 
 def admit(env, event):
@@ -73,30 +67,14 @@ def observe(record):
     return refs
 
 
-def package_index(reader, record, run, bound):
+def package_index(reader, run, bound):
     index = reader.get(f"runs/{run['id']}/artifacts?per_page=100")
-    items = index["artifacts"]
-    require(positive(index["total_count"]) == len(items) == len(bound) == 6, "incomplete artifact set")
-    by_id = {positive(row["id"]): row for row in items}
-    require(len(by_id) == 6 and set(by_id) == {pair[0] for pair in bound.values()}, "unbound artifact IDs")
     result = {}
-    for key, (number, digest) in bound.items():
-        item = by_id[number]
-        origin = item["workflow_run"]
-        require(positive(origin["id"]) == run["id"] and positive(origin["repository_id"]) == REPO_ID
-                and positive(origin["head_repository_id"]) == REPO_ID and origin["head_sha"] == record["source"]
-                and origin["head_branch"] == run["head_branch"], "artifact from another run")
-        name = tag_package.filename(record["version"], run["id"], key)
-        size = positive(item["size_in_bytes"])
-        created, expires = instant(item["created_at"]), instant(item["expires_at"])
-        require(instant(run["created_at"]) <= created <= instant(run["updated_at"])
-                and item["expired"] is False and created <= time.time() < min(created+86400, expires),
-                "expired artifact or invalid creation time")
-        require(item["name"] == name and size <= tag_package.LIMIT
-                and item["url"] == f"{API}/artifacts/{number}"
-                and item["archive_download_url"] == f"{API}/artifacts/{number}/zip"
-                and item["digest"] == "sha256:" + sha(digest), "different uploaded artifact")
-        result[key] = dict(id=number, name=name, size=size, sha256=digest,
+    for key, item in check_develop.uploaded(run, bound, index).items():
+        number, digest = bound[key]
+        require(item["url"] == f"{API}/artifacts/{number}"
+                and item["archive_download_url"] == f"{API}/artifacts/{number}/zip", "different artifact URL")
+        result[key] = dict(id=number, name=item["name"], size=item["size_in_bytes"], sha256=digest,
                            created_at=item["created_at"], expires_at=item["expires_at"])
     return result
 
@@ -125,7 +103,8 @@ def selection(reader, record):
                     actor=run["actor"]["login"], actor_id=run["actor"]["id"], completed_by=run["updated_at"],
                     jobs={j["name"]: j["id"] for j in jobs["jobs"]},
                     rulesets=tag_test.protection(run["actor"]["id"]),
-                    artifacts=package_index(reader, record, run, bound))
+                    artifacts=package_index(reader, run, bound))
+    evidence["total_zip_bytes"] = sum(row["size"] for row in evidence["artifacts"].values())
     return run, evidence
 
 

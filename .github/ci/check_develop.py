@@ -1,15 +1,18 @@
 """Read the public run and compare its event commit to develop at the time of use."""
 
+from datetime import datetime
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import develop as dev
 import tag_test
+import tag_package
 from ci import REPO, REPO_ID, native, require
 
 TEST_STEP = {
@@ -88,23 +91,60 @@ def completed(run_id, run, jobs, *, promotion=False):
                 and job["labels"] == [matrix[job["name"]]] and job["status"] == "completed"
                 and job["conclusion"] == "success" and names.count(TEST_STEP[path]) == 1
                 and all(s["status"] == "completed" for s in steps), "incomplete or different job")
-        skipped = set()
         if tagged:
             upload, = [i for i, name in enumerate(names) if name == UPLOAD]
             bind, = [i for i, name in enumerate(names) if name.startswith("Bind artifact ")]
             require(names.index(TEST_STEP[path]) < upload < bind, "wrong package step order")
-            if not promotion and steps[upload]["conclusion"] == steps[bind]["conclusion"] == "skipped":
-                skipped = {upload, bind}
-            else:
-                match = BIND.fullmatch(names[bind])
-                require(match, "missing immutable artifact binding")
-                key = job["name"].removeprefix("Build and test on ")
-                bound[key] = (int(match[1]), match[2])
-        require(all(i in skipped or s["conclusion"] == "success"
-                    for i, s in enumerate(steps)), "incomplete job steps")
-    require((not bound or len(bound) == len(matrix)) and len({x[0] for x in bound.values()}) == len(bound),
-            "mixed or duplicate artifacts")
+            match = BIND.fullmatch(names[bind])
+            require(match, "missing immutable artifact binding")
+            key = job["name"].removeprefix("Build and test on ")
+            bound[key] = (int(match[1]), match[2])
+        require(all(s["conclusion"] == "success" for s in steps), "incomplete job steps")
+    require((not tagged or len(bound) == len(matrix)) and len({x[0] for x in bound.values()}) == len(bound),
+            "missing or duplicate artifacts")
     return bound
+
+
+def instant(value):
+    require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", value),
+            "missing UTC timestamp")
+    return datetime.fromisoformat(value).timestamp()
+
+
+def uploaded(run, bound, index):
+    """Match the six ZIP sizes to successful bindings before reporting their sum."""
+    items = index["artifacts"]
+    require(type(index["total_count"]) is int and index["total_count"] == len(items) == len(bound) == 6,
+            "incomplete artifact set")
+    start, end = instant(run["created_at"]), instant(run["updated_at"])
+    now = time.time()
+    require(start <= end <= now, "inconsistent run times")
+    by_id = {}
+    for item in items:
+        number = item["id"]
+        require(type(number) is int and number > 0 and number not in by_id, "invalid artifact ID")
+        by_id[number] = item
+    require(set(by_id) == {pair[0] for pair in bound.values()}, "unbound artifact IDs")
+    result = {}
+    for key, (number, digest) in bound.items():
+        item = by_id[number]
+        created, expires = instant(item["created_at"]), instant(item["expires_at"])
+        deadline = min(created + tag_package.RETENTION_SECONDS, expires)
+        require(start <= created <= end and created <= now < deadline,
+                "expired artifact or invalid creation time")
+        origin = item["workflow_run"]
+        require(type(origin["id"]) is int and origin["id"] == run["id"]
+                and type(origin["repository_id"]) is int and origin["repository_id"] == REPO_ID
+                and type(origin["head_repository_id"]) is int and origin["head_repository_id"] == REPO_ID
+                and origin["head_sha"] == run["head_sha"] and origin["head_branch"] == run["head_branch"],
+                "artifact from another run")
+        name = tag_package.filename(run["head_branch"].removeprefix("v"), run["id"], key)
+        size = item["size_in_bytes"]
+        require(item["name"] == name and type(size) is int and 0 < size <= tag_package.LIMIT
+                and item["expired"] is False and digest != "0"*64
+                and item["digest"] == "sha256:" + digest, "different or expired uploaded artifact")
+        result[key] = item
+    return result
 
 
 def check(run_id):
@@ -116,11 +156,14 @@ def check(run_id):
     print(f"Run {run_id}  event commit {source}  tree {run['head_commit']['tree_id']}")
     bound = completed(run_id, run, jobs)
     if tagged:
+        items = uploaded(run, bound, read(f"{run_id}/artifacts?per_page=100"))
+        sizes = {k: item["size_in_bytes"] for k, item in items.items()}
+        for key in sorted(sizes):
+            print(f"{key} ZIP bytes {sizes[key]}")
+        print(f"Total ZIP bytes {sum(sizes.values())}")
         pair = tag_test.live(f"refs/tags/{run['head_branch']}")
         head = pair["develop"]
         require(pair["tag"] == source, "tag moved or is not lightweight")
-        if not bound:
-            print("Tests only. No retained packages for promotion.")
     else:
         head = dev.live_head()
     if head != source:

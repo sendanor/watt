@@ -44,7 +44,7 @@ def public(path):
 class Policy(unittest.TestCase):
     def test_exact_workflow(self):
         doc = yaml.load(FLOW, Loader=fixtures.Unique)
-        self.assertEqual(ci.digest(FLOW), "03b78084cb1edba27817e8c59a9b6b8c478b877ecfa185c3108bc01ab9f3d4d4")
+        self.assertEqual(ci.digest(FLOW), "a1a748b30be181427e8652ef97db5ae3e8e4333e6221f208de2040798c4da205")
         self.assertEqual(doc["on"], {"push": {"tags": ["v0.1.[1-9]", "v0.1.[1-9][0-9]+"]}})
         self.assertEqual(doc["permissions"], {})
         self.assertEqual(list(doc["jobs"]), ["native"])
@@ -131,7 +131,7 @@ class TagFixture(fixtures.NativeFixture):
         self.event.update(ref=REF)
         self.event["repository"]["default_branch"] = "develop"
         Path("event.json").write_text(json.dumps(self.event))
-        os.environ["ARTIFACT_POLICY"] = ""
+        os.environ["ARTIFACT_POLICY"] = "public-cli-7d-v1"
         os.environ.update(GITHUB_REF=REF, GITHUB_REF_NAME="v0.1.1",
                           GITHUB_WORKFLOW_REF=f"{ci.REPO}/{tag.WORKFLOW}@{REF}")
         self.enterContext(patch.object(tag, "public_rules", public))
@@ -211,10 +211,12 @@ class Native(TagFixture):
                 count = dict(linux=231, macos=224, windows=220)[key.split("-")[0]]
                 self.assertEqual(sum(r["passed"] for r in record["suites"].values()), count)
                 self.assertEqual(sum(r["passed"] for r in record["additional"].values()), 12 if key in win.MACHINES else 0)
-                self.assertEqual(record["retention"], "disabled")
+                self.assertEqual(record["retention"], "public-cli-7d-v1")
                 self.assertEqual(record["packed_smoke"], "passed")
-                self.assertFalse(Path("verified").exists())
-                self.assertFalse(Path("outputs").exists())
+                self.assertEqual(len(list(Path("verified").iterdir())), 1)
+                self.assertIn("retain=true", Path("outputs").read_text())
+                Path("verified").rename("verified-" + key)
+                Path("outputs").rename("outputs-" + key)
 
     def test_held_or_stale(self):
         self.select("windows-arm64")
@@ -231,6 +233,9 @@ class Native(TagFixture):
                 self.assertIn('"status": "' + ("STALE" if fault in ("old", "moved") else "HOLD") + '"', text)
 
     def test_reject_before_build(self):
+        for value in ("", "public-cli-1d-v1", "PUBLIC-CLI-7D-V1"):
+            with patch.dict(os.environ, ARTIFACT_POLICY=value), self.assertRaises(ValueError):
+                tag.main()
         for key, bad in dict(GITHUB_REF_TYPE="branch", GITHUB_ACTOR_ID="124", GITHUB_REF_PROTECTED="false",
                              GITHUB_WORKFLOW_REF="other", GITHUB_RUN_ATTEMPT="2", GITHUB_SHA=OTHER,
                              GITHUB_SERVER_URL="https://elsewhere", RUNNER_ENVIRONMENT="self-hosted",
@@ -270,15 +275,38 @@ class Review(unittest.TestCase):
                     name=f"Bind artifact {i} sha256 {SHA}", **status)], labels=[v[0]], **common)
                 for i, (k, v) in enumerate(ci.native.PLATFORMS.items(), 1)]
 
+        run.update(created_at="2027-01-01T10:00:00Z", updated_at="2027-01-01T11:00:00Z")
+        now = review.instant("2027-01-01T11:01:00Z")
+        clock = self.enterContext(patch.object(review.time, "time", return_value=now))
+        items = [dict(id=i, name=f"watt-ci-v0.1.1-42-1-{key}.zip", size_in_bytes=i, expired=False,
+                      created_at="2027-01-01T10:30:00Z", expires_at="2027-01-09T10:30:00Z",
+                      digest="sha256:" + SHA, workflow_run=dict(id=42, repository_id=ci.REPO_ID,
+                      head_repository_id=ci.REPO_ID, head_sha=SHA, head_branch="v0.1.1"))
+                 for i, key in enumerate(ci.native.PLATFORMS, 1)]
+
         def check(data=run, rows=jobs, head=SHA, oid=SHA):
-            with (patch.object(review, "read", side_effect=[data, dict(total_count=len(rows), jobs=rows)]),
+            answers = [data, dict(total_count=len(rows), jobs=rows), dict(total_count=len(items), artifacts=items)]
+            with (patch.object(review, "read", side_effect=answers),
                   patch.object(tag, "live", return_value=dict(develop=head, tag=oid))):
                 review.check("42")
 
-        check()
+        with patch("builtins.print") as messages:
+            check()
+            messages.assert_any_call("Total ZIP bytes 21")
+        for bad in ("2027-01-01T11:00:59Z", "2027-01-01T11:01:00Z", "", None):
+            with patch.dict(items[0], expires_at=bad), self.assertRaises(ValueError):
+                check()
+        clock.return_value = review.instant("2027-01-08T10:30:00Z")
+        with self.assertRaisesRegex(ValueError, "expired"):
+            check()
+        clock.return_value = now
+        for bad in (0, True, 2**30):
+            with patch.dict(items[0], size_in_bytes=bad), self.assertRaises(ValueError):
+                check()
         without = [j | dict(steps=[step] + [s | {"conclusion": "skipped"} for s in j["steps"][1:]])
                    for j in jobs]
-        check(rows=without)
+        with self.assertRaises(ValueError):
+            check(rows=without)
         with self.assertRaises(ValueError):
             check(rows=[without[0], *jobs[1:]])
         with self.assertRaisesRegex(ValueError, "STALE"):

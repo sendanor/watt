@@ -96,7 +96,7 @@ jobs:
       - name: Run native suites and smoke on the tagged develop commit
         id: package
         env:
-          ARTIFACT_POLICY: ${{ vars.WATT_CI_ARTIFACT_POLICY }}
+          ARTIFACT_POLICY: public-cli-7d-v1
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CI_PLATFORM: ${{ matrix.platform }}
           CI_IMAGE: ${{ matrix.image }}
@@ -104,9 +104,7 @@ jobs:
         run: python -IBS source/.github/ci/tag_test.py
       - name: Store only this run's verified ZIP
         id: upload
-        if: >-
-          vars.WATT_CI_ARTIFACT_POLICY == 'public-cli-1d-v1' &&
-          steps.package.outputs.retain == 'true'
+        if: success() && steps.package.outputs.retain == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: verified/watt-ci-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}.zip
@@ -114,12 +112,9 @@ jobs:
           overwrite: false
           include-hidden-files: false
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
       # Promotion reads this exact identity from the successful attempt's job steps.
       - name: Bind artifact ${{ steps.upload.outputs.artifact-id }} sha256 ${{ steps.upload.outputs.artifact-digest }}
-        if: >-
-          vars.WATT_CI_ARTIFACT_POLICY == 'public-cli-1d-v1' &&
-          steps.package.outputs.retain == 'true'
         shell: bash
         env:
           EXPECTED: ${{ steps.package.outputs.sha256 }}
