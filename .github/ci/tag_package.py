@@ -17,20 +17,15 @@ import package_cli as package
 from platform_build import SOURCE, require
 import platform_build as native
 
-WORKFLOW = ".github/workflows/package-tags.yml"
 MAIN = "refs/heads/main"
 REMOTE = "https://github.com/sendanor/watt.git"
 
 
 def admit_tag():
     env = os.environ
-    ref = env["GITHUB_REF"]
-    match = re.fullmatch(r"refs/tags/v(0\.1\.(?:0|[1-9][0-9]*))", ref)
-    require(match and match[1] != "0.1.0", "invalid or reserved tag")
-    job, event = ci.admit(WORKFLOW, ref, "tag")
-    require(env["GITHUB_REF_NAME"] == f"v{match[1]}" and env["GITHUB_REF_PROTECTED"] == "true"
-            and event["created"] is True
-            and event["before"] == "0" * 64, "expected a new protected tag")
+    job, event = ci.admit()
+    ref = job["ref"]
+    require(event["created"] is True and event["before"] == "0" * 64, "expected a new protected tag")
     actor, uid = env["GITHUB_ACTOR"], env["GITHUB_ACTOR_ID"]
     sender = event["sender"]
     require(sender["type"] == "User" and sender["login"] == actor
@@ -40,7 +35,7 @@ def admit_tag():
     source = job["workflow_sha"]
     require(env["CI_APPROVAL"] == f"{ref}@{source}:{uid}:{actor}", "missing exact owner approval")
     data = native.metadata(env["CI_PLATFORM"], source)
-    require(data["version"] == match[1], "tag and Cargo version mismatch")
+    require(ref == "refs/tags/v" + data["version"], "tag and Cargo version mismatch")
     crate = tomllib.loads(package.read(SOURCE / "Cargo.toml").decode("utf-8"))["package"]
     require(crate.get("license") == "MIT" and "license-file" not in crate,
             "expected the reviewed MIT package declaration")
@@ -140,7 +135,7 @@ def main():
     job, data = admit_tag()
     check_refs(job)
     texts = package.licenses(data["version"])
-    with ci.tested_cli(job, WORKFLOW, data) as (work, binary, manifest):
+    with ci.tested_cli(job, data) as (work, binary, manifest):
         name, archive, files = packed_cli(work, binary, manifest["build"], texts)
         receipt = dict(kind="watt-tag-package-v1", **manifest, smoke="passed", archive=name,
                        archive_sha256=ci.digest(archive), members_sha256=files,

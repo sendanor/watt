@@ -1,13 +1,11 @@
-"""Offline checks for the inactive owner-tag packaging workflow."""
+"""Offline checks for the protected owner-tag packaging workflow."""
 
 import gzip
 import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import tarfile
-import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -19,34 +17,13 @@ import tag_package as tag
 import test_ci as fixtures
 
 SOURCE = fixtures.SOURCE
-REF = "refs/tags/v0.1.12"
-TEMPLATE = Path(__file__).with_name("package-tags.yml")
+REF = fixtures.REF
 
 
 class TagPolicy(unittest.TestCase):
-    def test_isolated_template(self):
-        self.assertFalse((fixtures.ROOT / tag.WORKFLOW).exists())
-        template = yaml.load(TEMPLATE.read_text(), Loader=fixtures.Unique)
-        develop = yaml.load(fixtures.FLOW, Loader=fixtures.Unique)["jobs"]["native"]
-        self.assertEqual(template["on"], {"push": {"tags": ["v0.1.[1-9]", "v0.1.[1-9][0-9]+"]}})
-        self.assertEqual(template["permissions"], {})
-        self.assertEqual(list(template["jobs"]), ["native"])
-        job = template["jobs"]["native"]
-        self.assertEqual(set(job), set(develop))
-        for key in ("permissions", "runs-on", "timeout-minutes", "strategy"):
-            self.assertEqual(job[key], develop[key])
-        self.assertEqual(job["env"], dict(develop["env"], CI_APPROVAL="${{ vars.WATT_CI_PACKAGE_APPROVAL }}"))
-        conditions = job["if"].split(" && ")
-        self.assertEqual(conditions[:7], develop["if"].split(" && ")[:7])
-        self.assertIn("github.ref_protected", conditions)
-        self.assertIn("toJSON(github.event.created) == 'true'", conditions)
-        self.assertNotIn("||", job["if"])
-        steps = job["steps"]
-        self.assertEqual(len(steps), 7)
-        self.assertEqual(steps[1:4], develop["steps"][1:4])
-        self.assertEqual(steps[4], dict(develop["steps"][4], id="package",
-                                      name="Test the tagged CLI and verify the package",
-                                      run="python -I -B -X utf8 source/.github/ci/tag_package.py"))
+    def test_upload_policy(self):
+        doc = yaml.load(fixtures.FLOW, Loader=fixtures.Unique)
+        steps = doc["jobs"]["native"]["steps"]
         self.assertEqual(steps[5], {
             "name": "Store only this run's verified ZIP",
             "id": "upload", "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
@@ -54,46 +31,23 @@ class TagPolicy(unittest.TestCase):
                              "${{ github.run_attempt }}-${{ matrix.platform }}.zip",
                      "archive": "false", "overwrite": "false", "include-hidden-files": "false",
                      "if-no-files-found": "error", "retention-days": "1"}})
-        # Re-review the entire inactive workflow, including shell commands,
-        # expressions, dependencies and upload paths, before activation.
-        self.assertEqual(ci.native.digest(TEMPLATE),
-                         "29302450c413296875ccff7a46bfc627aaa2fcdcf4a23e57f397f84276f459d8")
 
 
 class Tagged(fixtures.NativeFixture):
-    def setUp(self):
-        super().setUp()
-        self.version = "0.1.12"
-        self.tagged = True
-        self.lookups = 0
-        self.event.update(ref=REF, before="0" * 64, created=True,
-                          sender={"login": "writer", "id": 123, "type": "User"})
+    def test_no_branch_or_external_events(self):
+        for ref in ("refs/heads/develop", "refs/heads/main", "refs/heads/v0.1.12", "refs/pull/1/merge"):
+            event = dict(self.event, ref=ref)
+            Path("event.json").write_text(json.dumps(event))
+            with patch.dict(os.environ, GITHUB_REF=ref, GITHUB_REF_TYPE="branch",
+                            GITHUB_REF_NAME=ref.split("/")[-1], CI_APPROVAL=f"{ref}@{SOURCE}:123:writer",
+                            GITHUB_WORKFLOW_REF=f"sendanor/watt/{ci.WORKFLOW}@{ref}"), self.assertRaises(ValueError):
+                tag.main()
         Path("event.json").write_text(json.dumps(self.event))
-        os.environ.update(GITHUB_REF=REF, GITHUB_REF_NAME="v0.1.12", GITHUB_REF_TYPE="tag",
-                          GITHUB_REF_PROTECTED="true",
-                          GITHUB_WORKFLOW_REF=f"sendanor/watt/{tag.WORKFLOW}@{REF}",
-                          GITHUB_ACTOR_ID="123", CI_APPROVAL=f"{REF}@{SOURCE}:123:writer",
-                          GITHUB_OUTPUT="outputs")
-        Path("source", tag.WORKFLOW).write_bytes(TEMPLATE.read_bytes())
-        for path in (".github/ci/tag_package.py", "scripts/release/package_cli.py"):
-            Path("source", path).write_bytes((fixtures.ROOT / path).read_bytes())
-        current = tomllib.loads(Path("source/Cargo.toml").read_text())["package"]["version"]
-        for name in ("Cargo.toml", "Cargo.lock"):
-            path = Path("source", name)
-            prior = f'name = "watt"\nversion = "{current}"'.encode()
-            self.assertEqual(path.read_bytes().count(prior), 1)
-            path.write_bytes(path.read_bytes().replace(prior, prior.replace(current.encode(), self.version.encode())))
-
-    def command(self, args, **kwargs):
-        if args[:2] == ("git", "ls-remote"):
-            self.assertEqual(args[2:], ("--refs", "--exit-code", tag.REMOTE, tag.MAIN, REF))
-            self.lookups += 1
-            main = "e" * 64 if self.fault == "main" else SOURCE
-            stale = self.fault == "moved" and self.lookups == 2
-            oid = "a" * 64 if self.fault == "annotated" or stale else SOURCE
-            lines = f"{main}\t{tag.MAIN}\n{oid}\t{REF}\n"
-            return subprocess.CompletedProcess(args, 0, lines, "")
-        return super().command(args, **kwargs)
+        for event in ("pull_request", "workflow_dispatch", "workflow_run", "repository_dispatch"):
+            with patch.dict(os.environ, GITHUB_EVENT_NAME=event), self.assertRaises(ValueError):
+                tag.main()
+        self.assertEqual(self.lookups, 0)
+        self.assertFalse(self.calls)
 
     def test_six_tested_archives(self):
         for key in ci.native.PLATFORMS:
@@ -116,7 +70,7 @@ class Tagged(fixtures.NativeFixture):
                 self.assertEqual(sums, f"{ci.digest(raw)}  receipt.json\n{ci.digest(body)}  {name}\n".encode())
                 receipt = json.loads(raw)
                 self.assertEqual(receipt["kind"], "watt-tag-package-v1")
-                self.assertEqual(receipt["workflow_sha256"], ci.native.digest(TEMPLATE))
+                self.assertEqual(receipt["workflow_sha256"], ci.digest(fixtures.FLOW.encode()))
                 self.assertEqual(receipt["ref"], REF)
                 self.assertEqual(receipt["archive_sha256"], ci.digest(body))
                 self.assertIn(ci.digest(raw), Path(key + ".md").read_text())

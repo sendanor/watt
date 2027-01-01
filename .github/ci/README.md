@@ -1,19 +1,58 @@
-# Native build and test
+# Native checks for owner-approved tags
 
-Open [WATT native build and test](https://github.com/sendanor/watt/actions/workflows/ci.yml)
-and select the push commit. Require six successful native jobs for that same commit
-and attempt. A skipped, cancelled, incomplete or missing job leaves the check open.
+[WATT verified tag packages](https://github.com/sendanor/watt/actions/workflows/ci.yml)
+uses only a tag push filter. No push to develop, main or another branch
+starts this workflow. It has no pull request, dispatch or workflow chaining
+trigger. The separate manual validation and release workflows are unchanged.
 
-[The workflow](../workflows/ci.yml) accepts the first attempt of a regular push
-to `develop` in the public, non-fork `sendanor/watt` repository (ID 1503826702).
-The event, repository, branch, checkout and workflow must agree on the source.
-There is no dispatch, PR, tag or chained trigger. A newer eligible push can cancel
-older work on the same platform. Each job has 90 minutes. A failure on one platform
-leaves the others running.
+**Leave the owner grant unset until all prerequisites below are verified.**
+Without it no native job is eligible. A matching push may still leave a
+skipped workflow record. Never count that as a successful build.
 
-The develop path produces test evidence only. It never makes a distribution
-archive or uploads binaries. [Owner tag packaging](#owner-tag-packaging) is
-a separate, inactive template.
+## Source and owner controls
+
+[The workflow](../workflows/ci.yml) accepts the first push of a **new protected
+lightweight tag** matching `^refs/tags/v0[.]1[.][1-9][0-9]*$` in the public,
+non-fork `sendanor/watt` repository (ID 1503826702). Leave the existing
+`v0.1.0` and the owner's npm bootstrap untouched. Reject leading zeros,
+prereleases, annotated tags, updates, deletions and reruns. The package
+version, lock and tested CLI must match the tag.
+
+GitHub [loads the workflow from the event revision](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows).
+Review the exact workflow and source **outside that revision** before granting
+permission to tag. Require the exact reviewed, protected `main` tip. This
+excludes historical ancestors and commits present only on develop. Check
+the live tag and branch before checkout, before building and before handing
+off the artifact. A moved branch invalidates the run. Never move or reuse
+a tag to recover a failure.
+
+### Owner prerequisites
+
+1. Require independent reviews on `main`, including workflow and dependency
+   changes. Prevent direct or forced pushes and deletion. Confirm runner
+   access and review host compatibility, including any unresolved Windows
+   failures, before granting tag creation rights.
+2. Enforce two **active** [tag rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+   for `v0.1.*` with no exclusions. Restrict creation in the first, allowing
+   only a verified one-person owner team to bypass that restriction.
+   Restrict updates and deletions in the second with **no bypass**, including
+   administrators, owners and apps. Verify effective rules and team membership
+   with admin visibility. The protected-ref flag alone cannot establish either
+   condition. The workflow at a tag cannot protect against its own replacement.
+3. Approve public access, retention, storage costs and license scope as
+   described below. Do not authorize a tag while any prerequisite is unresolved.
+4. Only after review, the owner may grant one exact tuple in the
+   non-secret repository variable `WATT_CI_PACKAGE_APPROVAL` before creating
+   the tag. Its format is
+   `refs/tags/v0.1.<patch>@<64 lowercase hex commit>:<numeric actor ID>:<login>`.
+   Match the creating user, sender, actor and triggering actor. Clear that
+   approval after the attempt. Do not grant the next version until the
+   previous run finishes. Do not change the release workflow's controls.
+
+Each native job has 90 minutes. Its concurrency key includes both the
+tag and the platform. Cancellation is disabled and a failure on one runner
+leaves the others running. Each runner builds from source and tests its own
+executable. No cross-run artifacts or mutable build caches are consumed.
 
 ## Platform checks
 
@@ -26,7 +65,7 @@ a separate, inactive template.
 | `windows-2025` | `x86_64-pc-windows-msvc` | 80 | 13 | 20 | 107 | 220 |
 | `windows-11-arm` | `aarch64-pc-windows-msvc` | 80 | 13 | 20 | 107 | 220 |
 
-[The driver](ci.py) builds `watt` with `cargo build --locked --release --bin watt`.
+[The tag driver](tag_package.py) uses [shared native checks](ci.py) and builds `watt` with `cargo build --locked --release --bin watt`.
 It runs `cargo test --locked --release --no-fail-fast --test NAME` separately for
 `cli`, `ux`, `disk` and `environment`, the four targets of the
 [manual platform check](../workflows/validate-platforms.yml). Each command selects
@@ -50,25 +89,27 @@ Each job preserves fixture line endings and verifies a clean Git SHA-256 checkou
 The [native checks](../../scripts/release/platform_build.py) verify the executable
 header. CI uses the [license verifier](../../scripts/release/package_cli.py)
 to check the lock, MIT text and dependency notices. On success the driver
-exercises the built CLI directly. Smoke checks include the version, typed
+packages the CLI, verifies the archive and exercises the binary read back
+from it. Smoke checks include the version, typed
 build, three named test results, execution returning 42, preservation of a
 prior output on invalid input and denied GC execution.
 
 ## Evidence and boundaries
 
-The step log and job summary contain a `watt-native-test-v1` JSON receipt.
-Older `watt-native-ci-*` receipts cover a different procedure. Check the
+The step log and job summary contain a `watt-tag-package-v1` JSON receipt.
+Earlier branch receipts cover a different procedure. Check the
 repository, commit, workflow path, workflow revision and file digest, run URL
 and attempt, native platform, toolchain, lockfile, suite counts and name
 digests, harness and test output digests, smoke result and binary SHA-256.
 Each harness must appear in the fresh target during its suite. The driver
 checks the tested executables again before reporting success. The receipt
-digest covers the indented sorted JSON with a final LF. Binaries stay on the
-disposable runner. The receipt is unsigned and carries no release authority.
+digest covers the indented sorted JSON with a final LF. Only the verified
+ZIP leaves the runner as an artifact. The receipt is unsigned and carries
+no release authority.
 
 The token starts with no permissions. Only the native job reads repository contents.
 Checkout discards credentials. The workflow references no secrets, publishing
-environments or private sources. Access to write `develop` remains a trust boundary.
+environments or private sources. Control of the tag and reviewed main tip is essential.
 Review changes to the workflow, build scripts and dependencies before they land.
 The separate [release workflow](../workflows/release.yml) has its own owner controls.
 CI cannot approve tags, publication or the owner's first npm 0.1.0 package.
@@ -78,54 +119,7 @@ requirements and all 39 pinned offline speed budgets separate. Hosted runner tim
 provide no benchmark or coverage credit. A release-profile Cargo build only selects
 compiler settings.
 
-## Owner tag packaging
-
-**Inactive.** [The tag template](package-tags.yml) lives outside the workflows
-directory. [Its driver](tag_package.py) shares the matrix, locked build, test
-inventory and identity checks with develop. No tag currently starts it. Each
-native job would build its own binary from the tag and run all four test suites.
-It would then assemble one CLI archive and smoke-test its extracted binary.
-No download from another workflow is involved.
-
-### Source policy
-
-Use only the first push of a **new lightweight tag** matching
-`^refs/tags/v0[.]1[.][1-9][0-9]*$` in the same public repository.
-Leave the existing `v0.1.0` and the owner's npm bootstrap untouched. Reject
-leading zeros, prereleases, annotated tags, updates, deletions and reruns.
-Require the checked-out package version, lock and tested CLI to match.
-
-Require the exact reviewed, protected `main` tip. This excludes historical
-ancestors with obsolete workflows and commits present only on develop. Check
-the live tag and branch before checkout, before building and before handing
-off the artifact. A moved branch invalidates the run. Never move or reuse
-a tag to recover a failure.
-
-### Owner prerequisites
-
-1. Require independent reviews on `main`, including workflow and dependency
-   changes. Prevent direct or forced pushes and deletion. Confirm all six
-   native checks on the intended source. Review the workflow at that commit
-   before granting any tag creation rights.
-2. Enforce two **active** [tag rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
-   for `v0.1.*` with no exclusions. Restrict creation in the first, allowing
-   only a verified one-person owner team to bypass that restriction.
-   Restrict updates and deletions in the second with **no bypass**, including
-   administrators, owners and apps. Verify effective rules and team membership
-   with admin visibility. The protected-ref flag alone cannot establish either
-   condition. The workflow at a tag cannot protect against its own replacement.
-3. Approve public access, retention, storage costs and license scope as
-   described below. Keep packaging disabled if any prerequisite is unresolved.
-   Activation requires a separate reviewed change placing the template at
-   `.github/workflows/package-tags.yml` and updating the inactive-path test.
-4. Only after activation, the owner would grant one exact tuple in the
-   non-secret repository variable `WATT_CI_PACKAGE_APPROVAL` before creating
-   the tag. Its format is
-   `refs/tags/v0.1.<patch>@<64 lowercase hex commit>:<numeric actor ID>:<login>`.
-   Match the creating user, sender, actor and triggering actor. Clear that
-   approval after the attempt. Do not change the release workflow's controls.
-
-### Contents and visibility
+## Contents and visibility
 
 The single ZIP per platform, tag, run and attempt contains the native
 `.tar.gz`, `receipt.json` and `SHA256SUMS` over the first two files. The archive
@@ -157,7 +151,7 @@ With Python 3.11 or later, PyYAML and actionlint available, run from the project
 
 ```sh
 python3 -B -m unittest discover -s .github/ci -p 'test_*.py' -v
-actionlint .github/workflows/ci.yml .github/ci/package-tags.yml
+actionlint .github/workflows/ci.yml
 ```
 
 The tests use synthetic executable headers and mock every external command.

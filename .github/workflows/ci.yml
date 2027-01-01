@@ -1,14 +1,14 @@
-name: WATT native build and test
+name: WATT verified tag packages
 
 on:
   push:
-    branches: [develop]
+    tags: ['v0.1.[1-9]', 'v0.1.[1-9][0-9]+']
 
 permissions: {}
 
 jobs:
   native:
-    name: Build and test on ${{ matrix.platform }}
+    name: Build, test and package on ${{ matrix.platform }}
     if: >-
       github.server_url == 'https://github.com' &&
       github.repository == 'sendanor/watt' && github.repository_id == '1503826702' &&
@@ -16,15 +16,19 @@ jobs:
       github.event.repository.visibility == 'public' &&
       toJSON(github.event.repository.private) == 'false' &&
       toJSON(github.event.repository.fork) == 'false' &&
-      github.event_name == 'push' && github.ref_type == 'branch' &&
-      github.ref == 'refs/heads/develop' && github.event.ref == github.ref &&
+      github.event_name == 'push' && github.ref_type == 'tag' && toJSON(github.ref_protected) == 'true' &&
+      github.event.ref == github.ref && toJSON(github.event.created) == 'true' &&
+      github.event.before == '0000000000000000000000000000000000000000000000000000000000000000' &&
       toJSON(github.event.deleted) == 'false' && toJSON(github.event.forced) == 'false' &&
       github.event.after == github.sha && github.workflow_sha == github.sha &&
-      github.workflow_ref == 'sendanor/watt/.github/workflows/ci.yml@refs/heads/develop' &&
-      github.actor == github.triggering_actor && github.run_attempt == '1'
+      github.workflow_ref == format('sendanor/watt/.github/workflows/ci.yml@{0}', github.ref) &&
+      github.actor == github.triggering_actor && github.run_attempt == '1' &&
+      github.event.sender.type == 'User' && github.event.sender.login == github.actor &&
+      format('{0}', github.event.sender.id) == github.actor_id &&
+      vars.WATT_CI_PACKAGE_APPROVAL == format('{0}@{1}:{2}:{3}', github.ref, github.sha, github.actor_id, github.actor)
     concurrency:
-      group: watt-native-ci-develop-${{ matrix.platform }}
-      cancel-in-progress: true
+      group: watt-tag-package-${{ github.ref_name }}-${{ matrix.platform }}
+      cancel-in-progress: false
     permissions:
       contents: read
     strategy:
@@ -41,13 +45,27 @@ jobs:
     timeout-minutes: 90
     env:
       GIT_TERMINAL_PROMPT: '0'
+      CI_APPROVAL: ${{ vars.WATT_CI_PACKAGE_APPROVAL }}
     steps:
-      - name: Require a hosted runner and preserve fixture bytes
+      - name: Check the owner grant and live refs before checkout
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          [[ "$GITHUB_REF" =~ ^refs/tags/v0[.]1[.][1-9][0-9]*$ ]]
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          test "$GITHUB_REF_TYPE" = tag
+          test "$GITHUB_REF_PROTECTED" = true
+          test "$GITHUB_WORKFLOW_REF" = "sendanor/watt/.github/workflows/ci.yml@$GITHUB_REF"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_ACTOR_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$CI_APPROVAL" = "$GITHUB_REF@$GITHUB_SHA:$GITHUB_ACTOR_ID:$GITHUB_ACTOR"
+          for ref in refs/heads/main "$GITHUB_REF"; do
+            current=$(git ls-remote --refs --exit-code https://github.com/sendanor/watt.git "$ref")
+            test "$current" = "$GITHUB_SHA"$'\t'"$ref"
+          done
           git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,10 +81,34 @@ jobs:
           node-version: '24.24.0'
           architecture: ${{ matrix.arch }}
           package-manager-cache: false
-      - name: Build the native CLI, run all four suites and smoke-test the binary
+      - name: Test the tagged CLI and verify the package
+        id: package
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CI_PLATFORM: ${{ matrix.platform }}
           CI_IMAGE: ${{ matrix.image }}
           CI_MATRIX_SIZE: ${{ strategy.job-total }}
-        run: python -I -B -X utf8 source/.github/ci/ci.py
+        run: python -I -B -X utf8 source/.github/ci/tag_package.py
+      - name: Store only this run's verified ZIP
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: verified/watt-ci-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}.zip
+          archive: false
+          overwrite: false
+          include-hidden-files: false
+          if-no-files-found: error
+          retention-days: 1
+      - name: Bind the GitHub artifact ID and digest to the verified ZIP
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.package.outputs.sha256 }}
+          ACTUAL: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$ACTUAL" = "$EXPECTED"
+          test "$ARTIFACT_URL" = "https://github.com/sendanor/watt/actions/runs/$GITHUB_RUN_ID/artifacts/$ARTIFACT_ID"
+          printf 'Verified [artifact %s](%s) SHA-256 `%s`\n' "$ARTIFACT_ID" "$ARTIFACT_URL" "$ACTUAL" >> "$GITHUB_STEP_SUMMARY"

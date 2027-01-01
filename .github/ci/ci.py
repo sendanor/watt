@@ -1,4 +1,4 @@
-"""Build and test the native CLI without creating a distribution."""
+"""Shared native build and test support for the owner-tag workflow."""
 
 from contextlib import contextmanager
 import hashlib
@@ -12,13 +12,11 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/release"))
-from package_cli import licenses
 import platform_build as native
 from platform_build import SOURCE, require
 
 REPO = "sendanor/watt"
 REPO_ID = 1503826702
-REF = "refs/heads/develop"
 WORKFLOW = ".github/workflows/ci.yml"
 PYTHON = "3.14.11"
 NODE = "24.24.0"
@@ -46,15 +44,18 @@ INVENTORY = {
 }
 
 
-def admit(workflow=WORKFLOW, ref=REF, ref_type="branch"):
+def admit():
     env = os.environ
+    ref = env["GITHUB_REF"]
+    require(re.fullmatch(r"refs/tags/v0\.1\.[1-9][0-9]*", ref), "invalid or reserved tag")
     source = env["GITHUB_SHA"]
     require(re.fullmatch("[0-9a-f]{64}", source) and source != "0" * 64, "expected a full SHA-256 commit")
     expected = dict(GITHUB_ACTIONS="true", GITHUB_RUN_ATTEMPT="1",
                     GITHUB_SERVER_URL="https://github.com", GITHUB_EVENT_NAME="push",
                     GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID=str(REPO_ID),
-                    GITHUB_REF=ref, GITHUB_REF_TYPE=ref_type, GITHUB_WORKFLOW_SHA=source,
-                    GITHUB_WORKFLOW_REF=f"{REPO}/{workflow}@{ref}", CI_MATRIX_SIZE="6")
+                    GITHUB_REF_NAME=ref.removeprefix("refs/tags/"), GITHUB_REF_TYPE="tag",
+                    GITHUB_REF_PROTECTED="true", GITHUB_WORKFLOW_SHA=source,
+                    GITHUB_WORKFLOW_REF=f"{REPO}/{WORKFLOW}@{ref}", CI_MATRIX_SIZE="6")
     require(all(env.get(k) == v for k, v in expected.items()), "unexpected CI context")
     require(env["GITHUB_ACTOR"] and env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"],
             "unexpected rerun actor")
@@ -174,7 +175,7 @@ def test_suites(cargo, flags, key, deps):
 
 
 @contextmanager
-def tested_cli(job, workflow, data):
+def tested_cli(job, data):
     """Keep the original CLI and fresh harnesses alive until all checks finish."""
     commit = job["workflow_sha"]
     check_source(commit)
@@ -205,7 +206,7 @@ def tested_cli(job, workflow, data):
         manifest = dict(**job, build=build, tests=cases, node=node,
                         rustc=rustc, profile="release", locked=True,
                         toolchain_sha256=native.digest(SOURCE / "rust-toolchain.toml"),
-                        workflow_sha256=native.digest(SOURCE / workflow),
+                        workflow_sha256=native.digest(SOURCE / WORKFLOW),
                         driver_sha256=native.digest(SOURCE / ".github/ci/ci.py"),
                         platform_build_sha256=native.digest(SOURCE / "scripts/release/platform_build.py"))
         yield work, compiled, manifest
@@ -225,17 +226,5 @@ def report(manifest):
                       f"```json\n{encoded.decode()}```\n")
 
 
-def main():
-    job, _ = admit()
-    data = native.metadata(os.environ["CI_PLATFORM"], job["workflow_sha"])
-    # Preserve the lock and notices check independently of distribution.
-    licenses(data["version"])
-    with tested_cli(job, WORKFLOW, data) as (work, binary, manifest):
-        smoke = work / "smoke"
-        smoke.mkdir()
-        native.smoke(binary.resolve(), data["version"], smoke)
-    report(dict(kind="watt-native-test-v1", **manifest, smoke="passed"))
-
-
 if __name__ == "__main__":
-    main()
+    raise SystemExit("Use the protected tag workflow entry point")
