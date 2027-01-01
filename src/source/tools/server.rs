@@ -64,7 +64,26 @@ fn local_path(name: &str) -> Result<PathBuf> {
             bytes.push(byte);
         }
     }
-    Ok(String::from_utf8(bytes)?.into())
+    let decoded = String::from_utf8(bytes)?;
+    // Escapes must not introduce a second authority or a device/UNC path.
+    ensure!(
+        !decoded.starts_with("//") && !decoded.contains(['\\', '\0']),
+        "expected local file URI"
+    );
+    #[cfg(windows)]
+    let decoded = drive_path(&decoded).context("expected local drive file URI")?;
+    Ok(decoded.into())
+}
+
+// file:///C:/project/file maps to C:/project/file. Never accept drive-relative
+// names, additional drive prefixes or alternate data streams.
+#[cfg(any(windows, test))]
+fn drive_path(decoded: &str) -> Option<&str> {
+    let path = decoded.strip_prefix('/')?;
+    let [drive, b':', b'/', ..] = path.as_bytes() else {
+        return None;
+    };
+    (drive.is_ascii_alphabetic() && !path[2..].contains(':')).then_some(path)
 }
 
 fn stays_inside(relative: &Path) -> bool {
@@ -86,25 +105,42 @@ fn workspace_depth_counts_directories_only() {
     assert!(!stays_inside(Path::new("./../main.watt")));
     assert!(!stays_inside(Path::new("src/../../src/main.watt")));
     assert!(!stays_inside(Path::new("/main.watt")));
-}
-
-// A file URI is only a lookup hint. Reject paths that leave the workspace
-// lexically before probing for a saved file, then check the resolved root.
-fn workspace_file(path: &Path) -> Result<Option<PathBuf>> {
-    let root = std::env::current_dir()?;
-    let Ok(relative) = path.strip_prefix(&root) else {
-        return Ok(None);
-    };
-    if !stays_inside(relative) {
-        return Ok(None);
+    assert_eq!(drive_path("/C:/a b/main.watt"), Some("C:/a b/main.watt"));
+    for path in ["C:/a", "/C:a", "//server/a", "/1:/a", "/C:/a:b", "/C:/D:/a"] {
+        assert_eq!(drive_path(path), None, "{path}");
     }
-    Ok(path
-        .canonicalize()
-        .ok()
-        .filter(|resolved| resolved.starts_with(&root) && resolved.is_file()))
+    for name in [
+        "peer/share",
+        "//peer/share",
+        "/%2fpeer/share",
+        "/%5C%5Cpeer/share",
+        "/%00",
+    ] {
+        assert!(local_path(name).is_err(), "{name}");
+    }
 }
 
-fn dependency_buffers(documents: &Documents) -> Result<BTreeMap<PathBuf, &str>> {
+// Windows canonicalization adds a verbatim prefix. Strip it only from the
+// trusted root for lexical comparison with a drive URI, never from user input.
+fn workspace_relative<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    #[cfg(windows)]
+    let root = {
+        let host = root.to_str()?;
+        Path::new(host.strip_prefix(r"\\?\").unwrap_or(host))
+    };
+    let relative = path.strip_prefix(root).ok()?;
+    stays_inside(relative).then_some(relative)
+}
+
+// Check containment before probing for a saved file and after resolving links.
+fn workspace_file(path: &Path, root: &Path) -> Option<PathBuf> {
+    workspace_relative(path, root)?;
+    path.canonicalize()
+        .ok()
+        .filter(|resolved| resolved.starts_with(root) && resolved.is_file())
+}
+
+fn dependency_buffers<'a>(documents: &'a Documents, root: &Path) -> BTreeMap<PathBuf, &'a str> {
     let mut buffers = BTreeMap::new();
     let mut aliases = BTreeMap::new();
     for (uri, (_, text)) in documents {
@@ -115,14 +151,16 @@ fn dependency_buffers(documents: &Documents) -> Result<BTreeMap<PathBuf, &str>> 
             continue;
         };
         if path.components().any(|part| part == Component::ParentDir) {
-            if let Some(resolved) = workspace_file(&path)? {
+            if let Some(resolved) = workspace_file(&path, root) {
                 aliases
                     .entry(resolved)
                     .and_modify(|text| *text = None)
                     .or_insert(Some(text.as_str()));
             }
-        } else {
-            buffers.insert(path, text.as_str());
+        } else if let Some(relative) = workspace_relative(&path, root) {
+            // Use the canonical root spelling of the linker's lookup key
+            // without opening unrelated documents or following their links.
+            buffers.insert(root.join(relative), text.as_str());
         }
     }
 
@@ -133,7 +171,7 @@ fn dependency_buffers(documents: &Documents) -> Result<BTreeMap<PathBuf, &str>> 
             buffers.entry(path).or_insert(text);
         }
     }
-    Ok(buffers)
+    buffers
 }
 
 // Stdio sessions never follow arbitrary file URIs. An existing file under
@@ -143,8 +181,10 @@ fn check(uri: &str, input: Input<'_>, documents: &Documents) -> Result<()> {
         return Ok(());
     }
     if let Some(name) = uri.strip_prefix("file://") {
-        if let Some(path) = workspace_file(&local_path(name)?)? {
-            let buffers = dependency_buffers(documents)?;
+        let path = local_path(name)?;
+        let root = std::env::current_dir()?.canonicalize()?;
+        if let Some(path) = workspace_file(&path, &root) {
+            let buffers = dependency_buffers(documents, &root);
             compiler::editor_snapshot(&path, Path::new("."), Some(input), Some(&buffers)).map_err(
                 |error| {
                     if let Some(detail) = error.downcast_ref::<compiler::EditorImport>() {

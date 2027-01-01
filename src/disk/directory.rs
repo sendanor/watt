@@ -63,10 +63,33 @@ fn lock(root: &Path) -> Result<File> {
     directory(root)?;
     let path = root.join(".watt-disk");
     regular(&path)?;
-    let file = File::open(&path)?;
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Other readers can still contend for the lock. Deny writes and
+        // replacement of the marker while its handle is open.
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    let file = options.open(&path)?;
     file.try_lock().context("directory disk busy")?;
+    let current = path.symlink_metadata()?;
+    regular_metadata(&path, &current)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = file.metadata()?;
+        ensure!(
+            (held.dev(), held.ino()) == (current.dev(), current.ino()),
+            "directory disk marker changed"
+        );
+    }
+    // Windows enforces the byte-range lock even against another handle
+    // opened by this process. Validate using the handle that owns the lock.
     ensure!(
-        read_limited(&path, MARKER.len())? == MARKER,
+        super::read_open_limited(&file, MARKER.len())? == MARKER,
         "unknown directory disk format"
     );
     Ok(file)

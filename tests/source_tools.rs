@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/file_uri.rs"]
+mod file_uri;
 use common::Project;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -1785,7 +1787,7 @@ fn typed_import_diagnostics_track_the_entry_edge() {
             json!({"start": start, "end": start+1, "line": line, "column": column}),
             "{name}"
         );
-        let uri = format!("file://{}", p.0.join(name).display());
+        let uri = format!("file://{}/{name}", file_uri::root(&p.0));
         let replies = lsp(
             &p,
             vec![json!({
@@ -1886,7 +1888,7 @@ fn import_path_errors_use_the_source_document_instead_of_the_token() {
         .as_str()
         .unwrap()
         .contains("3:14: invalid import-source path"));
-    let uri = format!("file://{}", p.0.join("entry.watt").display());
+    let uri = format!("file://{}/entry.watt", file_uri::root(&p.0));
     let replies = lsp(
         &p,
         vec![
@@ -1935,7 +1937,7 @@ fn unsupported_source_import_points_to_its_declaration() {
         .contains("3:14: import-source supports only functions"));
     assert_eq!(issue["span"], span);
 
-    let uri = format!("file://{}", p.0.join("entry.watt").display());
+    let uri = format!("file://{}/entry.watt", file_uri::root(&p.0));
     let replies = lsp(
         &p,
         vec![
@@ -1983,7 +1985,7 @@ fn editor_imports_keep_host_paths_out_of_diagnostics() {
     other.put("outside.watt", MAIN);
     #[cfg(unix)]
     std::os::unix::fs::symlink(other.0.join("outside.watt"), p.0.join("link.watt")).unwrap();
-    let uri = format!("file://{}", p.0.join("main.watt").display());
+    let uri = format!("file://{}/main.watt", file_uri::root(&p.0));
     for (name, reason) in [
         ("./folder.watt", "source unavailable: folder.watt"),
         ("./lib.watt", "missing function export"),
@@ -2096,7 +2098,7 @@ fn editor_uses_unsaved_text_and_utf16_locations() {
     let p = Project::new("editor");
     p.put("a.watt", MAIN);
     let rev = parse(&p.cli(&["query", "a.watt"], 0))["revision"].clone();
-    let uri = format!("file://{}", p.0.join("a.watt").display());
+    let uri = format!("file://{}/a.watt", file_uri::root(&p.0));
     let doc = json!({"uri":uri});
     let bad = DOC.replace("@param cents", "@param {🎵} wrong");
     let edit = request(&rev, "main/code/const/1", "2", "3");
@@ -2192,7 +2194,7 @@ fn checking_an_editor_tree_uses_the_current_expansion_and_original_offsets() {
     let at = bad.find("(test ").unwrap();
     for uri in [
         "untitled:entry".to_owned(),
-        format!("file://{}", p.0.join("entry.watt").display()),
+        format!("file://{}/entry.watt", file_uri::root(&p.0)),
     ] {
         let query =
             |id| json!({"method":"watt/query","id":id,"params":{"textDocument":{"uri":uri}}});
@@ -2507,7 +2509,7 @@ fn incomplete_buffers_do_not_break_later_requests() {
         let d = parse(&p.cli(&["query", "invalid.watt"], 0));
         assert_eq!(d["diagnostics"][0]["code"], "INVALID_SOURCE", "{d}");
     }
-    let uri = format!("file://{}", p.0.join("new.watt").display());
+    let uri = format!("file://{}/new.watt", file_uri::root(&p.0));
     let open=json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"text":MAIN,"version":1}}}).to_string();
     let result = session(
         &p,
@@ -2664,7 +2666,7 @@ fn lsp_uses_open_typed_dependencies_until_close() {
     p.put("src/link.watt", entry);
     p.put("src/interfaces.watt", "(module)");
     p.put("src/sub/marker", "");
-    let root = format!("file://{}/src", p.0.canonicalize().unwrap().display());
+    let root = format!("file://{}/src", file_uri::root(&p.0));
     let main = format!("{root}/link.watt");
     let dependency = format!("{root}/interf%61ces.watt");
     let parent = format!("{root}/sub/../interfaces.watt");
@@ -2724,7 +2726,7 @@ fn lsp_uses_open_typed_dependencies_until_close() {
 
 #[test]
 fn editor_file_uris_keep_outside_buffers_isolated() {
-    let p = Project::new("editor-uri-workspace");
+    let p = Project::new("editor-uri workspace #%");
     let outside = Project::new("editor-uri-outside");
     let draft = "(module)";
     let entry = r#"(module (import-source "leaf.watt" "value" (func $value (result i32)))
@@ -2740,28 +2742,37 @@ fn editor_file_uris_keep_outside_buffers_isolated() {
     let open = |uri: String, text: &str| json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":text}}});
     let mut messages = vec![
         json!({"method":"initialize","id":0}),
-        open(format!("file://{}/saved.watt", peer.display()), draft),
-        open(format!("file://{}/missing.watt", peer.display()), draft),
+        open(
+            format!("file://{}/saved.watt", file_uri::root(&peer)),
+            draft,
+        ),
+        open(
+            format!("file://{}/missing.watt", file_uri::root(&peer)),
+            draft,
+        ),
         open(
             format!(
                 "file://localhost{}/../{}/saved.watt",
-                root.display(),
+                file_uri::root(&root),
                 peer.file_name().unwrap().to_string_lossy()
             ),
             draft,
         ),
         open(
-            format!("file://{}/sub/../saved.watt", root.display()),
+            format!("file://{}/sub/../saved.watt", file_uri::root(&root)),
             entry,
         ),
     ];
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(peer.join("saved.watt"), root.join("alias.watt")).unwrap();
-        messages.push(open(format!("file://{}/alias.watt", root.display()), draft));
+        messages.push(open(
+            format!("file://{}/alias.watt", file_uri::root(&root)),
+            draft,
+        ));
     }
     messages.push(open(
-        format!("file://localhost{}/saved.watt", peer.display()),
+        format!("file://localhost{}/saved.watt", file_uri::root(&peer)),
         entry,
     ));
     messages.push(json!({"method":"shutdown","id":1}));
@@ -2779,6 +2790,18 @@ fn editor_file_uris_keep_outside_buffers_isolated() {
         .contains("source imports require a workspace"));
     assert_eq!(outside.read("saved.watt"), entry.as_bytes());
     assert_eq!(p.read("saved.watt"), entry.as_bytes());
+    // Neither raw nor escaped network paths grant the editor a workspace.
+    for uri in [
+        "file://other/saved.watt",
+        "file:////other/saved.watt",
+        "file:///%2Fother/saved.watt",
+        "file:///%5C%5Cother/saved.watt",
+    ] {
+        let replies = lsp(&p, vec![open(uri.to_owned(), entry)]);
+        let issue = &replies[0]["params"]["diagnostics"][0];
+        assert_eq!(issue["code"], "INVALID_SOURCE", "{uri}");
+        assert_eq!(issue["message"], "expected local file URI", "{uri}");
+    }
 }
 
 #[test]
@@ -2789,7 +2812,10 @@ fn editor_resolves_calls_and_local_uris_and_obeys_shutdown() {
         "a b/lib/math.watt",
         include_str!("../examples/link/lib/math.watt"),
     );
-    let uri = format!("file://localhost{}/a%20b/src/main.watt", p.0.display());
+    let uri = format!(
+        "file://localhost{}/a%20b/src/main.watt",
+        file_uri::root(&p.0)
+    );
     let text = "(module (func $a) (func $b (call $a) call 0x0))";
     let at = |token: &str| json!({"line":0,"character":text.rfind(token).unwrap()});
     let open = |uri: &str, text: &str| json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"text":text}}});
@@ -4636,7 +4662,7 @@ fn editor_only_links_file_uris_that_stay_in_the_workspace() {
         ("sub/..".to_string(), true),
         (format!("%2e%2e/{name}"), false),
     ] {
-        let uri = format!("file://{}/{middle}/entry.watt", root.display());
+        let uri = format!("file://{}/{middle}/entry.watt", file_uri::root(&root));
         let reply = lsp(
             &p,
             vec![json!({"method":"textDocument/didOpen","params":{

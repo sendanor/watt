@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/file_uri.rs"]
+mod file_uri;
 use common::Project;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -2528,6 +2530,23 @@ fn scoped_index_matches_the_reference_and_never_partially_publishes() {
     ];
     let text = shell(&p, &args, 0);
     assert_eq!(text, p.cli(&args, 0));
+    // A caller cannot supply adapter code, Node options or a project script.
+    // The real offline adapter must still reject traversal with its own status.
+    p.put("agent.cjs", "process.exit(91)");
+    p.put("ai.cjs", "process.exit(92)");
+    let denied = Command::new(env!("CARGO_BIN_EXE_watt"))
+        .current_dir(&p.0)
+        .env("NODE_OPTIONS", "--invalid-option")
+        .env("WATT_INTERNAL_AGENT", "process.exit(93)")
+        .env("WATT_INTERNAL_AI", "process.exit(94)")
+        .args(["index", "--root", "pkg", "../checks.watt"])
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(2), "{denied:?}");
+    assert!(denied.stdout.is_empty());
+    assert!(String::from_utf8(denied.stderr)
+        .unwrap()
+        .contains("WRITE_DENIED"));
     assert_eq!(
         shell(
             &p,
@@ -5737,7 +5756,7 @@ fn shared_lsp_session_is_ephemeral() {
     assert_eq!(wire, out.iter().map(frame).collect::<String>());
     // Give the native linker real workspace paths rather than unrelated
     // file:///home URIs. Reframe after rewriting to preserve byte lengths.
-    let prefix = format!("file://{}/", p.0.canonicalize().unwrap().display());
+    let prefix = format!("file://{}/", file_uri::root(&p.0));
     let mut native_input = String::new();
     for mut request in requests.clone() {
         if let Some(doc) = request.pointer_mut("/params/textDocument") {

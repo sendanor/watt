@@ -185,6 +185,45 @@ impl RequestedWasmProfile {
     }
 }
 
+// The embedded adapter exceeds CreateProcessW's entire command line budget.
+// Pass its two fixed pieces in the child's Unicode environment. Keep stdin,
+// argv and exit handling unchanged, and never load JS from the workspace.
+fn agent_command() -> std::process::Command {
+    use sha2::{Digest, Sha256};
+
+    const AI: &str = concat!(
+        "const bundledAI = (() => { const module = {};\n",
+        include_str!("../scripts/ai.cjs"),
+        "\nreturn module.exports; })();\n",
+    );
+    const AGENT: &str = concat!(
+        include_str!("../scripts/agent.cjs"),
+        "\nmain(process.argv.slice(1)).then(code=>{process.exitCode=code;});",
+    );
+    // UTF-8 byte length bounds UTF-16 units. Leave room for the variable names.
+    const _: () = assert!(AI.len() < 32_000 && AGENT.len() < 32_000);
+    let digest = Sha256::new()
+        .chain_update(AI)
+        .chain_update(AGENT)
+        .finalize();
+    // Only the digest comes from the executable's command line. Verify the
+    // exact embedded source and remove both values before running any adapter.
+    let loader = format!(
+        r#"const code = process.env.WATT_INTERNAL_AI + process.env.WATT_INTERNAL_AGENT;
+delete process.env.WATT_INTERNAL_AI;
+delete process.env.WATT_INTERNAL_AGENT;
+if (require('node:crypto').createHash('sha256').update(code).digest('hex') !== '{digest:x}')
+    throw new Error('Invalid bundled agent');
+Function('require', 'module', code)(require, module);"#
+    );
+    let mut node = std::process::Command::new("node");
+    node.env_remove("NODE_OPTIONS")
+        .env("WATT_INTERNAL_AI", AI)
+        .env("WATT_INTERNAL_AGENT", AGENT)
+        .args(["-e", &loader, "--"]);
+    node
+}
+
 // Dispatch the internal generation gate before ordinary CLI option parsing.
 fn cli(args: Vec<String>) -> Result<u8> {
     #[cfg(target_os = "linux")]
@@ -223,17 +262,7 @@ fn cli(args: Vec<String>) -> Result<u8> {
     {
         // Bundle the trusted adapter. Never resolve a script from the project.
         // Ordinary builds and guest programs never start this optional host.
-        let status = std::process::Command::new("node")
-            .env_remove("NODE_OPTIONS")
-            .arg("-e")
-            .arg(concat!(
-                "const bundledAI = (() => { const module = {};\n",
-                include_str!("../scripts/ai.cjs"),
-                "\nreturn module.exports; })();\n",
-                include_str!("../scripts/agent.cjs"),
-                "\nmain(process.argv.slice(1)).then(code=>{process.exitCode=code;});"
-            ))
-            .arg("--")
+        let status = agent_command()
             .arg(env::current_exe()?)
             .arg(command)
             .args(args)
