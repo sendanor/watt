@@ -62,8 +62,8 @@ def admit(env, event):
 def observe(record):
     source = record["source"]
     refs = tag_test.live(record["ref"], main=True)
-    require(refs["main"] == refs["develop"] == refs["tag"] == source,
-            "STALE: live main, develop and lightweight tag must match the event")
+    require(refs["main"] == refs["tag"] == source,
+            "STALE: live main and lightweight tag must match the event")
     return refs
 
 

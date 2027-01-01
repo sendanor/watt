@@ -52,7 +52,7 @@ jobs:
     env:
       GIT_TERMINAL_PROMPT: '0'
     steps:
-      - name: Verify the protected lightweight tag and develop before checkout
+      - name: Verify the protected lightweight tag before checkout
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
@@ -70,11 +70,9 @@ jobs:
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
           [[ "$GITHUB_ACTOR_ID" =~ ^[1-9][0-9]*$ ]]
           # --refs returns the tag object itself. Do not peel or follow another commit.
-          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/develop "$GITHUB_REF")
-          branch="$GITHUB_SHA"$'\trefs/heads/develop'
-          tag="$GITHUB_SHA"$'\t'"$GITHUB_REF"
-          if [[ "$head" != "$branch"$'\n'"$tag" && "$head" != "$tag"$'\n'"$branch" ]]; then
-            echo "::error::STALE or invalid tag. Event $GITHUB_SHA must match the lightweight tag and live develop."
+          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git "$GITHUB_REF")
+          if [[ "$head" != "$GITHUB_SHA"$'\t'"$GITHUB_REF" ]]; then
+            echo "::error::The lightweight tag must point directly to the event commit."
             exit 1
           fi
           git config --global core.autocrlf false
@@ -83,6 +81,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: source
+          # Check ancestry against this fetch's develop snapshot. Build only the event SHA.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -128,10 +128,8 @@ jobs:
           test "$ARTIFACT_URL" = "https://github.com/sendanor/watt/actions/runs/$GITHUB_RUN_ID/artifacts/$ARTIFACT_ID"
           printf 'Verified [artifact %s](%s) SHA-256 `%s`\n' "$ARTIFACT_ID" "$ARTIFACT_URL" "$ACTUAL" >> "$GITHUB_STEP_SUMMARY"
 
-          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/develop "$GITHUB_REF")
-          branch="$GITHUB_SHA"$'\trefs/heads/develop'
-          tag="$GITHUB_SHA"$'\t'"$GITHUB_REF"
-          if [[ "$head" != "$branch"$'\n'"$tag" && "$head" != "$tag"$'\n'"$branch" ]]; then
-            echo "::error::STALE or moved tag after artifact upload at $GITHUB_SHA"
+          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git "$GITHUB_REF")
+          if [[ "$head" != "$GITHUB_SHA"$'\t'"$GITHUB_REF" ]]; then
+            echo "::error::Missing or moved tag after artifact upload at $GITHUB_SHA"
             exit 1
           fi

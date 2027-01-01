@@ -1,4 +1,4 @@
-"""Read the public run and compare its event commit to develop at the time of use."""
+"""Check a run against its immutable tag or, for manual diagnostics, live develop."""
 
 from datetime import datetime
 import json
@@ -161,11 +161,11 @@ def check(run_id):
         for key in sorted(sizes):
             print(f"{key} ZIP bytes {sizes[key]}")
         print(f"Total ZIP bytes {sum(sizes.values())}")
-        pair = tag_test.live(f"refs/tags/{run['head_branch']}")
-        head = pair["develop"]
-        require(pair["tag"] == source, "tag moved or is not lightweight")
-    else:
-        head = dev.live_head()
+        ref = f"refs/tags/{run['head_branch']}"
+        require(tag_test.live(ref)["tag"] == source, "tag moved or is not lightweight")
+        print(f"TAG_VERIFIED_AT_SHA {ref} {source}. Verify all six job receipts separately.")
+        return
+    head = dev.live_head()
     if head != source:
         raise ValueError(f"STALE: run {source}, develop {head}")
     print(f"CURRENT at check: {head}. Verify all {len(jobs['jobs'])} job receipts separately.")

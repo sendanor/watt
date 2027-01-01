@@ -1,5 +1,5 @@
 name: Check WATT promotion to main
-run-name: Verify tested develop commit on main
+run-name: Verify tested tag commit on main
 
 on:
   push:
@@ -38,7 +38,7 @@ jobs:
     env:
       GIT_TERMINAL_PROMPT: '0'
     steps:
-      - name: Require protected main and the current develop tip
+      - name: Require protected main at the promotion commit
         shell: bash
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -51,11 +51,9 @@ jobs:
           test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
           test "$ARTIFACT_POLICY" = public-cli-7d-v1
-          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/develop refs/heads/main)
-          develop="$GITHUB_SHA"$'\trefs/heads/develop'
-          main="$GITHUB_SHA"$'\trefs/heads/main'
-          if [[ "$head" != "$develop"$'\n'"$main" && "$head" != "$main"$'\n'"$develop" ]]; then
-            echo "::error::STALE or different main and develop commits"
+          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/main)
+          if [[ "$head" != "$GITHUB_SHA"$'\trefs/heads/main' ]]; then
+            echo "::error::Live main differs from the promotion commit"
             exit 1
           fi
           git config --global core.autocrlf false

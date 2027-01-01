@@ -91,7 +91,7 @@ class Tagged(Retained):
                 receipt = json.loads(raw)
                 self.assertIn(f"{path.stat().st_size} bytes", Path(key + ".md").read_text())
                 self.assertEqual(receipt["retention"], "public-cli-7d-v1")
-                self.assertEqual(receipt["kind"], "watt-tested-package-v1")
+                self.assertEqual(receipt["kind"], "watt-tested-package-v2")
                 self.assertEqual(receipt["workflow_sha256"], ci.digest(fixtures.FLOW.encode()))
                 self.assertEqual(receipt["ref"], REF)
                 self.assertEqual(receipt["archive_sha256"], ci.digest(body))
@@ -159,7 +159,7 @@ class Tagged(Retained):
             self.assertFalse(Path("outputs").exists())
 
     def test_no_upload_on_failure(self):
-        for failure in ("old", "annotated", "moved", "binary", "swap", "receipt", "staged",
+        for failure in ("deleted", "lost", "annotated", "moved", "binary", "swap", "receipt", "staged",
                         "smoke", "smoke-binary", "missing", "ambiguous", "renamed", *ci.SUITES):
             self.lookups = 0
             self.fault = failure
@@ -180,7 +180,7 @@ class NativeCI(Retained):
                 raw = text.split("```json\n")[1].split("```")[0].encode()
                 self.assertIn(ci.digest(raw), text)
                 doc = json.loads(raw)
-                self.assertEqual(doc["kind"], "watt-tested-package-v1")
+                self.assertEqual(doc["kind"], "watt-tested-package-v2")
                 system, arch = key.split("-")
                 host = dict(linux="linux", windows="win32", macos="darwin")[system]
                 self.assertEqual(doc["node"], dict(version="24.24.0", platform=host, arch=arch))

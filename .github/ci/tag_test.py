@@ -20,6 +20,7 @@ from ci import REPO, SOURCE, require
 WORKFLOW = ci.WORKFLOW
 TAG = re.compile(r"refs/tags/v0[.]1[.][1-9][0-9]*")
 RULES = f"https://api.github.com/repos/{REPO}/rulesets"
+DEVELOP_SNAPSHOT = "refs/remotes/origin/develop"
 
 
 def admit():
@@ -97,10 +98,26 @@ def protection(actor_id):
     return dict(creation=sorted(creation), immutable=sorted(immutable))
 
 
+def ancestry(source):
+    """Prove membership once against this job's full checkout, even if develop has advanced."""
+    require(develop.git("rev-parse", "--is-shallow-repository").splitlines() == [b"false"],
+            "incomplete tag history")
+    raw = develop.git("show-ref", "--verify", "--hash", DEVELOP_SNAPSHOT)
+    require(re.fullmatch(rb"[0-9a-f]{64}\r?\n", raw) and raw[:64] != b"0"*64,
+            "invalid develop snapshot")
+    tip = raw[:64].decode("ascii")
+    # Pin the local observation before walking the graph. The selected source
+    # is always the event commit, even if each host observes a different tip.
+    require(develop.git("cat-file", "-t", tip).splitlines() == [b"commit"],
+            "develop snapshot must be a commit")
+    develop.git("merge-base", "--is-ancestor", source, tip)
+    return dict(ref=DEVELOP_SNAPSHOT, tip=tip, ancestor=source)
+
+
 def live(ref, *, main=False):
     require(TAG.fullmatch(ref), "invalid development tag")
-    # Compare both raw refs from one advertisement. Never resolve a replacement source.
-    names = [develop.BRANCH, ref]
+    # Compare raw refs from one advertisement. Never peel an annotated tag.
+    names = [ref]
     if main:
         names.append("refs/heads/main")
     lines = subprocess.run(
@@ -115,18 +132,17 @@ def live(ref, *, main=False):
                 "invalid live ref")
         result[name] = sha
     require(set(result) == set(names), "missing or unexpected live ref")
-    pair = dict(develop=result[develop.BRANCH], tag=result[ref], utc_ns=time.time_ns())
+    pair = dict(tag=result[ref], utc_ns=time.time_ns())
     if main:
         pair["main"] = result["refs/heads/main"]
     return pair
 
 
 def observe(record, point):
-    pair = record[point] = live(record["ref"])
-    if pair["develop"] != record["source"]:
+    refs = record[point] = live(record["ref"])
+    if refs["tag"] != record["source"]:
         record["status"] = "STALE"
-        raise ValueError(f"STALE: tested source {record['source']}, develop {pair['develop']} at {point}")
-    require(pair["tag"] == record["source"], "tag moved or is not lightweight")
+        raise ValueError(f"STALE: tag moved or is not lightweight at {point}")
 
 
 def check_version(ref):
@@ -144,6 +160,7 @@ def main():
     def verify(record, point):
         if point == "before":
             check_version(record["ref"])
+            record["ancestry"] = ancestry(record["source"])
             tag_package.licenses(record["ref"].removeprefix("refs/tags/v"))
             record["rulesets"] = protection(record["creator_id"])
         observe(record, point)

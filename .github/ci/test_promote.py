@@ -73,7 +73,7 @@ class Policy(unittest.TestCase):
             for forbidden in ("secrets.", "id-token:", "upload-artifact", "workflow_dispatch", "actions: write",
                               "environment:", "workflow_run:", "release.yml", "cargo ", "npm "):
                 self.assertNotIn(forbidden, text)
-            self.assertEqual(ci.digest(text.encode()), "26e8a885e67f368a47437a98ca068fdf01d3702ecdf950a0cbb2722eb6b9da7e")
+            self.assertEqual(ci.digest(text.encode()), "5ae4d3a5f6aefa900e323bd1ddc934b34fe01dad2522504d47b576e3823fa577")
         policy(FLOW)
         for old, new in (("push:", "pull_request:"), ("[main]", "[main, develop]"), ("github.sha", "github.ref"),
                          ("contents: read", "contents: write"), ("actions: read", "actions: write"),
@@ -89,7 +89,7 @@ class Policy(unittest.TestCase):
         mock = r'''
 git() {
   case "$*" in
-    *"ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/develop refs/heads/main")
+    *"ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/main")
       printf '%s\n' "$PAIR" ;;
     "config --global core.autocrlf false"|"config --global core.eol lf") ;;
     *) return 2 ;;
@@ -100,28 +100,38 @@ git() {
             return subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-eo", "pipefail", "-c", mock+script],
                                   env=env | {"PATH": "", "PAIR": pair} | kw, capture_output=True).returncode
         a, b = [COMMIT+"\t"+ref for ref in (develop.BRANCH, promote.MAIN)]
-        self.assertEqual(run(a+"\n"+b), 0)
-        self.assertEqual(run(b+"\n"+a), 0)
-        for pair in ("", a, b, a+"\n"+a, b+"\n"+b, a+"\n"+b+"\n"+b, a+"\n"+b.replace(COMMIT, TREE)):
+        self.assertEqual(run(b), 0)
+        for pair in ("", a, b.replace(COMMIT, TREE), a+"\n"+a, b+"\n"+b, a+"\n"+b, b+"\n"+a):
             self.assertNotEqual(run(pair), 0)
         for key in ("GITHUB_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_REF_PROTECTED",
                     "RUNNER_ENVIRONMENT", "ARTIFACT_POLICY"):
-            self.assertNotEqual(run(a+"\n"+b, **{key: ""}), 0)
+            self.assertNotEqual(run(b, **{key: ""}), 0)
 
     def test_bind_step(self):
         script = test_tag_test.JOB["steps"][-1]["run"]
-        mock = 'git() { printf "%s" "$PAIR"; }\n'
+        mock = r'''
+git() {
+  case "$*" in
+    *"ls-remote --refs --exit-code https://github.com/sendanor/watt.git $GITHUB_REF")
+      printf '%s' "$PAIR" ;;
+    *) return 2 ;;
+  esac
+}
+'''
         env = dict(PATH="", GITHUB_SHA=COMMIT, GITHUB_REF=REF, GITHUB_RUN_ID="42",
                    ARTIFACT_ID="13", EXPECTED=TREE, ACTUAL=TREE, GITHUB_STEP_SUMMARY=os.devnull,
                    ARTIFACT_URL=f"https://github.com/{ci.REPO}/actions/runs/42/artifacts/13",
-                   PAIR=f"{COMMIT}\t{REF}\n{COMMIT}\t{develop.BRANCH}")
+                   PAIR=f"{COMMIT}\t{REF}")
 
         def run(**changes):
             return subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-eo", "pipefail", "-c",
                                    mock + script], env=env | changes, capture_output=True).returncode
 
         self.assertEqual(run(), 0)
-        self.assertEqual(run(PAIR="\n".join(reversed(env["PAIR"].splitlines()))), 0)
+        # A newer branch tip after upload is immaterial. Only the exact raw tag is requested.
+        self.assertEqual(run(BRANCH="1"*64), 0)
+        for pair in ("", env["PAIR"] + "\n" + env["PAIR"], f"{COMMIT}\t{develop.BRANCH}"):
+            self.assertNotEqual(run(PAIR=pair), 0)
         for key, bad in dict(ACTUAL=COMMIT, EXPECTED="abc", ARTIFACT_ID="0", GITHUB_RUN_ID="1",
                              ARTIFACT_URL="other", PAIR=env["PAIR"].replace(COMMIT, TREE, 1)).items():
             with self.subTest(key=key):
@@ -160,6 +170,7 @@ class Transfer(unittest.TestCase):
         os.environ["ARTIFACT_POLICY"] = tag_package.POLICY
         for number, key in enumerate(ci.native.PLATFORMS, 10):
             fixture.select(key)
+            fixture.tip = f"{number:064x}"
             Path("python.exe").write_bytes(test_ci.stub(key))
             tag_test.main()
             path, = Path("verified").iterdir()
@@ -171,7 +182,7 @@ class Transfer(unittest.TestCase):
         self.env, self.event = inputs()
         self.now = self.enterContext(patch.object(promote.time, "time", return_value=NOW))
         self.git = self.enterContext(patch.object(develop, "git", side_effect=self.local))
-        self.refs = dict(main=COMMIT, develop=COMMIT, tag=COMMIT, utc_ns=NOW*10**9)
+        self.refs = dict(main=COMMIT, tag=COMMIT, utc_ns=NOW*10**9)
         self.live = self.enterContext(patch.object(tag_test, "live", return_value=self.refs))
         common = dict(head_sha=COMMIT, head_branch="v0.1.1", run_attempt=1, status="completed", conclusion="success")
         actor = self.event["sender"]
@@ -241,13 +252,32 @@ class Transfer(unittest.TestCase):
         self.assertEqual([x["tests"] for x in result["checked"].values()], [231, 231, 224, 224, 232, 232])
         self.assertEqual(self.seen, list(self.data)*2)
 
+    def test_promote_tag_behind_develop(self):
+        # All six local develop snapshots have advanced. Promotion only
+        # consults the live main and tag, including after downloading.
+        for number, key in enumerate(ci.native.PLATFORMS, 10):
+            _, row = verify_package.contents(self.bodies[number], f"watt-0.1.1-{key}.tar.gz")
+            self.assertEqual(row["ancestry"], dict(ref="refs/remotes/origin/develop",
+                                                   ancestor=COMMIT, tip=f"{number:064x}"))
+        with patch.object(develop, "live_head", side_effect=AssertionError("unexpected branch lookup")):
+            result = self.verify()
+        self.assertEqual(result["source"], COMMIT)
+        self.assertEqual(self.live.call_count, 2)
+        self.live.assert_called_with(REF, main=True)
+        for point in ("before", "after"):
+            self.assertEqual(result[point], self.refs)
+        # Advancing main to a newer untested commit cannot reuse the tag's approval.
+        self.refs["main"] = "1"*64
+        with self.assertRaisesRegex(ValueError, "STALE"):
+            self.verify()
+
     def test_wrong_event_head(self):
         for key in ("id", "tree_id"):
             with patch.dict(self.event["head_commit"], {key: PREVIOUS}), self.assertRaises(ValueError):
                 self.verify()
 
     def test_stale_or_non_fast_forward(self):
-        for key in ("main", "develop", "tag"):
+        for key in ("main", "tag"):
             for when in (0, 1):
                 observations = [self.refs, self.refs]
                 observations[when] = self.refs | {key: PREVIOUS}
@@ -350,7 +380,8 @@ class Transfer(unittest.TestCase):
                 (receipt, dict(version="0.1.0", tree=PREVIOUS, source=PREVIOUS, workflow_sha=PREVIOUS, attempt="2",
                                run_id="99", retention="disabled", platform="macos-x64", kind="old",
                                status="HOLD", smoke="failed", cli_sha256=TREE, lock_sha256=TREE, rulesets={})),
-                (receipt["before"], dict(develop=PREVIOUS)),
+                (receipt["ancestry"], dict(ref="refs/heads/main", ancestor=PREVIOUS, tip="0"*64)),
+                (receipt["before"], dict(develop=PREVIOUS, tag=PREVIOUS)),
                 (receipt["after"], dict(tag=PREVIOUS)),
                 (receipt["binary"], dict(sha256=TREE, version="0.1.0")),
                 (receipt["build"], dict(status=False, elapsed_ns=10**19)),

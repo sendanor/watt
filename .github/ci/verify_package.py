@@ -9,6 +9,7 @@ import zlib
 import ci
 import package_cli
 import tag_package as package
+import tag_test
 import windows_native
 from ci import SOURCE, native, require
 
@@ -148,8 +149,11 @@ def verify(body, key, run, snapshot, rulesets):
         workflow=f"{ci.REPO}/{ci.WORKFLOW}@{ref}", creator=actor["login"], creator_id=actor["id"],
         retention=package.POLICY, rulesets=rulesets, status="CASES_PASSED_AT_SHA",
         run_id=str(run["id"]), run=run["html_url"]+"/attempts/1", attempt="1",
-        before=dict(develop=source, tag=source, utc_ns=before),
-        after=dict(develop=source, tag=source, utc_ns=after),
+        # The original job's ZIP digest binds its ancestry check. Snapshot tips
+        # may differ across jobs and must never select a build or promotion.
+        ancestry=dict(ref=tag_test.DEVELOP_SNAPSHOT, tip=sha(row["ancestry"]["tip"]), ancestor=source),
+        before=dict(tag=source, utc_ns=before),
+        after=dict(tag=source, utc_ns=after),
         platform=key, image=data["runner"], os={"linux": "Linux", "macos": "macOS", "windows": "Windows"}[system],
         arch=arch.upper(), profile="release", locked=True, lock_sha256=data["lock_sha256"],
         python=ci.PYTHON, rustc=rustc, target=data["target"], version=data["version"],

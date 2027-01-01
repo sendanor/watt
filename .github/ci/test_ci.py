@@ -77,7 +77,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(job["steps"]), 7)
         self.assertEqual(job["steps"][1:5], [
             {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-             "with": {"ref": "${{ github.sha }}", "path": "source", "persist-credentials": "false"}},
+             "with": {"ref": "${{ github.sha }}", "path": "source",
+                      "fetch-depth": "0", "persist-credentials": "false"}},
             {"uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
              "with": {"python-version": "3.14.11", "architecture": "${{ matrix.arch }}"}},
             {"uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
@@ -92,7 +93,7 @@ class Workflow(unittest.TestCase):
 
         # Pin the complete reviewed shell bodies, conditions and upload policy.
         self.assertEqual(ci.digest(text.encode()),
-                         "a1a748b30be181427e8652ef97db5ae3e8e4333e6221f208de2040798c4da205")
+                         "a699b2ef6676c25a9bbdd3aba3ca938f629562150ab31ae0d2dea1449ba6a0ab")
 
     def test_policy_and_mutations(self):
         self.check_policy(FLOW)
@@ -110,6 +111,9 @@ class Workflow(unittest.TestCase):
             ("contents: read", "contents: read\n      id-token: write"),
             ("contents: read", "contents: read\n      contents: write"),
             ("persist-credentials: false", "persist-credentials: true"),
+            ("fetch-depth: 0", "fetch-depth: 1"),
+            ("ref: ${{ github.sha }}", "ref: develop"),
+            ("ref: ${{ github.sha }}", "ref: ${{ github.ref }}"),
             ("ubuntu-24.04-arm", "self-hosted"), ("3d3c42e5", "aaaa0000"),
             ("8fccf151", "bbbb0000"), ("24.24.0", "24"),
             ("package-manager-cache: false", "package-manager-cache: true"),

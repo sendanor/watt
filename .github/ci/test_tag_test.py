@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -44,7 +45,7 @@ def public(path):
 class Policy(unittest.TestCase):
     def test_exact_workflow(self):
         doc = yaml.load(FLOW, Loader=fixtures.Unique)
-        self.assertEqual(ci.digest(FLOW), "a1a748b30be181427e8652ef97db5ae3e8e4333e6221f208de2040798c4da205")
+        self.assertEqual(ci.digest(FLOW), "a699b2ef6676c25a9bbdd3aba3ca938f629562150ab31ae0d2dea1449ba6a0ab")
         self.assertEqual(doc["on"], {"push": {"tags": ["v0.1.[1-9]", "v0.1.[1-9][0-9]+"]}})
         self.assertEqual(doc["permissions"], {})
         self.assertEqual(list(doc["jobs"]), ["native"])
@@ -57,7 +58,7 @@ class Policy(unittest.TestCase):
         self.assertIn("matrix.platform", JOB["concurrency"]["group"])
         first, checkout, python, node, last, upload, bind = JOB["steps"]
         self.assertEqual(checkout["with"], {"ref": "${{ github.sha }}", "path": "source",
-                                             "persist-credentials": "false"})
+                                             "fetch-depth": "0", "persist-credentials": "false"})
         for step in (checkout, python, node):
             self.assertRegex(step["uses"], r"^actions/(checkout|setup-python|setup-node)@[0-9a-f]{40}$")
         self.assertEqual(last["run"], "python -IBS source/.github/ci/tag_test.py")
@@ -70,8 +71,8 @@ class Policy(unittest.TestCase):
         mock = r'''
 git() {
   case "$*" in
-    *"ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/develop $GITHUB_REF")
-      printf '%s\trefs/heads/develop\n%s\t%s\n' "$BRANCH" "$TAG" "$GITHUB_REF" ;;
+    *"ls-remote --refs --exit-code https://github.com/sendanor/watt.git $GITHUB_REF")
+      printf '%s\t%s\n' "$TAG" "$GITHUB_REF" ;;
     "config --global core.autocrlf false"|"config --global core.eol lf") ;;
     *) return 2 ;;
   esac
@@ -89,9 +90,69 @@ git() {
             self.assertEqual(run(f"v0.1.{n}"), 0)
         for tag_name in ("v0.1.0", "v0.1.01", "v0.1.1a", "v0.1.1/2", "V0.1.1", "v0.1.1-rc", "develop"):
             self.assertNotEqual(run(tag_name), 0)
-        for key in ("BRANCH", "TAG", "GITHUB_WORKFLOW_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_REF_TYPE",
+        self.assertEqual(run(BRANCH=OTHER), 0)
+        for value in ("", SHA+"\t"+REF+"\n"+SHA, "0"*64):
+            self.assertNotEqual(run(TAG=value), 0)
+        for key in ("TAG", "GITHUB_WORKFLOW_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_REF_TYPE",
                     "GITHUB_REF_PROTECTED", "RUNNER_ENVIRONMENT"):
             self.assertNotEqual(run(**{key: OTHER}), 0)
+
+    def test_pinned_checkout_with_advancing_develop(self):
+        # A detached source and new develop commits in an isolated SHA-256 graph.
+        # No network, tag writes or changes to the caller's repository.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        with (tempfile.TemporaryDirectory() as path, patch.object(dev, "SOURCE", Path(path)),
+              patch.dict(os.environ, env, clear=True)):
+            dev.git("init", "--quiet", "--template=", "--object-format=sha256")
+            tree = dev.git("write-tree").decode().strip()
+
+            def commit(parent, text):
+                parents = ["-p", parent] if parent else []
+                return dev.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                               "commit-tree", tree, *parents, "-m", text).decode().strip()
+
+            base = commit(None, "base")
+            source = commit(base, "reviewed")
+            other = commit(base, "unrelated")
+            dev.git("checkout", "--detach", "--quiet", source)
+            tip = source
+            for stage in ("at review", "before first runner", "between runners"):
+                if stage != "at review":
+                    tip = commit(tip, stage)
+                dev.git("update-ref", tag.DEVELOP_SNAPSHOT, tip)
+                self.assertEqual(tag.ancestry(source), dict(
+                    ref="refs/remotes/origin/develop", tip=tip, ancestor=source))
+                self.assertEqual(dev.git("rev-parse", "HEAD").decode().strip(), source)
+            dev.git("update-ref", tag.DEVELOP_SNAPSHOT, other)
+            with self.assertRaises(subprocess.CalledProcessError):
+                tag.ancestry(source)
+
+    def test_history_required(self):
+        for output in ([b"true\n"], [b"false\n", b""], [b"false\n", b"0"*64+b"\n"],
+                       [b"false\n", (SHA+"\n").encode(), b"tag\n"]):
+            with patch.object(dev, "git", side_effect=output), self.assertRaises(ValueError):
+                tag.ancestry(SHA)
+
+    def test_raw_remote_refs(self):
+        for main in (False, True):
+            names = [REF, "refs/heads/main"] if main else [REF]
+            rows = [f"{SHA}\t{r}\n" for r in names]
+            def read(lines):
+                response = subprocess.CompletedProcess(["git"], 0, "".join(lines).encode())
+                with patch.object(subprocess, "run", return_value=response) as invoke:
+                    try:
+                        return tag.live(REF, main=main)
+                    finally:
+                        args = invoke.call_args.args[0]
+                        self.assertEqual(args[args.index("ls-remote"):],
+                                         ["ls-remote", "--refs", "--exit-code", dev.REMOTE, *names])
+            for valid in (rows, list(reversed(rows))):
+                self.assertEqual(read(valid)["tag"], SHA)
+            for invalid in (rows[1:], rows[:-1], rows*2, rows+[f"{OTHER}\t{dev.BRANCH}\n"],
+                            [f"{SHA}\t{REF}^{{}}\n", *rows[1:]], [f"{'0'*64}\t{REF}\n", *rows[1:]]):
+                with self.assertRaises(ValueError):
+                    read(invalid)
 
     def test_rule_coverage(self):
         with patch.object(tag, "public_rules", public):
@@ -136,18 +197,33 @@ class TagFixture(fixtures.NativeFixture):
                           GITHUB_WORKFLOW_REF=f"{ci.REPO}/{tag.WORKFLOW}@{REF}")
         self.enterContext(patch.object(tag, "public_rules", public))
         self.enterContext(patch.object(dev, "identity", return_value=dict(tree=OTHER, files=99, source_inventory=SHA)))
+        self.tip = SHA
+        self.enterContext(patch.object(dev, "git", side_effect=self.history))
         self.enterContext(patch.object(win, "machine", side_effect=win.MACHINES.__getitem__))
         self.enterContext(patch.object(sys, "executable", str(Path("python.exe").resolve())))
         self.smoked = []
         self.packed_smoke = []
 
+    def history(self, *args):
+        if args == ("rev-parse", "--is-shallow-repository"):
+            return b"false\n"
+        if args == ("show-ref", "--verify", "--hash", "refs/remotes/origin/develop"):
+            return (self.tip + "\n").encode()
+        if args == ("cat-file", "-t", self.tip):
+            return b"commit\n"
+        self.assertEqual(args, ("merge-base", "--is-ancestor", SHA, self.tip))
+        if self.fault == "unrelated":
+            raise subprocess.CalledProcessError(1, ["git"])
+        return b""
+
     def command(self, args, **kwargs):
         if args[0] == "git":
-            self.assertEqual(args[-5:], ["--refs", "--exit-code", dev.REMOTE, dev.BRANCH, REF])
+            self.assertEqual(args[-5:], ["ls-remote", "--refs", "--exit-code", dev.REMOTE, REF])
             self.lookups += 1
-            old = self.fault == "old" or (self.fault == "moved" and self.lookups == 2)
-            oid = OTHER if self.fault == "annotated" else SHA
-            refs = f"{oid}\t{REF}\n{OTHER if old else SHA}\t{dev.BRANCH}\n"
+            moved = self.fault == "moved" and self.lookups == 2
+            oid = OTHER if self.fault == "annotated" or moved else SHA
+            deleted = self.fault == "deleted" or (self.fault == "lost" and self.lookups == 2)
+            refs = "" if deleted else f"{oid}\t{REF}\n"
             return subprocess.CompletedProcess(args, 0, refs.encode(), b"")
         if isinstance(args[0], Path):
             if args[0].parent.name == "smoke":
@@ -186,8 +262,9 @@ class TagFixture(fixtures.NativeFixture):
 
 class Native(TagFixture):
     def test_all_six_native_paths(self):
-        for key in ci.native.PLATFORMS:
+        for i, key in enumerate(ci.native.PLATFORMS, 1):
             with self.subTest(key=key):
+                self.tip = str(i)*64  # Newer snapshots before and between jobs.
                 self.select(key)
                 Path("python.exe").write_bytes(fixtures.stub(key))
                 self.lookups = 0
@@ -206,8 +283,11 @@ class Native(TagFixture):
                 self.assertEqual(record["workflow_sha256"], ci.digest(FLOW))
                 self.assertEqual(record["version"], "0.1.1")
                 self.assertEqual(record["cli_sha256"], ci.digest(fixtures.stub(key)))
-                self.assertEqual(record["after"]["tag"], SHA)
-                self.assertEqual(record["before"]["develop"], SHA)
+                self.assertEqual(record["ancestry"], dict(ref="refs/remotes/origin/develop",
+                                                         tip=self.tip, ancestor=SHA))
+                for point in ("before", "after"):
+                    self.assertEqual(record[point]["tag"], SHA)
+                    self.assertNotIn("develop", record[point])
                 count = dict(linux=231, macos=224, windows=220)[key.split("-")[0]]
                 self.assertEqual(sum(r["passed"] for r in record["suites"].values()), count)
                 self.assertEqual(sum(r["passed"] for r in record["additional"].values()), 12 if key in win.MACHINES else 0)
@@ -218,19 +298,50 @@ class Native(TagFixture):
                 Path("verified").rename("verified-" + key)
                 Path("outputs").rename("outputs-" + key)
 
+    def test_develop_advances_after_native_tests(self):
+        self.select("linux-x64")
+        execute = win.execute
+
+        def finish_tests(*args):
+            archive = execute(*args)
+            self.tip = OTHER
+            return archive
+
+        with patch.object(win, "execute", side_effect=finish_tests):
+            tag.main()
+        self.assertEqual(self.tip, OTHER)
+        self.assertEqual(self.lookups, 2)
+        lookups = [call.args for call in dev.git.call_args_list if call.args[0] == "show-ref"]
+        self.assertEqual(lookups, [("show-ref", "--verify", "--hash", tag.DEVELOP_SNAPSHOT)])
+        record = json.loads(Path("linux-x64.md").read_text().split("```json\n")[1].split("```")[0])
+        self.assertEqual(record["ancestry"]["tip"], SHA)
+        self.assertEqual(record["after"]["tag"], SHA)
+        self.assertEqual(record["source"], SHA)
+        self.assertEqual(record["status"], "CASES_PASSED_AT_SHA")
+        self.assertIn("retain=true", Path("outputs").read_text())
+
     def test_held_or_stale(self):
         self.select("windows-arm64")
         Path("python.exe").write_bytes(fixtures.stub(self.key))
-        for fault in ("annotated", "old", "moved", "source_tools", "renamed", "missing", "cli", "smoke"):
+        for fault in ("annotated", "deleted", "lost", "moved", "source_tools", "renamed", "missing", "cli", "smoke"):
             with self.subTest(fault=fault), patch.dict(os.environ, GITHUB_STEP_SUMMARY=fault + ".md"):
                 self.fault = fault
                 self.lookups = 0
                 self.calls.clear()
                 with self.assertRaises(ValueError):
                     tag.main()
-                self.assertEqual(len(self.calls), 0 if fault in ("old", "annotated") else 6)
+                self.assertEqual(len(self.calls), 0 if fault in ("deleted", "annotated") else 6)
                 text = Path(fault + ".md").read_text()
-                self.assertIn('"status": "' + ("STALE" if fault in ("old", "moved") else "HOLD") + '"', text)
+                self.assertIn('"status": "' + ("STALE" if fault in ("annotated", "moved") else "HOLD") + '"', text)
+
+    def test_unrelated_source_denied_before_any_build(self):
+        self.tip = OTHER
+        self.fault = "unrelated"
+        with self.assertRaises(subprocess.CalledProcessError):
+            tag.main()
+        self.assertEqual((self.lookups, self.calls), (0, []))
+        self.assertFalse(Path("verified").exists())
+        self.assertFalse(Path("outputs").exists())
 
     def test_reject_before_build(self):
         for value in ("", "public-cli-1d-v1", "PUBLIC-CLI-7D-V1"):
@@ -284,15 +395,18 @@ class Review(unittest.TestCase):
                       head_repository_id=ci.REPO_ID, head_sha=SHA, head_branch="v0.1.1"))
                  for i, key in enumerate(ci.native.PLATFORMS, 1)]
 
-        def check(data=run, rows=jobs, head=SHA, oid=SHA):
+        def check(data=run, rows=jobs, oid=SHA):
             answers = [data, dict(total_count=len(rows), jobs=rows), dict(total_count=len(items), artifacts=items)]
             with (patch.object(review, "read", side_effect=answers),
-                  patch.object(tag, "live", return_value=dict(develop=head, tag=oid))):
+                  patch.object(dev, "live_head", side_effect=AssertionError("unexpected branch lookup")),
+                  patch.object(tag, "live", return_value=dict(tag=oid))):
                 review.check("42")
 
         with patch("builtins.print") as messages:
             check()
             messages.assert_any_call("Total ZIP bytes 21")
+            self.assertIn(f"TAG_VERIFIED_AT_SHA {REF} {SHA}", messages.call_args.args[0])
+            self.assertNotIn("CURRENT", str(messages.call_args_list))
         for bad in ("2027-01-01T11:00:59Z", "2027-01-01T11:01:00Z", "", None):
             with patch.dict(items[0], expires_at=bad), self.assertRaises(ValueError):
                 check()
@@ -309,8 +423,6 @@ class Review(unittest.TestCase):
             check(rows=without)
         with self.assertRaises(ValueError):
             check(rows=[without[0], *jobs[1:]])
-        with self.assertRaisesRegex(ValueError, "STALE"):
-            check(head=OTHER)
         with self.assertRaises(ValueError):
             check(oid=OTHER)
         for diff in (dict(head_branch="develop"), dict(event="workflow_dispatch"), dict(run_attempt=2),

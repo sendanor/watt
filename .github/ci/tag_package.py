@@ -18,7 +18,7 @@ import platform_build as native
 
 POLICY = "public-cli-7d-v1"
 RETENTION_SECONDS = 7 * 86400
-KIND = "watt-tested-package-v1"
+KIND = "watt-tested-package-v2"
 LIMIT = 64 * 1024 * 1024
 
 

@@ -3,8 +3,8 @@
 ## Automatic develop tag tests
 
 [WATT develop tag tests](../workflows/tag-test.yml) starts when the owner
-creates a protected lightweight tag such as `v0.1.1` on the reviewed
-`develop` tip. The patch number must be positive with no leading zeros.
+creates a protected lightweight tag such as `v0.1.1` on a reviewed commit
+from `develop`. The patch number must be positive with no leading zeros.
 Only the public `sendanor/watt` repository (ID 1503826702) qualifies.
 A develop push, pull request or manual dispatch cannot start this workflow.
 
@@ -42,31 +42,29 @@ Neither stage publishes anything to a registry or a release.
 5. Check existing runs. Use the tag run alone for a version undergoing
    promotion. Avoid a manual Windows run for the same change.
 
-### Coordinate one stable revision
-
-Before authorizing the tag, agree with the owner on a bounded window
-for one stable public `develop` tip. Drain pending updates and verify that
-the public SHA and tree match the reviewed local revision. With separate
-owner approval, pause outgoing develop synchronization only. Local work
-can continue on other branches. Keep the public tip stable while jobs
-queue, run and upload, through the final result check and, if explicitly
-approved, through the main verification. End the window on completion,
-failure or the agreed deadline. Resume normal synchronization and check
-the tip again. The workflows cannot pause synchronization themselves.
-
-If the tip moves, record the actual tested SHA as historical. A retained
-package stays bound to its original digest. It grants no result for a
-different commit. Do not tag if the required stability cannot be arranged.
-
 ### Verify a tagged revision
 
-After explicit authorization, create **one new lightweight tag** at that
-exact commit. The [tag workflow](https://github.com/sendanor/watt/actions/workflows/tag-test.yml)
-checks the creation event, matching actor and sender, run attempt 1 and
-workflow SHA. Before checkout, before building, after testing and after any
-upload, the raw tag ref and live develop head must both match the event SHA.
-Only that SHA is checked out. A moved tip makes the result stale. An annotated
-tag, version mismatch, retry or incomplete result cannot qualify.
+After explicit authorization, the owner creates **one new lightweight tag**
+pointing directly to the reviewed commit. Record its full SHA and tree.
+The [tag workflow](https://github.com/sendanor/watt/actions/workflows/tag-test.yml)
+requires a new tag, matching actor and sender, attempt 1 and identical event
+and workflow SHAs. Each runner checks the raw tag against that SHA before
+checkout, before building, after tests and packaging, and after upload.
+Missing, moved or annotated tags, version mismatches, retries and incomplete
+results block verification.
+
+Each runner checks out only the event SHA with [full history](https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1).
+Before building, it reads `refs/remotes/origin/develop` once from that fetch
+and uses [git merge-base --is-ancestor](https://git-scm.com/docs/git-merge-base)
+to prove that the tagged commit belongs to that history. Missing or shallow
+history and unrelated commits fail the check. The owner still reviews the
+selected revision. Ancestry alone cannot establish that review.
+
+Development and synchronization continue normally. For example, if the
+owner tags A, one runner can see develop at B and another at C. Both build A
+if A is in both histories. Each receipt records its own observation. Only A
+receives test results. Later advances to D cannot invalidate those results
+or substitute D as the promotion source.
 
 Job concurrency is per tag and platform. Six 90-minute jobs can run in
 parallel. A failure leaves the other jobs running. Both manual checks and
@@ -122,16 +120,17 @@ and original ID and digest preservation.
 
 Only after all six jobs succeed and an authorized reviewer [checks the
 result](#read-a-result) may the owner consider advancing protected `main`.
-Keep `develop` on the exact tagged commit until verification completes.
-An intentional fast-forward of existing `main` starts [Check WATT promotion
+Advance `main` only to the exact tested tag commit, even if `develop` has
+advanced. An intentional fast-forward of existing `main` starts [Check WATT promotion
 to main](../workflows/ci.yml). The workflow reviews an update that already
 happened. It cannot prevent or undo the branch update.
 
 The [reviewer](promote.py) uses the push SHA, the previous main tip and full
 history. It checks ancestry and requires the same commit, source inventory
 and Git tree. A new merge commit fails even with an identical tree. It derives
-the tag from the checked-out version. It reads all three live refs before and
-after review. It rejects missing protection, stale refs and ambiguous evidence.
+the tag from the checked-out version. It checks the raw tag and live `main`
+against the main push SHA before and after review. It never uses a later
+`develop` tip. Missing protection, stale refs and ambiguous evidence fail.
 
 Exactly one tag-workflow run must match the source, with the original
 actor, attempt 1, all six expected hosted jobs and successful upload and
@@ -192,15 +191,18 @@ and denied GC execution.
 
 ## Evidence and boundaries
 
-Each tag job records a `watt-tested-package-v1` receipt. Check the repository,
+Each tag job records a `watt-tested-package-v2` receipt. Check the repository,
 commit, tree, workflow and driver digests, run URL and attempt, tag creator,
-rule IDs, live refs, native platform, toolchains, lockfile, suite counts,
+rule IDs, raw tag observations, native platform, toolchains, lockfile, suite counts,
 test name and output hashes, CLI and harness digests and both smoke results.
 Each harness must appear in the fresh target during its suite. The driver
 checks the tested executables again before reporting success. The receipt
 digest covers the indented sorted JSON with a final LF. Match each retained
-receipt to the job summary. The receipts are unsigned and carry no release
-authority.
+receipt to the job summary. The `ancestry` fields record the tested ancestor
+and the local develop snapshot for each runner. The original ZIP digest binds
+that evidence. The two tag observations and the ancestor must match the
+event SHA. Earlier receipts without this check cannot qualify. The receipts
+are unsigned and carry no release authority.
 
 Both workflows start with no permissions. The six native jobs have only
 `contents: read`. Only the main verifier also needs `actions: read` to
@@ -257,7 +259,7 @@ tracked file and the clean checkout before and after the tests.
 ## Read a result
 
 A job can report `CASES_PASSED_AT_SHA` only for the recorded commit and tree.
-A different observed tip means `STALE`. A failed, skipped or missing required check,
+Any failed, skipped or missing required check,
 an unavailable ref or an incomplete receipt leaves validation on hold.
 A completed GitHub run is historical. It cannot change when the branch moves.
 Immediately before using a result, run this read-only check from a checkout
@@ -267,20 +269,26 @@ with Python 3.14 and Git, replacing `RUN_ID` with the numeric Actions run ID.
 python3 -IBS .github/ci/check_develop.py RUN_ID
 ```
 
-[The checker](check_develop.py) reads GitHub’s run and job metadata and the
-live public develop ref. For a development tag it also requires the exact live
-lightweight tag and all six native jobs. It matches the six uploaded ZIP
-IDs and digests to the successful jobs and reports per-platform and combined
-byte counts. It cannot approve a main promotion. It reports the event commit and tree, exits unsuccessfully
-on a mismatch, and never starts a run. A current ref is a point-in-time
-observation. It cannot detect a change that was reverted between checks.
+[The checker](check_develop.py) reads GitHub’s run and job metadata. It
+reports the event commit and tree, exits unsuccessfully on a mismatch and
+never starts a run. It cannot approve a main promotion.
+
+- For tag runs, `TAG_VERIFIED_AT_SHA` requires the exact live lightweight
+  tag and all six native jobs. The checker matches ZIP IDs and digests to
+  the successful jobs and reports individual and combined byte counts.
+  The result covers only the tagged commit, regardless of later development.
+- For manual diagnostics, `CURRENT` still requires the live public develop
+  head to match the tested commit at the time of use. A changed head gives
+  `STALE`. Point-in-time observations cannot detect a change reverted
+  between checks.
+
 Verify every original job summary and its SHA-256 digest independently.
 Match the run URL, event, ref, attempt, source, tree, inventory, workflow
 and test results. For Windows also verify both machine identities, the
 six harnesses, CLI, toolchains and smoke evidence. A status check alone
 cannot approve a product, coverage, a timing comparison or a release.
-For a moved branch, report the actual tested SHA as historical. Validate a new revision
-with a separately authorized new event.
+For a stale manual diagnostic, report its actual tested SHA as historical.
+Validate a new revision with a separately authorized new event.
 
 Run `python3 -B .github/ci/test_windows_native.py` with PyYAML for offline
 controls. These use a local Git fixture and simulated native commands.
