@@ -74,8 +74,9 @@ class Workflow(unittest.TestCase):
             "format('{0}', github.event.sender.id) == github.actor_id",
         ])
         runner = {"RUNNER_ENVIRONMENT": "${{ runner.environment }}"}
-        self.assertEqual(len(job["steps"]), 7)
-        self.assertEqual(job["steps"][1:5], [
+        self.assertEqual(len(job["steps"]), 8)
+        self.assertEqual(text.count("github.token"), 1)
+        self.assertEqual(job["steps"][1:6], [
             {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
              "with": {"ref": "${{ github.sha }}", "path": "source",
                       "fetch-depth": "0", "persist-credentials": "false"}},
@@ -84,8 +85,14 @@ class Workflow(unittest.TestCase):
             {"uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
              "with": {"node-version": "24.24.0", "architecture": "${{ matrix.arch }}",
                       "package-manager-cache": "false"}},
+            dict(name="Verify repository tag rules", id="rules", **{"timeout-minutes": "4"},
+                 env=dict(runner, ARTIFACT_POLICY="public-cli-7d-v1", RULES_READER="${{ github.token }}",
+                          CI_PLATFORM="${{ matrix.platform }}", CI_IMAGE="${{ matrix.image }}",
+                          CI_MATRIX_SIZE="${{ strategy.job-total }}"),
+                 run="python -IBS source/.github/ci/tag_test.py --check-rules"),
             dict(name="Run native suites and smoke on the tagged develop commit", id="package",
                  env=dict(runner, ARTIFACT_POLICY="public-cli-7d-v1",
+                          RULES_EVIDENCE="${{ steps.rules.outputs.evidence }}",
                           CI_PLATFORM="${{ matrix.platform }}", CI_IMAGE="${{ matrix.image }}",
                           CI_MATRIX_SIZE="${{ strategy.job-total }}"),
                  run="python -IBS source/.github/ci/tag_test.py"),
@@ -93,7 +100,7 @@ class Workflow(unittest.TestCase):
 
         # Pin the complete reviewed shell bodies, conditions and upload policy.
         self.assertEqual(ci.digest(text.encode()),
-                         "a699b2ef6676c25a9bbdd3aba3ca938f629562150ab31ae0d2dea1449ba6a0ab")
+                         "294eb2cb8286fe09104d3d27c5aa480fa20ed4c78b5db4ef436f38171039f7f0")
 
     def test_policy_and_mutations(self):
         self.check_policy(FLOW)
@@ -108,6 +115,8 @@ class Workflow(unittest.TestCase):
             ("overwrite: false", "overwrite: true"), ("retention-days: 7", "retention-days: 8"),
             ("archive: false", "archive: true"), ("tag-test.yml@{0}", "tag-test.yml@refs/heads/develop"),
             ("permissions: {}", "permissions: write-all"),
+            ("github.token", "secrets.TOKEN"), ("--check-rules", "--trust-rules"),
+            ("steps.rules.outputs.evidence", "github.token"),
             ("contents: read", "contents: read\n      id-token: write"),
             ("contents: read", "contents: read\n      contents: write"),
             ("persist-credentials: false", "persist-credentials: true"),

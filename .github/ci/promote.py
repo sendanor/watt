@@ -23,7 +23,6 @@ from verify_package import positive, sha
 
 MAIN = "refs/heads/main"
 WORKFLOW = ".github/workflows/ci.yml"
-PRODUCER = "tag-test.yml"
 API = f"https://api.github.com/repos/{REPO}/actions"
 
 
@@ -81,9 +80,8 @@ def package_index(reader, run, bound):
 
 def selection(reader, record):
     """Derive the only admissible run. Never select by latest success or user input."""
-    workflow = reader.get("workflows/" + PRODUCER)
-    require(workflow["path"] == ci.WORKFLOW and workflow["state"] == "active", "wrong tag workflow")
-    query = f"workflows/{PRODUCER}/runs?event=push&head_sha={record['source']}&per_page=100"
+    workflow = reader.get(check_develop.TAG_METADATA)
+    query = f"{check_develop.TAG_METADATA}/runs?event=push&head_sha={record['source']}&per_page=100"
     answer = reader.get(query)
     require(positive(answer["total_count"]) == len(answer["workflow_runs"]) == 1, "ambiguous or missing run")
     run, = answer["workflow_runs"]
@@ -95,14 +93,14 @@ def selection(reader, record):
     require(instant(run["created_at"]) <= instant(run["updated_at"]) < record["pushed_at"] <= time.time(),
             "tag run must complete before the main push")
     jobs = reader.get(f"runs/{run_id}/attempts/1/jobs?per_page=100")
-    bound = check_develop.completed(str(run_id), run, jobs, promotion=True)
+    bound = check_develop.completed(str(run_id), run, jobs, promotion=True, workflow=workflow)
     for job in jobs["jobs"]:
         require(instant(run["created_at"]) <= instant(job["started_at"]) <= instant(job["completed_at"])
                 <= instant(run["updated_at"]), "native job outside the run")
     evidence = dict(id=run_id, url=run["html_url"], workflow_id=workflow["id"], attempt=1,
                     actor=run["actor"]["login"], actor_id=run["actor"]["id"], completed_by=run["updated_at"],
                     jobs={j["name"]: j["id"] for j in jobs["jobs"]},
-                    rulesets=tag_test.protection(run["actor"]["id"]),
+                    rulesets=tag_test.protection(run["actor"]["id"], reader),
                     artifacts=package_index(reader, run, bound))
     evidence["total_zip_bytes"] = sum(row["size"] for row in evidence["artifacts"].values())
     return run, evidence
@@ -134,10 +132,10 @@ def verify(record, reader):
 
 
 def main():
-    require(len(sys.argv) == 1 and platform.python_version() == ci.PYTHON, "wrong arguments or Python")
-    native.check_host("linux-x64", "ubuntu-24.04")
     # Do not pass even a read-only token to git or to the artifact storage host.
     reader = artifact_reader.Reader(os.environ.pop("ACTIONS_READER"))
+    require(len(sys.argv) == 1 and platform.python_version() == ci.PYTHON, "wrong arguments or Python")
+    native.check_host("linux-x64", "ubuntu-24.04")
     record = admit(os.environ, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()))
     verify(record, reader)
     encoded = ci.encode(record)

@@ -1,6 +1,5 @@
 """Build the event revision of a new protected development tag, without publishing."""
 
-import json
 import os
 from pathlib import Path
 import re
@@ -8,9 +7,9 @@ import subprocess
 import sys
 import time
 import tomllib
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import artifact_reader
 import ci
 import develop
 import tag_package
@@ -19,7 +18,6 @@ from ci import REPO, SOURCE, require
 
 WORKFLOW = ci.WORKFLOW
 TAG = re.compile(r"refs/tags/v0[.]1[.][1-9][0-9]*")
-RULES = f"https://api.github.com/repos/{REPO}/rulesets"
 DEVELOP_SNAPSHOT = "refs/remotes/origin/develop"
 
 
@@ -37,35 +35,30 @@ def admit():
     job.update(kind=tag_package.KIND, status="HOLD", source=job["workflow_sha"],
                retention=tag_package.POLICY,
                platform=key, build=dict(platform=key), image=os.environ["CI_IMAGE"],
-               creator=sender["login"], creator_id=sender["id"])
+               creator=sender["login"], creator_id=sender["id"],
+               tag_driver_sha256=ci.native.digest(Path(__file__)))
     return job
 
 
-def public_rules(path):
-    # No credential or administrative API is needed to read public rules.
-    url = RULES + path
-    request = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        require(response.status == 200 and response.url == url, "unexpected ruleset response")
-        return json.load(response)
-
-
-def protection(actor_id):
+def protection(actor_id, reader):
     """Check public rule coverage. The owner must independently audit hidden bypasses."""
     def active(rule):
         return (rule["target"] == "tag" and rule["enforcement"] == "active"
                 and rule["source_type"] == "Repository" and rule["source"] == REPO)
 
-    creation, immutable = [], []
-    rulesets = public_rules("?includes_parents=false&per_page=100")
-    require(isinstance(rulesets, list), "invalid ruleset list")
+    creation, immutable, seen = [], [], set()
+    rulesets = reader.rulesets()
+    require(isinstance(rulesets, list) and 0 < len(rulesets) < 100, "invalid ruleset list")
     for item in rulesets:
+        number = item["id"]
+        require(type(number) is int and 0 < number < 2**63 and number not in seen,
+                "invalid or repeated ruleset identity")
+        seen.add(number)
         if not active(item):
             continue
-        number = item["id"]
-        require(type(number) is int and number > 0, "invalid ruleset identity")
-        rule = public_rules(f"/{number}")
-        require(type(rule["id"]) is int and rule["id"] == number and active(rule),
+        rule = reader.rulesets(number)
+        require(type(rule["id"]) is int and rule["id"] == number and active(rule)
+                and all(item.get(k) == rule.get(k) for k in ("name", "updated_at")),
                 "ruleset changed during review")
         conditions = rule["conditions"]
         if set(conditions) != {"ref_name"}:
@@ -77,6 +70,7 @@ def protection(actor_id):
         if (refs["exclude"] or not {"refs/tags/v0.1.*", "refs/tags/v*"}.intersection(refs["include"])):
             continue
         kinds = {r["type"] for r in rule["rules"]}
+        require(len(kinds) == len(rule["rules"]), "repeated tag rule")
         # Public reads normally omit this field. Do not equate omission with no bypass.
         bypass = rule.get("bypass_actors")
         if "creation" in kinds and not kinds.intersection({"update", "deletion"}):
@@ -93,9 +87,40 @@ def protection(actor_id):
         if {"update", "deletion"} <= kinds and "creation" not in kinds:
             if "bypass_actors" not in rule or bypass == []:
                 immutable.append(number)
-    require(creation and immutable and set(creation).isdisjoint(immutable),
-            "missing separate active owner creation and immutable tag rulesets")
-    return dict(creation=sorted(creation), immutable=sorted(immutable))
+    require(len(creation) == len(immutable) == 1 and creation != immutable,
+            "missing or ambiguous owner creation and immutable tag rulesets")
+    return dict(creation=creation, immutable=immutable)
+
+
+def proof(job, rules):
+    """Bind the two public IDs to this exact event, attempt, actor and matrix job."""
+    digest = ci.digest(ci.encode([job, rules]))
+    return f"{digest}:{rules['creation'][0]}:{rules['immutable'][0]}"
+
+
+def check_rules():
+    # This process exits before native work. Remove the job token even from
+    # host checks and never pass API data other than the two verified IDs.
+    reader = artifact_reader.Reader(os.environ.pop("RULES_READER"))
+    job = admit()
+    try:
+        check_version(job["ref"])
+        rules = protection(job["creator_id"], reader)
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf8") as output:
+            output.write(f"evidence={proof(job, rules)}\n")
+    except Exception:
+        ci.report(job)  # Keep a HOLD receipt even if the build step never starts.
+        raise
+
+
+def checked_rules(job, value):
+    match = re.fullmatch(r"[a-f0-9]{64}:([1-9][0-9]{0,18}):([1-9][0-9]{0,18})", value)
+    require(match, "missing or malformed ruleset evidence")
+    create, protect = map(int, match.groups())
+    rules = dict(creation=[create], immutable=[protect])
+    require(create != protect and max(create, protect) < 2**63 and proof(job, rules) == value,
+            "wrong ruleset evidence for this job")
+    return rules
 
 
 def ancestry(source):
@@ -154,15 +179,16 @@ def check_version(ref):
 
 
 def main():
+    require("RULES_READER" not in os.environ, "unexpected credential in native step")
     job = admit()
-    job["tag_driver_sha256"] = ci.native.digest(Path(__file__))
+    rules = checked_rules(job, os.environ.pop("RULES_EVIDENCE", ""))
 
     def verify(record, point):
         if point == "before":
             check_version(record["ref"])
             record["ancestry"] = ancestry(record["source"])
             tag_package.licenses(record["ref"].removeprefix("refs/tags/v"))
-            record["rulesets"] = protection(record["creator_id"])
+            record["rulesets"] = rules
         observe(record, point)
 
     def build(record):
@@ -172,7 +198,19 @@ def main():
     tag_package.finish(job, archive)
 
 
+def entry(args):
+    if args == ["--check-rules"]:
+        try:
+            check_rules()
+        except artifact_reader.RulesUnavailable as error:
+            sys.exit(f"HOLD: {error}")
+        except Exception:
+            sys.exit("HOLD: incomplete tag rules or invalid event")
+    else:
+        require(not args, "unexpected arguments")
+        main()
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
-    require(len(sys.argv) == 1, "unexpected arguments")
-    main()
+    entry(sys.argv[1:])

@@ -45,6 +45,81 @@ class Transport(unittest.TestCase):
                                              "Cannot download Actions artifact"))
         self.assertIsNone(error.exception.__context__)
 
+    def test_rules_only_use_the_two_repository_endpoints(self):
+        requests = self.serve(Reply(200, b'[{"id":7}]'), Reply(200, b'{"id":7}'))
+        self.assertEqual(self.reader.rulesets(), [{"id": 7}])
+        self.assertEqual(self.reader.rulesets(7), {"id": 7})
+        self.assertEqual(self.connect.call_args_list, [call("api.github.com", timeout=15)] * 2)
+        for request, suffix in zip(requests, ("?includes_parents=false&per_page=100", "/7")):
+            request.request.assert_called_once_with(
+                "GET", "/repos/sendanor/watt/rulesets" + suffix,
+                headers={"Authorization": "Bearer " + TOKEN, "User-Agent": "watt-ci",
+                         "Cache-Control": "no-cache", "Accept": "application/vnd.github+json",
+                         "X-GitHub-Api-Version": "2026-03-10"})
+            request.close.assert_called_once()
+        for bad in (False, True, 0, -1, 2**63, 1.0, "7", "../7", URL, "?page=2"):
+            with self.subTest(bad=bad), self.assertRaises(reader.RulesUnavailable):
+                self.reader.rulesets(bad)
+        self.assertEqual(self.connect.call_count, 2)
+
+    def test_rules_never_redirect_or_fall_back_on_incomplete_evidence(self):
+        sleep = self.enterContext(patch.object(reader.time, "sleep"))
+        for reply in (
+                *(Reply(s, b"private", ("Location", URL)) for s in (301, 302, 307, 400, 401, 403, 404)),
+                Reply(401, b"", ("Retry-After", "1")),
+                Reply(403, b"rate limit exceeded", ("X-RateLimit-Remaining", "0")),
+                Reply(403, b"", ("Retry-After", "5"), ("Retry-After", "7")),
+                Reply(429, b"", ("Retry-After", "66")),
+                Reply(429, b"", ("Retry-After", "invalid")),
+                Reply(429, b"", ("X-RateLimit-Remaining", "0"), ("X-RateLimit-Reset", "bad")),
+                Reply(200, b"[]", ("Link", URL)), Reply(200, b"[]", ("Content-Length", "5")),
+                Reply(200, b'[' + b'{},' * 99 + b'{}]'),
+                Reply(200, b'[{"id":1,"id":2}]'), Reply(200, b'[NaN]'), Reply(200, b'{}'),
+                Reply(200, b"private")):
+            self.serve(reply)
+            with self.subTest(status=reply.status), self.assertRaises(reader.RulesUnavailable) as error:
+                self.reader.rulesets()
+            self.assertIsNone(error.exception.__context__)
+            self.assertEqual(str(error.exception), f"Cannot verify repository rules (HTTP {reply.status})")
+            self.assertEqual(self.connect.call_count, 1)
+            sleep.assert_not_called()
+        self.connect.side_effect = ValueError(URL + TOKEN)
+        with self.assertRaises(reader.RulesUnavailable) as error:
+            self.reader.rulesets()
+        self.assertIsNone(error.exception.__context__)
+        self.assertEqual(str(error.exception), "Cannot verify repository rules (transport or input)")
+
+    def test_rules_honor_both_limits_across_calls(self):
+        self.enterContext(patch.object(reader.time, "time", return_value=1000.7))
+        sleep = self.enterContext(patch.object(reader.time, "sleep"))
+        self.serve(Reply(403, b"", ("Retry-After", "2"), ("X-RateLimit-Remaining", "0"),
+                         ("X-RateLimit-Reset", "1004")), Reply(200, b'[{"id":7}]'),
+                   Reply(429), Reply(200, b'{"id":7}'), Reply(503))
+        self.assertEqual(self.reader.rulesets(), [{"id": 7}])
+        self.assertEqual(self.reader.rulesets(7), {"id": 7})
+        with self.assertRaises(reader.RulesUnavailable):
+            self.reader.rulesets()
+        self.assertEqual(sleep.call_args_list, [call(5), call(60)])
+        self.assertEqual(self.connect.call_count, 5)
+
+    def test_rules_bounded_backoff(self):
+        sleep = self.enterContext(patch.object(reader.time, "sleep"))
+        self.serve(Reply(503, b"", ("Retry-After", "6")), Reply(429))
+        with self.assertRaises(reader.RulesUnavailable):
+            self.reader.rulesets()
+        sleep.assert_called_once_with(6)  # No shortening the required 60 seconds.
+        sleep.reset_mock()
+        self.serve(Reply(500), Reply(502), Reply(504))
+        with self.assertRaises(reader.RulesUnavailable):
+            reader.Reader(TOKEN).rulesets()
+        self.assertEqual(self.connect.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+        sleep.reset_mock()
+        stream, = self.serve(Reply(200, b'[{"id":7}]'))
+        self.connect.side_effect = [TimeoutError(TOKEN), stream]
+        self.assertEqual(reader.Reader(TOKEN).rulesets(), [{"id": 7}])
+        sleep.assert_called_once_with(1)
+
     def test_api_paths_and_headers(self):
         for path in ("workflows/tag-test.yml/runs?event=push&head_sha=" + "a"*64 + "&per_page=100",
                      "runs/123/attempts/1/jobs?per_page=100", "runs/123/artifacts?per_page=100"):

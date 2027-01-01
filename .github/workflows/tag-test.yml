@@ -93,9 +93,21 @@ jobs:
           node-version: '24.24.0'
           architecture: ${{ matrix.arch }}
           package-manager-cache: false
+      - name: Verify repository tag rules
+        id: rules
+        timeout-minutes: 4
+        env:
+          RULES_READER: ${{ github.token }}
+          ARTIFACT_POLICY: public-cli-7d-v1
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CI_PLATFORM: ${{ matrix.platform }}
+          CI_IMAGE: ${{ matrix.image }}
+          CI_MATRIX_SIZE: ${{ strategy.job-total }}
+        run: python -IBS source/.github/ci/tag_test.py --check-rules
       - name: Run native suites and smoke on the tagged develop commit
         id: package
         env:
+          RULES_EVIDENCE: ${{ steps.rules.outputs.evidence }}
           ARTIFACT_POLICY: public-cli-7d-v1
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CI_PLATFORM: ${{ matrix.platform }}

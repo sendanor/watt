@@ -28,9 +28,9 @@ class TagPolicy(unittest.TestCase):
         doc = yaml.load(fixtures.FLOW, Loader=fixtures.Unique)
         steps = doc["jobs"]["native"]["steps"]
         gate = "success() && steps.package.outputs.retain == 'true'"
-        self.assertNotIn("if", steps[6])
+        self.assertNotIn("if", steps[-1])
         self.assertNotIn("vars.", fixtures.FLOW)
-        self.assertEqual(steps[5], {"if": gate,
+        self.assertEqual(steps[-2], {"if": gate,
             "name": "Store only this run's verified ZIP",
             "id": "upload", "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             "with": {"path": "verified/watt-ci-${{ github.ref_name }}-${{ github.run_id }}-"
@@ -137,7 +137,7 @@ class Tagged(Retained):
         original = manifest.read_text()
         for change in ('license = "FSL-1.1-MIT"', 'license = "MIT"\nlicense-file = "other"'):
             manifest.write_text(original.replace('license = "MIT"', change))
-            with self.assertRaisesRegex(ValueError, "MIT package"):
+            with patch.dict(os.environ), self.assertRaisesRegex(ValueError, "MIT package"):
                 tag.main()
         self.assertEqual(self.lookups, 0)
         self.assertFalse(self.calls)
@@ -200,7 +200,7 @@ class NativeCI(Retained):
         with patch.object(ci, "install") as install:
             for failure in ("node-version", "node-arch", "node-platform", "node-exit"):
                 self.fault = failure
-                with self.subTest(failure=failure), self.assertRaises(ValueError):
+                with patch.dict(os.environ), self.subTest(failure=failure), self.assertRaises(ValueError):
                     tag.main()
                 install.assert_not_called()
                 self.assert_no_product()
@@ -225,7 +225,7 @@ class NativeCI(Retained):
                         "FAILED", "ignored", "truncated", *ci.SUITES):
             self.fault = failure
             self.calls = []
-            with self.subTest(failure=failure), self.assertRaises(ValueError):
+            with patch.dict(os.environ), self.subTest(failure=failure), self.assertRaises(ValueError):
                 tag.main()
             if failure in ci.SUITES:
                 self.assertEqual(tuple(self.calls), ci.SUITES)

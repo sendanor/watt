@@ -9,14 +9,16 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
+import artifact_reader
 import check_develop as review
 import ci
 import develop as dev
 import tag_test as tag
+from test_artifact_reader import Reply
 import test_ci as fixtures
 import windows_native as win
 
@@ -37,15 +39,14 @@ CREATE = rule(1, "creation")
 PROTECT = rule(2, "update", "deletion")
 
 
-def public(path):
-    return {"?includes_parents=false&per_page=100": [CREATE, PROTECT],
-            "/1": CREATE, "/2": PROTECT}[path]
+def public(number=None):
+    return {None: [CREATE, PROTECT], 1: CREATE, 2: PROTECT}[number]
 
 
 class Policy(unittest.TestCase):
     def test_exact_workflow(self):
         doc = yaml.load(FLOW, Loader=fixtures.Unique)
-        self.assertEqual(ci.digest(FLOW), "a699b2ef6676c25a9bbdd3aba3ca938f629562150ab31ae0d2dea1449ba6a0ab")
+        self.assertEqual(ci.digest(FLOW), "294eb2cb8286fe09104d3d27c5aa480fa20ed4c78b5db4ef436f38171039f7f0")
         self.assertEqual(doc["on"], {"push": {"tags": ["v0.1.[1-9]", "v0.1.[1-9][0-9]+"]}})
         self.assertEqual(doc["permissions"], {})
         self.assertEqual(list(doc["jobs"]), ["native"])
@@ -56,7 +57,10 @@ class Policy(unittest.TestCase):
         self.assertEqual(JOB["concurrency"]["cancel-in-progress"], "false")
         self.assertIn("github.ref_name", JOB["concurrency"]["group"])
         self.assertIn("matrix.platform", JOB["concurrency"]["group"])
-        first, checkout, python, node, last, upload, bind = JOB["steps"]
+        first, checkout, python, node, rules, last, upload, bind = JOB["steps"]
+        self.assertEqual(rules["name"], review.RULES_STEP)
+        self.assertEqual(rules["run"], "python -IBS source/.github/ci/tag_test.py --check-rules")
+        self.assertTrue(all(("RULES_READER" in s.get("env", {})) == (s is rules) for s in JOB["steps"]))
         self.assertEqual(checkout["with"], {"ref": "${{ github.sha }}", "path": "source",
                                              "fetch-depth": "0", "persist-credentials": "false"})
         for step in (checkout, python, node):
@@ -155,21 +159,27 @@ git() {
                     read(invalid)
 
     def test_rule_coverage(self):
-        with patch.object(tag, "public_rules", public):
-            self.assertEqual(tag.protection(123), dict(creation=[1], immutable=[2]))
+        reader = Mock(rulesets=Mock(side_effect=public))
+        self.assertEqual(tag.protection(123, reader), dict(creation=[1], immutable=[2]))
         for bad in (dict(enforcement="evaluate"), dict(target="branch"), dict(source="other"),
                     dict(conditions=dict(ref_name=dict(include=["refs/tags/test*"], exclude=[]))),
                     dict(conditions=dict(ref_name=dict(include=["refs/tags/v0.1.*"], exclude=[REF]))),
                     dict(conditions=dict(ref_name=dict(include={"refs/tags/v*": True}, exclude=[]))),
                     dict(rules={}), dict(rules=[dict(type="update")]), dict(bypass_actors=[dict(actor_type="Team")])):
-            with patch.dict(PROTECT, bad), patch.object(tag, "public_rules", public), self.assertRaises(ValueError):
-                tag.protection(123)
-        with patch.object(tag, "public_rules", return_value=[]), self.assertRaises(ValueError):
-            tag.protection(123)
+            with patch.dict(PROTECT, bad), self.assertRaises(ValueError):
+                tag.protection(123, reader)
+        for data in ([], [CREATE], [PROTECT], [CREATE, CREATE, PROTECT], [CREATE, PROTECT]*50,
+                     [CREATE | dict(name="changed"), PROTECT], [CREATE, PROTECT | dict(updated_at="changed")]):
+            with self.assertRaises(ValueError):
+                tag.protection(123, Mock(rulesets=Mock(side_effect=lambda n=None: data if n is None else public(n))))
+        for extra in (CREATE, PROTECT):
+            third = extra | dict(id=3)
+            with self.assertRaises(ValueError):
+                tag.protection(123, Mock(rulesets=Mock(side_effect=[[CREATE, PROTECT, third], CREATE, PROTECT, third])))
         for kind, uid in (("User", 9), ("Team", True), ("Team", -1), ("OrganizationAdmin", 123)):
             wrong = [dict(actor_type=kind, actor_id=uid, bypass_mode="always")]
-            with patch.dict(CREATE, bypass_actors=wrong), patch.object(tag, "public_rules", public), self.assertRaises(ValueError):
-                tag.protection(123)
+            with patch.dict(CREATE, bypass_actors=wrong), self.assertRaises(ValueError):
+                tag.protection(123, reader)
 
     def test_version_pair(self):
         version = tomllib.loads((dev.ROOT / "Cargo.toml").read_text())["package"]["version"]
@@ -195,7 +205,6 @@ class TagFixture(fixtures.NativeFixture):
         os.environ["ARTIFACT_POLICY"] = "public-cli-7d-v1"
         os.environ.update(GITHUB_REF=REF, GITHUB_REF_NAME="v0.1.1",
                           GITHUB_WORKFLOW_REF=f"{ci.REPO}/{tag.WORKFLOW}@{REF}")
-        self.enterContext(patch.object(tag, "public_rules", public))
         self.enterContext(patch.object(dev, "identity", return_value=dict(tree=OTHER, files=99, source_inventory=SHA)))
         self.tip = SHA
         self.enterContext(patch.object(dev, "git", side_effect=self.history))
@@ -203,6 +212,24 @@ class TagFixture(fixtures.NativeFixture):
         self.enterContext(patch.object(sys, "executable", str(Path("python.exe").resolve())))
         self.smoked = []
         self.packed_smoke = []
+        self.stage_rules()
+
+    def select(self, key):
+        super().select(key)
+        if hasattr(self, "tip"):
+            self.stage_rules()
+
+    def stage_rules(self):
+        # Each GitHub step receives a new output file and process environment.
+        with tempfile.TemporaryDirectory() as path:
+            output = Path(path) / "output"
+            with (patch.dict(os.environ, GITHUB_OUTPUT=str(output), RULES_READER="fixture-token"),
+                  patch.object(artifact_reader.Reader, "rulesets", side_effect=public)):
+                tag.entry(["--check-rules"])
+                self.assertNotIn("RULES_READER", os.environ)
+            raw = output.read_text()
+            self.assertRegex(raw, r"\Aevidence=[a-f0-9]{64}:1:2\n\Z")
+            os.environ["RULES_EVIDENCE"] = raw.removeprefix("evidence=").strip()
 
     def history(self, *args):
         if args == ("rev-parse", "--is-shallow-repository"):
@@ -217,6 +244,9 @@ class TagFixture(fixtures.NativeFixture):
         return b""
 
     def command(self, args, **kwargs):
+        self.assertNotIn("RULES_READER", os.environ)
+        self.assertNotIn("RULES_READER", kwargs.get("env", {}))
+        self.assertNotIn("RULES_EVIDENCE", os.environ)
         if args[0] == "git":
             self.assertEqual(args[-5:], ["ls-remote", "--refs", "--exit-code", dev.REMOTE, REF])
             self.lookups += 1
@@ -261,6 +291,58 @@ class TagFixture(fixtures.NativeFixture):
 
 
 class Native(TagFixture):
+    def test_api_denial_stops_before_native_work(self):
+        # A rules list denial stopped macOS ARM64 on the first protected tag.
+        with (patch.dict(os.environ, RULES_READER="fixture-token"),
+              patch.object(artifact_reader, "HTTPSConnection") as connect,
+              patch.object(artifact_reader.time, "sleep") as sleep):
+            connect.return_value.getresponse.return_value = Reply(403, b"rate limit exceeded")
+            with self.assertRaises(SystemExit) as error:
+                tag.entry(["--check-rules"])
+            self.assertEqual(str(error.exception), "HOLD: Cannot verify repository rules (HTTP 403)")
+            connect.assert_called_once()
+            sleep.assert_not_called()
+            self.assertNotIn("RULES_READER", os.environ)
+        self.assertIn('"status": "HOLD"', Path("linux-x64.md").read_text())
+        self.assertEqual((self.lookups, self.calls), (0, []))
+        self.assertFalse(Path("outputs").exists())
+        self.assertFalse(Path("verified").exists())
+
+    def test_isolated_rules_entry(self):
+        with (patch.dict(os.environ, RULES_READER="fixture-token"),
+              patch.object(artifact_reader.Reader, "rulesets", return_value=[]) as fetch,
+              self.assertRaisesRegex(SystemExit, "HOLD")):
+            tag.entry(["--check-rules"])
+        fetch.assert_called_once_with()
+        self.assertIn('"status": "HOLD"', Path("linux-x64.md").read_text())
+        self.assertNotIn("fixture-token", Path("linux-x64.md").read_text())
+        self.assertFalse(Path("outputs").exists())
+        for bad in ("", "not a token"):
+            with (patch.dict(os.environ, RULES_READER=bad),
+                  patch.object(artifact_reader.Reader, "rulesets") as fetch, self.assertRaises(SystemExit)):
+                tag.entry(["--check-rules"])
+            fetch.assert_not_called()
+        with (patch.dict(os.environ, RULES_READER="fixture-token", GITHUB_RUN_ATTEMPT="2"),
+              patch.object(artifact_reader.Reader, "rulesets") as fetch, self.assertRaises(SystemExit)):
+            tag.entry(["--check-rules"])
+        fetch.assert_not_called()
+        self.assertEqual((self.lookups, self.calls), (0, []))
+
+    def test_step_binding(self):
+        good = os.environ["RULES_EVIDENCE"]
+        for bad in ("", good + "\n", good[:-1] + "3", good.replace(":1:2", ":2:1"),
+                    tag.proof(tag.admit(), dict(creation=[1], immutable=[1]))):
+            with patch.dict(os.environ, RULES_EVIDENCE=bad), self.assertRaises(ValueError):
+                tag.entry([])
+        with patch.dict(os.environ, RULES_READER="fixture-token"), self.assertRaises(ValueError):
+            tag.entry([])
+        with patch.dict(os.environ, GITHUB_RUN_ID="43"), self.assertRaises(ValueError):
+            tag.entry([])
+        self.select("linux-arm64")
+        with patch.dict(os.environ, RULES_EVIDENCE=good), self.assertRaises(ValueError):
+            tag.entry([])
+        self.assertEqual((self.lookups, self.calls), (0, []))
+
     def test_all_six_native_paths(self):
         for i, key in enumerate(ci.native.PLATFORMS, 1):
             with self.subTest(key=key):
@@ -270,7 +352,7 @@ class Native(TagFixture):
                 self.lookups = 0
                 self.smoked.clear()
                 self.packed_smoke.clear()
-                tag.main()
+                tag.entry([])
                 self.assertEqual(self.lookups, 2)
                 self.assertEqual(len(self.smoked), 7)
                 self.assertEqual(self.packed_smoke, self.smoked)
@@ -362,8 +444,9 @@ class Native(TagFixture):
                 Path("event.json").write_text(json.dumps(self.event))
                 tag.main()
         Path("event.json").write_text(json.dumps(self.event))
-        with patch.object(tag, "public_rules", return_value=[]), self.assertRaises(ValueError):
-            tag.main()
+        with (patch.dict(os.environ, RULES_READER="fixture-token"),
+              patch.object(artifact_reader.Reader, "rulesets", return_value=[]), self.assertRaises(ValueError)):
+            tag.check_rules()
         Path("source/Cargo.lock").write_text('[[package]]\nname = "watt"\nversion = "0.1.0"\n')
         with self.assertRaises(ValueError):
             tag.main()
@@ -377,12 +460,15 @@ class Review(unittest.TestCase):
         status = dict(status="completed", conclusion="success")
         common = dict(head_sha=SHA, head_branch="v0.1.1", run_attempt=1, **status)
         run = dict(id=42, html_url="https://github.com/sendanor/watt/actions/runs/42",
-                   event="push", name="WATT develop tag tests", display_title=f"Native checks for {REF}", path=tag.WORKFLOW, pull_requests=[],
+                   event="push", name=f"Native checks for {REF}", display_title=f"Native checks for {REF}",
+                   workflow_id=88, path=tag.WORKFLOW, pull_requests=[],
                    repository=repo, head_repository=repo, actor=actor, triggering_actor=actor,
                    head_commit=dict(id=SHA, tree_id=OTHER), **common)
+        workflow = dict(id=88, name="WATT develop tag tests", state="active", path=tag.WORKFLOW)
+        rules = dict(name=review.RULES_STEP, **status)
         step = dict(name=review.TEST_STEP[tag.WORKFLOW], **status)
         upload = dict(name=review.UPLOAD, **status)
-        jobs = [dict(id=i, name=f"Build and test on {k}", run_id=42, steps=[step, upload, dict(
+        jobs = [dict(id=i, name=f"Build and test on {k}", run_id=42, steps=[rules, step, upload, dict(
                     name=f"Bind artifact {i} sha256 {SHA}", **status)], labels=[v[0]], **common)
                 for i, (k, v) in enumerate(ci.native.PLATFORMS.items(), 1)]
 
@@ -396,7 +482,7 @@ class Review(unittest.TestCase):
                  for i, key in enumerate(ci.native.PLATFORMS, 1)]
 
         def check(data=run, rows=jobs, oid=SHA):
-            answers = [data, dict(total_count=len(rows), jobs=rows), dict(total_count=len(items), artifacts=items)]
+            answers = [data, dict(total_count=len(rows), jobs=rows), workflow, dict(total_count=len(items), artifacts=items)]
             with (patch.object(review, "read", side_effect=answers),
                   patch.object(dev, "live_head", side_effect=AssertionError("unexpected branch lookup")),
                   patch.object(tag, "live", return_value=dict(tag=oid))):
@@ -417,7 +503,13 @@ class Review(unittest.TestCase):
         for bad in (0, True, 2**30):
             with patch.dict(items[0], size_in_bytes=bad), self.assertRaises(ValueError):
                 check()
-        without = [j | dict(steps=[step] + [s | {"conclusion": "skipped"} for s in j["steps"][1:]])
+        for bad in (dict(id=89), dict(id=True), dict(name=run["name"]), dict(state="disabled"), dict(path="old")):
+            with patch.dict(workflow, bad), self.assertRaises(ValueError):
+                check()
+        for initial in ([], [step, rules], [rules, rules, step], [rules | dict(conclusion="skipped"), step], [step]):
+            with self.assertRaises(ValueError):
+                check(rows=[jobs[0] | dict(steps=initial + jobs[0]["steps"][2:]), *jobs[1:]])
+        without = [j | dict(steps=[rules, step] + [s | {"conclusion": "skipped"} for s in j["steps"][2:]])
                    for j in jobs]
         with self.assertRaises(ValueError):
             check(rows=without)
@@ -426,7 +518,8 @@ class Review(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(oid=OTHER)
         for diff in (dict(head_branch="develop"), dict(event="workflow_dispatch"), dict(run_attempt=2),
-                     dict(path=".github/workflows/ci.yml"), dict(head_branch="v0.1.0")):
+                     dict(path=".github/workflows/ci.yml"), dict(head_branch="v0.1.0"),
+                     dict(name=workflow["name"]), dict(display_title="old"), dict(workflow_id=87)):
             with self.assertRaises(ValueError):
                 check(data=run | diff)
         for rows in (jobs[:-1], [jobs[0] | dict(steps=[]), *jobs[1:]], [*jobs[:-1], jobs[0]]):

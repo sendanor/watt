@@ -187,7 +187,7 @@ class Transfer(unittest.TestCase):
         common = dict(head_sha=COMMIT, head_branch="v0.1.1", run_attempt=1, status="completed", conclusion="success")
         actor = self.event["sender"]
         self.run = dict(id=42, html_url=f"https://github.com/{ci.REPO}/actions/runs/42", workflow_id=88,
-                        event="push", name="WATT develop tag tests", display_title=f"Native checks for {REF}",
+                        event="push", name=f"Native checks for {REF}", display_title=f"Native checks for {REF}",
                         path=ci.WORKFLOW, pull_requests=[], repository=self.event["repository"],
                         head_repository=dict(self.event["repository"]), head_commit=dict(id=COMMIT, tree_id=TREE),
                         actor=actor, triggering_actor=dict(actor), created_at=instant(-200),
@@ -197,7 +197,8 @@ class Transfer(unittest.TestCase):
             body = self.bodies[number]
             digest = ci.digest(body)
             steps = [dict(name=name, status="completed", conclusion="success") for name in (
-                check_develop.TEST_STEP[ci.WORKFLOW], check_develop.UPLOAD, f"Bind artifact {number} sha256 {digest}")]
+                check_develop.RULES_STEP, check_develop.TEST_STEP[ci.WORKFLOW], check_develop.UPLOAD,
+                f"Bind artifact {number} sha256 {digest}")]
             self.jobs.append(dict(name=f"Build and test on {key}", run_id=42, id=number+100,
                                   started_at=instant(-195), completed_at=instant(-40),
                                   labels=[image], steps=steps, **common))
@@ -208,12 +209,19 @@ class Transfer(unittest.TestCase):
                                        expires_at=instant(7*86400-60), workflow_run=dict(
                                            id=42, repository_id=ci.REPO_ID, head_repository_id=ci.REPO_ID,
                                            head_sha=COMMIT, head_branch="v0.1.1")))
-        self.data = {"workflows/tag-test.yml": dict(path=ci.WORKFLOW, state="active", id=88),
+        self.data = {"workflows/tag-test.yml": dict(path=ci.WORKFLOW, state="active", id=88,
+                                                    name="WATT develop tag tests"),
                      GET: dict(total_count=1, workflow_runs=[self.run]),
                      "runs/42/attempts/1/jobs?per_page=100": dict(total_count=6, jobs=self.jobs),
                      "runs/42/artifacts?per_page=100": dict(total_count=6, artifacts=self.artifacts)}
         self.blobs = self.bodies.copy()
         self.seen = []
+        self.rule_reads = []
+
+    def rulesets(self, number=None):
+        self.assertNotIn("ACTIONS_READER", os.environ)
+        self.rule_reads.append(number)
+        return test_tag_test.public(number)
 
     def local(self, *args):
         if args == ("rev-parse", "--is-shallow-repository"):
@@ -251,6 +259,7 @@ class Transfer(unittest.TestCase):
         self.assertEqual(set(result["checked"]), set(ci.native.PLATFORMS))
         self.assertEqual([x["tests"] for x in result["checked"].values()], [231, 231, 224, 224, 232, 232])
         self.assertEqual(self.seen, list(self.data)*2)
+        self.assertEqual(self.rule_reads, [None, 1, 2]*2)
 
     def test_promote_tag_behind_develop(self):
         # All six local develop snapshots have advanced. Promotion only
@@ -297,7 +306,7 @@ class Transfer(unittest.TestCase):
         for target, bad in (
                 (self.data[GET], dict(total_count=2, workflow_runs=[])),
                 (self.data[GET], dict(workflow_runs=[self.run, self.run])),
-                (self.data["workflows/tag-test.yml"], dict(id=89, state="disabled_manually")),
+                (self.data["workflows/tag-test.yml"], dict(id=89, state="disabled_manually", name="wrong")),
                 (self.run, dict(workflow_id=90, run_attempt=2, conclusion="failure", status="in_progress",
                                 path="old.yml", event="workflow_dispatch", head_sha=TREE, head_branch="v0.1.2",
                                 display_title="other", updated_at=instant(-9))),
@@ -306,9 +315,10 @@ class Transfer(unittest.TestCase):
                 (self.run["triggering_actor"], dict(login="other", id=124)),
                 (job, dict(run_attempt=2, labels=["self-hosted"], steps=[], conclusion="skipped", head_sha=TREE,
                            completed_at=instant(-1), id=self.jobs[1]["id"])),
-                (job["steps"][0], dict(conclusion="failure", name="Setup")),
-                (job["steps"][1], dict(conclusion="skipped")),
-                (job["steps"][2], dict(conclusion="skipped", name="Bind artifact 10 sha256 "+COMMIT)),
+                (job["steps"][0], dict(conclusion="skipped", name="Setup")),
+                (job["steps"][1], dict(conclusion="failure", name="Setup")),
+                (job["steps"][2], dict(conclusion="skipped")),
+                (job["steps"][3], dict(conclusion="skipped", name="Bind artifact 10 sha256 "+COMMIT)),
                 (item, dict(expired=True, expires_at=instant(0), digest="sha256:"+TREE, name="other.zip",
                             id=11, size_in_bytes=0, archive_download_url="https://example.invalid", created_at=instant(-201))),
                 (item["workflow_run"], dict(head_repository_id=3, repository_id=3, id=3, head_sha=TREE)),
@@ -346,6 +356,17 @@ class Transfer(unittest.TestCase):
             self.artifacts[0]["expired"] = True
             return original(number, size)
         with patch.object(self, "download", changed), self.assertRaises(ValueError):
+            self.verify()
+
+    def test_rules_required_again_after_download(self):
+        original = self.rulesets
+
+        def recheck(number=None):
+            if len(self.rule_reads) == 3:
+                raise ValueError("rules unavailable")
+            return original(number)
+
+        with patch.object(self, "rulesets", side_effect=recheck), self.assertRaisesRegex(ValueError, "rules unavailable"):
             self.verify()
 
     def test_repeatable_tar_and_wrong_architecture(self):

@@ -31,8 +31,13 @@ EXPECTED = {
 }
 
 
+TAG_METADATA = "workflows/tag-test.yml"
+RULES_STEP = "Verify repository tag rules"
+
+
 def read(path):
-    url = f"https://api.github.com/repos/{REPO}/actions/runs/{path}"
+    endpoint = TAG_METADATA if path == TAG_METADATA else f"runs/{path}"
+    url = f"https://api.github.com/repos/{REPO}/actions/{endpoint}"
     request = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
     with urllib.request.urlopen(request, timeout=30) as reply:
         require(reply.url == url and reply.status == 200, "unexpected GitHub response")
@@ -43,16 +48,22 @@ UPLOAD = "Store only this run's verified ZIP"
 BIND = re.compile(r"Bind artifact ([1-9][0-9]*) sha256 ([a-f0-9]{64})")
 
 
-def completed(run_id, run, jobs, *, promotion=False):
+def completed(run_id, run, jobs, *, promotion=False, workflow=None):
     """Check attempt 1 from the attempt-specific jobs endpoint, never the latest jobs URL."""
     branch = run["head_branch"]
     path = run["path"]
     tagged = path == tag_test.WORKFLOW
     ref = f"refs/tags/{branch}"
     if tagged:
+        # GitHub reports the expanded run-name in both run fields. The
+        # static YAML name belongs to the separate workflow metadata object.
+        title = f"Native checks for {ref}"
         require(run["event"] == "push" and tag_test.TAG.fullmatch(ref)
-                and run["display_title"] == f"Native checks for {ref}", "wrong tag push")
-        title = "WATT develop tag tests"
+                and run["display_title"] == title, "wrong tag push")
+        require(workflow and workflow["name"] == "WATT develop tag tests"
+                and workflow["state"] == "active" and workflow["path"] == path
+                and type(workflow["id"]) is int and type(run["workflow_id"]) is int
+                and workflow["id"] == run["workflow_id"] > 0, "wrong tag workflow")
         matrix = {f"Build and test on {k}": row[0] for k, row in native.PLATFORMS.items()}
     else:
         require(not promotion and run["event"] == "workflow_dispatch"
@@ -94,7 +105,9 @@ def completed(run_id, run, jobs, *, promotion=False):
         if tagged:
             upload, = [i for i, name in enumerate(names) if name == UPLOAD]
             bind, = [i for i, name in enumerate(names) if name.startswith("Bind artifact ")]
-            require(names.index(TEST_STEP[path]) < upload < bind, "wrong package step order")
+            require(names.count(RULES_STEP) == 1
+                    and names.index(RULES_STEP) < names.index(TEST_STEP[path]) < upload < bind,
+                    "wrong rules or package step order")
             match = BIND.fullmatch(names[bind])
             require(match, "missing immutable artifact binding")
             key = job["name"].removeprefix("Build and test on ")
@@ -154,7 +167,7 @@ def check(run_id):
     source = run["head_sha"]
     tagged = run["path"] == tag_test.WORKFLOW
     print(f"Run {run_id}  event commit {source}  tree {run['head_commit']['tree_id']}")
-    bound = completed(run_id, run, jobs)
+    bound = completed(run_id, run, jobs, workflow=read(TAG_METADATA) if tagged else None)
     if tagged:
         items = uploaded(run, bound, read(f"{run_id}/artifacts?per_page=100"))
         sizes = {k: item["size_in_bytes"] for k, item in items.items()}

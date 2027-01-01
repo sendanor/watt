@@ -53,6 +53,24 @@ checkout, before building, after tests and packaging, and after upload.
 Missing, moved or annotated tags, version mismatches, retries and incomplete
 results block verification.
 
+Each runner first checks the [repository ruleset list](https://docs.github.com/en/rest/repos/rules#get-all-repository-rulesets)
+and [individual rulesets](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)
+with the read-only [job token](https://docs.github.com/en/actions/concepts/security/github_token).
+Both endpoints require only the built-in metadata read permission. A separate
+step passes the two public rule IDs and a digest bound to this event, actor,
+commit, workflow, attempt and platform to the native step. The token stays out
+of Git, build and test commands, step outputs and receipts. The main reviewer
+uses its own job token for both ruleset checks.
+
+Ruleset reads use direct HTTPS GETs to the fixed repository on `api.github.com`.
+There is no redirect, proxy lookup or anonymous fallback. Incomplete pages,
+conflicting rules, ordinary permission errors and missing evidence fail closed.
+Only transient transport errors, selected server errors and [rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit)
+permit retries. The reader shares two retries and 65 seconds of total waiting
+across the ruleset requests. It honors the longer server delay, waits at least
+60 seconds for an unqualified HTTP 429 and stops if the required wait exceeds
+the remaining budget. An API retry never repeats a build, test or workflow.
+
 Each runner checks out only the event SHA with [full history](https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1).
 Before building, it reads `refs/remotes/origin/develop` once from that fetch
 and uses [git merge-base --is-ancestor](https://git-scm.com/docs/git-merge-base)
@@ -191,8 +209,10 @@ and denied GC execution.
 
 ## Evidence and boundaries
 
-Each tag job records a `watt-tested-package-v2` receipt. Check the repository,
-commit, tree, workflow and driver digests, run URL and attempt, tag creator,
+Each completed test step records a `watt-tested-package-v2` receipt. A failed
+ruleset lookup after event admission records HOLD before native testing.
+Check the repository, commit, tree, workflow and driver digests, run URL
+and attempt, tag creator,
 rule IDs, raw tag observations, native platform, toolchains, lockfile, suite counts,
 test name and output hashes, CLI and harness digests and both smoke results.
 Each harness must appear in the fresh target during its suite. The driver
@@ -274,7 +294,10 @@ reports the event commit and tree, exits unsuccessfully on a mismatch and
 never starts a run. It cannot approve a main promotion.
 
 - For tag runs, `TAG_VERIFIED_AT_SHA` requires the exact live lightweight
-  tag and all six native jobs. The checker matches ZIP IDs and digests to
+  tag and all six native jobs including their rules checks. GitHub reports
+  the expanded tag title in the run's `name` and `display_title`. The checker
+  matches the workflow ID, static name, path and active state against the
+  separate workflow metadata. It matches ZIP IDs and digests to
   the successful jobs and reports individual and combined byte counts.
   The result covers only the tagged commit, regardless of later development.
 - For manual diagnostics, `CURRENT` still requires the live public develop
