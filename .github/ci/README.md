@@ -1,19 +1,68 @@
 # Native checks for owner-approved tags
 
+## Automatic develop tag tests
+
+[WATT develop tag tests](../workflows/tag-test.yml) starts on creation of a
+protected lightweight tag such as `v0.1.1` at the reviewed `develop` tip.
+The patch number must be a positive decimal integer without leading zeros.
+A branch push, pull request or manual dispatch cannot start this workflow.
+It runs six native builds, the [platform checks](#platform-checks) and CLI
+smoke tests. Windows runs 12 additional cases on each architecture. Test
+logs and job summaries stay on GitHub. There is no package, artifact upload,
+release, publishing credential or per-run approval field in this workflow.
+
+### Before the first tag
+
+1. An administrator must enable two **Active** repository tag rulesets in
+   [Settings → Rules → Rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository).
+   Target `v0.1.*` without exclusions in both. The first restricts creation.
+   Allow only the designated owner, for example through a verified single-member
+   owner team, to bypass creation. The second restricts updates and deletions
+   with an **empty bypass list**, including for administrators and apps.
+   Preserve any broader `v*` release protections and check all overlapping rules.
+2. Verify the effective bypass lists and team membership with administrator
+   access. The [test driver](tag_test.py) checks the protected-ref flag and
+   the public ruleset definitions before building. It requires separate active
+   creation and immutability rules with no exclusions and an explicit
+   `refs/tags/v0.1.*` or `refs/tags/v*` inclusion. A failed public lookup blocks
+   testing. GitHub [hides bypass lists from read-only clients](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset).
+   Public checks alone cannot prove who has bypass rights.
+3. Review the exact public `develop` commit, including its workflow, dependencies
+   and build scripts, before permitting the owner to tag it. GitHub [loads the
+   workflow from the event revision](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows).
+   A workflow cannot defend against its own replacement. Verify the version
+   in `Cargo.toml`, the root `watt` entry in `Cargo.lock` and the WATTLE shell.
+   Keep the separate package grant unset for build and test alone.
+
+### Verify a tagged revision
+
+After explicit authorization, the owner creates **one new lightweight tag**
+on that exact current commit. Check for an existing tag or run first. Never
+move, delete or reuse a tag to recover a failure. The [test run](https://github.com/sendanor/watt/actions/workflows/tag-test.yml)
+requires the creation event, matching sender and actor, first attempt and
+exact workflow SHA. Before checkout, before building and after testing, the
+raw tag ref and live develop head must both equal the event SHA. Only that
+SHA is checked out. A different develop head makes the result `STALE`.
+An annotated tag, changed or missing tag, version mismatch or incomplete
+evidence cannot pass.
+
+Each job records a `watt-develop-tag-tests-v1` receipt for its exact commit,
+tree, workflow, actor, ruleset IDs, host, toolchains, CLI, test harnesses and
+results. Require all six matching summaries from the same attempt and
+[compare the live refs again](#read-a-result) when using the result.
+A successful test is never permission to publish.
+
+## Optional packages from protected main
+
 [WATT verified tag packages](https://github.com/sendanor/watt/actions/workflows/ci.yml)
-uses only a tag push filter. No push to develop, main or another branch
-starts this workflow. It has no pull request, dispatch or workflow chaining
-trigger. The separate manual validation and release workflows are unchanged.
-
-**Leave the owner grant unset until all prerequisites below are verified.**
-Without it no native job is eligible. A matching push may still leave a
-skipped workflow record. Never count that as a successful build.
-
-## Source and owner controls
+is an independent packaging workflow. Leave `WATT_CI_PACKAGE_APPROVAL`
+unset for test-only tags. A skipped **package** record is expected in that
+case. It has no bearing on the separate develop tests. The remaining
+approval requirements in this section apply only to package uploads.
 
 [The workflow](../workflows/ci.yml) accepts the first push of a **new protected
 lightweight tag** matching `^refs/tags/v0[.]1[.][1-9][0-9]*$` in the public,
-non-fork `sendanor/watt` repository (ID 1503826702). Leave the existing
+non-fork `sendanor/watt` repository (ID 1503826702). Leave
 `v0.1.0` and the owner's npm bootstrap untouched. Reject leading zeros,
 prereleases, annotated tags, updates, deletions and reruns. The package
 version, lock and tested CLI must match the tag.
@@ -65,8 +114,12 @@ executable. No cross-run artifacts or mutable build caches are consumed.
 | `windows-2025` | `x86_64-pc-windows-msvc` | 80 | 13 | 20 | 107 | 220 |
 | `windows-11-arm` | `aarch64-pc-windows-msvc` | 80 | 13 | 20 | 107 | 220 |
 
-[The tag driver](tag_package.py) uses [shared native checks](ci.py) and builds `watt` with `cargo build --locked --release --bin watt`.
-It runs `cargo test --locked --release --no-fail-fast --test NAME` separately for
+The totals cover the four complete integration targets. The automatic
+[development checks](windows_native.py) also require one workspace-depth unit
+test and eleven exact editor cases on each Windows host, for 232 in total.
+The optional [package driver](tag_package.py) keeps its separate inventory.
+Both use [shared native checks](ci.py) with
+`cargo build --locked --release --bin watt`. Each runs `cargo test --locked --release --no-fail-fast --test NAME` separately for
 `cli`, `ux`, `disk` and `environment`, the four targets of the
 [manual platform check](../workflows/validate-platforms.yml). Each command selects
 the native target and the same fresh, job-private target directory. Cargo gets a
@@ -87,8 +140,9 @@ through `watt index`. CI checks the Node executable's version, OS and architectu
 before the build. It installs no npm packages and disables package manager caching.
 Each job preserves fixture line endings and verifies a clean Git SHA-256 checkout.
 The [native checks](../../scripts/release/platform_build.py) verify the executable
-header. CI uses the [license verifier](../../scripts/release/package_cli.py)
-to check the lock, MIT text and dependency notices. On success the driver
+header. Development tag tests exercise the built executable directly.
+Only the optional package workflow uses the [license verifier](../../scripts/release/package_cli.py)
+to check the lock, MIT text and dependency notices. On success the package driver
 packages the CLI, verifies the archive and exercises the binary read back
 from it. Smoke checks include the version, typed
 build, three named test results, execution returning 42, preservation of a
@@ -96,20 +150,21 @@ prior output on invalid input and denied GC execution.
 
 ## Evidence and boundaries
 
-The step log and job summary contain a `watt-tag-package-v1` JSON receipt.
+The package job records a `watt-tag-package-v1` JSON receipt. The development
+test job records its own `watt-develop-tag-tests-v1` receipt.
 Earlier branch receipts cover a different procedure. Check the
 repository, commit, workflow path, workflow revision and file digest, run URL
 and attempt, native platform, toolchain, lockfile, suite counts and name
 digests, harness and test output digests, smoke result and binary SHA-256.
 Each harness must appear in the fresh target during its suite. The driver
 checks the tested executables again before reporting success. The receipt
-digest covers the indented sorted JSON with a final LF. Only the verified
-ZIP leaves the runner as an artifact. The receipt is unsigned and carries
+digest covers the indented sorted JSON with a final LF. Only the optional package
+workflow can upload a verified ZIP. The receipt is unsigned and carries
 no release authority.
 
 The token starts with no permissions. Only the native job reads repository contents.
 Checkout discards credentials. The workflow references no secrets, publishing
-environments or private sources. Control of the tag and reviewed main tip is essential.
+environments or private sources. Review the branch tip required by each workflow.
 Review changes to the workflow, build scripts and dependencies before they land.
 The separate [release workflow](../workflows/release.yml) has its own owner controls.
 CI cannot approve tags, publication or the owner's first npm 0.1.0 package.
@@ -119,7 +174,7 @@ requirements and all 39 pinned offline speed budgets separate. Hosted runner tim
 provide no benchmark or coverage credit. A release-profile Cargo build only selects
 compiler settings.
 
-## Contents and visibility
+## Optional package contents and visibility
 
 The single ZIP per platform, tag, run and attempt contains the native
 `.tar.gz`, `receipt.json` and `SHA256SUMS` over the first two files. The archive
@@ -151,10 +206,10 @@ With Python 3.11 or later, PyYAML and actionlint available, run from the project
 
 ```sh
 python3 -B -m unittest discover -s .github/ci -p 'test_*.py' -v
-actionlint .github/workflows/ci.yml
+actionlint .github/workflows/*.yml
 ```
 
-The tests use synthetic executable headers and mock every external command.
+The tests use synthetic executable headers and simulate the external services and builds.
 They exercise all six manifests, the real archive format and failure paths.
 Only an actual hosted run establishes platform results.
 
@@ -183,7 +238,7 @@ before the single checkout of the event SHA. No step checks out a newer
 commit to replace a queued one. The guard checks the Git tree, every
 tracked file and the clean checkout before and after the tests.
 
-### Read a result
+## Read a result
 
 A job can report `CASES_PASSED_AT_SHA` only for the recorded commit and tree.
 A different observed tip means `STALE`. A failed, skipped or missing check,
@@ -197,16 +252,17 @@ python3 -IBS .github/ci/check_develop.py RUN_ID
 ```
 
 [The checker](check_develop.py) reads GitHub’s run and job metadata and the
-live public ref. It reports the event commit and tree, exits unsuccessfully
+live public develop ref. For a development tag it also requires the exact live
+lightweight tag and all six native jobs. It reports the event commit and tree, exits unsuccessfully
 on a mismatch, and never starts a run. A current ref is a point-in-time
 observation. It cannot detect a change that was reverted between checks.
-Verify both original job summaries and their SHA-256 digests independently.
+Verify every original job summary and its SHA-256 digest independently.
 Match the run URL, event, ref, attempt, source, tree, inventory, workflow
 and test results. For Windows also verify both machine identities, the
 six harnesses, CLI, toolchains and smoke evidence. A status check alone
 cannot approve a product, coverage, a timing comparison or a release.
-For a moved branch, report the actual tested SHA as historical. Only a
-separately authorized fresh dispatch can validate the new revision.
+For a moved branch, report the actual tested SHA as historical. Validate a new revision
+with a separately authorized new event.
 
 Run `python3 -B .github/ci/test_windows_native.py` with PyYAML for offline
 controls. These use a local Git fixture and simulated native commands.

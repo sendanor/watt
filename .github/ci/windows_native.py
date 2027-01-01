@@ -1,4 +1,4 @@
-"""Verify the dispatched develop commit on native Windows x64 and ARM64."""
+"""Manual Windows entry point and shared native checks for development tags."""
 
 import ctypes
 import os
@@ -52,9 +52,11 @@ def tests(key, work, record):
     target = data["target"]
     cargo, rustc = ci.install(target)
     flags = ["--target", target, "--target-dir", work / "target"]
-    cli = work / "target" / target / "release" / "watt.exe"
+    system = key.split("-")[0]
+    extra = EXTRA if system == "windows" else {}
+    cli = work / "target" / target / "release" / native.executable(key)
     deps = cli.parent / "deps"
-    record.update(target=target, rustc=rustc, profile="release", locked=True, lock_sha256=data["lock_sha256"],
+    record.update(target=target, version=data["version"], rustc=rustc, profile="release", locked=True, lock_sha256=data["lock_sha256"],
                   suites={}, additional={})
     require(call([*cargo, "build", "--locked", "--release", "--bin", "watt", *flags],
                  record["build"]).returncode == 0, "CLI build failed")
@@ -63,7 +65,7 @@ def tests(key, work, record):
     # Run every canonical integration target even after a test failure.
     # A missing result or changed binary cannot earn a successful verdict.
     failures = []
-    for suite in (*ci.SUITES, *EXTRA):
+    for suite in (*ci.SUITES, *extra):
         require(ci.check_cli(work, cli, key) == cli_sha, "CLI changed before tests")
         full = suite in ci.SUITES
         group = record["suites" if full else "additional"]
@@ -73,7 +75,7 @@ def tests(key, work, record):
         require(not before or suite == "watt", "pre-existing harness")
         args = [*cargo, "test", "--locked", "--release", "--no-fail-fast", flag, suite, *flags]
         if full:
-            count, pin = ci.INVENTORY["windows"][suite]
+            count, pin = ci.INVENTORY[system][suite]
         else:
             args += ["--", "--exact", *EXTRA[suite]]
             count = len(EXTRA[suite])
@@ -109,9 +111,11 @@ def tests(key, work, record):
 def execute(record):
     key = record["platform"]
     ci.native.check_host(key, record["image"])
-    record.update(machine=machine(key), driver_sha256=ci.native.digest(Path(__file__)),
+    record.update(driver_sha256=ci.native.digest(Path(__file__)),
                   smoke_driver_sha256=ci.native.digest(SOURCE / "scripts/release/platform_build.py"))
-    ci.native.check_architecture(Path(sys.executable), key)
+    if key in MACHINES:
+        record["machine"] = machine(key)
+        ci.native.check_architecture(Path(sys.executable), key)
     env = os.environ
     for var in list(env):
         if var.startswith(("CARGO_", "WATT_", "RUSTC_", "RUSTDOC_", "ACTIONS_")) or var in {
@@ -119,7 +123,8 @@ def execute(record):
         }:
             del env[var]
     record["node"] = ci.check_node(key)
-    with tempfile.TemporaryDirectory() as tmp:
+    # Unix socket fixtures need short paths, including on macOS.
+    with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp:
         work = Path(tmp)
         env.update(CARGO_HOME=str(work / "cargo"), CARGO_BUILD_JOBS="2", RUST_TEST_THREADS="1",
                    RAYON_NUM_THREADS="1", WATT_TEST_SCRATCH=str(work / "tests"))

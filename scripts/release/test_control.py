@@ -11,7 +11,7 @@ import yaml
 import control as gate
 import package_cli
 import platform_build
-from test_platform import stub
+from test_platform import stage_manifest, stub
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -128,8 +128,7 @@ class Control(unittest.TestCase):
         self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
         self.enterContext(patch.dict(os.environ,GITHUB_SHA=CONTROL))
         Path("source").mkdir()
-        for f in ("Cargo.lock","Cargo.toml","rust-toolchain.toml","LICENSE"):
-            Path("source",f).write_bytes((ROOT/f).read_bytes())
+        stage_manifest(gate.VERSION)
         fake = b"offline bootstrap fixture"
         Path("bootstrap.tgz").write_bytes(fake)
         for module, name in ((package_cli,"BOOTSTRAP_SHA"),(gate,"OWNER_SHA")):

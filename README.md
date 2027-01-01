@@ -34,7 +34,9 @@ target/debug/watt test examples/square/square.watt
 
 Expect `PASS test_square (1)`. The 1 means the test passed.
 
-For native Windows x64 and ARM64, open **Actions → Verify Windows on develop → Run workflow** and select `develop`. The [Windows check](.github/workflows/windows-native.yml) includes CLI smoke tests. The separate [macOS and Windows check](.github/workflows/validate-platforms.yml) tests the CLI, command output, virtual disks and WATTLE shell. Both workflows run only on request for the current `develop` commit. [Check the result against the live branch](.github/ci/README.md#manual-develop-validation) before using it.
+A new protected version tag such as `v0.1.1` at the reviewed `develop` tip automatically [builds and tests six native platforms](.github/ci/README.md#automatic-develop-tag-tests). The owner must first verify the tag rules. Ordinary commits and pull requests do not start these builds. Packaging and publication have separate controls.
+
+For native Windows x64 and ARM64, open **Actions → Verify Windows on develop → Run workflow** and select `develop`. The [Windows check](.github/workflows/windows-native.yml) includes CLI smoke tests. The separate [macOS and Windows check](.github/workflows/validate-platforms.yml) tests the CLI, command output, virtual disks and WATTLE shell. Both workflows run only on request for the current `develop` commit. [Check the result against the live branch](.github/ci/README.md#read-a-result) before using it.
 
 For suites larger than 1,024 tests, set the host budget, for example `WATT_TEST_CASES=4608 target/debug/watt test main.watt`. See [compiler limits](bootstrap/README.md#limits-and-host-boundary).
 

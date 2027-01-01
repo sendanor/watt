@@ -3,6 +3,7 @@ from contextlib import chdir
 import os
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,20 @@ from test_platform_packages import elf_stub
 COMMIT = "a" * 64
 PASSES = "PASS test_choose (1)\nPASS test_choose#2 (1)\nPASS test_main (1)\n"
 DENIED = "WebAssembly GC is not supported by the Wasmtime runtime"
+
+
+def stage_manifest(version):
+    """Project just the root version for a historical or future release fixture."""
+    root = Path(__file__).resolve().parents[2]
+    current = tomllib.loads((root / "Cargo.toml").read_text("utf8"))["package"]["version"]
+    stanza = f'name = "watt"\nversion = "{current}"\n'.encode()
+    for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE"):
+        data = (root / name).read_bytes()
+        if name in ("Cargo.toml", "Cargo.lock"):
+            if data.count(stanza) != 1:
+                raise ValueError(f"expected exactly one matching root package in {name}")
+            data = data.replace(stanza, stanza.replace(current.encode(), version.encode()))
+        Path("source", name).write_bytes(data)
 
 
 def stub(platform):

@@ -45,6 +45,11 @@ INVENTORY = {
 
 
 def admit():
+    return admit_push(WORKFLOW)
+
+
+def admit_push(workflow):
+    """The caller supplies its own constant workflow path, never event data."""
     env = os.environ
     ref = env["GITHUB_REF"]
     require(re.fullmatch(r"refs/tags/v0\.1\.[1-9][0-9]*", ref), "invalid or reserved tag")
@@ -55,7 +60,7 @@ def admit():
                     GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID=str(REPO_ID),
                     GITHUB_REF_NAME=ref.removeprefix("refs/tags/"), GITHUB_REF_TYPE="tag",
                     GITHUB_REF_PROTECTED="true", GITHUB_WORKFLOW_SHA=source,
-                    GITHUB_WORKFLOW_REF=f"{REPO}/{WORKFLOW}@{ref}", CI_MATRIX_SIZE="6")
+                    GITHUB_WORKFLOW_REF=f"{REPO}/{workflow}@{ref}", CI_MATRIX_SIZE="6")
     require(all(env.get(k) == v for k, v in expected.items()), "unexpected CI context")
     require(env["GITHUB_ACTOR"] and env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"],
             "unexpected rerun actor")

@@ -109,6 +109,12 @@ def run(workflow, key, execute):
                   run_number=int(env["GITHUB_RUN_NUMBER"]), attempt=1, python=ci.PYTHON,
                   platform=key, build=dict(platform=key), image=env["CI_IMAGE"],
                   os=env["RUNNER_OS"], arch=env["RUNNER_ARCH"])
+    validate(record, workflow, execute, observe)
+
+
+def validate(record, workflow, execute, observe):
+    """Check the same source around the work, including failed test commands."""
+    source = record["source"]
     try:
         snapshot = identity(source)
         record.update(snapshot, workflow_sha256=ci.native.digest(SOURCE / workflow),

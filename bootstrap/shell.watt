@@ -625,7 +625,7 @@
   ;; The topic table starts at 45056, above argv and index scratch. Bytes 11776..11839 hold
   ;; "disk " and a bounded subcommand. Only trusted topics are printed.
   (data (i32.const 11840) "--version\00-V\00\00")
-  (data (i32.const 11856) "watt 0.1.0\0a\00")
+  (data (i32.const 11856) "watt 0.1.1\0a\00")
   (data (i32.const 11872) "-h\00--help\00\00")
   (data (i32.const 11888) "--\00")
   (data (i32.const 11900) "disk\00")

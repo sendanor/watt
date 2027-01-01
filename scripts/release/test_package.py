@@ -12,10 +12,7 @@ import control
 from npm_platforms import NAMES, packages
 import package_cli as cli
 import platform_build as build
-from test_platform import stub
-
-
-ROOT = Path(__file__).resolve().parents[2]
+from test_platform import stage_manifest, stub
 
 
 class Package(unittest.TestCase):
@@ -27,11 +24,7 @@ class Package(unittest.TestCase):
         Path("source").mkdir()
 
     def prepare(self):
-        for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE"):
-            data = (ROOT / name).read_bytes()
-            Path("source", name).write_bytes(data.replace(
-                b'name = "watt"\nversion = "0.1.0"',
-                f'name = "watt"\nversion = "{self.version}"'.encode()))
+        stage_manifest(self.version)
         for platform in build.PLATFORMS:
             folder = Path("incoming", platform)
             folder.mkdir(parents=True)

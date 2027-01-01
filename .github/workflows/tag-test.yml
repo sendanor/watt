@@ -1,0 +1,96 @@
+name: WATT develop tag tests
+
+on:
+  push:
+    tags: ['v0.1.[1-9]', 'v0.1.[1-9][0-9]+']
+
+permissions: {}
+
+jobs:
+  native:
+    name: Build and test on ${{ matrix.platform }}
+    if: >-
+      github.server_url == 'https://github.com' &&
+      github.repository == 'sendanor/watt' && github.repository_id == '1503826702' &&
+      github.event.repository.id == 1503826702 &&
+      github.event.repository.visibility == 'public' &&
+      toJSON(github.event.repository.private) == 'false' &&
+      toJSON(github.event.repository.fork) == 'false' &&
+      github.event.repository.default_branch == 'develop' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.event.ref == github.ref && toJSON(github.event.created) == 'true' &&
+      github.event.before == '0000000000000000000000000000000000000000000000000000000000000000' &&
+      toJSON(github.event.deleted) == 'false' && toJSON(github.event.forced) == 'false' &&
+      github.event.after == github.sha && github.workflow_sha == github.sha &&
+      github.workflow_ref == format('sendanor/watt/.github/workflows/tag-test.yml@{0}', github.ref) &&
+      github.actor == github.triggering_actor && github.run_attempt == '1' &&
+      github.event.sender.type == 'User' && github.event.sender.login == github.actor &&
+      format('{0}', github.event.sender.id) == github.actor_id
+    concurrency:
+      group: watt-tag-test-${{ github.ref_name }}-${{ matrix.platform }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x64, image: ubuntu-24.04, arch: x64}
+          - {platform: linux-arm64, image: ubuntu-24.04-arm, arch: arm64}
+          - {platform: macos-x64, image: macos-15-intel, arch: x64}
+          - {platform: macos-arm64, image: macos-15, arch: arm64}
+          - {platform: windows-x64, image: windows-2025, arch: x64}
+          - {platform: windows-arm64, image: windows-11-arm, arch: arm64}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 90
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Verify the protected lightweight tag and develop before checkout
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          [[ "$GITHUB_REF" =~ ^refs/tags/v0[.]1[.][1-9][0-9]*$ ]]
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          test "$GITHUB_REF_TYPE" = tag
+          if [[ "$GITHUB_REF_PROTECTED" != true ]]; then
+            echo "::error::Protected tag required. Check the owner and immutability rulesets."
+            exit 1
+          fi
+          test "$GITHUB_WORKFLOW_REF" = "sendanor/watt/.github/workflows/tag-test.yml@$GITHUB_REF"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_ACTOR_ID" =~ ^[1-9][0-9]*$ ]]
+          # --refs returns the tag object itself. Do not peel or follow another commit.
+          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/heads/develop "$GITHUB_REF")
+          branch="$GITHUB_SHA"$'\trefs/heads/develop'
+          tag="$GITHUB_SHA"$'\t'"$GITHUB_REF"
+          if [[ "$head" != "$branch"$'\n'"$tag" && "$head" != "$tag"$'\n'"$branch" ]]; then
+            echo "::error::STALE or invalid tag. Event $GITHUB_SHA must match the lightweight tag and live develop."
+            exit 1
+          fi
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.11'
+          architecture: ${{ matrix.arch }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.24.0'
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
+      - name: Run native suites and smoke on the tagged develop commit
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CI_PLATFORM: ${{ matrix.platform }}
+          CI_IMAGE: ${{ matrix.image }}
+          CI_MATRIX_SIZE: ${{ strategy.job-total }}
+        run: python -IBS source/.github/ci/tag_test.py
