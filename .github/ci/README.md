@@ -38,8 +38,11 @@ status, filtered test, ignored test or incorrect summary fails the job. Review
 `INVENTORY` with any test change. Its digests cover sorted full names encoded
 as UTF-8, each followed by LF.
 
-Each job checks Python 3.14.11 and the native Rust 1.98.1 host, preserves fixture
-line endings and verifies the clean Git SHA-256 checkout. The
+Each job checks Python 3.14.11, native Rust 1.98.1 and native Node.js 24.24.0.
+The environment suite calls the [bundled adapter](../../bootstrap/agent.md)
+through `watt index`. CI checks the Node executable's version, OS and architecture
+before the build. It installs no npm packages and disables package manager caching.
+Each job preserves fixture line endings and verifies the clean Git SHA-256 checkout. The
 [native checks](../../scripts/release/platform_build.py) verify the executable
 header and the receipt. The [CLI packer](../../scripts/release/package_cli.py)
 checks the dependency notices and produces one temporary native archive. CI checks
@@ -49,7 +52,8 @@ returning 42, preservation of a prior output on invalid input and denied GC exec
 
 ## Evidence and boundaries
 
-The step log and job summary contain a `watt-native-ci-v1` JSON receipt. Check
+The step log and job summary contain a `watt-native-ci-v2` JSON receipt.
+Earlier v1 receipts contain no evidence of the Node runtime. Check
 the repository and commit, workflow path, workflow revision and file digest,
 run URL and attempt, native platform, toolchain, lockfile, suite counts and name
 digests, smoke result, binary SHA-256 and archive SHA-256. The receipt digest

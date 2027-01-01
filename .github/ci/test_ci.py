@@ -72,6 +72,9 @@ class Workflow(unittest.TestCase):
              "with": {"ref": "${{ github.sha }}", "path": "source", "persist-credentials": "false"}},
             {"uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
              "with": {"python-version": "3.14.11", "architecture": "${{ matrix.arch }}"}},
+            {"uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+             "with": {"node-version": "24.24.0", "architecture": "${{ matrix.arch }}",
+                      "package-manager-cache": "false"}},
             dict(name="Build the native CLI, run all four suites and verify the packed CLI",
                  env=dict(runner, CI_PLATFORM="${{ matrix.platform }}", CI_IMAGE="${{ matrix.image }}",
                           CI_MATRIX_SIZE="${{ strategy.job-total }}"),
@@ -87,6 +90,8 @@ class Workflow(unittest.TestCase):
             ("contents: read", "contents: read\n      contents: write"),
             ("persist-credentials: false", "persist-credentials: true"),
             ("ubuntu-24.04-arm", "self-hosted"), ("3d3c42e5", "aaaa0000"),
+            ("8fccf151", "bbbb0000"), ("24.24.0", "24"),
+            ("package-manager-cache: false", "package-manager-cache: true"),
             ("fail-fast: false", "fail-fast: true"), ("github.event.repository.fork", "false"),
             ("github.sha &&", "github.sha ||"), ("jobs:", "env: {BAD: '${{ secrets.TOKEN }}'}\njobs:"),
             ("steps:", "environment: github-release\n    steps:"),
@@ -134,7 +139,8 @@ class NativeCI(unittest.TestCase):
             GITHUB_WORKFLOW_SHA=SOURCE, GITHUB_ACTOR="writer", GITHUB_TRIGGERING_ACTOR="writer",
             GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_PATH="event.json",
             GITHUB_STEP_SUMMARY="summary", RUNNER_ENVIRONMENT="github-hosted",
-            WATT_BUILD_CACHE_DIR="stale", RUSTC_WRAPPER="override", CI_MATRIX_SIZE="6")))
+            WATT_BUILD_CACHE_DIR="stale", RUSTC_WRAPPER="override", CI_MATRIX_SIZE="6",
+            NODE_OPTIONS="stale", NODE_PATH="stale")))
         self.event = dict(ref="refs/heads/develop", after=SOURCE, deleted=False, forced=False,
                           repository=dict(id=1503826702, full_name="sendanor/watt",
                                           private=False, fork=False, visibility="public"))
@@ -164,6 +170,15 @@ class NativeCI(unittest.TestCase):
 
         if args[0] == "git":
             return reply(SOURCE if args[1] == "rev-parse" else "")
+        if args[0] == "node":
+            self.assertEqual(args[1:], ("-p", "[process.versions.node, process.platform, process.arch].join(' ')"))
+            self.assertNotIn("NODE_OPTIONS", os.environ)
+            self.assertNotIn("NODE_PATH", os.environ)
+            system, arch = self.key.split("-")
+            host = dict(linux="linux", windows="win32", macos="darwin")[system]
+            output = {"node-version": "24.23.0 linux x64", "node-arch": "24.24.0 linux arm64",
+                      "node-platform": "24.24.0 darwin x64"}.get(self.fault, f"24.24.0 {host} {arch}")
+            return reply(output + "\n", 1 if self.fault == "node-exit" else 0)
         if args[0] != "rustup":
             self.assertEqual(args[0].parent.name, "smoke")
             if args[1] == "--version":
@@ -236,7 +251,10 @@ class NativeCI(unittest.TestCase):
                 raw = text.split("```json\n")[1].split("```")[0].encode()
                 self.assertIn(ci.package.digest(raw), text)
                 doc = json.loads(raw)
-                self.assertEqual(doc["kind"], "watt-native-ci-v1")
+                self.assertEqual(doc["kind"], "watt-native-ci-v2")
+                system, arch = key.split("-")
+                host = dict(linux="linux", windows="win32", macos="darwin")[system]
+                self.assertEqual(doc["node"], dict(version="24.24.0", platform=host, arch=arch))
                 self.assertEqual(doc["workflow_sha"], SOURCE)
                 self.assertEqual(doc["build"]["target"], self.target)
                 self.assertEqual(doc["build"]["sha256"], ci.package.digest(stub(key)))
@@ -244,6 +262,15 @@ class NativeCI(unittest.TestCase):
                 self.assertEqual(set(doc["tests"]), set(ci.SUITES))
                 self.assertRegex(doc["archive_sha256"], "^[a-f0-9]{64}$")
                 self.assertNotIn("seal", doc)
+
+    def test_reject_node_before_install(self):
+        with patch.object(ci, "install") as install:
+            for failure in ("node-version", "node-arch", "node-platform", "node-exit"):
+                self.fault = failure
+                with self.subTest(failure=failure), self.assertRaises(ValueError):
+                    ci.main()
+                install.assert_not_called()
+                self.assertFalse(Path(os.environ["GITHUB_STEP_SUMMARY"]).exists())
 
     def test_no_receipt_for_bad_inputs(self):
         for failure in ("arch", "binary", "swap", "receipt", "staged", "empty", "filter", "smoke", "renamed", "duplicate",

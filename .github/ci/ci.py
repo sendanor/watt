@@ -22,6 +22,7 @@ REPO_ID = 1503826702
 REF = "refs/heads/develop"
 WORKFLOW = ".github/workflows/ci.yml"
 PYTHON = "3.14.11"
+NODE = "24.24.0"
 SUITES = ("cli", "ux", "disk", "environment")
 # Review changes to platform-specific cfgs with the corresponding inventory.
 INVENTORY = {
@@ -79,6 +80,16 @@ def check_source(commit):
     require(native.run("git", "rev-parse", "HEAD")[0].strip() == commit
             and not native.run("git", "status", "--porcelain", "--ignored")[0],
             "expected the clean push commit")
+
+
+def check_node(key):
+    # The environment suite exercises the native index command's bundled adapter.
+    # Probe the same PATH lookup and reject an emulated or different runtime.
+    system, arch = key.split("-")
+    target = {"linux": "linux", "macos": "darwin", "windows": "win32"}[system]
+    info = native.run("node", "-p", "[process.versions.node, process.platform, process.arch].join(' ')")[0]
+    require(info.strip() == f"{NODE} {target} {arch}", "wrong Node.js version or target")
+    return dict(version=NODE, platform=target, arch=arch)
 
 
 def install(target):
@@ -167,10 +178,11 @@ def main():
     texts = package.licenses(data["version"])
     for k in list(os.environ):
         if k.startswith(("CARGO_", "WATT_", "RUSTC_", "RUSTDOC_")) or k in {
-            "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS", "LLVM_PROFILE_FILE"
+            "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS", "LLVM_PROFILE_FILE", "NODE_OPTIONS", "NODE_PATH"
         }:
             del os.environ[k]
 
+    node = check_node(key)
     # Short absolute paths keep Unix socket fixtures within sockaddr_un.
     with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp:
         work = Path(tmp)
@@ -194,7 +206,7 @@ def main():
         require(native.digest(compiled) == product["build"]["sha256"] == built_sha,
                 "binary differs from the original build")
         check_source(commit)
-        manifest = dict(kind="watt-native-ci-v1", **job, **product, tests=cases,
+        manifest = dict(kind="watt-native-ci-v2", **job, **product, tests=cases, node=node,
                         rustc=rustc, profile="release", locked=True,
                         toolchain_sha256=native.digest(SOURCE / "rust-toolchain.toml"),
                         workflow_sha256=native.digest(SOURCE / WORKFLOW))
