@@ -414,11 +414,19 @@ impl Workspace<'_> {
     }
 }
 
-fn library_path(root: &Path, parent: &Path, module: &str) -> Result<PathBuf> {
+fn local_import(module: &str) -> Result<()> {
+    // On Windows a rooted path without a drive can still be "relative".
     ensure!(
-        Path::new(module).is_relative() && !module.contains([':', '\\']),
+        Path::new(module).is_relative()
+            && !module.starts_with('/')
+            && !module.contains([':', '\\']),
         "expected a relative local source path"
     );
+    Ok(())
+}
+
+fn library_path(root: &Path, parent: &Path, module: &str) -> Result<PathBuf> {
+    local_import(module)?;
     let file = parent.join(module).canonicalize()?;
     ensure!(file.starts_with(root), "source escapes workspace");
     ensure!(file.is_file(), "source is not a regular file");
@@ -987,6 +995,19 @@ impl ImportSite {
     }
 }
 
+// Only translate separators in a host path that has already been made
+// relative to the workspace. An import string must never get this treatment.
+fn source_name(relative: &Path) -> Result<String> {
+    let mut name = String::new();
+    for part in relative {
+        if !name.is_empty() {
+            name.push('/');
+        }
+        name.push_str(part.to_str().context("non-UTF-8 path")?);
+    }
+    Ok(name)
+}
+
 // Collect exactly the same confined source graph for builds and profiling.
 // A build retains the entry map for diagnostics. A profile can transfer
 // the text to the disk and the map to the profiler without another copy.
@@ -1003,11 +1024,8 @@ fn typed_disk(
     let mut pending: Vec<(PathBuf, Option<ImportSite>)> = vec![(entry.to_path_buf(), None)];
     let mut tests = false;
     while let Some((file, site)) = pending.pop() {
-        let name = file
-            .strip_prefix(root)?
-            .to_str()
-            .context("non-UTF-8 path")?;
-        if disk.exists(name) {
+        let name = source_name(file.strip_prefix(root)?)?;
+        if disk.exists(&name) {
             continue;
         }
         let locate = |error| match &site {
@@ -1037,7 +1055,7 @@ fn typed_disk(
         let positions = source::Positions::new(&raw);
         for (path, start) in paths {
             let edge = ImportSite {
-                importer: name.into(),
+                importer: name.clone(),
                 span: positions.span(expanded.original(start), 1),
                 // Nested errors appear at the first import in the entry
                 // document. The message identifies the actual failing edge.
@@ -1048,27 +1066,23 @@ fn typed_disk(
         }
         let bytes = match expanded {
             Cow::Owned(expanded) => match profile.as_deref_mut() {
-                Some(files) => files.record(name, &raw, expanded),
+                Some(files) => files.record(&name, &raw, expanded),
                 None => expanded.text.into_bytes(),
             },
             Cow::Borrowed(expanded) => expanded.text.as_bytes().to_vec(),
         };
-        disk.insert(name, bytes)?;
+        disk.insert(&name, bytes)?;
     }
-    let name = entry
-        .strip_prefix(root)?
-        .to_str()
-        .context("non-UTF-8 path")?;
     Ok(TypedSources {
         disk,
-        name: name.into(),
+        name: source_name(entry.strip_prefix(root)?)?,
         tests,
     })
 }
 
 fn typed_import_path(file: &Path, root: &Path, path: &str) -> Result<PathBuf> {
+    local_import(path)?;
     let path = Path::new(path);
-    ensure!(path.is_relative(), "expected a relative local source path");
     let mut dep = file.parent().context("missing parent")?.to_owned();
     for component in path.components() {
         if component == std::path::Component::ParentDir {
@@ -1157,12 +1171,8 @@ impl Linker<'_> {
         let invalid = || anyhow::Error::msg(EditorImport("invalid workspace import path".into()));
         let relative =
             snapshot_import(parent.strip_prefix(&self.root)?, module).ok_or_else(invalid)?;
-        let missing = || {
-            anyhow::Error::msg(EditorImport(format!(
-                "source unavailable: {}",
-                relative.display()
-            )))
-        };
+        let name = source_name(&relative)?;
+        let missing = || anyhow::Error::msg(EditorImport(format!("source unavailable: {name}")));
         // Offline comparisons grant only a set of in-memory files. Do not
         // even probe a path from an import in that mode.
         if self.selected_only {
@@ -1198,7 +1208,7 @@ impl Linker<'_> {
         };
         if self.stack.contains(&file) {
             if self.buffers.is_some() {
-                let name = file.strip_prefix(&self.root)?.display();
+                let name = source_name(file.strip_prefix(&self.root)?)?;
                 return Err(anyhow::Error::msg(EditorImport(format!(
                     "import cycle: {name}"
                 ))));
@@ -1216,7 +1226,7 @@ impl Linker<'_> {
             self.stack.push(file.clone());
             let result = self.link(&file, None);
             let (exports, _) = if self.buffers.is_some() {
-                let name = file.strip_prefix(&self.root)?.display();
+                let name = source_name(file.strip_prefix(&self.root)?)?;
                 result.map_err(|error| {
                     if error.is::<EditorImport>() {
                         return error;

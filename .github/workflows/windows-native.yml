@@ -1,11 +1,6 @@
-name: Verify Windows candidate 33504656
+name: Verify Windows on develop
 on:
   workflow_dispatch:
-    inputs:
-      control:
-        description: Reviewed develop commit (64 lowercase hexadecimal characters)
-        required: true
-        type: string
 
 permissions: {}
 
@@ -23,8 +18,8 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
       github.ref == 'refs/heads/develop' &&
       github.workflow_ref == 'sendanor/watt/.github/workflows/windows-native.yml@refs/heads/develop' &&
-      github.sha == inputs.control && github.workflow_sha == github.sha &&
-      github.run_number == '1' && github.run_attempt == '1' &&
+      github.workflow_sha == github.sha &&
+      github.run_attempt == '1' &&
       github.actor == github.triggering_actor && github.event.sender.type == 'User' &&
       github.event.sender.login == github.actor && format('{0}', github.event.sender.id) == github.actor_id
     permissions:
@@ -40,7 +35,7 @@ jobs:
     env:
       GIT_TERMINAL_PROMPT: '0'
     steps:
-      - name: Require a standard hosted Windows machine and preserve source bytes
+      - name: Require the live develop commit before checkout
         env:
           WATT_HOST: ${{ runner.environment }}
           OS_NAME: ${{ runner.os }}
@@ -51,17 +46,21 @@ jobs:
           test "$WATT_HOST" = github-hosted
           test "$OS_NAME" = Windows
           test "$WATT_ARCH" = "${EXPECTED_ARCH^^}"
+          test "$GITHUB_REPOSITORY" = sendanor/watt
+          test "$GITHUB_REF" = refs/heads/develop
+          test "$GITHUB_WORKFLOW_REF" = "sendanor/watt/.github/workflows/windows-native.yml@$GITHUB_REF"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{64}$ ]]
+          head=$(git -c credential.helper= -c http.extraHeader= -c http.followRedirects=false ls-remote --exit-code --refs https://github.com/sendanor/watt.git refs/heads/develop)
+          if [[ "$head" != "$GITHUB_SHA"$'\trefs/heads/develop' ]]; then
+            echo "::error::STALE before checkout. Event $GITHUB_SHA no longer matches develop."
+            exit 1
+          fi
           git config --global core.autocrlf false
-      - name: Get the reviewed verification driver
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          git config --global core.eol lf
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          path: control
-          persist-credentials: false
-      - name: Get the candidate's exact base
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: aa4640108a9886a740241cc2c796839dd723623ffb0f2780c4f05e70a0457e5b
           path: source
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -73,10 +72,10 @@ jobs:
           node-version: '24.24.0'
           architecture: ${{ matrix.arch }}
           package-manager-cache: false
-      - name: Verify the exact candidate, all four suites, editor checks and CLI smoke
+      - name: Check all four suites, editor cases and native smoke
         env:
           CI_IMAGE: ${{ matrix.image }}
           CI_PLATFORM: ${{ matrix.platform }}
           CI_COUNT: ${{ strategy.job-total }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -IBS control/.github/ci/windows_native.py
+        run: python -IBS source/.github/ci/windows_native.py

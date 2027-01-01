@@ -1,25 +1,19 @@
-"""Verify the frozen Windows fix in a disposable runner checkout."""
+"""Verify the dispatched develop commit on native Windows x64 and ARM64."""
 
 import ctypes
-import hashlib
-import json
 import os
 from pathlib import Path
-import platform
 import re
-import subprocess
 import sys
 import tempfile
 import time
 
-BASE = "aa4640108a9886a740241cc2c796839dd723623ffb0f2780c4f05e70a0457e5b"
-SOURCE = "33504656775871b9c144f4276e01545d55f583dfdb6eec02a48c8d9c5a8cfc5f"
-TREE = "6465823c0d2cdba27d39895cd3aab88fc94160ec987c3b04803a632b5b806c71"
-LIST = "857eb7bca760f538d7e76b6d7e46c9f2286dea6f59feeb72d000b7c3883b897e"
-PATCH = "f11cc171b853d11ef69cbc638f32110e908dc04e40b47a6ac1979154e89c93c6"
-WORKFLOW = ".github/workflows/windows-native.yml"
-CONTROL = Path(__file__).resolve().parents[2]
-CHECKOUT = Path("source")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci
+import develop
+from ci import SOURCE, digest, require
+from develop import call, cases
+
 MACHINES = {"windows-x64": 0x8664, "windows-arm64": 0xaa64}
 EXTRA = {
     "watt": ["source::tools::server::workspace_depth_counts_directories_only"],
@@ -39,49 +33,6 @@ EXTRA = {
 }
 
 
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
-
-
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def git(directory, *args, data=None):
-    return subprocess.run(["git", *args], input=data, cwd=directory, check=True,
-                          stdout=subprocess.PIPE, timeout=60).stdout
-
-
-def admit(env, event):
-    control = env["GITHUB_SHA"]
-    repo = "sendanor/watt"
-    ref = "refs/heads/develop"
-    expected = dict(GITHUB_SERVER_URL="https://github.com", GITHUB_ACTIONS="true",
-                    GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF_TYPE="branch",
-                    GITHUB_REF=ref, GITHUB_REF_NAME="develop", GITHUB_REPOSITORY=repo,
-                    GITHUB_REPOSITORY_ID="1503826702", GITHUB_WORKFLOW_SHA=control,
-                    GITHUB_WORKFLOW_REF=f"{repo}/{WORKFLOW}@{ref}", GITHUB_RUN_NUMBER="1",
-                    GITHUB_RUN_ATTEMPT="1", CI_COUNT="2", RUNNER_ENVIRONMENT="github-hosted",
-                    RUNNER_OS="Windows")
-    require(all(env.get(k) == v for k, v in expected.items()), "unexpected workflow context")
-    require(re.fullmatch("[a-f0-9]{64}", control) and control != "0" * 64
-            and event["ref"] in ("develop", ref) and event["inputs"] == {"control": control},
-            "different manual input or ref")
-    r, actor = event["repository"], event["sender"]
-    require(type(r["id"]) is int and r["id"] == 1503826702 and r["full_name"] == repo
-            and r["private"] is False and r["fork"] is False and r["visibility"] == "public"
-            and r["default_branch"] == "develop", "wrong repository")
-    require(actor["type"] == "User" and actor["login"] and type(actor["id"]) is int
-            and actor["id"] > 0 and str(actor["id"]) == env["GITHUB_ACTOR_ID"]
-            and actor["login"] == env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"],
-            "unexpected dispatcher")
-    key = env["CI_PLATFORM"]
-    require(key in MACHINES and env["RUNNER_ARCH"] == key.split("-")[1].upper()
-            and re.fullmatch("[1-9][0-9]*", env["GITHUB_RUN_ID"]), "wrong job")
-    return control, key
-
-
 def machine(key):
     require(sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8, "expected Windows")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -95,81 +46,9 @@ def machine(key):
     return native.value
 
 
-def clean(directory, pin):
-    require(git(directory, "rev-parse", "HEAD").strip().decode() == pin
-            and not git(directory, "status", "--porcelain", "--ignored"), "wrong or dirty checkout")
-
-
-def source_tree(directory):
-    clean(directory, SOURCE)
-    require(git(directory, "rev-parse", "HEAD^", "HEAD^{tree}").decode().splitlines() == [BASE, TREE],
-            "wrong candidate history")
-    listing = git(directory, "ls-tree", "-r", "HEAD")
-    require(sha(listing) == LIST and len(listing.splitlines()) == 835, "wrong source inventory")
-    for line in listing.decode("ascii").splitlines():
-        meta, name = line.split("\t")
-        path = directory / name
-        require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1
-                and path.resolve() == directory.resolve() / name, "redirected source")
-        data = path.read_bytes()
-        require(sha(b"blob %d\0" % len(data) + data) == meta.split()[2], f"changed source: {name}")
-
-
-def reconstruct(directory, delta):
-    # The candidate is not on develop. Materialize only the independently
-    # reviewed bytes under the runner's detached checkout. Never push refs.
-    clean(directory, BASE)
-    # Git's diff.suppressBlankEmpty omits the space on context-only lines.
-    patch = b"".join((line or b" ") + b"\n" for line in delta.splitlines())
-    require(sha(patch) == PATCH, "unexpected Windows patch")
-    parent = git(directory, "cat-file", "commit", BASE)
-    people = [line.rsplit(b" ", 2)[0] + b" 1798816933 +0200" for line in parent.splitlines()[2:4]]
-    body = (f"tree {TREE}\nparent {BASE}\n".encode() + b"\n".join(people)
-            + b"\n\nFix Windows directory locking, source paths, editor URIs and Node startup\n\n"
-            b"Read the directory marker through the locked handle. Map confined host paths to virtual "
-            b"source names and local editor URIs to workspace files, preserving overlay isolation. "
-            b"Load the embedded adapter from two verified child environment values to keep the Node "
-            b"command short and stdin available.\n\nExtend the CLI, directory, editor and environment "
-            b"checks for failure and recovery.\n")
-    require(sha(b"commit %d\0" % len(body) + body) == SOURCE, "unexpected candidate identity")
-    git(directory, "apply", "--index", "--whitespace=error", "-", data=patch)
-    require(git(directory, "write-tree").decode().strip() == TREE, "unexpected candidate tree")
-    require(git(directory, "hash-object", "-t", "commit", "-w", "--stdin",
-                data=body).decode().strip() == SOURCE, "unexpected candidate commit")
-    git(directory, "checkout", "--quiet", "--detach", SOURCE)
-    source_tree(directory)
-
-
-def results(output, count, pin, full):
-    rows = [s for s in output.decode("utf8").splitlines() if s]
-    require(len(rows) == count + 2 and rows[0] == f"running {count} test" + ("s" if count != 1 else ""),
-            "incomplete libtest output")
-    matches = [re.fullmatch(r"test ([a-zA-Z0-9_:]+) \.\.\. ok", line) for line in rows[1:-1]]
-    require(all(matches), "test did not pass")
-    names = sorted(m[1] for m in matches)
-    require(len(set(names)) == count and sha(("\n".join(names) + "\n").encode()) == pin,
-            "changed or repeated names")
-    end = re.fullmatch(rf"test result: ok\. {count} passed; 0 failed; 0 ignored; 0 measured; "
-                       r"([0-9]+) filtered out; finished in [0-9]+\.[0-9]+s", rows[-1])
-    require(end and (not full or end[1] == "0"), "invalid test summary")
-    return dict(passed=count, names_sha256=pin, filtered=int(end[1]))
-
-
-def call(args, info):
-    info["start_utc_ns"] = time.time_ns()
-    started = time.monotonic_ns()
-    proc = subprocess.run(args, cwd=CHECKOUT, stdin=subprocess.DEVNULL, capture_output=True)
-    info.update(elapsed_ns=time.monotonic_ns() - started, status=proc.returncode,
-                stdout_sha256=sha(proc.stdout), stderr_sha256=sha(proc.stderr))
-    for stream in (proc.stdout, proc.stderr):
-        for line in stream.decode("utf8", "replace").splitlines():
-            print("| " + line)
-    return proc
-
-
-def tests(ci, key, work, record):
+def tests(key, work, record):
     native = ci.native
-    data = native.metadata(key, SOURCE)
+    data = native.metadata(key, record["source"])
     target = data["target"]
     cargo, rustc = ci.install(target)
     flags = ["--target", target, "--target-dir", work / "target"]
@@ -198,7 +77,7 @@ def tests(ci, key, work, record):
         else:
             args += ["--", "--exact", *EXTRA[suite]]
             count = len(EXTRA[suite])
-            pin = sha(("\n".join(sorted(EXTRA[suite])) + "\n").encode())
+            pin = digest(("\n".join(sorted(EXTRA[suite])) + "\n").encode())
         print(f"Testing {suite}", flush=True)
         proc = call(args, info)
         require(ci.check_cli(work, cli, key) == cli_sha, "CLI changed during tests")
@@ -211,7 +90,7 @@ def tests(ci, key, work, record):
             info.update(harness=path.name, harness_sha256=native.digest(path))
         try:
             require(proc.returncode == 0 and "harness" in info, "missing harness or failed command")
-            info.update(results(proc.stdout, count, pin, full))
+            info.update(cases(proc.stdout, count, pin, full))
         except ValueError as exc:
             failures.append(suite)
             info["failure"] = str(exc)
@@ -227,53 +106,35 @@ def tests(ci, key, work, record):
     require(not failures, f"failed or incomplete suites: {failures}")
 
 
-def main():
+def execute(record):
+    key = record["platform"]
+    ci.native.check_host(key, record["image"])
+    record.update(machine=machine(key), driver_sha256=ci.native.digest(Path(__file__)),
+                  smoke_driver_sha256=ci.native.digest(SOURCE / "scripts/release/platform_build.py"))
+    ci.native.check_architecture(Path(sys.executable), key)
     env = os.environ
-    control, key = admit(env, json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes()))
-    host = machine(key)
-    require(CONTROL == Path("control").resolve() and not CHECKOUT.is_symlink()
-            and not CHECKOUT.is_junction(), "unexpected checkout root")
-    clean(CONTROL, control)
-    parents = git(CONTROL, "cat-file", "commit", control).split(b"\n\n", 1)[0].splitlines()
-    require([p for p in parents if p.startswith(b"parent ")] == [f"parent {BASE}".encode()],
-            "unexpected control parent")
-    reconstruct(CHECKOUT, Path(__file__).with_name("windows-33504656.patch").read_bytes())
-    sys.path.insert(0, str(CHECKOUT.resolve() / ".github/ci"))
-    import ci
-    native = ci.native
-    native.check_host(key, env["CI_IMAGE"])
-    native.check_architecture(Path(sys.executable), key)
-    require(platform.python_version() == ci.PYTHON, "wrong Python version")
-    run = env["GITHUB_RUN_ID"]
-    record = dict(scope="Windows verification only", build=dict(platform=key), status="HOLD", source=SOURCE, tree=TREE,
-                  source_inventory=LIST, patch=PATCH, control=control, platform=key, machine=host,
-                  workflow_sha256=native.digest(CONTROL / WORKFLOW), driver_sha256=native.digest(Path(__file__)),
-                  ci_sha256=native.digest(CHECKOUT / ".github/ci/ci.py"),
-                  smoke_driver_sha256=native.digest(CHECKOUT / "scripts/release/platform_build.py"),
-                  rust_pin_sha256=native.digest(CHECKOUT / "rust-toolchain.toml"),
-                  event=env["GITHUB_EVENT_NAME"], ref=env["GITHUB_REF"], attempt=1, python=ci.PYTHON,
-                  run=f"https://github.com/sendanor/watt/actions/runs/{run}/attempts/1")
     for var in list(env):
         if var.startswith(("CARGO_", "WATT_", "RUSTC_", "RUSTDOC_", "ACTIONS_")) or var in {
             "RUSTC", "RUSTFLAGS", "RUSTDOCFLAGS", "LLVM_PROFILE_FILE", "NODE_OPTIONS", "NODE_PATH"
         }:
             del env[var]
-    try:
-        record["node"] = ci.check_node(key)
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            env.update(CARGO_HOME=str(work / "cargo"), CARGO_BUILD_JOBS="2", RUST_TEST_THREADS="1",
-                       RAYON_NUM_THREADS="1", WATT_TEST_SCRATCH=str(work / "tests"))
-            tests(ci, key, work, record)
-        source_tree(CHECKOUT)
-        clean(CONTROL, control)
-        record["status"] = "NATIVE_CASES_PASSED"
-    finally:
-        ci.report(record)
+    record["node"] = ci.check_node(key)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        env.update(CARGO_HOME=str(work / "cargo"), CARGO_BUILD_JOBS="2", RUST_TEST_THREADS="1",
+                   RAYON_NUM_THREADS="1", WATT_TEST_SCRATCH=str(work / "tests"))
+        tests(key, work, record)
+
+
+def main():
+    key = os.environ["CI_PLATFORM"]
+    require(key in MACHINES and os.environ["RUNNER_OS"] == "Windows"
+            and os.environ["RUNNER_ARCH"] == key.split("-")[1].upper()
+            and os.environ["CI_IMAGE"] == ci.native.PLATFORMS[key][0], "wrong Windows job")
+    develop.run(develop.WINDOWS, key, execute)
 
 
 if __name__ == "__main__":
-    # Windows pipes can default to an ANSI code page. Keep decoded diagnostics
-    # printable while the receipt continues to hash the original byte streams.
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    require(len(sys.argv) == 1, "unexpected arguments")
     main()

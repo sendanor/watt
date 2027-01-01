@@ -34,7 +34,7 @@ target/debug/watt test examples/square/square.watt
 
 Expect `PASS test_square (1)`. The 1 means the test passed.
 
-To check macOS and Windows, open **Actions → Validate WATT CLI and WATTLE → Run workflow** on GitHub and select a branch. The [manual workflow](.github/workflows/validate-platforms.yml) tests the CLI, command output, virtual disks and WATTLE shell on both platforms. It runs only on request, once the workflow is on the default branch.
+For native Windows x64 and ARM64, open **Actions → Verify Windows on develop → Run workflow** and select `develop`. The [Windows check](.github/workflows/windows-native.yml) includes CLI smoke tests. The separate [macOS and Windows check](.github/workflows/validate-platforms.yml) tests the CLI, command output, virtual disks and WATTLE shell. Both workflows run only on request for the current `develop` commit. [Check the result against the live branch](.github/ci/README.md#manual-develop-validation) before using it.
 
 For suites larger than 1,024 tests, set the host budget, for example `WATT_TEST_CASES=4608 target/debug/watt test main.watt`. See [compiler limits](bootstrap/README.md#limits-and-host-boundary).
 

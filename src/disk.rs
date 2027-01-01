@@ -132,6 +132,10 @@ fn relative(name: &str) -> Result<&str> {
 
 fn read_limited(path: &Path, max: usize) -> Result<Vec<u8>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    read_open_limited(&file, max)
+}
+
+fn read_open_limited(file: &File, max: usize) -> Result<Vec<u8>> {
     ensure!(file.metadata()?.is_file(), "expected a regular file");
     let mut bytes = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut bytes)?;

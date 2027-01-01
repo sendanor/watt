@@ -158,32 +158,55 @@ The tests use synthetic executable headers and mock every external command.
 They exercise all six manifests, the real archive format and failure paths.
 Only an actual hosted run establishes platform results.
 
-## One-time Windows diagnosis for candidate 33504656
+## Manual develop validation
 
-[Verify Windows candidate 33504656](../workflows/windows-native.yml) has
-only a manual dispatch event. It cannot run on a push, a pull request or
-a tag. It has read access to public repository contents and no release
-step, package upload, shared cache or connection to another run.
+Use **Actions → Verify Windows on develop → Run workflow** and select
+`develop`. There are no source inputs. Check the existing runs first to
+avoid duplicate work. The [Windows workflow](../workflows/windows-native.yml)
+uses native `windows-2025` and `windows-11-arm` runners. Each runs the full
+220 checks above, one workspace-depth unit test, eleven editor tests and
+the native CLI smoke checks. Missing, filtered or repeated cases in a full
+suite fail validation. Supplemental selectors are exact and checked by name.
 
-Use it only after independent review of the exact control commit on
-`develop`. In Actions, select **Verify Windows candidate 33504656**, choose
-**Run workflow**, select `develop` and paste the full lowercase 64-character
-**control commit** into the required field. Check the current tip first.
-Only run number 1, attempt 1 can execute. A wrong dispatch can consume
-this slot. A skipped job, a missing receipt or any failure leaves the
-candidate on hold. Never use a release, tag or rerun to fill a missing result.
+The separate [Validate WATT CLI and WATTLE](../workflows/validate-platforms.yml)
+workflow retains the four unfiltered integration targets in one locked release
+command on `macos-latest` and `windows-latest`. It does not replace the two
+Windows architecture checks. Neither manual workflow runs on a branch push,
+PR or tag. Both have read-only contents access and no packaging or publication
+steps. Version tags retain their own exact source and approval requirements.
 
-The driver requires a control commit directly on `aa464010`. In a second
-detached checkout it reconstructs the candidate using the reviewed
-[patch](windows-33504656.patch). It verifies commit `33504656`, tree
-`6465823c` and all 835 file contents before loading any candidate code.
-These files never replace the control checkout. Both native Windows
-jobs must pass the four full locked release suites above (220 tests per
-machine), one additional unit test, eleven editor tests and the native
-CLI smoke checks. The summary records the control and source separately.
-Verify both job results, the run URL, platform, toolchain, binaries,
-inventories and checksums before reviewing a separate integration.
-No diagnostic result grants tag, package or release approval.
+Both workflows require the first attempt of a manual dispatch from the
+public repository’s default branch, `refs/heads/develop`. The event SHA
+and workflow SHA must match. The [shared guard](develop.py) checks the
+public branch before testing and at the end. There is also a live check
+before the single checkout of the event SHA. No step checks out a newer
+commit to replace a queued one. The guard checks the Git tree, every
+tracked file and the clean checkout before and after the tests.
 
-Run the offline controls with `python3 -B .github/ci/test_windows_native.py`
-using PyYAML. They exercise the driver with simulated external commands.
+### Read a result
+
+A job can report `CASES_PASSED_AT_SHA` only for the recorded commit and tree.
+A different observed tip means `STALE`. A failed, skipped or missing check,
+an unavailable ref or an incomplete receipt leaves validation on hold.
+A completed GitHub run is historical. It cannot change when the branch moves.
+Immediately before using a result, run this read-only check from a checkout
+with Python 3.14 and Git, replacing `RUN_ID` with the numeric Actions run ID.
+
+```sh
+python3 -IBS .github/ci/check_develop.py RUN_ID
+```
+
+[The checker](check_develop.py) reads GitHub’s run and job metadata and the
+live public ref. It reports the event commit and tree, exits unsuccessfully
+on a mismatch, and never starts a run. A current ref is a point-in-time
+observation. It cannot detect a change that was reverted between checks.
+Verify both original job summaries and their SHA-256 digests independently.
+Match the run URL, event, ref, attempt, source, tree, inventory, workflow
+and test results. For Windows also verify both machine identities, the
+six harnesses, CLI, toolchains and smoke evidence. A status check alone
+cannot approve a product, coverage, a timing comparison or a release.
+For a moved branch, report the actual tested SHA as historical. Only a
+separately authorized fresh dispatch can validate the new revision.
+
+Run `python3 -B .github/ci/test_windows_native.py` with PyYAML for offline
+controls. These use a local Git fixture and simulated native commands.

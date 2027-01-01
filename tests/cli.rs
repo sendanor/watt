@@ -1987,7 +1987,26 @@ fn typed_dependencies_share_the_workspace_boundary() {
         (func (export "main") (result i32) call $answer))"#,
     );
     assert_eq!(p.cli(&["run", "src/main.watt"], 0), "42\n");
-    for path in ["../lib.watt", "/lib.watt", "missing.watt"] {
+    // Both the entry and the imported module need slash-separated guest
+    // names even when the host constructed them with a drive prefix.
+    p.put(
+        "pkg/lib.watt",
+        &String::from_utf8(p.read("lib.watt")).unwrap(),
+    );
+    let nested = String::from_utf8(p.read("src/main.watt"))
+        .unwrap()
+        .replace("../lib.watt", "../pkg/lib.watt");
+    p.put("src/nested.watt", &nested);
+    assert_eq!(p.cli(&["run", "src/nested.watt"], 0), "42\n");
+    for path in [
+        "../lib.watt",
+        "/lib.watt",
+        "missing.watt",
+        "C:lib.watt",
+        "C:/lib.watt",
+        r"pkg\\lib.watt",
+        r"\\lib.watt",
+    ] {
         p.put(
             "bad.watt",
             &format!(
