@@ -157,3 +157,33 @@ actionlint .github/workflows/ci.yml
 The tests use synthetic executable headers and mock every external command.
 They exercise all six manifests, the real archive format and failure paths.
 Only an actual hosted run establishes platform results.
+
+## One-time Windows diagnosis for candidate 33504656
+
+[Verify Windows candidate 33504656](../workflows/windows-native.yml) has
+only a manual dispatch event. It cannot run on a push, a pull request or
+a tag. It has read access to public repository contents and no release
+step, package upload, shared cache or connection to another run.
+
+Use it only after independent review of the exact control commit on
+`develop`. In Actions, select **Verify Windows candidate 33504656**, choose
+**Run workflow**, select `develop` and paste the full lowercase 64-character
+**control commit** into the required field. Check the current tip first.
+Only run number 1, attempt 1 can execute. A wrong dispatch can consume
+this slot. A skipped job, a missing receipt or any failure leaves the
+candidate on hold. Never use a release, tag or rerun to fill a missing result.
+
+The driver requires a control commit directly on `aa464010`. In a second
+detached checkout it reconstructs the candidate using the reviewed
+[patch](windows-33504656.patch). It verifies commit `33504656`, tree
+`6465823c` and all 835 file contents before loading any candidate code.
+These files never replace the control checkout. Both native Windows
+jobs must pass the four full locked release suites above (220 tests per
+machine), one additional unit test, eleven editor tests and the native
+CLI smoke checks. The summary records the control and source separately.
+Verify both job results, the run URL, platform, toolchain, binaries,
+inventories and checksums before reviewing a separate integration.
+No diagnostic result grants tag, package or release approval.
+
+Run the offline controls with `python3 -B .github/ci/test_windows_native.py`
+using PyYAML. They exercise the driver with simulated external commands.
