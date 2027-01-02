@@ -54,6 +54,21 @@ Missing, moved or annotated tags, version mismatches and incomplete results
 block verification. Only the [capacity exception](#one-unassigned-mac) can
 admit a second attempt.
 
+The [raw tag reader](tag_refs.py) invokes Git anonymously over HTTPS in an
+empty directory, without redirects or inherited Git configuration. Before
+checkout, the workflow carries the same code and uses the runner's Python 3.
+The policy test compares that copy byte for byte. The result reader and the
+joint tag and main check use the same lookup.
+
+Each observation has a 65-second budget. If Git times out after 30 seconds,
+the reader allows up to two seconds to confirm termination and drain both
+pipes. Only a confirmed timeout with zero bytes on **both** streams allows
+one more identical lookup after one second. A Git error, a partial response,
+a changed ref or an uncertain shutdown stops verification. This never repeats
+the build or tests. The packaged smoke test uses a temporary archive. The
+final ZIP requires a successful post-test check, and a failed post-upload
+check prevents promotion even if GitHub already holds the ZIP.
+
 Each runner first checks the [repository ruleset list](https://docs.github.com/en/rest/repos/rules#get-all-repository-rulesets)
 and [individual rulesets](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)
 with the read-only [job token](https://docs.github.com/en/actions/concepts/security/github_token).
@@ -140,6 +155,8 @@ and original ID and digest preservation.
 
 This procedure applies only to tags whose own workflow already includes this
 check. **Do not retry v0.1.3.** Its original workflow accepts only attempt 1.
+The [v0.1.4 Intel Mac](https://github.com/sendanor/watt/actions/runs/53222863199/job/164817469158#step:7:840)
+ran its tests before the tag lookup timed out, so it is also ineligible.
 GitHub [reuses the original event SHA and ref](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
 Ordinary development can continue.
 

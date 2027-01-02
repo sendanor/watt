@@ -101,7 +101,7 @@ class Workflow(unittest.TestCase):
 
         # Pin the complete reviewed shell bodies, conditions and upload policy.
         self.assertEqual(ci.digest(text.encode()),
-                         "3d87a578ee0e45d778f990d6032ace12c82abd1ed3d0a15f42364615ff22f311")
+                         "0bc9cd58c2e4b7b421763730f0c60d2f92a43a4bfe167a418d689696de19e0e0")
 
     def test_policy_and_mutations(self):
         self.check_policy(FLOW)

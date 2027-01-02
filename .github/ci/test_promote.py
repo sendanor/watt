@@ -109,23 +109,13 @@ git() {
 
     def test_bind_step(self):
         script = test_tag_test.JOB["steps"][-1]["run"]
-        mock = r'''
-git() {
-  case "$*" in
-    *"ls-remote --refs --exit-code https://github.com/sendanor/watt.git $GITHUB_REF")
-      printf '%s' "$PAIR" ;;
-    *) return 2 ;;
-  esac
-}
-'''
         env = dict(PATH="", GITHUB_SHA=COMMIT, GITHUB_REF=REF, GITHUB_RUN_ID="42",
                    ARTIFACT_ID="13", EXPECTED=TREE, ACTUAL=TREE, GITHUB_STEP_SUMMARY=os.devnull,
                    ARTIFACT_URL=f"https://github.com/{ci.REPO}/actions/runs/42/artifacts/13",
                    PAIR=f"{COMMIT}\t{REF}")
 
         def run(**changes):
-            return subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-eo", "pipefail", "-c",
-                                   mock + script], env=env | changes, capture_output=True).returncode
+            return test_tag_test.run_tag_step(script, env | changes, changes.get("PAIR", env["PAIR"]))
 
         self.assertEqual(run(), 0)
         # A newer branch tip after upload is immaterial. Only the exact raw tag is requested.

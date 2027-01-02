@@ -17,6 +17,7 @@ import artifact_reader
 import check_develop as review
 import ci
 import develop as dev
+import tag_refs
 import tag_test as tag
 from test_artifact_reader import Reply
 import test_ci as fixtures
@@ -43,10 +44,41 @@ def public(number=None):
     return {None: [CREATE, PROTECT], 1: CREATE, 2: PROTECT}[number]
 
 
+def run_tag_step(script, env, reply):
+    """Run the actual Bash and Python with only a local fake Git on PATH."""
+    bash = shutil.which("bash")
+    with tempfile.TemporaryDirectory() as path:
+        root = Path(path)
+        for command in ("python", "python3"):
+            (root / command).symlink_to(sys.executable)
+        reader = root / "source/.github/ci/tag_refs.py"
+        reader.parent.mkdir(parents=True)
+        shutil.copyfile(tag_refs.__file__, reader)
+        git = root / "git"
+        git.write_text(f"#!{bash}\n" + r"""
+case "$*" in
+  *"ls-remote --refs --exit-code https://github.com/sendanor/watt.git refs/tags/v0.1."*)
+    printf '%s\n' "$(<"${0%/*}/reply")" ;;
+  "config --global core.autocrlf false"|"config --global core.eol lf") ;;
+  *) exit 2 ;;
+esac
+""")
+        git.chmod(0o700)
+        (root / "reply").write_bytes(reply.encode())
+        return subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                              env=env | {"PATH": path}, cwd=root, capture_output=True).returncode
+
+
+def finished(response):
+    proc = Mock(returncode=response.returncode)
+    proc.communicate.return_value = (response.stdout, response.stderr)
+    return proc
+
+
 class Policy(unittest.TestCase):
     def test_exact_workflow(self):
         doc = yaml.load(FLOW, Loader=fixtures.Unique)
-        self.assertEqual(ci.digest(FLOW), "3d87a578ee0e45d778f990d6032ace12c82abd1ed3d0a15f42364615ff22f311")
+        self.assertEqual(ci.digest(FLOW), "0bc9cd58c2e4b7b421763730f0c60d2f92a43a4bfe167a418d689696de19e0e0")
         self.assertEqual(doc["on"], {"push": {"tags": ["v0.1.[1-9]", "v0.1.[1-9][0-9]+"]}})
         self.assertEqual(doc["permissions"], {})
         self.assertEqual(list(doc["jobs"]), ["native"])
@@ -71,25 +103,19 @@ class Policy(unittest.TestCase):
 
     def test_actual_pre_checkout_script(self):
         script = JOB["steps"][0]["run"]
-        # No tool lookup or shared Git config in this synthetic shell.
-        mock = r'''
-git() {
-  case "$*" in
-    *"ls-remote --refs --exit-code https://github.com/sendanor/watt.git $GITHUB_REF")
-      printf '%s\t%s\n' "$TAG" "$GITHUB_REF" ;;
-    "config --global core.autocrlf false"|"config --global core.eol lf") ;;
-    *) return 2 ;;
-  esac
-}
-'''
+        # The first step cannot trust files from the repository before checkout.
+        inline = script.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0] + "\n"
+        self.assertEqual(inline.encode(), Path(tag_refs.__file__).read_bytes())
+
         def run(name="v0.1.1", **changes):
             ref = "refs/tags/" + name
             env = dict(PATH="", RUNNER_ENVIRONMENT="github-hosted", GITHUB_REF=ref, GITHUB_RUN_ATTEMPT="1",
                        GITHUB_REF_NAME=name, GITHUB_REF_TYPE="tag", GITHUB_REF_PROTECTED="true",
                        GITHUB_ACTOR_ID="123", GITHUB_SHA=SHA, GITHUB_WORKFLOW_SHA=SHA,
                        GITHUB_WORKFLOW_REF=f"{ci.REPO}/{tag.WORKFLOW}@{ref}", TAG=SHA, BRANCH=SHA)
-            return subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-eo", "pipefail", "-c", mock + script],
-                                  env=env | changes, capture_output=True).returncode
+            env.update(changes)
+            return run_tag_step(script, env, env["TAG"] + "\t" + ref)
+        self.assertEqual(run(RUNNER_OS="Windows"), 0)
         for n in (1, 9, 10, 111):
             self.assertEqual(run(f"v0.1.{n}"), 0)
         retry = dict(GITHUB_RUN_ATTEMPT="2", GITHUB_ACTOR="thejhh", GITHUB_TRIGGERING_ACTOR="thejhh",
@@ -148,8 +174,8 @@ git() {
             names = [REF, "refs/heads/main"] if main else [REF]
             rows = [f"{SHA}\t{r}\n" for r in names]
             def read(lines):
-                response = subprocess.CompletedProcess(["git"], 0, "".join(lines).encode())
-                with patch.object(subprocess, "run", return_value=response) as invoke:
+                response = subprocess.CompletedProcess(["git"], 0, "".join(lines).encode(), b"")
+                with patch.object(tag_refs, "Popen", return_value=finished(response)) as invoke:
                     try:
                         return tag.live(REF, main=main)
                     finally:
@@ -215,6 +241,7 @@ class TagFixture(fixtures.NativeFixture):
         self.enterContext(patch.object(dev, "git", side_effect=self.history))
         self.enterContext(patch.object(win, "machine", side_effect=win.MACHINES.__getitem__))
         self.enterContext(patch.object(sys, "executable", str(Path("python.exe").resolve())))
+        self.enterContext(patch.object(tag_refs, "Popen", side_effect=self.start_git))
         self.smoked = []
         self.packed_smoke = []
         self.stage_rules()
@@ -247,6 +274,9 @@ class TagFixture(fixtures.NativeFixture):
         if self.fault == "unrelated":
             raise subprocess.CalledProcessError(1, ["git"])
         return b""
+
+    def start_git(self, args, **kwargs):
+        return finished(self.command(args, **kwargs))
 
     def command(self, args, **kwargs):
         self.assertNotIn("RULES_READER", os.environ)

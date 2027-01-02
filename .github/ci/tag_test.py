@@ -3,7 +3,6 @@
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 import tomllib
@@ -13,11 +12,12 @@ import artifact_reader
 import ci
 import develop
 import tag_package
+import tag_refs
 import windows_native
 from ci import REPO, SOURCE, require
 
 WORKFLOW = ci.WORKFLOW
-TAG = re.compile(r"refs/tags/v0[.]1[.][1-9][0-9]*")
+TAG = tag_refs.TAG
 DEVELOP_SNAPSHOT = "refs/remotes/origin/develop"
 
 
@@ -167,11 +167,9 @@ def live(ref, *, main=False):
     names = [ref]
     if main:
         names.append("refs/heads/main")
-    lines = subprocess.run(
-        ["git", "-c", "credential.helper=", "-c", "http.extraHeader=", "-c", "http.followRedirects=false",
-         "ls-remote", "--refs", "--exit-code", develop.REMOTE, *names],
-        stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).stdout.decode("ascii").splitlines()
+    raw = tag_refs.read(names)
+    require(raw.endswith(b"\n"), "unterminated ref response")
+    lines = raw[:-1].decode("ascii").split("\n")
     result = {}
     for line in lines:
         sha, name = line.split("\t")
