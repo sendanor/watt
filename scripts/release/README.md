@@ -1,4 +1,9 @@
-# Owner guide for WATT CLI releases
+# Owner guide for the separate manual 0.1.0 workflow
+
+These controls apply only to `release.yml`. For the owner fast-forward of
+protected `main` to a tested tag, use the [GitHub release procedure](../../.github/ci/README.md#promotion-to-main).
+Keep `develop` as the default branch for that procedure. Do not activate
+the manual workflow or its environments as part of that promotion.
 
 This is a review candidate. Keep it inactive until an owner has verified all controls. A draft can upload public-release material and subsequent steps can publish it. There is no simulation mode in the workflow.
 

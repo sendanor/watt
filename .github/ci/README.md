@@ -1,4 +1,4 @@
-# Native tests and promotion review
+# Native tests and GitHub releases
 
 ## Automatic develop tag tests
 
@@ -10,9 +10,8 @@ A develop push, pull request or manual dispatch cannot start this workflow.
 
 Each of the [six native jobs](#platform-checks) builds once, tests its own
 CLI, packages those same bytes, tests the packaged CLI and retains one
-verified ZIP for seven days. A subsequent [promotion check](#promotion-to-main)
-verifies the original packages without compiling or executing them.
-Neither stage publishes anything to a registry or a release.
+verified ZIP for seven days. Only a separate [owner promotion](#promotion-to-main)
+can publish the original CLI archives on GitHub. Neither stage publishes to npm.
 
 ### Before the first tag
 
@@ -186,12 +185,34 @@ Ordinary development can continue.
 
 ## Promotion to main
 
-Only after all six jobs succeed and an authorized reviewer [checks the
-result](#read-a-result) may the owner consider advancing protected `main`.
-Advance `main` only to the exact tested tag commit, even if `develop` has
-advanced. An intentional fast-forward of existing `main` starts [Check WATT promotion
-to main](../workflows/ci.yml). The workflow reviews an update that already
-happened. It cannot prevent or undo the branch update.
+**A push to main authorizes publication.** The owner must first review the
+tagged workflow and source, resolve release blockers and [check the six
+results](#read-a-result). Leave enough time for both jobs before the first
+ZIP expires. The workflow on the immutable `v0.1.5` tag only verifies.
+Later changes on `develop` cannot add a publisher to that tag.
+
+Before any promotion, an administrator must configure and audit two separate
+**Active** branch rulesets on this repository. Target exactly `main`
+(`refs/heads/main` in the API) with no exclusions.
+
+1. Restrict updates. Only `@thejhh` (user ID 905840) may bypass this rule,
+   with **Always** access. If using a team, verify that it has only that member
+   and check inherited membership. Leave fetch-and-merge exceptions off.
+2. Block force pushes and restrict deletions. The bypass list must be empty,
+   including for the owner, administrators and apps.
+
+Check the effective permissions and all overlapping protections in the
+administrator view. The API can hide bypass lists. The jobs check the
+public rules and reject visible conflicts, but cannot prove hidden membership.
+Do not require a pull request or linear history for this promotion path.
+Existing merges in the tested history must remain intact. Stop if any
+applicable policy prevents a direct fast-forward. Never bypass it.
+
+Only the owner may advance existing `main` directly to the exact tested tag
+commit. Verify the old main tip is its ancestor. Do not merge the latest
+`develop`, create a merge commit or retag. This starts the [GitHub release
+workflow](../workflows/ci.yml) at the pushed commit. The branch has already
+advanced when the workflow starts. A failed check cannot undo this update.
 
 The [reviewer](promote.py) uses the push SHA, the previous main tip and full
 history. It checks ancestry and requires the same commit, source inventory
@@ -203,7 +224,8 @@ against the main push SHA before and after review. It never uses a later
 Exactly one tag-workflow run must match the source, with the original
 actor, six successful hosted jobs and successful upload and binding steps.
 All six must be from attempt 1 or match the exact five-plus-one history above.
-In the latter case each receipt must also fit its corresponding native step.
+Each receipt must fit its corresponding native step and each original ZIP
+must match the upload step on the same runner.
 The run must have completed before the main push. The reviewer
 rereads the run, jobs, tag rules and six artifact identities before recording
 a result. It checks each original ID, run, name, size, expiry and SHA-256,
@@ -212,10 +234,44 @@ headers, canonical archive layout, licenses, checksums and test receipts.
 It never extracts or runs downloaded code. Missing, malformed, altered or
 expired evidence leaves the review on hold.
 
-A successful summary says `VERIFIED_FOR_REVIEW_ONLY` and `publication=false`.
+The read-only job records `VERIFIED_FOR_REVIEW_ONLY` and `publication=false`.
+It passes only a SHA-256 digest of the evidence to the [writer](publish.py).
+The writer checks out the same main event SHA in a fresh hosted job and
+repeats the review, including downloading and verifying all six ZIPs.
+The observations must match apart from the two jobs' local read times.
+No job rebuilds or runs these packages.
+
+The writer lists releases including drafts and requires the existing raw tag
+and live main tip to name the same commit before each write. It creates a
+draft with the version, commit, test run and counts and uploads exactly
+the six original `.tar.gz` files and a sorted `SHA256SUMS`. It compares the
+IDs, names, sizes, upload states and GitHub SHA-256 digests with the original
+bytes across the uploads, release listing, release detail and asset listing.
+Only after rechecking the evidence and refs may it set `draft` to false.
+It checks the published result again. Expect `PUBLISHED` and all seven
+asset IDs and digests. These public release assets persist independently
+of Actions retention. GitHub also provides source archives for the tag.
+Those include the separately licensed Studio sources. The six CLI packages
+contain the MIT CLI, license, third-party notices and build metadata only.
+
+### If publication stops
+
+The writer accepts an identical, already public release as `ALREADY_PUBLISHED`
+without writing. An existing draft, even a complete one, conflicting release,
+unavailable digest, pagination or ambiguous response stops the job. The
+writer never overwrites, deletes or automatically repeats a mutation.
+GitHub [may deny creation](https://docs.github.com/en/rest/releases/releases#create-a-release)
+with 403 or 404 when workflow files differ from the default branch. Stop
+without changing the target, privileges or token. An [upload failure](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)
+can leave a partial asset. A lost response or a failed final read can also
+follow a successful write. GitHub does not atomically lock the branch,
+tag, draft and uploads together. Keep other updates out of the promotion
+window and inspect the actual release state, IDs and checksums on any error.
+Preserve the evidence and require owner review before recovery. Never rerun
+the main workflow, move the tag or force the branch back.
+
 The [manual release workflow](../workflows/release.yml) has separate owner
 controls. The first npm publish of `0.1.0` remains manual and owner-only.
-Any future connection to a publisher requires its own review and approval.
 
 ## Platform checks
 
@@ -276,16 +332,19 @@ that evidence. The two tag observations and the ancestor must match the
 event SHA. Earlier receipts without this check cannot qualify. The receipts
 are unsigned and carry no release authority.
 
-Both workflows start with no permissions. Only the native and main verification
-jobs use `contents: read`, `actions: read` for
+Both workflows start with no permissions. Native jobs and the main verifier
+have `contents: read`. Only the separate writer has `contents: write`.
+All three use `actions: read` for
 [job history](https://docs.github.com/en/rest/actions/workflow-jobs) and
 `checks: read` for [provider annotations](https://docs.github.com/en/rest/checks/runs).
-Only the main verifier uses the Actions permission to
+Both main jobs use the Actions permission to
 [retrieve the original packages](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact).
 Checkout discards credentials. The [reader](artifact_reader.py) sends the
-built-in read-only job token only to GitHub's repository API. It permits
+built-in job token only to GitHub's repository API. It permits
 one HTTPS redirect to Azure Blob storage without credentials and never
-logs the signed URL. Neither workflow uses repository secrets, OIDC,
+logs the signed URL. For releases the writer also sends its own job token
+to the fixed GitHub uploads endpoint. It never follows an upload URL from
+a response or passes the token to Git. Neither workflow uses repository secrets, OIDC,
 publishing environments or private sources.
 
 Keep the full acceptance inventory, special runtime profiles, Rust and WATT coverage

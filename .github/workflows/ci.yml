@@ -1,5 +1,5 @@
-name: Check WATT promotion to main
-run-name: Verify tested tag commit on main
+name: Release verified WATT CLI archives
+run-name: Promote tested tag on protected main
 
 on:
   push:
@@ -7,10 +7,14 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: watt-main-release
+  cancel-in-progress: false
+
 jobs:
   verify:
     name: Verify the original six packages without publishing
-    if: >-
+    if: &owner-push >-
       github.server_url == 'https://github.com' &&
       github.repository == 'sendanor/watt' && github.repository_id == '1503826702' &&
       github.event.repository.id == 1503826702 &&
@@ -24,6 +28,7 @@ jobs:
       toJSON(github.event.deleted) == 'false' && toJSON(github.event.forced) == 'false' &&
       github.event.after == github.sha && github.workflow_sha == github.sha &&
       github.workflow_ref == 'sendanor/watt/.github/workflows/ci.yml@refs/heads/main' &&
+      github.actor == 'thejhh' && github.actor_id == '905840' && github.ref_protected &&
       github.actor == github.triggering_actor && github.run_attempt == '1' &&
       github.event.sender.type == 'User' && github.event.sender.login == github.actor &&
       format('{0}', github.event.sender.id) == github.actor_id
@@ -33,19 +38,22 @@ jobs:
       checks: read
     runs-on: ubuntu-24.04
     timeout-minutes: 12
-    concurrency:
-      group: watt-main-verification
-      cancel-in-progress: false
+    outputs:
+      evidence: ${{ steps.review.outputs.evidence }}
     env:
       GIT_TERMINAL_PROMPT: '0'
     steps:
-      - name: Require protected main at the promotion commit
+      - &guard
+        name: Require protected main at the promotion commit
         shell: bash
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           ARTIFACT_POLICY: public-cli-7d-v1
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTOR" = thejhh
+          test "$GITHUB_TRIGGERING_ACTOR" = thejhh
+          test "$GITHUB_ACTOR_ID" = 905840
           test "$GITHUB_REF_PROTECTED" = true
           test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_WORKFLOW_REF" = sendanor/watt/.github/workflows/ci.yml@refs/heads/main
@@ -59,19 +67,46 @@ jobs:
           fi
           git config --global core.autocrlf false
           git config --global core.eol lf
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: source
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - &python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14.11'
           architecture: x64
-      - name: Verify tested bytes and record eligibility only
+      - name: Verify tested bytes and bind the release decision
+        id: review
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           ARTIFACT_POLICY: public-cli-7d-v1
           ACTIONS_READER: ${{ github.token }}
         run: python -IBS source/.github/ci/promote.py
+
+  publish:
+    name: Recheck and publish only the original six CLI archives
+    needs: verify
+    if: *owner-push
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - *guard
+      - *checkout
+      - *python
+      - name: Verify the draft before publication
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          ARTIFACT_POLICY: public-cli-7d-v1
+          EXPECTED_EVIDENCE: ${{ needs.verify.outputs.evidence }}
+          RELEASE_WRITER: ${{ github.token }}
+        run: python -IBS source/.github/ci/publish.py

@@ -98,9 +98,9 @@ def suites(rows, inventory, key, *, full):
     return expected
 
 
-def verify(body, key, run, snapshot, rulesets, *, capacity=None, window=None):
+def verify(body, key, run, snapshot, rulesets, *, capacity=None, window=None, archives=None):
     require(type(run["run_attempt"]) is int and
-            ((run["run_attempt"] == 1 and capacity is window is None) or
+            ((run["run_attempt"] == 1 and capacity is None) or
              (run["run_attempt"] == 2 and capacity and window)), "missing or unexpected retry history")
     attempt = str(package.job_attempt(run, key))
     source, actor = run["head_sha"], run["actor"]
@@ -176,6 +176,9 @@ def verify(body, key, run, snapshot, rulesets, *, capacity=None, window=None):
     if attempt == "2":
         expected["capacity"] = capacity
     fields(row, expected)
+    if archives is not None:
+        require(window and name not in archives, "missing job window or duplicate package")
+        archives[name] = archive
     return dict(archive=name, archive_sha256=expected["archive_sha256"], cli_sha256=cli,
                 receipt_sha256=ci.digest(ci.encode(row)),
                 tests=sum(r["passed"] for group in (row["suites"], row["additional"]) for r in group.values()))

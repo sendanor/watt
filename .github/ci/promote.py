@@ -1,6 +1,5 @@
 """Read-only validation of one fast-forward to the exact tested development tag."""
 
-import json
 import os
 from pathlib import Path
 import platform
@@ -11,6 +10,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_reader
+import capacity
 import check_develop
 from check_develop import instant
 import ci
@@ -47,7 +47,7 @@ def admit(env, event):
             and repo["default_branch"] == "develop", "wrong repository")
     require(user["type"] == "User" and str(positive(user["id"])) == env["GITHUB_ACTOR_ID"]
             and user["login"] == env["GITHUB_ACTOR"] == env["GITHUB_TRIGGERING_ACTOR"]
-            and re.fullmatch("[a-zA-Z0-9-]+", user["login"]), "unexpected main pusher")
+            and (user["login"], user["id"]) == ci.OWNER, "unexpected main pusher")
     run = env["GITHUB_RUN_ID"]
     require(re.fullmatch("[1-9][0-9]*", run), "invalid promotion run")
     pushed = repo["pushed_at"]
@@ -63,7 +63,59 @@ def observe(record):
     refs = tag_test.live(record["ref"], main=True)
     require(refs["main"] == refs["tag"] == source,
             "STALE: live main and lightweight tag must match the event")
+    # A slow ref read or draft inspection may cross the earliest upload deadline.
+    if "original" in record:
+        now = time.time()
+        for item in record["original"]["artifacts"].values():
+            require(now < min(instant(item["expires_at"]),
+                              instant(item["created_at"]) + tag_package.RETENTION_SECONDS),
+                    "expired original artifact")
     return refs
+
+
+def main_rules(reader):
+    """Public rules are necessary. Only an administrator can attest to hidden bypasses."""
+    def active(rule):
+        return (rule["target"] == "branch" and rule["enforcement"] == "active"
+                and rule["source_type"] == "Repository" and rule["source"] == REPO)
+
+    items = reader.rulesets()
+    require(type(items) is list and 0 < len(items) < 100
+            and len({positive(item["id"]) for item in items}) == len(items), "ambiguous rulesets")
+    result = {}
+    for item in items:
+        if not active(item):
+            continue
+        rule = reader.rulesets(item["id"])
+        require(active(rule) and positive(rule["id"]) == item["id"]
+                and all(rule.get(k) == item.get(k) for k in ("name", "updated_at")),
+                "changed branch ruleset")
+        if rule["conditions"] != {"ref_name": {"include": [MAIN], "exclude": []}}:
+            continue
+        rules = rule["rules"]
+        require(type(rules) is list, "invalid branch rules")
+        kinds = sorted(r["type"] for r in rules)
+        if kinds == ["update"]:
+            key = "owner_update"
+            params = rules[0].get("parameters", {})
+            require(type(params) is dict and (params == {} or params.keys() == {"update_allows_fetch_and_merge"}
+                    and params["update_allows_fetch_and_merge"] is False), "merge exception on main")
+            if "bypass_actors" in rule:
+                actors = rule["bypass_actors"]
+                require(type(actors) is list and len(actors) == 1, "ambiguous main owner")
+                actor = actors[0]
+                uid = positive(actor["actor_id"])
+                require(actor["bypass_mode"] == "always" and (actor["actor_type"] == "Team"
+                        or (actor["actor_type"] == "User" and uid == ci.OWNER[1])), "wrong main bypass")
+        elif kinds == ["deletion", "non_fast_forward"]:
+            key = "history"
+            require(rule.get("bypass_actors", []) == [], "main history bypass")
+        else:
+            raise ValueError("unexpected main rules")
+        require(key not in result, "duplicate main rules")
+        result[key] = dict(id=item["id"], updated_at=rule.get("updated_at"))
+    require(set(result) == {"owner_update", "history"}, "missing separate main protections")
+    return result
 
 
 def package_index(reader, run, bound, items=None):
@@ -95,26 +147,49 @@ def selection(reader, record):
     require(instant(run["created_at"]) <= instant(run["updated_at"]) < record["pushed_at"] <= time.time(),
             "tag run must complete before the main push")
     if run["run_attempt"] == 2:
-        import capacity
         decision = capacity.review(reader, run, workflow)
         rows, rules = decision["jobs"], decision["rulesets"]
         artifacts = package_index(reader, run, decision["bound"], decision["items"])
     else:
+        matrix, _ = capacity.identity(run, workflow, 1)
         jobs = reader.get(f"runs/{run_id}/attempts/1/jobs?per_page=100")
         bound = check_develop.completed(str(run_id), run, jobs, promotion=True, workflow=workflow)
         rows, rules = jobs["jobs"], tag_test.protection(run["actor"]["id"], reader)
-        artifacts = package_index(reader, run, bound)
+        for job in rows:
+            capacity.job_identity(job, run, matrix[job["name"]])
+        items = check_develop.uploaded(run, bound, reader.get(f"runs/{run_id}/artifacts?per_page=100"))
+        for job in rows:
+            upload = job["steps"][7]
+            item = items[job["name"].removeprefix("Build and test on ")]
+            require(instant(upload["started_at"]) <= instant(item["created_at"])
+                    <= instant(item["updated_at"]) <= instant(upload["completed_at"]), "wrong upload time")
+        artifacts = package_index(reader, run, bound, items)
     for job in rows:
         require(instant(run["created_at"]) <= instant(job["started_at"]) <= instant(job["completed_at"])
                 <= instant(run["updated_at"]), "native job outside the run")
     evidence = dict(id=run_id, url=run["html_url"], workflow_id=workflow["id"], attempt=run["run_attempt"],
                     actor=run["actor"]["login"], actor_id=run["actor"]["id"], completed_by=run["updated_at"],
-                    jobs={j["name"]: j["id"] for j in rows}, rulesets=rules, artifacts=artifacts)
+                    jobs={j["name"]: j["id"] for j in rows}, rulesets=rules, artifacts=artifacts,
+                    jobs_sha256=ci.digest(ci.encode(sorted(rows, key=lambda j: j["id"]))),
+                    suite_id=run["check_suite_id"], number=run["run_number"],
+                    native_steps={j["name"].removeprefix("Build and test on "): j["steps"][6] for j in rows})
     if run["run_attempt"] == 2:
-        evidence.update(capacity=decision["capacity"], job_attempts={j["name"]: j["run_attempt"] for j in rows},
-                        native_steps={j["name"].removeprefix("Build and test on "): j["steps"][6] for j in rows})
+        evidence.update(capacity=decision["capacity"], job_attempts={j["name"]: j["run_attempt"] for j in rows})
     evidence["total_zip_bytes"] = sum(row["size"] for row in evidence["artifacts"].values())
     return run, evidence
+
+
+def binding(record):
+    # Each job must observe both exact refs. Wall clock times differ between jobs.
+    return ci.digest(ci.encode({k: v for k, v in record.items() if k not in ("before", "after")}))
+
+
+def recheck(record, reader):
+    require(main_rules(reader) == record["main_rules"], "main protections changed")
+    require(selection(reader, record)[1] == record["original"], "changed tag run, rules or artifacts")
+    snapshot = develop.identity(record["source"])
+    require(all(record[k] == v for k, v in snapshot.items()), "changed checkout")
+    return observe(record)
 
 
 def verify(record, reader):
@@ -130,32 +205,35 @@ def verify(record, reader):
     record.update(**snapshot, ref=ref, version=version, workflow_sha256=native.digest(SOURCE / WORKFLOW),
                   verifier_sha256=native.digest(Path(__file__)))
     record["before"] = observe(record)
+    record["main_rules"] = main_rules(reader)
     run, evidence = selection(reader, record)
-    results = {}
+    results, archives = {}, {}
     for key, item in evidence["artifacts"].items():
         body = reader.download(item["id"], item["size"])
         require(len(body) == item["size"] and ci.digest(body) == item["sha256"], "modified download")
         results[key] = verify_package.verify(body, key, run, snapshot, evidence["rulesets"],
                                              capacity=evidence.get("capacity"),
-                                             window=evidence.get("native_steps", {}).get(key))
-    require(selection(reader, record)[1] == evidence, "tag run, approvals or artifacts changed during review")
-    require(develop.identity(source) == snapshot, "changed checkout")
-    record.update(original=evidence, checked=results, after=observe(record),
-                  status="VERIFIED_FOR_REVIEW_ONLY", publication=False)
+                                             window=evidence["native_steps"][key], archives=archives)
+    record.update(original=evidence, checked=results)
+    record.update(after=recheck(record, reader), status="VERIFIED_FOR_REVIEW_ONLY", publication=False)
+    return archives
 
 
 def main():
     # Do not pass even a read-only token to git or to the artifact storage host.
     reader = artifact_reader.Reader(os.environ.pop("ACTIONS_READER"))
+    require(os.environ["GITHUB_JOB"] == "verify", "wrong review job")
     require(len(sys.argv) == 1 and platform.python_version() == ci.PYTHON, "wrong arguments or Python")
     native.check_host("linux-x64", "ubuntu-24.04")
-    record = admit(os.environ, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()))
+    record = admit(os.environ, artifact_reader._json(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()))
     verify(record, reader)
     encoded = ci.encode(record)
     print(encoded.decode())
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf8") as summary:
-        summary.write(f"### Verified for review only · no publication\n\nSHA-256 {ci.digest(encoded)}\n\n"
+        summary.write(f"### Read-only verification · evidence {binding(record)}\n\nSHA-256 {ci.digest(encoded)}\n\n"
                       f"```json\n{encoded.decode()}```\n")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="ascii") as output:
+        output.write(f"evidence={binding(record)}\n")
 
 
 if __name__ == "__main__":

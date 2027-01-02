@@ -33,30 +33,12 @@ def clock(start):
     return patch.object(time, "time_ns", side_effect=count((main.NOW + start) * 10**9, 10**8))
 
 
-class Owner(test_tag_test.TagFixture):
-    def setUp(self):
-        super().setUp()
-        self.event.update(sender=OWNER)
-        Path("event.json").write_bytes(ci.encode(self.event))
-        os.environ.update(GITHUB_ACTOR="thejhh", GITHUB_TRIGGERING_ACTOR="thejhh", GITHUB_ACTOR_ID="905840")
-        self.enterContext(clock(-1000))
+class Owner(main.OwnerTag):
+    start = -1000
 
 
 class Retry(main.TransferFixture, unittest.TestCase):
     producer = Owner
-
-    def job(self, j, begin, end):
-        # The service reserves numbers between normal and post actions.
-        steps = j["steps"]
-        names = [*capacity.SETUP, *(s["name"] for s in steps),
-                 *("Post " + s for s in reversed(capacity.SETUP[2:])), "Complete job"]
-        j.update(created_at=begin, started_at=begin, completed_at=end, workflow_name=self.run["name"],
-                 runner_id=500, runner_name="Hosted runner", runner_group_id=0, runner_group_name="GitHub Actions",
-                 html_url=f"{self.run['html_url']}/job/{j['id']}", run_url=f"{API}/actions/{RUN}",
-                 check_run_url=f"{API}/check-runs/{j['id']}")
-        j["steps"] = [dict(name=name, number=i, started_at=begin if i <= 7 else end,
-                           completed_at=begin if i < 7 else end, status="completed", conclusion="success")
-                      for name, i in zip(names, [*range(1, 10), *range(16, 20)], strict=True)]
 
     def setUp(self):
         super().setUp()

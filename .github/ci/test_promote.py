@@ -2,17 +2,20 @@
 
 from copy import deepcopy
 from datetime import datetime, timezone
+from itertools import count
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
 import yaml
 
+import capacity
 import ci
 import check_develop
 import develop
@@ -38,8 +41,11 @@ def instant(offset):
     return datetime.fromtimestamp(NOW+offset, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+OWNER = dict(type="User", login="thejhh", id=905840)
+
+
 def inputs():
-    sender = dict(type="User", login="writer", id=123)
+    sender = dict(OWNER)
     repo = dict(id=ci.REPO_ID, full_name=ci.REPO, visibility="public", private=False,
                 fork=False, default_branch="develop", pushed_at=NOW-10)
     event = dict(before=PREVIOUS, after=COMMIT, head_commit=dict(id=COMMIT, tree_id=TREE),
@@ -50,7 +56,8 @@ def inputs():
                GITHUB_REF_PROTECTED="true", GITHUB_REF_NAME="main", GITHUB_REF_TYPE="branch",
                GITHUB_WORKFLOW_REF=f"{ci.REPO}/{promote.WORKFLOW}@{promote.MAIN}",
                GITHUB_SHA=COMMIT, GITHUB_WORKFLOW_SHA=COMMIT, RUNNER_ENVIRONMENT="github-hosted",
-               GITHUB_ACTOR_ID="123", GITHUB_ACTOR="writer", GITHUB_TRIGGERING_ACTOR="writer",
+               GITHUB_ACTOR_ID="905840", GITHUB_ACTOR="thejhh", GITHUB_TRIGGERING_ACTOR="thejhh",
+               GITHUB_OUTPUT="review.out", GITHUB_JOB="verify",
                GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="77", ARTIFACT_POLICY=tag_package.POLICY,
                ACTIONS_READER="inert", GITHUB_EVENT_PATH="main.json", GITHUB_STEP_SUMMARY="review.md")
     return env, event
@@ -62,22 +69,37 @@ class Policy(unittest.TestCase):
             flow = yaml.load(text, Loader=test_ci.Unique)
             self.assertEqual(flow["on"], {"push": {"branches": ["main"]}})
             self.assertEqual(flow["permissions"], {})
-            self.assertEqual(list(flow["jobs"]), ["verify"])
+            self.assertEqual(list(flow["jobs"]), ["verify", "publish"])
             job = flow["jobs"]["verify"]
+            writer = flow["jobs"]["publish"]
+            self.assertEqual(writer["needs"], "verify")
+            self.assertEqual(job["if"], writer["if"])
+            self.assertIn("github.actor == 'thejhh' && github.actor_id == '905840'", job["if"])
+            self.assertIn("github.ref_protected", job["if"])
+            self.assertEqual(job["outputs"], {"evidence": "${{ steps.review.outputs.evidence }}"})
+            self.assertEqual(job["steps"][-1]["id"], "review")
+            self.assertEqual(writer["permissions"], {"contents": "write", "actions": "read", "checks": "read"})
+            self.assertEqual(writer["runs-on"], "ubuntu-24.04")
+            self.assertEqual(writer["steps"][:-1], job["steps"][:-1])
+            self.assertEqual(writer["steps"][-1]["run"], "python -IBS source/.github/ci/publish.py")
+            self.assertEqual(writer["steps"][-1]["env"]["EXPECTED_EVIDENCE"], "${{ needs.verify.outputs.evidence }}")
             self.assertEqual(job["permissions"], {"contents": "read", "actions": "read", "checks": "read"})
             self.assertEqual(job["runs-on"], "ubuntu-24.04")
             self.assertEqual(job["steps"][1]["with"], {
                 "ref": "${{ github.sha }}", "path": "source", "fetch-depth": "0", "persist-credentials": "false"})
             self.assertEqual(job["steps"][-1]["run"], "python -IBS source/.github/ci/promote.py")
-            self.assertEqual(text.count("github.token"), 1)
+            self.assertEqual(text.count("github.token"), 2)
+            self.assertEqual(text.count("contents: write"), 1)
             for forbidden in ("secrets.", "id-token:", "upload-artifact", "workflow_dispatch", "actions: write",
                               "environment:", "workflow_run:", "release.yml", "cargo ", "npm "):
                 self.assertNotIn(forbidden, text)
-            self.assertEqual(ci.digest(text.encode()), "aac873afad83e93f0dfab7c8ef80f89f3e1eeee615ea3384c5f65002a68604bd")
+            self.assertEqual(ci.digest(text.encode()), "6c914f6b9befbbaa099f349e6a860931b59f9ed3db85f3a8d95f4624190ec400")
         policy(FLOW)
         for old, new in (("push:", "pull_request:"), ("[main]", "[main, develop]"), ("github.sha", "github.ref"),
                          ("contents: read", "contents: write"), ("actions: read", "actions: write"),
                          ("ubuntu-24.04", "self-hosted"), ("GITHUB_REF_PROTECTED", "OTHER"),
+                         ("needs: verify", "if: always()"), ("thejhh", "other"), ("github.ref_protected", "true"),
+                         ("needs.verify.outputs.evidence", "github.sha"), ("checks: read", "checks: write"),
                          ("github.token", "secrets.TOKEN"), ("false", "true"), ("public-cli-7d-v1", "public-cli-1d-v1")):
             self.assertIn(old, FLOW)
             with self.subTest(old=old), self.assertRaises((ValueError, AssertionError)):
@@ -104,7 +126,8 @@ git() {
         for pair in ("", a, b.replace(COMMIT, TREE), a+"\n"+a, b+"\n"+b, a+"\n"+b, b+"\n"+a):
             self.assertNotEqual(run(pair), 0)
         for key in ("GITHUB_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_REF_PROTECTED",
-                    "RUNNER_ENVIRONMENT", "ARTIFACT_POLICY"):
+                    "RUNNER_ENVIRONMENT", "ARTIFACT_POLICY", "GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR",
+                    "GITHUB_ACTOR_ID"):
             self.assertNotEqual(run(b, **{key: ""}), 0)
 
     def test_bind_step(self):
@@ -146,8 +169,32 @@ git() {
                     promote.admit(env, event)
 
 
+class OwnerTag(test_tag_test.TagFixture):
+    start = -180
+
+    def setUp(self):
+        super().setUp()
+        self.event.update(sender=OWNER)
+        Path("event.json").write_bytes(ci.encode(self.event))
+        os.environ.update(GITHUB_ACTOR="thejhh", GITHUB_TRIGGERING_ACTOR="thejhh", GITHUB_ACTOR_ID="905840")
+        self.enterContext(patch.object(time, "time_ns", side_effect=count((NOW + self.start)*10**9, 10**8)))
+
+
 class TransferFixture:
-    producer = test_tag_test.TagFixture
+    producer = OwnerTag
+
+    def job(self, j, begin, end):
+        # The service reserves numbers between normal and post actions.
+        steps = j["steps"]
+        names = [*capacity.SETUP, *(s["name"] for s in steps),
+                 *("Post " + s for s in reversed(capacity.SETUP[2:])), "Complete job"]
+        j.update(created_at=begin, started_at=begin, completed_at=end, workflow_name=self.run["name"],
+                 runner_id=500, runner_name="Hosted runner", runner_group_id=0, runner_group_name="GitHub Actions",
+                 html_url=f"{self.run['html_url']}/job/{j['id']}", run_url=f"{promote.API}/runs/42",
+                 check_run_url=f"https://api.github.com/repos/{ci.REPO}/check-runs/{j['id']}")
+        j["steps"] = [dict(name=name, number=i, started_at=begin if i <= 7 else end,
+                           completed_at=begin if i < 7 else end, status="completed", conclusion="success")
+                      for name, i in zip(names, [*range(1, 10), *range(16, 20)], strict=True)]
 
     @classmethod
     def setUpClass(cls):
@@ -183,7 +230,8 @@ class TransferFixture:
                         path=ci.WORKFLOW, pull_requests=[], repository=self.event["repository"],
                         head_repository=dict(self.event["repository"]), head_commit=dict(id=COMMIT, tree_id=TREE),
                         actor=actor, triggering_actor=dict(actor), created_at=instant(-200),
-                        updated_at=instant(-30), **common)
+                        updated_at=instant(-30), check_suite_id=33, run_number=3, previous_attempt_url=None,
+                        **common)
         self.jobs, self.artifacts = [], []
         for number, (key, (image, _)) in enumerate(ci.native.PLATFORMS.items(), 10):
             body = self.bodies[number]
@@ -198,9 +246,19 @@ class TransferFixture:
             self.artifacts.append(dict(id=number, name=tag_package.filename("0.1.1", 42, key),
                                        digest="sha256:"+digest, url=url, archive_download_url=url+"/zip",
                                        size_in_bytes=len(body), expired=False, created_at=instant(-60),
+                                       updated_at=instant(-60),
                                        expires_at=instant(7*86400-60), workflow_run=dict(
                                            id=42, repository_id=ci.REPO_ID, head_repository_id=ci.REPO_ID,
                                            head_sha=COMMIT, head_branch="v0.1.1")))
+        if self.producer is OwnerTag:
+            for job in self.jobs:
+                self.job(job, instant(-195), instant(-60))
+        self.branch = {}
+        for n, kinds in [(3, ["update"]), (4, ["deletion", "non_fast_forward"])]:
+            rule = test_tag_test.rule(n, *kinds)
+            rule["target"] = "branch"
+            rule["conditions"]["ref_name"]["include"] = [promote.MAIN]
+            self.branch[n] = rule
         self.data = {"workflows/tag-test.yml": dict(path=ci.WORKFLOW, state="active", id=88,
                                                     name="WATT develop tag tests"),
                      GET: dict(total_count=1, workflow_runs=[self.run]),
@@ -211,11 +269,16 @@ class TransferFixture:
         self.rule_reads = []
 
     def rulesets(self, number=None):
-        self.assertNotIn("ACTIONS_READER", os.environ)
+        self.assertFalse({"ACTIONS_READER", "RELEASE_WRITER"} & os.environ.keys())
         self.rule_reads.append(number)
+        if number is None:
+            return test_tag_test.public() + list(self.branch.values())
+        if number in self.branch:
+            return self.branch[number]
         return test_tag_test.public(number)
 
     def local(self, *args):
+        self.assertFalse({"ACTIONS_READER", "RELEASE_WRITER"} & os.environ.keys())
         if args == ("rev-parse", "--is-shallow-repository"):
             return b"false\n"
         self.assertEqual(args, ("merge-base", "--is-ancestor", PREVIOUS, COMMIT))
@@ -227,7 +290,7 @@ class TransferFixture:
 
     def download(self, number, size):
         self.assertEqual(size, len(self.blobs[number]))
-        self.assertNotIn("ACTIONS_READER", os.environ)
+        self.assertFalse({"ACTIONS_READER", "RELEASE_WRITER"} & os.environ.keys())
         return self.blobs[number]
 
     def verify(self):
@@ -253,7 +316,7 @@ class Transfer(TransferFixture, unittest.TestCase):
         self.assertEqual(set(result["checked"]), set(ci.native.PLATFORMS))
         self.assertEqual([x["tests"] for x in result["checked"].values()], [231, 231, 224, 224, 232, 232])
         self.assertEqual(self.seen, list(self.data)*2)
-        self.assertEqual(self.rule_reads, [None, 1, 2]*2)
+        self.assertEqual(self.rule_reads, [None, 3, 4, None, 1, 2]*2)
 
     def test_promote_tag_behind_develop(self):
         # All six local develop snapshots have advanced. Promotion only
@@ -309,10 +372,10 @@ class Transfer(TransferFixture, unittest.TestCase):
                 (self.run["triggering_actor"], dict(login="other", id=124)),
                 (job, dict(run_attempt=2, labels=["self-hosted"], steps=[], conclusion="skipped", head_sha=TREE,
                            completed_at=instant(-1), id=self.jobs[1]["id"])),
-                (job["steps"][0], dict(conclusion="skipped", name="Setup")),
-                (job["steps"][1], dict(conclusion="failure", name="Setup")),
-                (job["steps"][2], dict(conclusion="skipped")),
-                (job["steps"][3], dict(conclusion="skipped", name="Bind artifact 10 sha256 "+COMMIT)),
+                (job["steps"][5], dict(conclusion="skipped", name="Setup")),
+                (job["steps"][6], dict(conclusion="failure", name="Setup")),
+                (job["steps"][7], dict(conclusion="skipped")),
+                (job["steps"][8], dict(conclusion="skipped", name="Bind artifact 10 sha256 "+COMMIT)),
                 (item, dict(expired=True, expires_at=instant(0), digest="sha256:"+TREE, name="other.zip",
                             id=11, size_in_bytes=0, archive_download_url="https://example.invalid", created_at=instant(-201))),
                 (item["workflow_run"], dict(head_repository_id=3, repository_id=3, id=3, head_sha=TREE)),
@@ -356,7 +419,7 @@ class Transfer(TransferFixture, unittest.TestCase):
         original = self.rulesets
 
         def recheck(number=None):
-            if len(self.rule_reads) == 3:
+            if len(self.rule_reads) == 6:
                 raise ValueError("rules unavailable")
             return original(number)
 
