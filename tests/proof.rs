@@ -118,13 +118,75 @@ fn check_identity_and_replay_stale_counterexample() {
         json!({"actual":1,"inputs":[0]})
     );
     assert!(verify(&p, 1).contains("replayed counterexample"));
-    build(&p, 1);
+    let refused = build(&p, 1);
+    assert!(refused.contains("wasm identity unknown: verified builds reject counterexample"));
+    assert!(!refused.contains("replayed") && !refused.contains("disproved"));
     assert_eq!(p.read("id.wasm"), bytes);
     // Rebinding a real proof to the mutated module cannot repair the invalid step.
     let mut forged = witness;
     forged["entries"][0]["evidence"] = cert["entries"][0]["evidence"].clone();
     save(&p, &forged);
     assert!(verify(&p, 1).contains("invalid rule"));
+    assert!(build(&p, 1).contains("invalid rule"));
+    assert_eq!(p.read("id.wasm"), bytes);
+}
+
+#[test]
+fn verified_build_rechecks_proofs_independently_of_the_build_cache() {
+    let p = setup("proof-cache");
+    let cache = Project::new("proof-store");
+    let cli = |output: &str, args: &[&str], code| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_watt"))
+            .current_dir(&p.0)
+            .env("WATT_BUILD_CACHE_DIR", &cache.0)
+            .env_remove("WATT_BUILD_CACHE_BYTES")
+            .args(["build", "id.wat", "-o", output])
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        (String::from_utf8(out.stdout).unwrap(), err)
+    };
+    let verified = [
+        "--claims",
+        "spec.watt",
+        "--require-verified",
+        "--certificate",
+        "cert",
+    ];
+    let mut previous = Vec::new();
+    for (source, code) in [(ID, 0), (BAD, 1)] {
+        // Force typed compilation. A raw seed build bypasses the cache.
+        p.put(
+            "id.wat",
+            &source.replacen("(module", "(module (distinct $Count i32)", 1),
+        );
+        prove(&p, code);
+        for state in ["miss", "hit"] {
+            // The first verified build sees a cold key, the second a populated one.
+            let (log, err) = cli("verified.wasm", &verified, code);
+            assert!(!err.contains("build cache:"), "{err}");
+            let (_, err) = cli("ordinary.wasm", &[], 0);
+            assert!(err.contains(&format!("build cache: {state}")), "{err}");
+            if code == 0 {
+                assert!(log.contains("wasm identity proved"));
+                previous = p.read("ordinary.wasm");
+            } else {
+                assert!(log.contains("verified builds reject counterexample"));
+                assert!(!log.contains("replayed") && !log.contains("disproved"));
+                assert_ne!(p.read("ordinary.wasm"), previous);
+            }
+            assert_eq!(p.read("verified.wasm"), previous);
+        }
+    }
+    let (_, err) = cli(
+        "verified.wasm",
+        &["--require-verified", "--verify-cache"],
+        2,
+    );
+    assert!(err.contains("--verify-cache is for ordinary builds"));
+    assert_eq!(p.read("verified.wasm"), previous);
 }
 
 #[test]
@@ -214,6 +276,13 @@ fn verified_build_needs_binary_proof_even_if_tests_and_ir_pass() {
 #[test]
 fn forged_evidence_never_becomes_a_proof() {
     let p = setup("forgery");
+    let reject_build = || {
+        let log = build(&p, 1);
+        assert!(log.contains("wasm identity unknown"), "{log}");
+        assert!(!log.contains("replayed") && !log.contains("disproved"));
+        assert!(!p.0.join("id.wasm").exists());
+    };
+    reject_build(); // missing certificate
     prove(&p, 0);
     let valid = read(&p, "cert");
     for (field, change, reason) in [
@@ -260,6 +329,7 @@ fn forged_evidence_never_becomes_a_proof() {
             log.contains(reason) && !log.contains("disproved"),
             "{field} {log}"
         );
+        reject_build();
     }
     let mut extra = valid.clone();
     let steps = extra["entries"][0]["evidence"]["steps"]
@@ -268,14 +338,17 @@ fn forged_evidence_never_becomes_a_proof() {
     steps.push(steps[0].clone());
     save(&p, &extra);
     assert!(verify(&p, 1).contains("unused or unordered"));
+    reject_build();
     let mut duplicate = valid;
     let entries = duplicate["entries"].as_array_mut().unwrap();
     entries.push(entries[0].clone());
     save(&p, &duplicate);
     assert!(verify(&p, 1).contains("duplicate"));
+    reject_build();
     for data in ["{".into(), " ".repeat(1_048_577)] {
         p.put("cert", &data);
         assert!(verify(&p, 1).contains("invalid certificate"));
+        reject_build();
     }
 }
 

@@ -4,6 +4,8 @@ mod model;
 mod replay;
 mod report;
 mod search;
+#[cfg(test)]
+mod tests;
 
 use crate::source::{
     self,
@@ -35,6 +37,17 @@ enum Evidence {
     Counterexample { inputs: Vec<i32> },
 }
 
+impl Evidence {
+    fn proof_steps(&self) -> Result<&[Step]> {
+        match self {
+            Self::Proof { steps } => Ok(steps),
+            Self::Counterexample { .. } => {
+                anyhow::bail!("verified builds reject counterexample evidence")
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -48,6 +61,22 @@ struct Entry {
 struct Bundle {
     scope: Scope,
     entries: Vec<Entry>,
+}
+
+impl Bundle {
+    fn read(path: &Path, build: bool) -> Result<Self> {
+        let bundle: Self = limited(path)
+            .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+            .map_err(|_| anyhow::anyhow!("invalid certificate"))?;
+        if build {
+            // Both scopes are reported. Reject the entire bundle before either
+            // scope, even when a witness comes after a valid proof.
+            for entry in &bundle.entries {
+                entry.evidence.proof_steps()?;
+            }
+        }
+        Ok(bundle)
+    }
 }
 
 #[derive(Default)]
@@ -167,16 +196,21 @@ fn reconstruct<'a>(program: &'a Program, name: &str, rule: &Rule) -> Result<Clai
     })
 }
 
-fn check(
+fn check_proof(claim: &Claim<'_>, evidence: &Evidence) -> Result<(&'static str, Value)> {
+    let steps = evidence.proof_steps()?;
+    #[cfg(test)]
+    tests::event("proof");
+    claim.check(steps)?;
+    Ok(("proved", json!({"steps":steps.len()})))
+}
+
+fn check_with_replay(
     claim: &Claim<'_>,
     replay: &Replay<'_>,
     evidence: &Evidence,
 ) -> Result<(&'static str, Value)> {
     match evidence {
-        Evidence::Proof { steps } => {
-            claim.check(steps)?;
-            Ok(("proved", json!({"steps":steps.len()})))
-        }
+        Evidence::Proof { .. } => check_proof(claim, evidence),
         Evidence::Counterexample { inputs } => {
             let witness = replay
                 .check(inputs)?
@@ -224,8 +258,8 @@ impl Options {
         };
         let supplied = self
             .certificate
-            .as_ref()
-            .map(|p| -> Result<Bundle> { Ok(serde_json::from_slice(&limited(p)?)?) })
+            .as_deref()
+            .map(|p| Bundle::read(p, build))
             .transpose();
         let mut accepted = !artifact.rules.is_empty();
         ensure!(
@@ -248,10 +282,10 @@ impl Options {
                 let mut evaluate = || -> Result<(&'static str, Value)> {
                     let program = decoded.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
                     let claim = reconstruct(program, name, rule)?;
-                    let replay = Replay { rule, name, bytes };
                     if prove && scope == requested {
+                        let replay = Replay { rule, name, bytes };
                         let evidence = search::propose(&claim, &replay)?;
-                        let result = check(&claim, &replay, &evidence)?;
+                        let result = check_with_replay(&claim, &replay, &evidence)?;
                         bundle.entries.push(Entry {
                             id: finding.id.clone(),
                             digest: finding.digest.clone(),
@@ -261,7 +295,7 @@ impl Options {
                     }
                     let data = supplied
                         .as_ref()
-                        .map_err(|_| anyhow::anyhow!("invalid certificate"))?
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
                         .as_ref()
                         .context("missing evidence")?;
                     ensure!(data.scope == scope, "missing evidence for this scope");
@@ -279,7 +313,11 @@ impl Options {
                         .find(|e| e.id == finding.id)
                         .context("missing claim")?;
                     ensure!(entry.digest == finding.digest, "stale certificate");
-                    check(&claim, &replay, &entry.evidence)
+                    if build {
+                        check_proof(&claim, &entry.evidence)
+                    } else {
+                        check_with_replay(&claim, &Replay { rule, name, bytes }, &entry.evidence)
+                    }
                 };
                 finding.record(evaluate());
                 if scope == requested {

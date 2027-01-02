@@ -13,6 +13,8 @@ pub struct Replay<'a> {
 
 impl Replay<'_> {
     pub fn check(&self, inputs: &[i32]) -> Result<Option<Value>> {
+        #[cfg(test)]
+        super::tests::event("replay");
         ensure!(inputs.len() == self.rule.arity, "witness arity mismatch");
         let mut values = inputs.iter().copied().map(i64::from).collect::<Vec<_>>();
         let holds = |expr: &Expression, args: &[i64]| -> Result<bool> {
@@ -23,16 +25,22 @@ impl Replay<'_> {
                 return Ok(None);
             }
         }
+        #[cfg(test)]
+        super::tests::event("engine");
         let engine = crate::host::engine()?;
         let module = Module::from_binary(&engine, self.bytes)?;
         let mut store = Store::new(&engine, ());
         store.set_fuel(100_000)?;
+        #[cfg(test)]
+        super::tests::event("instantiate");
         let instance = Instance::new(&mut store, &module, &[])?;
         let args = inputs.iter().copied().map(Val::I32).collect::<Vec<_>>();
         let mut result = [Val::I32(0)];
         let func = instance
             .get_func(&mut store, self.name)
             .context("missing replay target")?;
+        #[cfg(test)]
+        super::tests::event("call");
         if let Err(e) = func.call(&mut store, &args, &mut result) {
             // A runtime resource limit is not a semantic counterexample.
             ensure!(

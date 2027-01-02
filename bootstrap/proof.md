@@ -17,7 +17,9 @@ spec=examples/proof/identity-spec.watt
 
 Look for `wasm identity proved`. The checker reads the exported function and its signature from the module. It sees a read of parameter 0, the constant zero and i32 addition. At instruction 3 the certificate proposes `add-zero-right` with operand `arg0`. The kernel checks the operation and both operands. Adding zero preserves every bit of an i32, including at the signed limits. The function returns the input and cannot trap.
 
-`prove` proposes evidence and checks it before reporting success. `verify` reconstructs the claim and checks the supplied evidence without searching for a proof. `build --require-verified` checks the exact candidate bytes before writing them. For source inputs, all three commands require the entry to resolve inside the workspace before reading it. Set `--root DIR` to select that workspace. Ordinary builds need no certificate. A successful verified build produces the same module as an ordinary build.
+`prove` proposes evidence and checks it before reporting success. `verify` reconstructs the claim and checks the supplied evidence without searching for a proof. For source inputs, all three commands require the entry to resolve inside the workspace before reading it. Set `--root DIR` to select that workspace.
+
+`build --require-verified` checks the exact candidate bytes before writing them. It requires a proof for every final Wasm claim and never runs the target. A counterexample anywhere in the certificate, even in an IR certificate or after valid proofs, invalidates the whole bundle. The build reports the claims as `unknown`. Use `verify` to replay the witness. Ordinary builds need no certificate. A successful verified build produces the same module as an ordinary build.
 
 ## Reproduce a failure
 
@@ -59,7 +61,7 @@ A report can show both scopes. A certificate covers one. No translation proof co
 
 Use [MVP 6 contracts](contracts.md) on exported functions or supply an interface and test suite with `--claims FILE`. The suite may have no test cases. Each interface member needs a contract. Inline and external declarations for the same export must agree. Raw Wasm needs an external specification. Keep the intended specification under review alongside the module.
 
-Each named claim requires total, trap-free return for inputs satisfying `requires`, the declared `ensures` predicate and any effect bound. An effect-only contract still requires total return. The checker verifies every declared claim. Exports without a contract are outside the guarantee. A passing test alone supplies no proof. A verified build fails if there are no claims or any required claim remains open or disproved.
+Each named claim requires total, trap-free return for inputs satisfying `requires`, the declared `ensures` predicate and any effect bound. An effect-only contract still requires total return. The checker verifies every declared claim. Exports without a contract are outside the guarantee. A passing test alone supplies no proof. A verified build fails if there are no claims or any required claim lacks a valid proof.
 
 ## Read the report
 
