@@ -82,7 +82,8 @@ def digest(path):
 # include-only body and exact source mapping of these optional scopes.
 OPERATOR_SOURCES = {"src/native_operator.rs", "src/native_profile_main.rs"}
 THREAD_SOURCES = {"src/thread_pair/main.rs", "src/thread_pair/engine.rs"}
-ORDINARY_ADDITIONS = {"src/compiler/interleave.rs", "src/host/gc_profile.rs"}
+PROOF_UNIT = "src/proof/tests.rs"
+ORDINARY_ADDITIONS = {"src/compiler/interleave.rs", "src/host/gc_profile.rs", PROOF_UNIT}
 OPTIONAL_SOURCES = OPERATOR_SOURCES | THREAD_SOURCES
 
 
@@ -92,19 +93,25 @@ def ordinary_paths(paths):
 
 def inventory(expected, stock, root=Path(".")):
     paths = set(expected)
-    additions = paths & (OPTIONAL_SOURCES | ORDINARY_ADDITIONS)
     durable = DURABLE_PRODUCTION | DURABLE_UNITS
-    if paths & durable or "mod durable_queue;" in (root / "src/build_jobs.rs").read_text():
-        require(durable <= paths, "incomplete durable build source inventory")
-        for name in DURABLE_UNITS:
-            module = Path(name).parent
-            declaration = f'#[cfg(test)]\n#[path = "{module.name}/tests.rs"]\nmod tests;'
-            require(declaration in (root / module.with_suffix(".rs")).read_text(),
-                    f"review changed unit-only declaration: {name}")
-        additions |= durable
-    for group in (OPERATOR_SOURCES, THREAD_SOURCES):
-        require(not paths & group or group <= paths, "incomplete optional scope source inventory")
-    require(len(expected) == len(paths) == 89 + len(additions) and GUARD in paths,
+    additions = OPTIONAL_SOURCES | ORDINARY_ADDITIONS | durable
+    require(durable <= paths, "incomplete durable build source inventory")
+    for name in DURABLE_UNITS:
+        module = Path(name).parent
+        declaration = f'#[cfg(test)]\n#[path = "{module.name}/tests.rs"]\nmod tests;'
+        require(declaration in (root / module.with_suffix(".rs")).read_text(),
+                f"review changed unit-only declaration: {name}")
+    # Pin the complete module header. A substring could also match a block
+    # comment, or be preceded by a cfg or path override.
+    proof = (root / "src/proof.rs").read_text()
+    header = ("//! Offline proof checking for the bounded, stateless i32 profile.\n"
+              "mod kernel;\nmod model;\nmod replay;\nmod report;\nmod search;\n"
+              "#[cfg(test)]\nmod tests;\n")
+    require(proof.startswith(header)
+            and proof.splitlines().count("mod tests;") == 1,
+            f"review changed unit-only declaration: {PROOF_UNIT}")
+    require(len(expected) == len(paths) == 89 + len(additions)
+            and additions <= paths and GUARD in paths,
             "review changed production inventory")
     require(JOB_SOURCES <= paths, "missing build job sources")
     base = "".join(f"{path}\n" for path in sorted(paths - JOB_SOURCES - additions))

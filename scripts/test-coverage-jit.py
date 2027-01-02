@@ -42,13 +42,14 @@ class Admission(unittest.TestCase):
         root = Path.cwd()
         paths = {str(path) for path in Path("src").rglob("*.rs") if path.is_file()}
         module = "src/compiler/interleave.rs"
-        self.assertEqual(len(paths), 106)
+        self.assertEqual(len(paths), 107)
         self.assertIn(module, gate["ordinary_paths"](paths))
         scopes = regions["scope_inventory"](root, paths)
         self.assertEqual({name: len(scope["mapped_sources"]) for name, scope in scopes.items()},
-                         {"ordinary": 101, "jit": 102, "operator": 102, "threads": 103})
+                         {"ordinary": 102, "jit": 103, "operator": 103, "threads": 104})
         for scope in scopes.values():
             self.assertIn(module, scope["mapped_sources"])
+            self.assertIn("src/proof/tests.rs", scope["mapped_sources"])
         replaced = (paths - {module}) | {"src/compiler/unreviewed.rs"}
         with self.assertRaisesRegex(ValueError, "review changed production inventory"):
             regions["scope_inventory"](root, replaced)
@@ -69,7 +70,7 @@ class Admission(unittest.TestCase):
                 module = Path(name).parent
                 (root / module.with_suffix(".rs")).write_text(
                     f'#[cfg(test)]\n#[path = "{module.name}/tests.rs"]\nmod tests;\n')
-            for name in ["Cargo.toml", *(value[0] for value in regions["EXPECTED_TARGETS"].values())]:
+            for name in ["Cargo.toml", "src/proof.rs", *(value[0] for value in regions["EXPECTED_TARGETS"].values())]:
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(name, target)
@@ -85,6 +86,33 @@ class Admission(unittest.TestCase):
             (root / "src/build_jobs/journal.rs").write_text("mod tests;\n")
             with self.assertRaisesRegex(ValueError, "unit-only declaration"):
                 regions["scope_inventory"](root, paths)
+
+    def test_proof_unit_requires_its_exact_path_and_test_declaration(self):
+        module = "src/proof/tests.rs"
+        paths = {str(path) for path in Path("src").rglob("*.rs")}
+        stock = gate["ordinary_paths"](paths)
+        for replacement in (set(), {"src/proof/renamed.rs"}):
+            changed = paths - {module} | replacement
+            with self.assertRaisesRegex(ValueError, "review changed production inventory"):
+                gate["inventory"](changed, gate["ordinary_paths"](changed))
+        with self.assertRaisesRegex(ValueError, "ordinary mapped"):
+            gate["inventory"](paths, stock - {module})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in gate["DURABLE_UNITS"]:
+                owner = Path(name).parent.with_suffix(".rs")
+                (root / owner).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(owner, root / owner)
+            declaration = "#[cfg(test)]\nmod tests;"
+            original = Path("src/proof.rs").read_text()
+            section = "mod search;\n" + declaration
+            commented = original.replace(section, "/*\n" + section + "\n*/\nmod search;")
+            variants = ("", "mod tests;", "#[cfg(not(test))]\nmod tests;",
+                        '#[path = "other.rs"]\n' + declaration, declaration + "\n" + declaration)
+            for changed in [commented, *(original.replace(declaration, v) for v in variants)]:
+                (root / "src/proof.rs").write_text(changed)
+                with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "unit-only declaration"):
+                    gate["inventory"](paths, stock, root)
 
     def test_both_files_need_full_counts(self):
         paths = {guard: True, shared: True}

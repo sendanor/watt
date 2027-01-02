@@ -202,6 +202,16 @@ class MappingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ordinary source inventory"):
             profile.compare(scopes, self.sources)
 
+    def test_proof_unit_must_be_measured_in_every_mode(self):
+        module = "src/proof/tests.rs"
+        sources = self.sources | {module}
+        scopes = {mode: self.maps(scope["files"] | {module}) for mode, scope in self.scopes().items()}
+        profile.compare(scopes, sources)
+        for mode, scope in scopes.items():
+            missing = self.maps(scope["files"] - {module})
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, f"{mode} source inventory"):
+                profile.compare({**scopes, mode: missing}, sources)
+
     def test_include_only_is_not_a_blanket_file_exemption(self):
         scopes = self.scopes()
         scopes["operator"].update(self.maps({self.a}))
