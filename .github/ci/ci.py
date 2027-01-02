@@ -21,6 +21,8 @@ OWNER = ("thejhh", 905840)
 PYTHON = "3.14.11"
 NODE = "24.24.0"
 SUITES = ("cli", "ux", "disk", "environment")
+# The protected tag runs this complete integration target on every native host.
+PROOF = (12, "531efdb6a6072bbb4dc3f438f1cede65fcd6342db3244bd9fc39eae8debdae2a")
 # Review changes to platform-specific cfgs with the corresponding inventory.
 INVENTORY = {
     "linux": {

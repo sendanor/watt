@@ -76,7 +76,8 @@ class Tagged(Retained):
                 self.lookups = 0
                 os.environ["GITHUB_OUTPUT"] = key + ".output"
                 tag.main()
-                self.assertEqual(self.calls, [*ci.SUITES, *(win.EXTRA if key in win.MACHINES else ())])
+                self.assertEqual(self.calls, [*ci.SUITES, "proof", "watt"]
+                                 + (["source_tools"] if key in win.MACHINES else []))
                 self.assertEqual(self.lookups, 2)
                 path, = Path("verified").iterdir()
                 self.assertEqual(path.name, f"watt-ci-v0.1.1-42-1-{key}.zip")
@@ -91,7 +92,7 @@ class Tagged(Retained):
                 receipt = json.loads(raw)
                 self.assertIn(f"{path.stat().st_size} bytes", Path(key + ".md").read_text())
                 self.assertEqual(receipt["retention"], "public-cli-7d-v1")
-                self.assertEqual(receipt["kind"], "watt-tested-package-v2")
+                self.assertEqual(receipt["kind"], "watt-tested-package-v3")
                 self.assertEqual(receipt["workflow_sha256"], ci.digest(fixtures.FLOW.encode()))
                 self.assertEqual(receipt["ref"], REF)
                 self.assertEqual(receipt["archive_sha256"], ci.digest(body))
@@ -160,7 +161,7 @@ class Tagged(Retained):
 
     def test_no_upload_on_failure(self):
         for failure in ("deleted", "lost", "annotated", "moved", "binary", "swap", "receipt", "staged",
-                        "smoke", "smoke-binary", "missing", "ambiguous", "renamed", *ci.SUITES):
+                        "smoke", "smoke-binary", "missing", "ambiguous", "renamed", *ci.SUITES, "proof", "watt"):
             self.lookups = 0
             self.fault = failure
             with self.subTest(failure=failure), self.assertRaises(ValueError):
@@ -175,12 +176,13 @@ class NativeCI(Retained):
                 self.select(key)
                 Path("python.exe").write_bytes(fixtures.stub(key))
                 tag.main()
-                self.assertEqual(self.calls, [*ci.SUITES, *(win.EXTRA if key in win.MACHINES else ())])
+                self.assertEqual(self.calls, [*ci.SUITES, "proof", "watt"]
+                                 + (["source_tools"] if key in win.MACHINES else []))
                 text = Path(os.environ["GITHUB_STEP_SUMMARY"]).read_text("utf8")
                 raw = text.split("```json\n")[1].split("```")[0].encode()
                 self.assertIn(ci.digest(raw), text)
                 doc = json.loads(raw)
-                self.assertEqual(doc["kind"], "watt-tested-package-v2")
+                self.assertEqual(doc["kind"], "watt-tested-package-v3")
                 system, arch = key.split("-")
                 host = dict(linux="linux", windows="win32", macos="darwin")[system]
                 self.assertEqual(doc["node"], dict(version="24.24.0", platform=host, arch=arch))
@@ -188,7 +190,7 @@ class NativeCI(Retained):
                 self.assertEqual(doc["binary"]["target"], self.target)
                 self.assertEqual(doc["binary"]["sha256"], ci.digest(fixtures.stub(key)))
                 self.assertEqual(doc["smoke"], "passed")
-                self.assertEqual(set(doc["suites"]), set(ci.SUITES))
+                self.assertEqual(set(doc["suites"]), {*ci.SUITES, "proof"})
                 for suite, result in doc["suites"].items():
                     self.assertEqual(result["harness_sha256"], ci.digest(fixtures.stub(key) + suite.encode()))
                 self.assertEqual(doc["archive"], f"watt-{self.version}-{key}.tar.gz")
@@ -222,13 +224,13 @@ class NativeCI(Retained):
     def test_no_receipt_for_bad_inputs(self):
         for failure in ("arch", "binary", "smoke-binary", "changed-harness", "missing", "ambiguous", "stale",
                         "empty", "filter", "smoke", "renamed", "duplicate",
-                        "FAILED", "ignored", "truncated", *ci.SUITES):
+                        "FAILED", "ignored", "truncated", *ci.SUITES, "proof", "watt"):
             self.fault = failure
             self.calls = []
             with patch.dict(os.environ), self.subTest(failure=failure), self.assertRaises(ValueError):
                 tag.main()
-            if failure in ci.SUITES:
-                self.assertEqual(tuple(self.calls), ci.SUITES)
+            if failure in (*ci.SUITES, "proof", "watt"):
+                self.assertEqual(tuple(self.calls), (*ci.SUITES, "proof", "watt"))
             self.assert_no_product()
         Path("source/Cargo.lock").write_text("[[package]]\nname=\"watt\"\nversion=\"0.1.1\"\n")
         with self.assertRaises(ValueError):

@@ -221,6 +221,54 @@ class Policy(unittest.TestCase):
                 tag.check_version("refs/tags/v0.1.0")
 
 
+def proof_report():
+    """Reconstruct the unit's CLI transcript independently of the driver's digest."""
+    lines = []
+    valid = "checked total return, no trap and contract"
+    replay = "replayed counterexample"
+    rejected = "verified builds reject counterexample evidence"
+    missing = "missing evidence"
+    other = "missing evidence for this scope"
+
+    def finding(scope, reason, name="identity"):
+        status, evidence = "unknown", "null"
+        if reason == valid:
+            status, evidence = "proved", '{"steps":0}' if name == "a" else '{"steps":1}'
+        elif reason == replay:
+            status, evidence = "disproved", '{"actual":1,"inputs":[0]}'
+        assumptions = "valid Wasm 2.0 integer semantics, abstract resources"
+        if scope == "ir":
+            assumptions += ", trusted WATT front end before linking and guards"
+        lines.extend([f"{scope} {name} {status}: {reason}",
+                      f"  assumptions: {assumptions}", f"  evidence: {evidence}"])
+
+    for reason in (missing, other):
+        finding("ir", reason)
+        finding("wasm", valid)
+    for exports in (["identity"], ["a", "identity"]):
+        for selected in ("ir", "wasm"):
+            for command in ("prove", "verify", "build"):
+                for scope in ("ir", "wasm"):
+                    for name in exports:
+                        reason = missing if command == "prove" else other
+                        if scope == selected:
+                            reason = valid if name == "a" else replay
+                        finding(scope, rejected if command == "build" else reason, name)
+    finding("ir", other, "a")
+    finding("ir", other)
+    finding("wasm", "missing claim", "a")
+    finding("wasm", "stale certificate")
+    for reason in ("expected i32 inputs and one i32 result", "unsupported module section in proof profile"):
+        finding("ir", reason)
+        finding("wasm", reason)
+    finding("ir", other)
+    finding("wasm", "postcondition remains open")
+    for _ in range(2):
+        finding("ir", "invalid certificate")
+        finding("wasm", "invalid certificate")
+    return "\n".join(lines) + "\n"
+
+
 class TagFixture(fixtures.NativeFixture):
     def setUp(self):
         super().setUp()
@@ -306,17 +354,26 @@ class TagFixture(fixtures.NativeFixture):
             return subprocess.CompletedProcess(args, 0, b"", b"")
         if args[0] == "rustup" and args[3:5] == ["cargo", "test"]:
             suite = args[9]
-            if suite in win.EXTRA:
-                self.assertIn(self.key, win.MACHINES)
+            if suite == "watt" or suite == "source_tools":
+                names = ["proof::tests::build_never_enters_replay_in_either_scope"] if suite == "watt" else []
+                if self.key in win.MACHINES:
+                    names.extend(win.EXTRA[suite])
+                self.assertTrue(names)
+                self.assertEqual(args[5:8], ["--locked", "--release", "--no-fail-fast"])
                 self.assertEqual(args[8], "--bin" if suite == "watt" else "--test")
-                self.assertEqual(args[14:], ["--", "--exact", *win.EXTRA[suite]])
+                self.assertEqual(args[10:14], ["--target", self.target, "--target-dir", self.cli.parents[2]])
+                self.assertEqual(args[14:], ["--", "--exact", *names])
                 self.calls.append(suite)
-                (self.cli.parent / "deps" / f"{suite}-1111111111111111.exe").write_bytes(fixtures.stub(self.key))
-                names = win.EXTRA[suite]
+                exe = self.cli.parent / "deps" / f"{suite}-1111111111111111{self.cli.suffix}"
+                exe.write_bytes(fixtures.stub(self.key) + suite.encode())
                 n = len(names)
                 text = f"running {n} test" + ("s" if n != 1 else "") + "\n"
-                text += "".join(f"test {name} ... ok\n" for name in names)
+                for name in names:
+                    report = proof_report() if name.startswith("proof::") else ""
+                    text += f"test {name} ... {report}ok\n"
                 text += f"test result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.1s"
+                if self.key in win.MACHINES:
+                    text = text.replace("\n", "\r\n")
                 return subprocess.CompletedProcess(args, int(self.fault == suite), text.encode(), b"")
             self.assertNotIn("--", args)
             result = super().command(args, **kwargs)
@@ -405,15 +462,51 @@ class Native(TagFixture):
                 for point in ("before", "after"):
                     self.assertEqual(record[point]["tag"], SHA)
                     self.assertNotIn("develop", record[point])
-                count = dict(linux=231, macos=224, windows=220)[key.split("-")[0]]
+                count = dict(linux=243, macos=236, windows=232)[key.split("-")[0]]
                 self.assertEqual(sum(r["passed"] for r in record["suites"].values()), count)
-                self.assertEqual(sum(r["passed"] for r in record["additional"].values()), 12 if key in win.MACHINES else 0)
+                self.assertEqual(sum(r["passed"] for r in record["additional"].values()), 13 if key in win.MACHINES else 1)
+                self.assertEqual(record["suites"]["proof"]["passed"], 12)
+                unit = record["additional"]["watt"]
+                self.assertEqual(unit["passed"], 2 if key in win.MACHINES else 1)
+                self.assertEqual(unit["proof_report_sha256"], ci.digest(proof_report().encode()))
                 self.assertEqual(record["retention"], "public-cli-7d-v1")
                 self.assertEqual(record["packed_smoke"], "passed")
                 self.assertEqual(len(list(Path("verified").iterdir())), 1)
                 self.assertIn("retain=true", Path("outputs").read_text())
                 Path("verified").rename("verified-" + key)
                 Path("outputs").rename("outputs-" + key)
+
+    def test_incomplete_proof_checks_never_reach_packaging(self):
+        for key in ("linux-x64", "macos-arm64", "windows-x64"):
+            changes = [
+                ("proof", b"0 filtered out", b"1 filtered out"),
+                ("proof", b" ... ok", b" ... ignored"),
+                ("proof", b"test ", b"test wrong_"),
+                ("watt", win.PROOF_UNIT.encode(), b"wrong_unit"),
+                ("watt", b"replayed counterexample", b"changed counterexample"),
+                ("watt", b"1 filtered out", b"0 filtered out"),
+            ]
+            eol = "\n"
+            if key in win.MACHINES:
+                eol = "\r\n"
+                changes.append(("watt", win.EXTRA["watt"][0].encode(), win.PROOF_UNIT.encode()))
+            changes.append(("watt", proof_report().replace("\n", eol).encode(), b""))
+            for suite, old, new in changes:
+                def changed(args, **kwargs):
+                    result = self.command(args, **kwargs)
+                    if args[3:5] == ["cargo", "test"] and args[9] == suite:
+                        self.assertIn(old, result.stdout)
+                        result.stdout = result.stdout.replace(old, new, 1)
+                    return result
+
+                with self.subTest(key=key, suite=suite, old=old[:40]):
+                    self.select(key)
+                    Path("python.exe").write_bytes(fixtures.stub(key))
+                    with patch.object(subprocess, "run", changed), self.assertRaisesRegex(ValueError, suite):
+                        tag.entry([])
+                    self.assertFalse(Path("verified").exists())
+                    self.assertFalse(Path("outputs").exists())
+                    self.assertFalse(self.packed_smoke)
 
     def test_develop_advances_after_native_tests(self):
         self.select("linux-x64")
@@ -447,7 +540,8 @@ class Native(TagFixture):
                 self.calls.clear()
                 with self.assertRaises(ValueError):
                     tag.main()
-                self.assertEqual(len(self.calls), 0 if fault in ("deleted", "annotated") else 6)
+                expected = [] if fault in ("deleted", "annotated") else [*ci.SUITES, "proof", "watt", "source_tools"]
+                self.assertEqual(self.calls, expected)
                 text = Path(fault + ".md").read_text()
                 self.assertIn('"status": "' + ("STALE" if fault in ("annotated", "moved") else "HOLD") + '"', text)
 

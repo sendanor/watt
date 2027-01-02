@@ -275,23 +275,27 @@ controls. The first npm publish of `0.1.0` remains manual and owner-only.
 
 ## Platform checks
 
-| Standard GitHub-hosted runner | Native target | CLI | UX | Disk | Environment | Total |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `ubuntu-24.04` | `x86_64-unknown-linux-gnu` | 83 | 17 | 23 | 108 | 231 |
-| `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | 83 | 17 | 23 | 108 | 231 |
-| `macos-15-intel` | `x86_64-apple-darwin` | 81 | 13 | 22 | 108 | 224 |
-| `macos-15` | `aarch64-apple-darwin` | 81 | 13 | 22 | 108 | 224 |
-| `windows-2025` | `x86_64-pc-windows-msvc` | 80 | 13 | 20 | 107 | 220 |
-| `windows-11-arm` | `aarch64-pc-windows-msvc` | 80 | 13 | 20 | 107 | 220 |
+| Standard GitHub-hosted runner | Native target | CLI | UX | Disk | Environment | Proof | Exact cases | Tag total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ubuntu-24.04` | `x86_64-unknown-linux-gnu` | 83 | 17 | 23 | 108 | 12 | 1 | 244 |
+| `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | 83 | 17 | 23 | 108 | 12 | 1 | 244 |
+| `macos-15-intel` | `x86_64-apple-darwin` | 81 | 13 | 22 | 108 | 12 | 1 | 237 |
+| `macos-15` | `aarch64-apple-darwin` | 81 | 13 | 22 | 108 | 12 | 1 | 237 |
+| `windows-2025` | `x86_64-pc-windows-msvc` | 80 | 13 | 20 | 107 | 12 | 13 | 245 |
+| `windows-11-arm` | `aarch64-pc-windows-msvc` | 80 | 13 | 20 | 107 | 12 | 13 | 245 |
 
-The totals cover the four complete integration targets. The automatic
-[development checks](windows_native.py) also require one workspace-depth unit
-test and eleven exact editor cases on each Windows host, for 232 in total.
-The [shared checks](ci.py) run
-`cargo build --locked --release --bin watt` followed by `cargo test --locked --release --no-fail-fast --test NAME` separately for
-`cli`, `ux`, `disk` and `environment`, the four targets of the
-[manual platform check](../workflows/validate-platforms.yml). Each command selects
-the native target and the same fresh, job-private target directory. Cargo gets a
+The [tag checks](windows_native.py) require 1,452 named results across the six
+hosts. All run `cargo build --locked --release --bin watt` followed by
+`cargo test --locked --release --no-fail-fast --test NAME` separately for
+`cli`, `ux`, `disk`, `environment` and the complete [proof suite](../../tests/proof.rs).
+Each also runs the [instrumented regression](../../src/proof/tests.rs)
+`proof::tests::build_never_enters_replay_in_either_scope` with
+`--bin watt` and the libtest `--exact` selector. On Windows the same command
+also selects the workspace-depth unit test. Eleven exact editor cases run
+in the Windows `source_tools` harness.
+
+Each command selects the native target and the same fresh, job-private
+target directory. Cargo gets a
 new home and two build jobs. Libtest and Rayon each use one thread. No cache or
 artifact is imported from another run.
 
@@ -300,8 +304,10 @@ Unix also covers invalid OS arguments, special paths, sockets and the review fix
 These differences come from existing Rust `cfg` conditions. CI runs each complete
 target without filters. A nonzero exit, missing or duplicate name, unexpected
 status, filtered test, ignored test or incorrect summary fails the job. Review
-`INVENTORY` with any test change. Its digests cover sorted full names encoded
-as UTF-8, each followed by LF.
+`INVENTORY`, `PROOF` and the exact selections with any test change. The name
+digests cover sorted full names encoded as UTF-8, each followed by LF.
+Only the exact subsets may report filtered cases, and they must report
+a positive filtered count.
 
 Each job checks Python 3.14.11, native Rust 1.98.1 and native Node.js 24.24.0.
 The environment suite calls the [bundled adapter](../../bootstrap/agent.md)
@@ -317,8 +323,13 @@ and denied GC execution.
 
 ## Evidence and boundaries
 
-Each completed test step records a `watt-tested-package-v2` receipt. A failed
-ruleset lookup after event admission records HOLD before native testing.
+Each completed tag test step records a `watt-tested-package-v3` receipt.
+The driver checks all 54 three-line findings printed during the instrumented
+unit test, normalizing CRLF to LF for that report digest alone. The receipt
+also retains the digest of the original stdout bytes. Promotion requires
+the complete proof suite, the selected unit names and the pinned report
+digest. Earlier v2 receipts lack this evidence and cannot pass this gate.
+A failed ruleset lookup after event admission records HOLD before native testing.
 Check the repository, commit, tree, workflow and driver digests, run URL
 and attempt, tag creator,
 rule IDs, raw tag observations, native platform, toolchains, lockfile, suite counts,
@@ -371,8 +382,9 @@ Use **Actions → Verify Windows on develop → Run workflow** and select
 `develop`. There are no source inputs. Check the existing runs first to
 avoid duplicate work. The [Windows workflow](../workflows/windows-native.yml)
 uses native `windows-2025` and `windows-11-arm` runners. Each runs the full
-220 checks above, one workspace-depth unit test, eleven editor tests and
-the native CLI smoke checks. Missing, filtered or repeated cases in a full
+220 CLI, UX, disk and environment checks, one workspace-depth unit test,
+eleven editor tests and the native CLI smoke checks. Missing, filtered
+or repeated cases in a full
 suite fail validation. Supplemental selectors are exact and checked by name.
 
 The separate [Validate WATT CLI and WATTLE](../workflows/validate-platforms.yml)
@@ -421,8 +433,9 @@ never starts a run. It cannot approve a main promotion.
 
 Verify every original job summary and its SHA-256 digest independently.
 Match the run URL, event, ref, attempt, source, tree, inventory, workflow
-and test results. For Windows also verify both machine identities, the
-six harnesses, CLI, toolchains and smoke evidence. A status check alone
+and test results. For Windows also verify both machine identities, all
+seven tag harnesses (six in the manual Windows job), the CLI, toolchains
+and smoke evidence. A status check alone
 cannot approve a product, coverage, a timing comparison or a release.
 For a stale manual diagnostic, report its actual tested SHA as historical.
 Validate a new revision with a separately authorized new event.

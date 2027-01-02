@@ -94,6 +94,8 @@ def suites(rows, inventory, key, *, full):
         require(re.fullmatch(rf"{suite}-[0-9a-f]{{16}}{suffix}", row["harness"]), "wrong harness")
         expected[suite] = dict(**command(row), harness=row["harness"], harness_sha256=sha(row["harness_sha256"]),
                                passed=count, names_sha256=names, filtered=0 if full else positive(row["filtered"]))
+        if not full and suite == "watt":
+            expected[suite]["proof_report_sha256"] = windows_native.PROOF_REPORT
     fields(rows, expected)
     return expected
 
@@ -116,12 +118,12 @@ def verify(body, key, run, snapshot, rulesets, *, capacity=None, window=None, ar
             and [s for s in rustc if s.startswith("host:")] == ["host: " + data["target"]]
             and [s for s in rustc if s.startswith("release:")] == ["release: " + native.RUST],
             "different Rust platform or release")
-    extra = {}
+    full, selected = windows_native.tag_plan(system)
+    extra = {suite: (len(names), ci.digest(("\n".join(sorted(names)) + "\n").encode()))
+             for suite, names in selected.items()}
     machine = {}
     if system == "windows":
         machine["machine"] = windows_native.MACHINES[key]
-        for suite, names in windows_native.EXTRA.items():
-            extra[suite] = len(names), ci.digest(("\n".join(sorted(names)) + "\n").encode())
     before = positive(row["before"]["utc_ns"])
     after = positive(row["after"]["utc_ns"])
     # Each invocation is sequential. UTC snapshots bracket the monotonic
@@ -134,7 +136,8 @@ def verify(body, key, run, snapshot, rulesets, *, capacity=None, window=None, ar
                 and after < (instant(window["completed_at"]) + 1) * 10**9,
                 "receipt outside its successful native step")
     commands = [row["build"]]
-    for group, inventory in (("suites", ci.SUITES), ("additional", extra)):
+    for group, inventory in (("suites", full), ("additional", extra)):
+        require(isinstance(row[group], dict) and set(row[group]) == set(inventory), "incomplete test inventory")
         commands.extend(row[group][name] for name in inventory)
     end = before
     for cmd in commands:
@@ -169,7 +172,7 @@ def verify(body, key, run, snapshot, rulesets, *, capacity=None, window=None, ar
         python=ci.PYTHON, rustc=rustc, target=data["target"], version=data["version"],
         node=dict(version=ci.NODE, arch=arch, platform={"linux": "linux", "macos": "darwin", "windows": "win32"}[system]),
         build=dict(platform=key, **command(row["build"])), binary=binary, cli_sha256=cli,
-        suites=suites(row["suites"], ci.INVENTORY[system], key, full=True),
+        suites=suites(row["suites"], full, key, full=True),
         additional=suites(row["additional"], extra, key, full=False),
         smoke="passed", packed_smoke="passed", smoke_ns=positive(row["smoke_ns"]),
         archive=name, archive_sha256=ci.digest(archive), members_sha256=cli_bytes(archive, name, binary))

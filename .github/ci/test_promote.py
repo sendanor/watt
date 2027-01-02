@@ -314,7 +314,7 @@ class Transfer(TransferFixture, unittest.TestCase):
         self.assertEqual(result["original"]["total_zip_bytes"], sum(map(len, self.bodies.values())))
         self.assertEqual(result["status"], "VERIFIED_FOR_REVIEW_ONLY")
         self.assertEqual(set(result["checked"]), set(ci.native.PLATFORMS))
-        self.assertEqual([x["tests"] for x in result["checked"].values()], [231, 231, 224, 224, 232, 232])
+        self.assertEqual([x["tests"] for x in result["checked"].values()], [244, 244, 237, 237, 245, 245])
         self.assertEqual(self.seen, list(self.data)*2)
         self.assertEqual(self.rule_reads, [None, 3, 4, None, 1, 2]*2)
 
@@ -441,6 +441,28 @@ class Transfer(TransferFixture, unittest.TestCase):
             else:
                 with self.assertRaisesRegex(ValueError, "architecture"):
                     verify_package.cli_bytes(path.read_bytes(), name, build)
+
+    def test_reject_incomplete_proof_receipts_even_with_new_zip_checksums(self):
+        for number, key in enumerate(ci.native.PLATFORMS, 10):
+            name = f"watt-0.1.1-{key}.tar.gz"
+            archive, original = verify_package.contents(self.bodies[number], name)
+            verify_package.verify(self.bodies[number], key, self.run, SNAPSHOT, RULES)
+            for group, suite, changes in (
+                    ("suites", "proof", dict(passed=11, filtered=1, names_sha256=TREE, status=1)),
+                    ("additional", "watt", dict(passed=0, filtered=0, names_sha256=TREE,
+                                                proof_report_sha256=TREE, status=1))):
+                for field, value in [(None, None), *changes.items(), *[(field, None) for field in changes]]:
+                    with self.subTest(key=key, suite=suite, field=field, value=value):
+                        row = deepcopy(original)
+                        if field is None:
+                            del row[group][suite]
+                        elif value is None:
+                            del row[group][suite][field]
+                        else:
+                            row[group][suite][field] = value
+                        body = tag_package.bundle(name, archive, row)
+                        with self.assertRaises((ValueError, KeyError)):
+                            verify_package.verify(body, key, self.run, SNAPSHOT, RULES)
 
     def test_malformed_envelopes(self):
         name = "watt-0.1.1-linux-x64.tar.gz"

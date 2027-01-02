@@ -15,6 +15,8 @@ from ci import SOURCE, digest, require
 from develop import call, cases
 
 MACHINES = {"windows-x64": 0x8664, "windows-arm64": 0xaa64}
+PROOF_UNIT = "proof::tests::build_never_enters_replay_in_either_scope"
+PROOF_REPORT = "b0331740c50bc3d8d3a844455be76b05c753bfdec33fefa3611eadc026c1ae5e"
 EXTRA = {
     "watt": ["source::tools::server::workspace_depth_counts_directories_only"],
     "source_tools": [
@@ -31,6 +33,27 @@ EXTRA = {
         "unsupported_source_import_points_to_its_declaration",
     ],
 }
+
+
+def tag_plan(system):
+    """Keep the original manual selections. Run each tag harness exactly once."""
+    suites = {name: ci.INVENTORY[system][name] for name in ci.SUITES}
+    extra = EXTRA.copy() if system == "windows" else {}
+    extra["watt"] = [PROOF_UNIT, *extra.get("watt", [])]
+    return {**suites, "proof": ci.PROOF}, extra
+
+
+def proof_unit(output, info):
+    # The CLI writes 54 three-line findings directly between the libtest
+    # prefix and its verdict. Check every byte before parsing the normal
+    # result rows. The command receipt retains the original stdout digest.
+    prefix = f"test {PROOF_UNIT} ... ".encode()
+    before, marker, tail = output.replace(b"\r\n", b"\n").partition(prefix)
+    findings, ok, after = tail.partition(b"\nok\n")
+    require(marker and before.endswith(b"\n") and ok and digest(findings + b"\n") == PROOF_REPORT,
+            "missing or changed proof unit report")
+    info["proof_report_sha256"] = PROOF_REPORT
+    return before + marker + b"ok\n" + after
 
 
 def machine(key):
@@ -53,7 +76,10 @@ def tests(key, work, record, package=None):
     cargo, rustc = ci.install(target)
     flags = ["--target", target, "--target-dir", work / "target"]
     system = key.split("-")[0]
-    extra = EXTRA if system == "windows" else {}
+    if package is not None:
+        suites, extra = tag_plan(system)
+    else:
+        suites, extra = ci.INVENTORY[system], EXTRA if system == "windows" else {}
     cli = work / "target" / target / "release" / native.executable(key)
     deps = cli.parent / "deps"
     record.update(target=target, version=data["version"], rustc=rustc, profile="release", locked=True, lock_sha256=data["lock_sha256"],
@@ -65,9 +91,9 @@ def tests(key, work, record, package=None):
     # Run every canonical integration target even after a test failure.
     # A missing result or changed binary cannot earn a successful verdict.
     failures = []
-    for suite in (*ci.SUITES, *extra):
+    for suite in (*suites, *extra):
         require(ci.check_cli(work, cli, key) == cli_sha, "CLI changed before tests")
-        full = suite in ci.SUITES
+        full = suite in suites
         group = record["suites" if full else "additional"]
         info = group[suite] = {}
         flag = "--bin" if suite == "watt" else "--test"
@@ -75,11 +101,11 @@ def tests(key, work, record, package=None):
         require(not before or suite == "watt", "pre-existing harness")
         args = [*cargo, "test", "--locked", "--release", "--no-fail-fast", flag, suite, *flags]
         if full:
-            count, pin = ci.INVENTORY[system][suite]
+            count, pin = suites[suite]
         else:
-            args += ["--", "--exact", *EXTRA[suite]]
-            count = len(EXTRA[suite])
-            pin = digest(("\n".join(sorted(EXTRA[suite])) + "\n").encode())
+            args += ["--", "--exact", *extra[suite]]
+            count = len(extra[suite])
+            pin = digest(("\n".join(sorted(extra[suite])) + "\n").encode())
         print(f"Testing {suite}", flush=True)
         proc = call(args, info)
         require(ci.check_cli(work, cli, key) == cli_sha, "CLI changed during tests")
@@ -92,7 +118,12 @@ def tests(key, work, record, package=None):
             info.update(harness=path.name, harness_sha256=native.digest(path))
         try:
             require(proc.returncode == 0 and "harness" in info, "missing harness or failed command")
-            info.update(cases(proc.stdout, count, pin, full))
+            output = proc.stdout
+            if package is not None and suite == "watt":
+                output = proof_unit(output, info)
+            info.update(cases(output, count, pin, full))
+            if package is not None and not full:
+                require(info["filtered"] > 0, "expected an exact subset of the harness")
         except ValueError as exc:
             failures.append(suite)
             info["failure"] = str(exc)

@@ -143,7 +143,7 @@ class Retry(main.TransferFixture, unittest.TestCase):
         self.assertEqual(reviewed["original"]["capacity"]["original_job"], self.mac["id"])
         self.assertEqual(reviewed["original"]["job_attempts"],
                          {j["name"]: 2 if j is self.mac else 1 for j in self.jobs})
-        self.assertEqual(sum(r["tests"] for r in reviewed["checked"].values()), 1374)
+        self.assertEqual(sum(r["tests"] for r in reviewed["checked"].values()), 1452)
 
     def test_ambiguous_capacity(self):
         for obj, mutations in [

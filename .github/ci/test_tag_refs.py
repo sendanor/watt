@@ -136,6 +136,8 @@ class Reads(unittest.TestCase):
 
 
 class IntelMac(fixture.TagFixture):
+    suites = ["cli", "ux", "disk", "environment", "proof", "watt"]
+
     def setUp(self):
         super().setUp()
         self.select("macos-x64")
@@ -148,16 +150,16 @@ class IntelMac(fixture.TagFixture):
             tag.entry([])
         self.sleep.assert_called_once_with(1)
         self.assertEqual(start.call_count, 3)
-        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.calls, self.suites)
         self.assertEqual((len(self.smoked), len(self.packed_smoke)), (7, 7))
         self.assertIn("retain=true", Path("outputs").read_text())
 
     def test_no_upload_on_missing_or_stale_final_evidence(self):
         for case, (answers, status, suites) in enumerate((
-                ([timeout(), timeout()], "HOLD", 0),
-                ([reply(), timeout(), timeout()], "HOLD", 4),
-                ([reply(), timeout(out=b"x")], "HOLD", 4),
-                ([reply(), timeout(), reply(b"b"*64 + ROW[64:])], "STALE", 4))):
+                ([timeout(), timeout()], "HOLD", []),
+                ([reply(), timeout(), timeout()], "HOLD", self.suites),
+                ([reply(), timeout(out=b"x")], "HOLD", self.suites),
+                ([reply(), timeout(), reply(b"b"*64 + ROW[64:])], "STALE", self.suites))):
             self.select("macos-x64")  # Each entry consumes its own rules evidence.
             summary = f"result-{case}.md"
             with (patch.dict(os.environ, GITHUB_STEP_SUMMARY=summary),
@@ -165,7 +167,7 @@ class IntelMac(fixture.TagFixture):
                   self.assertRaises(ValueError)):
                 tag.entry([])
             self.assertEqual(start.call_count, len(answers))
-            self.assertEqual(len(self.calls), suites)
+            self.assertEqual(self.calls, suites)
             self.assertIn(f'"status": "{status}"', Path(summary).read_text())
             self.assertFalse(Path("outputs").exists())
             self.assertFalse(Path("verified").exists())
