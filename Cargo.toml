@@ -1,6 +1,6 @@
 [package]
 name = "watt"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 license = "MIT"
 description = "WATT seed compiler and WebAssembly test runner"
